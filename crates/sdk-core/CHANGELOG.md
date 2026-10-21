@@ -117,6 +117,11 @@ relevant information.
   name the run's last completed workflow task, and `failed_tasks`, the started event ids of the
   run's last 100 failed or timed out workflow tasks. Retries that Core runs locally keep the
   value. Core leaves it unset for other activities.
+* Experimental session workers can poll workflow-affine activity queues; individual activities opt
+  into their workflow's session, while normal activity routing remains the default. This increment
+  supports fixed-size activity slots with capacity of at least two; resource-based and custom
+  activity suppliers are not supported yet. Activity session options must select workflow-session
+  routing; empty options or an explicit false selection are rejected.
 
 ### Security
 * Ephemeral server downloads now use `zip` 9.0 for ZIP extraction, replacing the 8.x dependency
