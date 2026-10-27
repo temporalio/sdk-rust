@@ -63,6 +63,7 @@ pub(crate) fn make_wft_poller(
         }),
         WorkflowTaskOptions {
             wft_poller_shared: wft_poller_shared.clone(),
+            ..Default::default()
         },
         heartbeat_state,
         capabilities.clone(),
@@ -79,7 +80,10 @@ pub(crate) fn make_wft_poller(
             Some(move |np| {
                 sticky_metrics.record_num_pollers(np);
             }),
-            WorkflowTaskOptions { wft_poller_shared },
+            WorkflowTaskOptions {
+                wft_poller_shared,
+                session_options: config.poll_session_options(),
+            },
             sticky_heartbeat_state,
             capabilities,
         )
