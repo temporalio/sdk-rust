@@ -48,6 +48,9 @@ relevant information.
   the workflow. A nondeterminism error that Core finds during replay no longer sends lang's
   commands of the replayed task, such as its `CompleteWorkflowExecution`, next to Core's fail
   command.
+* Consume buffered events through a known Workflow Task boundary before fetching another history
+  page, preventing out-of-order history failures when a cache-miss reload outlives its polled task.
+* Reject history updates that omit unread buffered events before replacing buffered history.
 
 ## [0.12.0] - 2026-11-23
 
