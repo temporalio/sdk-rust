@@ -118,6 +118,8 @@ relevant information.
   behavior instead of the worker's default. Previously, a Pinned Workflow on a worker defaulting to
   Auto-Upgrade could be moved to a new Worker Deployment Version and fail with a nondeterminism
   error.
+* A Child Workflow with `WAIT_CANCELLATION_REQUESTED` now resolves as canceled when the server
+  acknowledges the cancellation request. Existing histories retain their recorded replay behavior.
 
 ## [0.12.0] - 2026-11-23
 
