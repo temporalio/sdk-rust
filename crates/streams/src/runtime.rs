@@ -722,7 +722,7 @@ mod tests {
                       before it";
         let below_record =
             "The Store gave a last_offset that is lower than the offset of the last Record";
-        let below_from = "The Store gave an empty page with a last_offset that is lower than the \
+        let below_after = "The Store gave an empty page with a last_offset that is lower than the \
                           after_offset of the read";
         let incomplete = "The Store gave Record 1 with no Producer or no body";
         let broken = |change: fn(&mut StreamRecord)| {
@@ -758,7 +758,7 @@ mod tests {
             ("", page(&["b", "a"], "b"), Some(second)),
             ("", page(&["a", "a"], "a"), Some(second)),
             ("", page(&["a", "b"], "a"), Some(below_record)),
-            ("m", page(&[], "a"), Some(below_from)),
+            ("m", page(&[], "a"), Some(below_after)),
             ("", broken(|r| r.producer = None), Some(incomplete)),
             ("", broken(|r| r.body = None), Some(incomplete)),
         ];
