@@ -69,13 +69,13 @@ async fn append_sized(store: &MemoryStore, id: &str, size: usize) {
     store.append_records(append, String::new()).await.unwrap();
 }
 
-/// Returns the read of the page of the Stream `id` after `from_offset`, which waits `wait` for a
+/// Returns the read of the page of the Stream `id` after `after_offset`, which waits `wait` for a
 /// Record.
-fn read(seq: u32, id: &str, from_offset: &[u8], wait: Duration) -> ReadStream {
+fn read(seq: u32, id: &str, after_offset: &[u8], wait: Duration) -> ReadStream {
     ReadStream {
         seq,
         stream: Some(stream(id)),
-        from_offset: from_offset.to_vec(),
+        after_offset: after_offset.to_vec(),
         wait: Some(wait.try_into().unwrap()),
         ..Default::default()
     }
@@ -229,7 +229,7 @@ enum NoAnswer {
 }
 
 // At the read limit of its task, a read with no answer gives a page with no Record that ends at
-// its `from_offset`, with `wait_cut`. A command for the server waits for one check of a read with
+// its `after_offset`, with `wait_cut`. A command for the server waits for one check of a read with
 // a wait. A check with no Record parks the read, so the task completes with no new task, and the
 // read starts again in the next task, which the timer makes.
 #[rstest::rstest]
@@ -834,7 +834,7 @@ fn read_with_a_timer_at_each_page(
         _ if fires_a_last_timer(activation) => vec![complete()],
         _ => (results(activation))
             .flat_map(|result| match next_read(result, Duration::ZERO) {
-                Some(next) => vec![timer(seq(&next.from_offset) as u32), page(next)],
+                Some(next) => vec![timer(seq(&next.after_offset) as u32), page(next)],
                 None => vec![timer(1)],
             })
             .collect(),
@@ -900,11 +900,11 @@ fn markers_of(t: &TestHistoryBuilder, store: &MemoryStore) -> Vec<(Vec<u8>, usiz
             let entry = &marker.reads[0];
             let count = recorded_page(entry).map_or(0, |page| page.record_count);
             let bytes = (records.iter())
-                .filter(|record| record.offset > entry.from_offset)
+                .filter(|record| record.offset > entry.after_offset)
                 .take(count as usize)
                 .map(prost::Message::encoded_len)
                 .sum();
-            (entry.from_offset.clone(), bytes)
+            (entry.after_offset.clone(), bytes)
         })
         .filter(|(_, bytes)| *bytes > 0)
         .collect()
@@ -921,7 +921,7 @@ fn check_parts(
 ) -> Vec<usize> {
     let starts = |reads: &[ReadRecordsRequest], after: &[u8]| {
         (reads.iter())
-            .filter(|read| read.from_offset == after)
+            .filter(|read| read.after_offset == after)
             .count()
     };
     for (after, _) in markers {
@@ -1096,7 +1096,7 @@ fn reads_with_peeked_results(
                 }
                 Some(Job::ResolveActivity(_)) => {
                     if let Some(next) = deferred.take() {
-                        let seq = u64::from_be_bytes(next.from_offset[..].try_into().unwrap());
+                        let seq = u64::from_be_bytes(next.after_offset[..].try_into().unwrap());
                         commands.push(timer(seq as u32));
                         commands.push(page(next));
                     }
@@ -1107,7 +1107,7 @@ fn reads_with_peeked_results(
                         commands.push(timer(1));
                         continue;
                     };
-                    let seq = u64::from_be_bytes(next.from_offset[..].try_into().unwrap()) as u32;
+                    let seq = u64::from_be_bytes(next.after_offset[..].try_into().unwrap()) as u32;
                     let at_page = plan.at_pages[&seq];
                     match at_page {
                         AtAPage::LocalActivity => deferred = Some(next),
@@ -2102,7 +2102,7 @@ async fn two_tasks_of_a_run_that_is_not_cached_each_get_their_result() {
         let reads = store.reads();
         let first_parts = reads[before..]
             .iter()
-            .filter(|read| read.from_offset.is_empty());
+            .filter(|read| read.after_offset.is_empty());
         read_again += first_parts.count() - count;
         // No thread of Core panicked, so the Worker still serves another run.
         let other = history(Duration::from_secs(60));
@@ -2624,10 +2624,10 @@ async fn a_read_outage_after_a_cut_page_fails_the_task_and_forces_no_task() {
     opts.configure =
         Box::new(|wc| wc.stream_runtimes.settings.try_deadline = Duration::from_secs(1));
     let run = start(history(Duration::from_secs(60)), opts);
-    let one = |seq, from_offset: &[u8]| -> Command {
+    let one = |seq, after_offset: &[u8]| -> Command {
         ReadStream {
             max_records: 1,
-            ..read(seq, "s", from_offset, Duration::ZERO)
+            ..read(seq, "s", after_offset, Duration::ZERO)
         }
         .into()
     };
@@ -2839,9 +2839,9 @@ async fn a_page_cut_by_bytes_with_more_records_forces_the_next_task() {
         .max()
         .unwrap();
     let run = start(history(Duration::from_secs(60)), StartOpts::new(&store));
-    let workflow = reads_on_with_a_timer(move |seq, from_offset| ReadStream {
+    let workflow = reads_on_with_a_timer(move |seq, after_offset| ReadStream {
         max_bytes: one as i64,
-        ..read(seq, "s", from_offset, Duration::ZERO)
+        ..read(seq, "s", after_offset, Duration::ZERO)
     });
     let live = run.drive(workflow).await;
     let sent = run.sent();
@@ -2866,9 +2866,9 @@ async fn a_full_page_with_nothing_after_it_forces_no_task() {
     let mut opts = StartOpts::new(&store);
     opts.served = None;
     let run = start(history(Duration::from_secs(60)), opts);
-    let workflow = reads_on_with_a_timer(|seq, from_offset| ReadStream {
+    let workflow = reads_on_with_a_timer(|seq, after_offset| ReadStream {
         max_records: 2,
-        ..read(seq, "s", from_offset, Duration::from_secs(60))
+        ..read(seq, "s", after_offset, Duration::from_secs(60))
     });
     let (_, sequence) = drive_for(&run, Duration::from_secs(2), workflow).await;
     let sent = run.sent();

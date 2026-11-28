@@ -11,7 +11,7 @@ use futures_util::future::BoxFuture;
 /// Stream id. A Nexus operation carries the create or append request id in its envelope. These
 /// methods take it as a separate argument. See the [Store request and response messages][wire].
 ///
-/// [wire]: https://github.com/temporalio/api/tree/21815b9/temporal/api/streamservice/v1
+/// [wire]: https://github.com/temporalio/api/tree/46e3f3c/temporal/api/streamservice/v1
 ///
 /// # Record order
 ///
@@ -89,7 +89,7 @@ pub trait StreamStore: Send + Sync + 'static {
         request_id: String,
     ) -> BoxFuture<'_, Result<AppendRecordsResponse, AppendError>>;
 
-    /// Read one page after `from_offset`. Return the Records in Stream order with the body and
+    /// Read one page after `after_offset`. Return the Records in Stream order with the body and
     /// Producer of each append.
     ///
     /// Respect `max_records` and `max_bytes` when set. Zero leaves the limit to the Store. Keep
@@ -98,7 +98,7 @@ pub trait StreamStore: Send + Sync + 'static {
     /// Record to learn whether another page is ready.
     ///
     /// The next read starts at `last_offset`. It must not skip a Record or go backwards. If
-    /// omitted, the runtime uses the final Record's offset, or `from_offset` for an empty page.
+    /// omitted, the runtime uses the final Record's offset, or `after_offset` for an empty page.
     /// Accept any offset returned by a read, append or describe. Return
     /// [`ReadReason::OffsetTooHigh`](crate::ReadReason::OffsetTooHigh) only for an offset beyond
     /// the end of the Stream.

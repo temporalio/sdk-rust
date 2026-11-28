@@ -64,7 +64,7 @@ pub(crate) enum Op {
 
 #[derive(Debug)]
 pub(crate) struct ReadCall {
-    /// The request of each try, with the `from_offset` and the page size of the read.
+    /// The request of each try, with the `after_offset` and the page size of the read.
     pub(crate) request: ReadRecordsRequest,
     /// How long the read waits for a Record.
     pub(crate) wait: Duration,
@@ -275,7 +275,7 @@ async fn run(
         }
         Op::Read(read) => {
             let stream = (read.request.r#ref.clone()).expect("A read has the ref of its command");
-            let from_offset = read.request.from_offset.clone();
+            let after_offset = read.request.after_offset.clone();
             let page = read_page(runtime, read, settings, metrics).await;
             let page = page
                 .and_then(|page| {
@@ -295,7 +295,7 @@ async fn run(
                     Ok(page)
                 })
                 .map_err(|error| recorded(&error));
-            Outcome::Read(ReadDone::new(&stream, seq, from_offset, page))
+            Outcome::Read(ReadDone::new(&stream, seq, after_offset, page))
         }
     }
 }
@@ -348,7 +348,7 @@ async fn read_page(
                     }
                     _ => tokio::time::sleep_until(next).await,
                 }
-                request.from_offset = page.response.last_offset;
+                request.after_offset = page.response.last_offset;
                 waits = retry_waits(&settings);
             }
             Err(error) if !is_outage(&error) => {
@@ -1000,7 +1000,7 @@ pub(super) mod tests {
     /// The read that a test runs. The Store checks each request against it.
     #[derive(Default)]
     struct Reading {
-        from_offset: Vec<u8>,
+        after_offset: Vec<u8>,
         max_records: i32,
         /// When the wait of the read is over, unless it never is.
         wait_until: Option<Instant>,
@@ -1041,7 +1041,7 @@ pub(super) mod tests {
         for seed in 0..300 {
             let mut rng = StdRng::seed_from_u64(seed);
             let entries = entries(&mut rng);
-            let from_offset = match rng.random_range(0..=entries.len()) {
+            let after_offset = match rng.random_range(0..=entries.len()) {
                 0 => vec![],
                 at => entries[at - 1].offset.clone(),
             };
@@ -1071,7 +1071,7 @@ pub(super) mod tests {
                 // where the answer before it ended, which is never before the read's start.
                 let rules = [
                     request.max_records == reading.max_records + 1,
-                    request.from_offset >= reading.from_offset,
+                    request.after_offset >= reading.after_offset,
                     wait <= left,
                 ];
                 if let Some(rule) = rules.iter().position(|kept| !kept) {
@@ -1101,21 +1101,21 @@ pub(super) mod tests {
             let (tx, mut results) = mpsc::unbounded_channel();
             let sink = move |_, resolution: StreamResolution| tx.send(resolution).unwrap();
             let manager = StreamManager::new(runtimes, Handle::current(), sink);
-            let (mut cursor, mut got) = (from_offset.clone(), vec![]);
+            let (mut cursor, mut got) = (after_offset.clone(), vec![]);
             for call_id in 1.. {
                 let max_records = rng.random_range(1..=10);
                 let max_bytes = rng.random_range(1..2000);
                 let started = Instant::now();
                 {
                     let mut reading = reading.lock();
-                    reading.from_offset.clone_from(&cursor);
+                    reading.after_offset.clone_from(&cursor);
                     reading.max_records = max_records;
                     reading.wait_until = started.checked_add(wait);
                     reading.answers = 0;
                 }
                 let request = ReadRecordsRequest {
                     r#ref: Some(stream()),
-                    from_offset: cursor.clone(),
+                    after_offset: cursor.clone(),
                     max_records,
                     max_bytes,
                     wait: None,
@@ -1191,7 +1191,7 @@ pub(super) mod tests {
                 cursor.clone_from(&page.last_offset);
                 let came = !records.is_empty();
                 got.extend(records);
-                let all = store.records_after(&from_offset);
+                let all = store.records_after(&after_offset);
                 assert!(all.starts_with(&got), "seed {seed}");
                 // A page with no Record comes once the wait is over, even from a Store that
                 // answers before it.
@@ -1200,7 +1200,7 @@ pub(super) mod tests {
                     // A Store that waits answers at the end of the wait with no Record unless it
                     // passed entries that aren't Records.
                     if !ignores_wait && !moved_on {
-                        let came = store.records_came_after(&from_offset);
+                        let came = store.records_came_after(&after_offset);
                         assert_eq!(got, came, "seed {seed}");
                     }
                     ends[1] += 1;

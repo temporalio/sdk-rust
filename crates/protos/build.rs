@@ -153,6 +153,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "coresdk.workflow_commands.WorkflowCommand.variant",
             "#[derive(::derive_more::Display)]",
         )
+        .field_attribute(
+            "temporal.api.streamservice.v1.ReadRecordsRequest.after_offset",
+            r#"#[cfg_attr(feature = "serde_serialize", serde(alias = "from_offset"))]"#,
+        )
         // All external data is useful to be able to JSON serialize, so it can render in web UI
         .type_attribute(".coresdk.external_data", ALWAYS_SERDE)
         .field_attribute(
@@ -177,8 +181,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "#[serde(with = \"sdk_helpers::hex_bytes\")]",
         )
         .field_attribute(
-            "coresdk.external_data.StreamReadResult.from_offset",
-            "#[serde(with = \"sdk_helpers::hex_bytes\")]",
+            "coresdk.workflow_commands.ReadStream.after_offset",
+            r#"#[cfg_attr(feature = "serde_serialize", serde(alias = "from_offset"))]"#,
+        )
+        // History retains the original JSON key so workers can replay each other's markers.
+        .field_attribute(
+            "coresdk.external_data.StreamReadResult.after_offset",
+            r#"#[serde(rename = "from_offset", with = "sdk_helpers::hex_bytes")]"#,
         )
         .field_attribute(
             "coresdk.external_data.StreamReadPage.digest",
@@ -233,6 +242,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ".temporal.api.enums",
             ".temporal.api.sdk",
         ])?;
+
+    // Workflow arguments can contain ProtoJSON written before the cursor was renamed.
+    // pbjson does not expose field aliases. Extend only this request's generated input match.
+    let sdk_serde = out.join("temporal.api.sdk.v1.serde.rs");
+    let mut code = std::fs::read_to_string(&sdk_serde)?;
+    let start = code
+        .find("impl<'de> serde::Deserialize<'de> for ReadRecordsRequest {")
+        .ok_or("Missing SDK ReadRecordsRequest deserializer")?;
+    let (body, _) = code[start..]
+        .split_once("\n}")
+        .ok_or("Incomplete SDK ReadRecordsRequest deserializer")?;
+    let field = body
+        .find(r#""afterOffset" | "after_offset" => Ok(GeneratedField::AfterOffset)"#)
+        .ok_or("Missing SDK ReadRecordsRequest.after_offset input names")?;
+    code.insert_str(start + field, r#""fromOffset" | "from_offset" | "#);
+    std::fs::write(sdk_serde, code)?;
 
     Ok(())
 }
