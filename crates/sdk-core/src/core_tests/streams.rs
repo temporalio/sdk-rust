@@ -2056,7 +2056,7 @@ async fn replay_calls(
                 stream_id: format!("r{seq}"),
                 store: STORE.to_string(),
                 activation_index,
-                from_offset: vec![],
+                after_offset: vec![],
                 result: Some(stream_read_result::Result::Page(StreamReadPage::default())),
             }),
         }

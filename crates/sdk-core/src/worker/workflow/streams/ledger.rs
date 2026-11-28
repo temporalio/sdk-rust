@@ -69,14 +69,14 @@ impl ReadDone {
     pub(crate) fn new(
         stream: &StreamRef,
         seq: u32,
-        from_offset: Vec<u8>,
+        after_offset: Vec<u8>,
         result: Result<ReadRecordsResponse, StreamFailure>,
     ) -> Self {
         let page = match result {
             Ok(page) => page,
             Err(failure) => {
                 let result = stream_read_result::Result::Failure(failure);
-                return Self::of(stream, seq, from_offset, result, vec![]);
+                return Self::of(stream, seq, after_offset, result, vec![]);
             }
         };
         let mut entry = StreamReadPage {
@@ -90,20 +90,20 @@ impl ReadDone {
             entry.record_bytes = record_bytes(&page.records) as u64;
         }
         let result = stream_read_result::Result::Page(entry);
-        Self::of(stream, seq, from_offset, result, page.records)
+        Self::of(stream, seq, after_offset, result, page.records)
     }
 
     /// Returns the result of read `seq` of `stream` that Workflow code cancelled before it got
     /// the job of the read.
-    pub(crate) fn cancelled(stream: &StreamRef, seq: u32, from_offset: Vec<u8>) -> Self {
+    pub(crate) fn cancelled(stream: &StreamRef, seq: u32, after_offset: Vec<u8>) -> Self {
         let result = stream_read_result::Result::Cancelled(());
-        Self::of(stream, seq, from_offset, result, vec![])
+        Self::of(stream, seq, after_offset, result, vec![])
     }
 
     fn of(
         stream: &StreamRef,
         seq: u32,
-        from_offset: Vec<u8>,
+        after_offset: Vec<u8>,
         result: stream_read_result::Result,
         records: Vec<StreamRecord>,
     ) -> Self {
@@ -112,7 +112,7 @@ impl ReadDone {
             stream_id: stream.id.clone(),
             store: stream.store.clone(),
             activation_index: 0,
-            from_offset,
+            after_offset,
             result: Some(result),
         };
         Self {

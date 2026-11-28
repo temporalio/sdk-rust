@@ -217,7 +217,7 @@ impl ReplayReader {
                         id: entry.stream_id.clone(),
                         store: entry.store.clone(),
                     },
-                    after_offset: entry.from_offset.clone(),
+                    after_offset: entry.after_offset.clone(),
                     count: u64::from(page.record_count),
                     digest: page.digest.clone(),
                     record_bytes: page.record_bytes,
@@ -363,7 +363,7 @@ impl ReplayReader {
             let left = count - records.len() as u64;
             let request = ReadRecordsRequest {
                 r#ref: Some(stream.clone()),
-                from_offset: cursor.clone(),
+                after_offset: cursor.clone(),
                 max_records: i32::try_from(left).unwrap_or(i32::MAX),
                 // Past the recorded bytes the hint is 0, which asks for no cap, so a replay whose
                 // Records grew reads the rest in pages of the Store's size.
@@ -557,9 +557,9 @@ mod tests {
         }
     }
 
-    /// Returns the entry of a read that gave the page `given` after `from_offset`. It has the
+    /// Returns the entry of a read that gave the page `given` after `after_offset`. It has the
     /// digest of the Records.
-    fn page_entry(seq: u32, from_offset: &[u8], given: &[StreamRecord]) -> StreamReadResult {
+    fn page_entry(seq: u32, after_offset: &[u8], given: &[StreamRecord]) -> StreamReadResult {
         let mut page = StreamReadPage {
             record_count: given.len() as u32,
             ..Default::default()
@@ -571,7 +571,7 @@ mod tests {
         }
         StreamReadResult {
             seq,
-            from_offset: from_offset.to_vec(),
+            after_offset: after_offset.to_vec(),
             result: Some(stream_read_result::Result::Page(page)),
             ..Default::default()
         }

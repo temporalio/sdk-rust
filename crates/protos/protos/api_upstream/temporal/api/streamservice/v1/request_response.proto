@@ -101,8 +101,8 @@ message ReadRecordsRequest {
     // past the newest one fails with `OFFSET_TOO_HIGH`. To read only new Records, a caller gets
     // `last_offset` from a describe and reads after it.
     // (-- api-linter: core::0140::prepositions=disabled
-    //     aip.dev/not-precedent: "from" marks the start of a range of offsets. --)
-    bytes from_offset = 2;
+    //     aip.dev/not-precedent: "after" marks an exclusive read boundary. --)
+    bytes after_offset = 2;
     // The maximum number of Records in one page. Zero means no limit.
     int32 max_records = 3;
     // The maximum total size of the Records in one page, in bytes. A caller sets it so that a
@@ -119,8 +119,8 @@ message ReadRecordsRequest {
 // One page of a read.
 message ReadRecordsResponse {
     repeated temporal.api.stream.v1.StreamRecord records = 1;
-    // The last position that the read covered. The next read passes it as `from_offset`. Every
-    // Store can give it, as the offset of the last Record in this page, or as the `from_offset`
+    // The last position that the read covered. The next read passes it as `after_offset`. Every
+    // Store can give it, as the offset of the last Record in this page, or as the `after_offset`
     // of the request for an empty page. A Store can also give a later offset that skips only
     // entries of its own that aren't Records, so the next read doesn't scan them again.
     bytes last_offset = 2;

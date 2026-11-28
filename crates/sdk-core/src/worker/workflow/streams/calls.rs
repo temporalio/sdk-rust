@@ -144,7 +144,7 @@ enum CloseState {
 
 struct Read {
     stream: StreamRef,
-    from_offset: Vec<u8>,
+    after_offset: Vec<u8>,
     state: ReadState,
 }
 
@@ -319,7 +319,7 @@ impl StreamCalls {
         let ReadStream {
             seq,
             stream,
-            from_offset,
+            after_offset,
             wait,
             max_records,
             max_bytes,
@@ -327,7 +327,7 @@ impl StreamCalls {
         next_seq("read", seq, &mut self.last_read)?;
         let call = CallKey::Read(seq);
         let stream = valid_stream(call, stream)?;
-        let wait = validate_offset(&from_offset, "The offset", AnyReason::InvalidArgument)
+        let wait = validate_offset(&after_offset, "The offset", AnyReason::InvalidArgument)
             .and_then(|()| check_page_size(max_records, max_bytes))
             .and_then(|()| wait.map_or(Ok(Duration::ZERO), wait_duration))
             .map_err(|error| {
@@ -342,7 +342,7 @@ impl StreamCalls {
         };
         let request = ReadRecordsRequest {
             r#ref: Some(stream.clone()),
-            from_offset: from_offset.clone(),
+            after_offset: after_offset.clone(),
             max_records: match max_records {
                 0 => DEFAULT_PAGE_RECORDS,
                 max => max,
@@ -353,7 +353,7 @@ impl StreamCalls {
         let state = ReadState::Waiting(ReadCall { request, wait });
         let read = Read {
             stream,
-            from_offset,
+            after_offset,
             state,
         };
         self.reads.insert(seq, read);
@@ -389,8 +389,8 @@ impl StreamCalls {
                 if let ReadState::Running(call_id) = read.state {
                     stop_call(&mut self.requests, call_id);
                 }
-                let from_offset = read.from_offset.clone();
-                let cancelled = ReadDone::cancelled(&read.stream, seq, from_offset);
+                let after_offset = read.after_offset.clone();
+                let cancelled = ReadDone::cancelled(&read.stream, seq, after_offset);
                 read.state = ReadState::Done(cancelled);
                 self.done.insert(CallKey::Read(seq));
             }
@@ -635,8 +635,8 @@ impl StreamCalls {
         for seq in reads {
             let read = self.reads.get_mut(&seq).expect("The read was just listed");
             if let ReadState::Cancelled = read.state {
-                let from_offset = read.from_offset.clone();
-                let cancelled = ReadDone::cancelled(&read.stream, seq, from_offset);
+                let after_offset = read.after_offset.clone();
+                let cancelled = ReadDone::cancelled(&read.stream, seq, after_offset);
                 read.state = ReadState::Done(cancelled);
                 self.done.insert(CallKey::Read(seq));
             }
@@ -897,11 +897,11 @@ impl StreamCalls {
         };
         let (call, entry) = (CallKey::Read(seq), &held.entry);
         check_stream(call, &read.stream, &entry.stream_id, &entry.store)?;
-        if entry.from_offset != read.from_offset {
+        if entry.after_offset != read.after_offset {
             return Err(WFMachinesError::Nondeterminism(format!(
                 "Stream read {seq} gives the Records after {}, and History has them after {}",
-                offset_text(&read.from_offset),
-                offset_text(&entry.from_offset)
+                offset_text(&read.after_offset),
+                offset_text(&entry.after_offset)
             )));
         }
         if !matches!(read.state, ReadState::Waiting(_) | ReadState::Cancelled) {
@@ -1781,7 +1781,7 @@ mod tests {
                     return Some(Err(ReplayError::Gone(message)));
                 }
                 let stream = &streams[&entry.stream_id];
-                let records = after(stream, &entry.from_offset).iter().take(count);
+                let records = after(stream, &entry.after_offset).iter().take(count);
                 Some(Ok(records.cloned().collect()))
             })
             .collect()
@@ -1890,7 +1890,7 @@ mod tests {
         late_results: usize,
         /// The tasks that only reads held, which completed for a close intent.
         completed_for_intent: usize,
-        /// The pages with no Record whose `last_offset` is past the `from_offset` of their read.
+        /// The pages with no Record whose `last_offset` is past the `after_offset` of their read.
         moved_on: usize,
     }
 
@@ -2227,7 +2227,7 @@ mod tests {
                         self.last_read += 1;
                         let id = format!("r{}", self.rng.random_range(0..2));
                         let records = &self.streams[&id].records;
-                        let from_offset = match self.rng.random_range(0..=records.len()) {
+                        let after_offset = match self.rng.random_range(0..=records.len()) {
                             0 => vec![],
                             at => records[at - 1].offset.clone(),
                         };
@@ -2238,7 +2238,7 @@ mod tests {
                         commands.push(Command::Read(ReadStream {
                             seq: self.last_read,
                             stream: Some(stream(&id)),
-                            from_offset,
+                            after_offset,
                             wait: None,
                             max_records,
                             max_bytes: 0,
@@ -2296,7 +2296,7 @@ mod tests {
                                 let read = ReadStream {
                                     seq,
                                     stream: Some(stream("r0")),
-                                    from_offset: vec![0; 1025],
+                                    after_offset: vec![0; 1025],
                                     ..Default::default()
                                 };
                                 let error = format!(
@@ -2441,7 +2441,7 @@ mod tests {
                     let request = &read.request;
                     let of = request.r#ref.clone().unwrap();
                     let stream = &self.streams[&of.id];
-                    let left = after(stream, &request.from_offset);
+                    let left = after(stream, &request.after_offset);
                     let page = if self.rng.random_bool(0.03) {
                         self.seen.failed_reads += 1;
                         Err(refused(format!("Read {} failed", call.seq)))
@@ -2460,7 +2460,7 @@ mod tests {
                         // entries after that which aren't Records.
                         let mut last_offset = match left[..count].last() {
                             Some(record) => record.offset.clone(),
-                            None => request.from_offset.clone(),
+                            None => request.after_offset.clone(),
                         };
                         if self.rng.random_bool(0.3) {
                             last_offset.push(1);
@@ -2471,8 +2471,8 @@ mod tests {
                             done: stream.closed && count == left.len(),
                         })
                     };
-                    let from_offset = request.from_offset.clone();
-                    let done = ReadDone::new(&of, call.seq, from_offset, page);
+                    let after_offset = request.after_offset.clone();
+                    let done = ReadDone::new(&of, call.seq, after_offset, page);
                     return StreamResolution {
                         call_id: call.call_id,
                         seq: call.seq,
@@ -2598,7 +2598,7 @@ mod tests {
             let reads = self.reads();
             let moved_on = reads.values().filter(|read| match &read.job {
                 Some(resolve_stream_read::Status::Page(page)) => {
-                    page.records.is_empty() && page.last_offset > read.from_offset
+                    page.records.is_empty() && page.last_offset > read.after_offset
                 }
                 _ => false,
             });
@@ -2635,8 +2635,8 @@ mod tests {
                         // A read with no result in History runs again as its command asked.
                         let got = &reads[seq];
                         assert!(got.job.is_none(), "seed {seed}: read {seq} ran again");
-                        let from = &read.request.from_offset;
-                        assert_eq!(*from, got.from_offset, "seed {seed}: read {seq}");
+                        let after = &read.request.after_offset;
+                        assert_eq!(*after, got.after_offset, "seed {seed}: read {seq}");
                         run.calls.requests.push(request);
                         continue;
                     }
@@ -2673,7 +2673,7 @@ mod tests {
                     if let Command::Read(command) = command {
                         let read: &mut ReadSeen = reads.entry(command.seq).or_default();
                         read.stream = command.stream.as_ref().unwrap().id.clone();
-                        read.from_offset.clone_from(&command.from_offset);
+                        read.after_offset.clone_from(&command.after_offset);
                     }
                 }
             }
@@ -2682,7 +2682,7 @@ mod tests {
                     continue;
                 };
                 let stream = &self.streams[&read.stream];
-                let after = after(stream, &read.from_offset);
+                let after = after(stream, &read.after_offset);
                 assert!(after.starts_with(&page.records), "seed {seed}: read {seq}");
                 let last = stream.closed && after.len() == page.records.len();
                 assert_eq!(page.done, last, "seed {seed}: read {seq}");
@@ -2752,7 +2752,7 @@ mod tests {
     #[derive(Default)]
     struct ReadSeen {
         stream: String,
-        from_offset: Vec<u8>,
+        after_offset: Vec<u8>,
         job: Option<resolve_stream_read::Status>,
     }
 
@@ -3257,7 +3257,7 @@ mod tests {
                 (Change::Missing, _) => {
                     commands.remove(at);
                 }
-                (Change::Offset, Command::Read(read)) => read.from_offset.push(0),
+                (Change::Offset, Command::Read(read)) => read.after_offset.push(0),
                 (Change::Offset, _) => return None,
                 (_, Command::Append(append)) => append.stream.as_mut().unwrap().id.push('!'),
                 (_, Command::Close(close)) => close.stream.as_mut().unwrap().id.push('!'),

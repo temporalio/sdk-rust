@@ -108,8 +108,8 @@ message StreamReadResult {
   string store = 3;
   // The index of the activation, within its Workflow Task, in which Workflow code got the result.
   uint64 activation_index = 4;
-  // The `from_offset` of the read. A replay reads the Records of a page after it.
-  bytes from_offset = 5;
+  // The `after_offset` of the read. A replay reads the Records of a page after it.
+  bytes after_offset = 5;
   oneof result {
     StreamReadPage page = 6;
     StreamFailure failure = 7;

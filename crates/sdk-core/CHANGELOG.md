@@ -55,7 +55,7 @@ relevant information.
 * [lang-internal] Workflow code can read a Stream with the experimental `ReadStream` command. It
   reads one page, of at most the `max_records` and the `max_bytes` of the command, and gets one
   `ResolveStreamRead` job with the page, a failure or a cancel. The page has the `last_offset` of
-  the Store's answer, also with no Record, which the next read can pass as its `from_offset`.
+  the Store's answer, also with no Record, which the next read can pass as its `after_offset`.
   `RequestCancelStreamRead` cancels a read, whose job is then `cancelled` unless lang already got
   it. A task gives at most 16 MiB of Records. Its ledger has an entry for each read, with a digest
   of the Records of its page. A replay reads digested Records again, a part of at most 16 MiB at a

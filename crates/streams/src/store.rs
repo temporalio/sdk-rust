@@ -81,7 +81,7 @@ use futures_util::future::BoxFuture;
 /// - The request has a ref, and its `id` is 1 to
 ///   [`MAX_STREAM_ID_BYTES`](crate::ids::MAX_STREAM_ID_BYTES) bytes. The runtime ignores the
 ///   `store` of the ref, which only an SDK reads. There's no bound for the request id.
-/// - `from_offset` is at most [`MAX_OFFSET_BYTES`](crate::ids::MAX_OFFSET_BYTES) bytes.
+/// - `after_offset` is at most [`MAX_OFFSET_BYTES`](crate::ids::MAX_OFFSET_BYTES) bytes.
 /// - The Producer of an append or a close has a kind, every text id of that kind, and the fields
 ///   of its attempt. Its scheduled event id, for an Activity that a Workflow scheduled, is 0 or
 ///   more. Each time of the attempt has nanos from 0 to 999,999,999. The Record size bounds the
@@ -153,25 +153,25 @@ pub trait StreamStore: Send + Sync + 'static {
         request_id: String,
     ) -> BoxFuture<'_, Result<AppendRecordsResponse, AppendError>>;
 
-    /// Reads one page of Records after `from_offset`.
+    /// Reads one page of Records after `after_offset`.
     ///
-    /// - A read returns the Records after `from_offset`, in the order of the Stream. Each Record
+    /// - A read returns the Records after `after_offset`, in the order of the Stream. Each Record
     ///   has its body and the Producer of its append, unchanged.
     /// - A Store should return at most `max_records` Records, and Records of at most `max_bytes` in
     ///   total (zero means no limit). A page always has its first Record, even when that Record
     ///   alone is over `max_bytes`. The runtime measures a Record as the page encodes it, with the
     ///   tag and the length of its field. It trims a page that is over a limit.
-    /// - A page's `last_offset` is where the next read continues. It's never below `from_offset` or
+    /// - A page's `last_offset` is where the next read continues. It's never below `after_offset` or
     ///   the offset of a Record in the page, and it never skips a Record.
     /// - A page is `done` when the Stream is closed and no Record comes after the page. That holds
     ///   for an empty page too.
-    /// - A read with nothing after `from_offset` answers once 1) an entry becomes available, 2) the
+    /// - A read with nothing after `after_offset` answers once 1) an entry becomes available, 2) the
     ///   Stream is closed, or 3) its `wait` is up. With no `wait` (or a zero `wait`), it answers
     ///   immediately.
-    /// - A Store takes every offset that a response returned as the `from_offset` of a read. These
+    /// - A Store takes every offset that a response returned as the `after_offset` of a read. These
     ///   are 1) the offset of a Record, 2) an offset of an append, and 3) a `last_offset`. It fails
     ///   a read with [`ReadReason::OffsetTooHigh`](crate::ReadReason::OffsetTooHigh) only when
-    ///   `from_offset` is past the end of the Stream, which a caller sees after the Store lost its
+    ///   `after_offset` is past the end of the Stream, which a caller sees after the Store lost its
     ///   newest Records, for example in a failover.
     fn read_records(
         &self,
