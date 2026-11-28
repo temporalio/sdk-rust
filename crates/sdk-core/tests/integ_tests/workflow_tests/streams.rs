@@ -79,12 +79,12 @@ pub(crate) async fn store(count: usize) -> (Arc<MemoryStore>, StreamRuntimes) {
     (store, runtimes)
 }
 
-/// Returns the read of one Record of `s` after `from_offset`, with no wait.
-fn read(seq: u32, from_offset: &[u8]) -> Command {
+/// Returns the read of one Record of `s` after `after_offset`, with no wait.
+fn read(seq: u32, after_offset: &[u8]) -> Command {
     ReadStream {
         seq,
         stream: Some(stream()),
-        from_offset: from_offset.to_vec(),
+        after_offset: after_offset.to_vec(),
         max_records: 1,
         ..Default::default()
     }

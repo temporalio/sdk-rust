@@ -484,7 +484,7 @@ message StreamPage {
     // read waited.
     repeated temporal.api.stream.v1.StreamRecord records = 1;
     // The offset where the page ends, also for a page with no Record. The next read can pass it as
-    // its `from_offset`.
+    // its `after_offset`.
     bytes last_offset = 2;
     // True if the page has no Record because the read time of the Workflow Task ended the wait
     // before the `wait` of the read. A reader that waits for a Record can read again from

@@ -341,7 +341,7 @@ impl StreamCalls {
         let ReadStream {
             seq,
             stream,
-            from_offset,
+            after_offset,
             wait,
             max_records,
             max_bytes,
@@ -352,7 +352,7 @@ impl StreamCalls {
         if self.phase == Phase::Live {
             self.resolve_store(&mut stream)?;
         }
-        let wait = validate_offset(&from_offset, "The offset", AnyReason::InvalidArgument)
+        let wait = validate_offset(&after_offset, "The offset", AnyReason::InvalidArgument)
             .and_then(|()| check_page_size(max_records, max_bytes))
             .and_then(|()| wait.map_or(Ok(Duration::ZERO), wait_duration))
             .map_err(|error| {
@@ -369,7 +369,7 @@ impl StreamCalls {
         };
         let request = ReadRecordsRequest {
             r#ref: Some(stream.clone()),
-            from_offset,
+            after_offset,
             max_records: match max_records {
                 0 => DEFAULT_PAGE_RECORDS,
                 max => max,
@@ -665,7 +665,7 @@ impl StreamCalls {
             ReadState::Waiting if self.budget_holds(read) => true,
             ReadState::Waiting | ReadState::Running(..) => {
                 (self.more_after.get(&key(&read.stream)))
-                    .is_some_and(|after| *after == read.request.from_offset)
+                    .is_some_and(|after| *after == read.request.after_offset)
             }
             ReadState::Replayed => false,
         }
@@ -961,12 +961,12 @@ impl StreamCalls {
             read.stream.store.clone_from(&entry.store);
         }
         check_stream(call, &read.stream, &entry.stream_id, &entry.store)?;
-        let from_offset = &read.request.from_offset;
-        if entry.from_offset != *from_offset {
+        let after_offset = &read.request.after_offset;
+        if entry.after_offset != *after_offset {
             return Err(WFMachinesError::Nondeterminism(format!(
                 "Stream read {seq} gives the Records after {}, and History has them after {}",
-                offset_text(from_offset),
-                offset_text(&entry.from_offset)
+                offset_text(after_offset),
+                offset_text(&entry.after_offset)
             )));
         }
         if !matches!(read.state, ReadState::Waiting) {
@@ -1027,8 +1027,8 @@ impl StreamCalls {
             return;
         }
         stop_call(&mut self.requests, call_id);
-        let from_offset = read.request.from_offset.clone();
-        read.state = ReadState::Done(ReadDone::cut(&read.stream, seq, from_offset));
+        let after_offset = read.request.after_offset.clone();
+        read.state = ReadState::Done(ReadDone::cut(&read.stream, seq, after_offset));
         self.done.insert(CallKey::Read(seq));
     }
 
@@ -1431,11 +1431,11 @@ mod tests {
         }
     }
 
-    fn read(seq: u32, id: &str, from_offset: &[u8]) -> ReadStream {
+    fn read(seq: u32, id: &str, after_offset: &[u8]) -> ReadStream {
         ReadStream {
             seq,
             stream: Some(stream(id)),
-            from_offset: from_offset.to_vec(),
+            after_offset: after_offset.to_vec(),
             ..Default::default()
         }
     }
@@ -1447,9 +1447,9 @@ mod tests {
         })
     }
 
-    /// Returns `count` Records after `from_offset`, of `size` bytes of data each.
-    fn records(from_offset: &[u8], count: u8, size: usize) -> Vec<StreamRecord> {
-        let start = from_offset.first().copied().unwrap_or(0);
+    /// Returns `count` Records after `after_offset`, of `size` bytes of data each.
+    fn records(after_offset: &[u8], count: u8, size: usize) -> Vec<StreamRecord> {
+        let start = after_offset.first().copied().unwrap_or(0);
         (1..=count)
             .map(|at| StreamRecord {
                 offset: vec![start + at],
@@ -1462,22 +1462,22 @@ mod tests {
             .collect()
     }
 
-    /// Returns the answer of the Store to read `seq` of `id` from `from_offset`, a page of
+    /// Returns the answer of the Store to read `seq` of `id` after `after_offset`, a page of
     /// `records` with Records after it if `more`.
     fn page(
         seq: u32,
         id: &str,
-        from_offset: &[u8],
+        after_offset: &[u8],
         records: Vec<StreamRecord>,
         more: bool,
     ) -> ReadDone {
-        let last_offset = (records.last()).map_or(from_offset.to_vec(), |r| r.offset.clone());
+        let last_offset = (records.last()).map_or(after_offset.to_vec(), |r| r.offset.clone());
         let response = ReadRecordsResponse {
             records,
             last_offset,
         };
         let answer = Ok(ReadPage { response, more });
-        ReadDone::new(&stream(id), seq, from_offset.to_vec(), answer)
+        ReadDone::new(&stream(id), seq, after_offset.to_vec(), answer)
     }
 
     /// Returns the marker of an activation at `activation` that has the result of append `seq` to
@@ -2342,11 +2342,11 @@ mod tests {
                     }
                     45..=69 => {
                         self.last_read += 1;
-                        let from_offset = match self.rng.random_bool(0.7) {
+                        let after_offset = match self.rng.random_bool(0.7) {
                             true => self.offsets.get(&id).map_or(vec![], |at| vec![*at]),
                             false => vec![self.rng.random_range(0..200)],
                         };
-                        let mut command = read(self.last_read, &id, &from_offset);
+                        let mut command = read(self.last_read, &id, &after_offset);
                         command.max_records = self.rng.random_range(0..4);
                         // A check with no Record parks a read with a wait, so the completion
                         // stops it and forces no task.
@@ -2431,18 +2431,18 @@ mod tests {
             let id = request.r#ref.as_ref().unwrap().id.clone();
             let done = match failure {
                 Some(failure) => {
-                    let from_offset = request.from_offset.clone();
-                    ReadDone::new(&stream(&id), call.seq, from_offset, Err(failure))
+                    let after_offset = request.after_offset.clone();
+                    ReadDone::new(&stream(&id), call.seq, after_offset, Err(failure))
                 }
                 None => {
                     let count = self.rng.random_range(0..=request.max_records.min(3) as u8);
                     let size = self.rng.random_range(0..100);
-                    let page_records = records(&request.from_offset, count, size);
+                    let page_records = records(&request.after_offset, count, size);
                     if let Some(last) = page_records.last() {
                         self.offsets.insert(id.clone(), last.offset[0]);
                     }
                     let more = count > 0 && self.rng.random_bool(0.4);
-                    page(call.seq, &id, &request.from_offset, page_records, more)
+                    page(call.seq, &id, &request.after_offset, page_records, more)
                 }
             };
             StreamResolution {
@@ -2710,7 +2710,7 @@ mod tests {
         /// History has an entry at another activation.
         Activation,
         /// A read starts at another offset than History has.
-        FromOffset,
+        AfterOffset,
     }
 
     /// Makes a random change to `history`, if it has an entry to change.
@@ -2733,9 +2733,9 @@ mod tests {
             Change::Twice,
             Change::Seq,
             Change::Activation,
-            Change::FromOffset,
+            Change::AfterOffset,
         ][rng.random_range(0..6)];
-        if let Change::Stream | Change::Missing | Change::FromOffset = change {
+        if let Change::Stream | Change::Missing | Change::AfterOffset = change {
             let commands = (history.iter_mut())
                 .flat_map(|task| task.activations.iter_mut())
                 .map(|activation| &mut activation.commands)
@@ -2747,8 +2747,8 @@ mod tests {
                 (Change::Missing, _) => {
                     commands.remove(at);
                 }
-                (Change::FromOffset, Command::Read(read)) => read.from_offset.push(0),
-                (Change::FromOffset, _) => return None,
+                (Change::AfterOffset, Command::Read(read)) => read.after_offset.push(0),
+                (Change::AfterOffset, _) => return None,
                 (_, Command::Append(append)) => append.stream.as_mut().unwrap().id.push('!'),
                 (_, Command::Read(read)) => read.stream.as_mut().unwrap().id.push('!'),
                 (_, Command::Terminal) => return None,
@@ -2906,7 +2906,7 @@ mod tests {
             stream_id: "s".to_string(),
             store: "mem".to_string(),
             activation_index: 0,
-            from_offset: vec![],
+            after_offset: vec![],
             result: Some(stream_read_result::Result::Failure(refused("down"))),
         };
         let marker = || {
@@ -2970,7 +2970,7 @@ mod tests {
                 stream_id: "s".to_string(),
                 store: store.to_string(),
                 activation_index: 0,
-                from_offset: vec![],
+                after_offset: vec![],
                 result: Some(stream_read_result::Result::Failure(refused("down"))),
             };
             PeekedMarker::Read(StreamReadMarkerData { reads: vec![entry] })
