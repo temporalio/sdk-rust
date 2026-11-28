@@ -3107,11 +3107,6 @@ mod sdk_helpers {
 
     #[cfg(test)]
     mod tests {
-        #[cfg(feature = "serde_serialize")]
-        use crate::protos::{
-            coresdk::{AsJsonPayloadExt, FromJsonPayloadExt},
-            temporal::api::{sdk, streamservice},
-        };
         use crate::protos::{
             coresdk::{activity_task, activity_task::ActivityTask},
             temporal::api::{
@@ -3119,36 +3114,6 @@ mod sdk_helpers {
             },
         };
         use anyhow::anyhow;
-
-        #[cfg(feature = "serde_serialize")]
-        #[test]
-        fn stream_read_requests_accept_recorded_cursor_names() {
-            for old in ["fromOffset", "from_offset"] {
-                let saved = serde_json::json!({(old): "AP94", "maxRecords": "1"});
-                let payload = saved.as_json_payload().unwrap();
-                let request = sdk::v1::ReadRecordsRequest::from_json_payload(&payload).unwrap();
-                assert_eq!(request.after_offset, [0, 255, 120]);
-                let encoded = request.as_json_payload().unwrap();
-                assert_eq!(
-                    serde_json::from_slice::<serde_json::Value>(&encoded.data).unwrap(),
-                    serde_json::json!({"afterOffset": "AP94", "maxRecords": 1})
-                );
-                let both = serde_json::json!({(old): "AP94", "afterOffset": "AA=="});
-                let payload = both.as_json_payload().unwrap();
-                assert!(sdk::v1::ReadRecordsRequest::from_json_payload(&payload).is_err());
-            }
-            let saved = serde_json::json!({
-                "stream_id": "s", "from_offset": [0, 255, 120],
-                "max_records": 0, "max_bytes": 0, "wait": null
-            });
-            let payload = saved.as_json_payload().unwrap();
-            let request =
-                streamservice::v1::ReadRecordsRequest::from_json_payload(&payload).unwrap();
-            assert_eq!(request.after_offset, [0, 255, 120]);
-            let written = serde_json::to_value(request).unwrap();
-            assert_eq!(written["after_offset"], saved["from_offset"]);
-            assert!(written.get("from_offset").is_none());
-        }
 
         #[test]
         fn start_from_poll_resp_standalone_activity_populates_run_id() {

@@ -310,11 +310,11 @@ mod tests {
         };
         let json = [
             r#"{"reads":[{"seq":5,"stream_id":"orders","store":"redis","activation_index":2,"#,
-            r#""from_offset":"0000000000000029","result":{"page":{"record_count":2,"#,
+            r#""after_offset":"0000000000000029","result":{"page":{"record_count":2,"#,
             r#""digest":"abababababababababababababababab","record_bytes":40,"#,
             r#""last_offset":"000000000000002b","wait_cut":true}}},"#,
             r#"{"seq":6,"stream_id":"orders","store":"redis","activation_index":2,"#,
-            r#""from_offset":"","result":{"failure":{"#,
+            r#""after_offset":"","result":{"failure":{"#,
             r#""reason":"STREAM_ERROR_REASON_EXPIRED","message":"Trimmed"}}}]}"#,
         ];
         assert_eq!(json_of(&marker_details(&marker).unwrap()), json.concat());
@@ -435,7 +435,7 @@ mod tests {
                 "append",
                 "/result/appended/first_offset",
             ),
-            (PeekedMarker::Read(read), "read", "/from_offset"),
+            (PeekedMarker::Read(read), "read", "/after_offset"),
         ];
         for (marker, kind, offset) in cases {
             assert_eq!(peeked_marker(&event(&marker)), Some(Ok(marker.clone())));
