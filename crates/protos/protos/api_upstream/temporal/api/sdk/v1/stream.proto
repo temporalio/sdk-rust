@@ -61,8 +61,8 @@ message ReadRecordsRequest {
   // Required.
   StreamRef ref = 1;
   // (-- api-linter: core::0140::prepositions=disabled
-  //     aip.dev/not-precedent: "from" marks the start of a range of offsets. --)
-  bytes from_offset = 2;
+  //     aip.dev/not-precedent: "after" marks an exclusive read boundary. --)
+  bytes after_offset = 2;
   // Zero uses the configured default.
   int32 max_records = 3;
   // One Record can exceed this target unless an SDK hard limit rejects it.
