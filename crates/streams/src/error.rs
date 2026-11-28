@@ -66,7 +66,7 @@ pub enum ReadReason {
     NotFound,
     /// The Stream expired.
     Expired,
-    /// The read's `from_offset` is past the end of the Stream. A read from it works again once the
+    /// The read's `after_offset` is past the end of the Stream. A read from it works again once the
     /// Stream has Records up to it.
     OffsetTooHigh,
     /// A reason that any call can return.
@@ -117,7 +117,10 @@ pub enum DescribeReason {
 ///
 /// // An `AnyError` becomes the error of any operation, which is what `?` does with it.
 /// let invalid: AppendError = AnyError::invalid_argument("The Stream id is empty").into();
-/// assert_eq!(invalid.reason, AppendReason::Other(AnyReason::InvalidArgument));
+/// assert_eq!(
+///     invalid.reason,
+///     AppendReason::Other(AnyReason::InvalidArgument)
+/// );
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamError<R> {

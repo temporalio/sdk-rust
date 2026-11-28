@@ -71,14 +71,14 @@ impl ReadDone {
     pub(crate) fn new(
         stream: &StreamRef,
         seq: u32,
-        from_offset: Vec<u8>,
+        after_offset: Vec<u8>,
         result: Result<ReadRecordsResponse, CallFailure>,
     ) -> Self {
         let page = match result {
             Ok(page) => page,
             Err(failure) => {
                 let result = read_result::Result::Failure(failure);
-                return Self::of(stream, seq, from_offset, result, vec![]);
+                return Self::of(stream, seq, after_offset, result, vec![]);
             }
         };
         let bytes = record_bytes(&page.records);
@@ -94,36 +94,36 @@ impl ReadDone {
             entry.record_bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
         }
         let result = read_result::Result::Page(entry);
-        Self::of(stream, seq, from_offset, result, page.records)
+        Self::of(stream, seq, after_offset, result, page.records)
     }
 
     /// Returns the result of read `seq` of `stream` that its task ended with no answer. That's the
     /// failure of its last try if that try failed. Otherwise the read waited, and it's a page with
-    /// no Record that ends at `from_offset`, so the next read from there skips no Record.
+    /// no Record that ends at `after_offset`, so the next read from there skips no Record.
     pub(crate) fn cut(
         stream: &StreamRef,
         seq: u32,
-        from_offset: Vec<u8>,
+        after_offset: Vec<u8>,
         failure: Option<CallFailure>,
     ) -> Self {
         let page = ReadRecordsResponse {
-            last_offset: from_offset.clone(),
+            last_offset: after_offset.clone(),
             ..Default::default()
         };
-        Self::new(stream, seq, from_offset, failure.map_or(Ok(page), Err))
+        Self::new(stream, seq, after_offset, failure.map_or(Ok(page), Err))
     }
 
     fn of(
         stream: &StreamRef,
         seq: u32,
-        from_offset: Vec<u8>,
+        after_offset: Vec<u8>,
         result: read_result::Result,
         records: Vec<StreamRecord>,
     ) -> Self {
         let entry = ReadResult {
             seq: seq as i32,
             r#ref: Some(stream.clone()),
-            from_offset,
+            after_offset,
             result: Some(result),
             activation_index: 0,
         };

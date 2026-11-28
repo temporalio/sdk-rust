@@ -149,7 +149,7 @@ enum CloseState {
 
 struct Read {
     stream: StreamRef,
-    from_offset: Vec<u8>,
+    after_offset: Vec<u8>,
     /// True if the read asks the Store to wait for a Record.
     waits: bool,
     state: ReadState,
@@ -326,7 +326,7 @@ impl StreamCalls {
         let ReadStream {
             seq,
             stream,
-            from_offset,
+            after_offset,
             wait,
             max_records,
             max_bytes,
@@ -334,7 +334,7 @@ impl StreamCalls {
         next_seq("read", seq, &mut self.last_read)?;
         let call = CallKey::Read(seq);
         let stream = valid_stream(call, stream)?;
-        let wait = validate_offset(&from_offset, "The offset", AnyReason::InvalidArgument)
+        let wait = validate_offset(&after_offset, "The offset", AnyReason::InvalidArgument)
             .and_then(|()| check_page_size(max_records, max_bytes))
             .and_then(|()| wait.map_or(Ok(Duration::ZERO), wait_duration))
             .map_err(|error| {
@@ -349,7 +349,7 @@ impl StreamCalls {
         };
         let request = ReadRecordsRequest {
             r#ref: Some(stream.clone()),
-            from_offset: from_offset.clone(),
+            after_offset: after_offset.clone(),
             max_records: match max_records {
                 0 => DEFAULT_PAGE_RECORDS,
                 max => max,
@@ -364,7 +364,7 @@ impl StreamCalls {
         });
         let read = Read {
             stream,
-            from_offset,
+            after_offset,
             waits: !wait.is_zero(),
             state,
         };
@@ -878,11 +878,11 @@ impl StreamCalls {
         };
         let (call, entry) = (CallKey::Read(seq), &held.entry);
         check_stream(call, &read.stream, entry.r#ref.as_ref())?;
-        if entry.from_offset != read.from_offset {
+        if entry.after_offset != read.after_offset {
             return Err(WFMachinesError::Nondeterminism(format!(
                 "Stream read {seq} gives the Records after {}, and History has them after {}",
-                offset_text(&read.from_offset),
-                offset_text(&entry.from_offset)
+                offset_text(&read.after_offset),
+                offset_text(&entry.after_offset)
             )));
         }
         if !matches!(read.state, ReadState::Waiting(_)) {
@@ -943,8 +943,8 @@ impl StreamCalls {
             if let ReadState::Running(call_id, _) = read.state {
                 stop_call(&mut self.requests, call_id);
             }
-            let from_offset = read.from_offset.clone();
-            read.state = ReadState::Done(ReadDone::cut(&read.stream, seq, from_offset, failure));
+            let after_offset = read.after_offset.clone();
+            read.state = ReadState::Done(ReadDone::cut(&read.stream, seq, after_offset, failure));
             self.done.insert(*call);
         }
     }
@@ -1295,8 +1295,10 @@ fn key(stream: &StreamRef) -> (String, String) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{StreamManager, StreamSettings, manager::recorded};
-    use super::*;
+    use super::{
+        super::{StreamManager, StreamSettings, manager::recorded},
+        *,
+    };
     use crate::{
         telemetry::metrics::MetricsContext,
         test_help::stream_store::{MemoryStore, Request as StoreRequest},
@@ -1381,12 +1383,12 @@ mod tests {
         ReadStream {
             seq,
             stream: Some(stream(id)),
-            from_offset: from_offset(seq),
+            after_offset: after_offset(seq),
             ..Default::default()
         }
     }
 
-    fn from_offset(seq: u32) -> Vec<u8> {
+    fn after_offset(seq: u32) -> Vec<u8> {
         seq.to_be_bytes().to_vec()
     }
 
@@ -1394,7 +1396,7 @@ mod tests {
     /// the read.
     fn page(seq: u32, count: usize) -> ReadRecordsResponse {
         let records = (0..count).map(|at| StreamRecord {
-            offset: [from_offset(seq), vec![at as u8]].concat(),
+            offset: [after_offset(seq), vec![at as u8]].concat(),
             producer: Some(Producer {
                 kind: Some(Kind::Client(ClientProducer::default())),
             }),
@@ -1402,7 +1404,7 @@ mod tests {
         });
         ReadRecordsResponse {
             records: records.collect(),
-            last_offset: [from_offset(seq), vec![0xff]].concat(),
+            last_offset: [after_offset(seq), vec![0xff]].concat(),
             done: false,
         }
     }
@@ -1491,7 +1493,7 @@ mod tests {
                     Some(failure) => Err(failure),
                     None => Ok(page(seq, 1)),
                 };
-                let done = ReadDone::new(&stream("s"), seq, from_offset(seq), result);
+                let done = ReadDone::new(&stream("s"), seq, after_offset(seq), result);
                 (call_id, seq, Outcome::Read(done))
             }
         };
@@ -1571,7 +1573,7 @@ mod tests {
                 Outcome::Read(ReadDone::new(
                     stream,
                     call.seq,
-                    from_offset(call.seq),
+                    after_offset(call.seq),
                     result,
                 ))
             }

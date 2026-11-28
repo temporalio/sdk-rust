@@ -69,10 +69,10 @@ message WorkflowTaskStreamCalls {
     // The sequence number that the SDK gave the read.
     int32 seq = 1;
     temporal.api.stream.v1.StreamRef ref = 2;
-    // The `from_offset` of the read. A replay reads the Records of the page after it.
+    // The `after_offset` of the read. A replay reads the Records of the page after it.
     // (-- api-linter: core::0140::prepositions=disabled
-    //     aip.dev/not-precedent: "from" marks the start of a range of offsets. --)
-    bytes from_offset = 3;
+    //     aip.dev/not-precedent: "after" marks an exclusive read boundary. --)
+    bytes after_offset = 3;
     oneof result {
       ReadPage page = 4;
       CallFailure failure = 5;

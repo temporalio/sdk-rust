@@ -70,13 +70,13 @@ async fn append_sized(store: &MemoryStore, id: &str, size: usize) {
     store.append_records(append, String::new()).await.unwrap();
 }
 
-/// Returns the read of the page of the Stream `id` after `from_offset`, which waits `wait` for a
+/// Returns the read of the page of the Stream `id` after `after_offset`, which waits `wait` for a
 /// Record.
-fn read(seq: u32, id: &str, from_offset: &[u8], wait: Duration) -> ReadStream {
+fn read(seq: u32, id: &str, after_offset: &[u8], wait: Duration) -> ReadStream {
     ReadStream {
         seq,
         stream: Some(stream(id)),
-        from_offset: from_offset.to_vec(),
+        after_offset: after_offset.to_vec(),
         wait: Some(wait.try_into().unwrap()),
         ..Default::default()
     }
@@ -533,7 +533,7 @@ fn read_with_a_timer_at_each_page(
         Some(Job::FireTimer(_)) => vec![complete()],
         _ => (results(activation))
             .flat_map(|result| match next_read(result, Duration::ZERO) {
-                Some(next) => vec![timer(seq(&next.from_offset) as u32), page(next)],
+                Some(next) => vec![timer(seq(&next.after_offset) as u32), page(next)],
                 None => vec![timer(1)],
             })
             .collect(),
@@ -597,11 +597,11 @@ fn ledgers_of(t: &TestHistoryBuilder, store: &MemoryStore) -> Vec<(Vec<u8>, usiz
             let entry = &ledger.read_results[0];
             let count = recorded_page(entry).map_or(0, |page| page.record_count);
             let bytes = (records.iter())
-                .filter(|record| record.offset > entry.from_offset)
+                .filter(|record| record.offset > entry.after_offset)
                 .take(count as usize)
                 .map(prost::Message::encoded_len)
                 .sum();
-            (entry.from_offset.clone(), bytes)
+            (entry.after_offset.clone(), bytes)
         })
         .filter(|(_, bytes)| *bytes > 0)
         .collect()
@@ -618,7 +618,7 @@ fn check_parts(
 ) -> Vec<usize> {
     let starts = |reads: &[ReadRecordsRequest], after: &[u8]| {
         (reads.iter())
-            .filter(|read| read.from_offset == after)
+            .filter(|read| read.after_offset == after)
             .count()
     };
     for (after, _) in ledgers {
@@ -793,7 +793,7 @@ fn reads_with_peeked_results(
                 }
                 Some(Job::ResolveActivity(_)) => {
                     if let Some(next) = deferred.take() {
-                        let seq = u64::from_be_bytes(next.from_offset[..].try_into().unwrap());
+                        let seq = u64::from_be_bytes(next.after_offset[..].try_into().unwrap());
                         commands.push(timer(seq as u32));
                         commands.push(page(next));
                     }
@@ -804,7 +804,7 @@ fn reads_with_peeked_results(
                         commands.push(timer(1));
                         continue;
                     };
-                    let seq = u64::from_be_bytes(next.from_offset[..].try_into().unwrap()) as u32;
+                    let seq = u64::from_be_bytes(next.after_offset[..].try_into().unwrap()) as u32;
                     let at_page = plan.at_pages[&seq];
                     match at_page {
                         AtAPage::LocalActivity => deferred = Some(next),
@@ -1658,7 +1658,7 @@ async fn two_tasks_of_a_run_that_is_not_cached_each_get_their_result() {
         let reads = store.reads();
         let first_parts = reads[before..]
             .iter()
-            .filter(|read| read.from_offset.is_empty());
+            .filter(|read| read.after_offset.is_empty());
         read_again += first_parts.count() - count;
         // No thread of Core panicked, so the Worker still serves another run.
         let other = history(Duration::from_secs(60));

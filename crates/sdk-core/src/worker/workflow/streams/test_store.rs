@@ -141,12 +141,12 @@ impl ModelStore {
             } = &mut *model;
             if moved_to
                 .as_ref()
-                .is_some_and(|to| *to != request.from_offset)
+                .is_some_and(|to| *to != request.after_offset)
             {
                 violations.push("A read didn't start where an empty answer moved to".to_string());
             }
             if (empty_until.as_ref())
-                .is_some_and(|(offset, until)| *offset == request.from_offset && asked < *until)
+                .is_some_and(|(offset, until)| *offset == request.after_offset && asked < *until)
             {
                 violations
                     .push("A read came before the wait of an empty answer was up".to_string());
@@ -170,7 +170,7 @@ impl ModelStore {
             } else {
                 wait
             };
-        let after = |entry: &&Entry| entry.offset.as_slice() > request.from_offset.as_slice();
+        let after = |entry: &&Entry| entry.offset.as_slice() > request.after_offset.as_slice();
         // The read waits until an entry after its offset comes, or its wait ends.
         loop {
             let next = (self.model.lock().entries.iter().find(after)).map(|entry| entry.at);
@@ -236,7 +236,7 @@ impl ModelStore {
         self.answered.fetch_add(given, Ordering::Relaxed);
         let last_offset = page
             .last()
-            .map_or(request.from_offset, |e| e.offset.clone());
+            .map_or(request.after_offset, |e| e.offset.clone());
         *moved_to = records.is_empty().then(|| last_offset.clone());
         let done = *closed && take == later.len();
         *empty_until = (take == 0 && !done).then(|| (last_offset.clone(), asked + wait));

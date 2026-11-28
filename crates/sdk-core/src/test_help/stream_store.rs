@@ -388,7 +388,7 @@ impl StreamStore for MemoryStore {
                     let reason = ReadReason::NotFound;
                     let stream = stream.ok_or_else(|| ReadError::operation(reason, NOT_CREATED))?;
                     let after: Vec<&StreamRecord> = (stream.records.iter())
-                        .filter(|record| record.offset > request.from_offset)
+                        .filter(|record| record.offset > request.after_offset)
                         .collect();
                     let records: Vec<StreamRecord> = (after.iter())
                         .take(request.max_records.max(1) as usize)
@@ -397,7 +397,7 @@ impl StreamStore for MemoryStore {
                     ReadRecordsResponse {
                         done: stream.closed && records.len() == after.len(),
                         last_offset: (records.last())
-                            .map_or(request.from_offset.clone(), |r| r.offset.clone()),
+                            .map_or(request.after_offset.clone(), |r| r.offset.clone()),
                         records,
                     }
                 };

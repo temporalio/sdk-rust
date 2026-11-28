@@ -91,7 +91,7 @@ impl StreamRuntime {
         Ok(appended)
     }
 
-    /// Reads one page of Records after `from_offset`. The Store gets `max_records` and `wait` as
+    /// Reads one page of Records after `after_offset`. The Store gets `max_records` and `wait` as
     /// the caller set them, and a `max_records` of 0 leaves the page size to the Store. If the
     /// Store returns more than the read asked for, the page is trimmed and is no longer `done`. The
     /// first Record is always kept, so a read makes progress whenever the Store has something to
@@ -103,8 +103,8 @@ impl StreamRuntime {
     ) -> Result<ReadRecordsResponse, ReadError> {
         validate_ref(request.r#ref.as_ref())?;
         validate_offset(
-            &request.from_offset,
-            "The from_offset of the read",
+            &request.after_offset,
+            "The after_offset of the read",
             AnyReason::InvalidArgument,
         )?;
         if request.max_records < 0 {
@@ -126,10 +126,16 @@ impl StreamRuntime {
             0 => usize::MAX,
             max => usize::try_from(max).unwrap_or(usize::MAX),
         };
-        let from_offset = request.from_offset.clone();
+        let after_offset = request.after_offset.clone();
         let page = self.store.read_records(request).await?;
         let max_record_bytes = self.limits.max_record_bytes;
-        fit_page(page, &from_offset, max_records, max_bytes, max_record_bytes)
+        fit_page(
+            page,
+            &after_offset,
+            max_records,
+            max_bytes,
+            max_record_bytes,
+        )
     }
 
     /// Closes a Stream.
@@ -167,7 +173,7 @@ impl StreamRuntime {
 
 fn fit_page(
     mut page: ReadRecordsResponse,
-    from_offset: &[u8],
+    after_offset: &[u8],
     max_records: usize,
     max_bytes: usize,
     max_record_bytes: usize,
@@ -187,7 +193,7 @@ fn fit_page(
         page.last_offset = page.records[keep - 1].offset.clone();
         page.done = false;
     }
-    let mut newest = from_offset;
+    let mut newest = after_offset;
     for (at, record) in page.records.iter().enumerate() {
         if record.offset.is_empty() {
             return Err(StreamError::store_corrupt(
@@ -202,7 +208,7 @@ fn fit_page(
         if record.offset.as_slice() <= newest {
             return Err(StreamError::store_corrupt(if at == 0 {
                 "The Store gave a first Record with an offset that is not higher than the \
-                 from_offset of the read"
+                 after_offset of the read"
                     .to_string()
             } else {
                 format!(
@@ -242,7 +248,7 @@ fn fit_page(
     )?;
     if page.last_offset.as_slice() < newest {
         return Err(StreamError::store_corrupt(if page.records.is_empty() {
-            "The Store gave an empty page with a last_offset that is lower than the from_offset \
+            "The Store gave an empty page with a last_offset that is lower than the after_offset \
              of the read"
         } else {
             "The Store gave a last_offset that is lower than the offset of the last Record"
@@ -425,8 +431,8 @@ mod tests {
             ),
             (read(|r| r.r#ref = None).await, no_ref()),
             (
-                read(|r| r.from_offset = vec![0; 1025]).await,
-                invalid("The from_offset of the read has 1025 bytes, more than 1024"),
+                read(|r| r.after_offset = vec![0; 1025]).await,
+                invalid("The after_offset of the read has 1025 bytes, more than 1024"),
             ),
             (
                 read(|r| r.max_records = -1).await,
@@ -531,13 +537,13 @@ mod tests {
         let long_offset = "An offset from the Store has 1025 bytes, more than 1024";
         let long_last = "The last offset from the Store has 1025 bytes, more than 1024";
         let first = "The Store gave a first Record with an offset that is not higher than the \
-                     from_offset of the read";
+                     after_offset of the read";
         let second = "The Store gave Record 1 with an offset that is not higher than the one \
                       before it";
         let below_record =
             "The Store gave a last_offset that is lower than the offset of the last Record";
         let below_from = "The Store gave an empty page with a last_offset that is lower than the \
-                          from_offset of the read";
+                          after_offset of the read";
         let incomplete = "The Store gave Record 1 with no Producer or no body";
         let broken = |change: fn(&mut StreamRecord)| {
             let mut answer = page(&["a", "b"], "b", false);
@@ -576,10 +582,10 @@ mod tests {
             ("", broken(|r| r.producer = None), Some(incomplete)),
             ("", broken(|r| r.body = None), Some(incomplete)),
         ];
-        for (from_offset, answer, corrupt) in reads {
+        for (after_offset, answer, corrupt) in reads {
             store.answers.lock().page = answer.clone();
             let read = ReadRecordsRequest {
-                from_offset: from_offset.as_bytes().to_vec(),
+                after_offset: after_offset.as_bytes().to_vec(),
                 ..valid_read()
             };
             expect(runtime.read_records(read).await, answer, corrupt);
@@ -589,7 +595,7 @@ mod tests {
         for (offsets, ends_at) in [(&[][..], "m"), (&["n", "o"][..], "o")] {
             store.answers.lock().page = page(offsets, "", false);
             let read = ReadRecordsRequest {
-                from_offset: b"m".to_vec(),
+                after_offset: b"m".to_vec(),
                 ..valid_read()
             };
             let filled = page(offsets, ends_at, false);

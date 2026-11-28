@@ -13662,10 +13662,10 @@
         "ref": {
           "$ref": "#/definitions/v1StreamRef"
         },
-        "fromOffset": {
+        "afterOffset": {
           "type": "string",
           "format": "byte",
-          "description": "The `from_offset` of the read. A replay reads the Records of the page after it."
+          "description": "The `after_offset` of the read. A replay reads the Records of the page after it."
         },
         "page": {
           "$ref": "#/definitions/WorkflowTaskStreamCallsReadPage"

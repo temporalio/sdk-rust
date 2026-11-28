@@ -21903,10 +21903,10 @@ components:
           format: int32
         ref:
           $ref: '#/components/schemas/StreamRef'
-        fromOffset:
+        afterOffset:
           type: string
           description: |-
-            The `from_offset` of the read. A replay reads the Records of the page after it.
+            The `after_offset` of the read. A replay reads the Records of the page after it.
              (-- api-linter: core::0140::prepositions=disabled
                  aip.dev/not-precedent: "from" marks the start of a range of offsets. --)
           format: bytes

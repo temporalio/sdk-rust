@@ -57,7 +57,7 @@ pub(crate) enum Op {
 /// A read to run.
 #[derive(Debug)]
 pub(crate) struct ReadCall {
-    /// The request of the first try, with the `from_offset` and the page size of the read.
+    /// The request of the first try, with the `after_offset` and the page size of the read.
     pub(crate) request: ReadRecordsRequest,
     /// How long the read waits for a Record.
     pub(crate) wait: Duration,
@@ -286,18 +286,18 @@ async fn run(
         }
         Op::Read(read) => {
             let stream = (read.request.r#ref.clone()).expect("A read has the ref of its command");
-            let from_offset = read.request.from_offset.clone();
+            let after_offset = read.request.after_offset.clone();
             let page = read_page(runtime, read, settings, metrics).await;
             if let Ok(page) = &page {
                 metrics.stream_read_records(page.records.len() as u64);
             }
             let page = page.map_err(|error| recorded(&error));
-            Outcome::Read(ReadDone::new(&stream, seq, from_offset, page))
+            Outcome::Read(ReadDone::new(&stream, seq, after_offset, page))
         }
     }
 }
 
-/// Reads the page of Records after the `from_offset` of `read`, and waits up to its wait for the
+/// Reads the page of Records after the `after_offset` of `read`, and waits up to its wait for the
 /// first Record. A try that fails with `StoreUnavailable`, or gets no answer by its deadline, is
 /// the last try of the read, and the read asks again from where it is after a backoff. The run ends
 /// a read that has no answer at the read limit of its task. A read notes no outage in the manager,
@@ -355,8 +355,8 @@ async fn read_page(
         }
         // A try that passed entries which aren't Records may have stopped short of a Record, so
         // the read tries again from where that try ended.
-        if page.last_offset != request.from_offset {
-            request.from_offset = page.last_offset;
+        if page.last_offset != request.after_offset {
+            request.after_offset = page.last_offset;
             continue;
         }
         if wait_until.is_some_and(|at| at <= Instant::now()) {
@@ -539,11 +539,13 @@ pub(super) fn cut(text: String) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{
-        ledger::LedgerBuilder,
-        test_store::{Entry, Fault, Model, ModelStore, client},
+    use super::{
+        super::{
+            ledger::LedgerBuilder,
+            test_store::{Entry, Fault, Model, ModelStore, client},
+        },
+        *,
     };
-    use super::*;
     use crate::test_help::stream_store::{MemoryStore, Op as StoreOp};
     use prost::Message;
     use prost_types::Timestamp;
@@ -765,7 +767,7 @@ mod tests {
     /// The read that a test runs. The Store checks each request against it.
     #[derive(Default)]
     struct Reading {
-        from_offset: Vec<u8>,
+        after_offset: Vec<u8>,
         max_records: i32,
         max_bytes: i64,
         /// When the wait of the read is over, unless it never is.
@@ -802,7 +804,7 @@ mod tests {
         for seed in 0..300 {
             let mut rng = StdRng::seed_from_u64(seed);
             let entries = entries(&mut rng);
-            let from_offset = match rng.random_range(0..=entries.len()) {
+            let after_offset = match rng.random_range(0..=entries.len()) {
                 0 => vec![],
                 at => entries[at - 1].offset.clone(),
             };
@@ -832,7 +834,7 @@ mod tests {
                 let rules = [
                     request.max_records == reading.max_records,
                     request.max_bytes == reading.max_bytes,
-                    request.from_offset >= reading.from_offset,
+                    request.after_offset >= reading.after_offset,
                     wait <= left,
                 ];
                 if let Some(rule) = rules.iter().position(|kept| !kept) {
@@ -863,20 +865,20 @@ mod tests {
                 id: "s".to_string(),
                 store: "mem".to_string(),
             };
-            let (mut cursor, mut got) = (from_offset.clone(), vec![]);
+            let (mut cursor, mut got) = (after_offset.clone(), vec![]);
             for call_id in 1.. {
                 let max_records = rng.random_range(1..=10);
                 let max_bytes = rng.random_range(1..2000);
                 let started = Instant::now();
                 {
                     let mut reading = reading.lock();
-                    reading.from_offset.clone_from(&cursor);
+                    reading.after_offset.clone_from(&cursor);
                     (reading.max_records, reading.max_bytes) = (max_records, max_bytes);
                     reading.wait_until = started.checked_add(wait);
                 }
                 let request = ReadRecordsRequest {
                     r#ref: Some(stream.clone()),
-                    from_offset: cursor.clone(),
+                    after_offset: cursor.clone(),
                     max_records,
                     max_bytes,
                     wait: None,
@@ -935,7 +937,7 @@ mod tests {
                 cursor.clone_from(&page.last_offset);
                 let came = !page.records.is_empty();
                 got.extend(page.records);
-                let all = store.records_after(&from_offset);
+                let all = store.records_after(&after_offset);
                 assert!(all.starts_with(&got), "seed {seed}");
                 if page.done {
                     assert!(closed && got == all, "seed {seed}");
@@ -944,7 +946,7 @@ mod tests {
                 }
                 // No Record came within the wait, and the last look found none.
                 if !came {
-                    let came = store.records_came_after(&from_offset);
+                    let came = store.records_came_after(&after_offset);
                     assert_eq!(got, came, "seed {seed}");
                     assert!(started.elapsed() >= wait, "seed {seed}");
                     ends[2] += 1;
