@@ -204,7 +204,7 @@ interface stream-service {
     ref: stream-ref,
     // To read only new Records, a caller gets last-offset from a describe and reads after it.
     /// @nexus.doc "Read after this offset. Empty means from the beginning."
-    from-offset: option<list<u8>>,
+    after-offset: option<list<u8>>,
     /// @nexus.doc "The maximum Records per page. Zero uses the configured default."
     max-records: option<s32>,
     /// @nexus.doc "Page byte target. A larger Record can exceed it within SDK hard limits."
@@ -250,7 +250,7 @@ interface stream-service {
     ///   "Read one page of Records. The poll iterator keeps reading after a page with no Record."
     /// @nexus.operation "read-records"
     read: func(
-      from-offset: option<list<u8>>,
+      after-offset: option<list<u8>>,
       max-records: option<s32>,
       wait: option<duration>,
       max-bytes: option<s64>,

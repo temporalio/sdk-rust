@@ -177,8 +177,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "#[serde(with = \"sdk_helpers::hex_bytes\")]",
         )
         .field_attribute(
-            "coresdk.external_data.StreamReadResult.from_offset",
-            "#[serde(with = \"sdk_helpers::hex_bytes\")]",
+            "coresdk.workflow_commands.ReadStream.after_offset",
+            r#"#[cfg_attr(feature = "serde_serialize", serde(alias = "from_offset"))]"#,
+        )
+        // History retains the original JSON key so workers can replay each other's markers.
+        .field_attribute(
+            "coresdk.external_data.StreamReadResult.after_offset",
+            r#"#[serde(rename = "from_offset", with = "sdk_helpers::hex_bytes")]"#,
         )
         .field_attribute(
             "coresdk.external_data.StreamReadPage.digest",

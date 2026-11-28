@@ -390,13 +390,13 @@ impl StreamStore for MemoryStore {
                     let reason = ReadReason::NotFound;
                     let stream = stream.ok_or_else(|| ReadError::operation(reason, NOT_CREATED))?;
                     let records: Vec<StreamRecord> = (stream.records.iter())
-                        .filter(|record| record.offset > request.from_offset)
+                        .filter(|record| record.offset > request.after_offset)
                         .take(request.max_records.max(1) as usize)
                         .cloned()
                         .collect();
                     ReadRecordsResponse {
                         last_offset: (records.last())
-                            .map_or(request.from_offset.clone(), |r| r.offset.clone()),
+                            .map_or(request.after_offset.clone(), |r| r.offset.clone()),
                         records,
                     }
                 };

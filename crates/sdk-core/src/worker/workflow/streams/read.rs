@@ -34,7 +34,7 @@ impl ReadDone {
     pub(crate) fn new(
         stream: &StreamRef,
         seq: u32,
-        from_offset: Vec<u8>,
+        after_offset: Vec<u8>,
         answer: Result<ReadPage, StreamFailure>,
     ) -> Self {
         match answer {
@@ -43,7 +43,7 @@ impl ReadDone {
                 Self::page(
                     stream,
                     seq,
-                    from_offset,
+                    after_offset,
                     response.records,
                     response.last_offset,
                     after,
@@ -51,18 +51,18 @@ impl ReadDone {
             }
             Err(failure) => {
                 let result = stream_read_result::Result::Failure(failure);
-                Self::of(stream, seq, from_offset, result, vec![], After::Unknown)
+                Self::of(stream, seq, after_offset, result, vec![], After::Unknown)
             }
         }
     }
 
     // Keep the cursor unchanged so the next read skips no Records.
-    pub(crate) fn cut(stream: &StreamRef, seq: u32, from_offset: Vec<u8>) -> Self {
-        let last_offset = from_offset.clone();
+    pub(crate) fn cut(stream: &StreamRef, seq: u32, after_offset: Vec<u8>) -> Self {
+        let last_offset = after_offset.clone();
         let mut done = Self::page(
             stream,
             seq,
-            from_offset,
+            after_offset,
             vec![],
             last_offset,
             After::AsBefore,
@@ -92,7 +92,7 @@ impl ReadDone {
     fn page(
         stream: &StreamRef,
         seq: u32,
-        from_offset: Vec<u8>,
+        after_offset: Vec<u8>,
         records: Vec<StreamRecord>,
         last_offset: Vec<u8>,
         after: After,
@@ -108,13 +108,13 @@ impl ReadDone {
             page.record_bytes = record_bytes(&records) as u64;
         }
         let result = stream_read_result::Result::Page(page);
-        Self::of(stream, seq, from_offset, result, records, after)
+        Self::of(stream, seq, after_offset, result, records, after)
     }
 
     fn of(
         stream: &StreamRef,
         seq: u32,
-        from_offset: Vec<u8>,
+        after_offset: Vec<u8>,
         result: stream_read_result::Result,
         records: Vec<StreamRecord>,
         after: After,
@@ -124,7 +124,7 @@ impl ReadDone {
             stream_id: stream.id.clone(),
             store: stream.store.clone(),
             activation_index: 0,
-            from_offset,
+            after_offset,
             result: Some(result),
         };
         Self {

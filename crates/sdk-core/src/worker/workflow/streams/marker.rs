@@ -297,12 +297,12 @@ mod tests {
             reason: "STREAM_ERROR_REASON_EXPIRED".to_string(),
             message: "Trimmed".to_string(),
         });
-        let entry = |seq, from_offset, result| StreamReadResult {
+        let entry = |seq, after_offset, result| StreamReadResult {
             seq,
             stream_id: "orders".to_string(),
             store: "redis".to_string(),
             activation_index: 2,
-            from_offset,
+            after_offset,
             result: Some(result),
         };
         let marker = StreamReadMarkerData {
@@ -363,7 +363,7 @@ mod tests {
                 stream_id: "s".to_string(),
                 store: "redis".to_string(),
                 activation_index: 0,
-                from_offset: vec![],
+                after_offset: vec![],
                 result: Some(stream_read_result::Result::Failure(failure(message))),
             }],
         });
@@ -421,7 +421,7 @@ mod tests {
                 seq: 99,
                 stream_id: "é\n\"".into(),
                 store: "mem".into(),
-                from_offset: vec![],
+                after_offset: vec![],
                 activation_index: MAX_ACTIVATION,
                 result: Some(stream_read_result::Result::Page(StreamReadPage {
                     last_offset: vec![0xff; 1024],

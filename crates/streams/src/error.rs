@@ -62,7 +62,7 @@ pub enum ReadReason {
     NotFound,
     /// The Stream expired.
     Expired,
-    /// The read's `from_offset` is past the end of the Stream. A read from it works again once the
+    /// The read's `after_offset` is past the end of the Stream. A read from it works again once the
     /// Stream has Records up to it.
     OffsetTooHigh,
     /// A reason that any call can return.
