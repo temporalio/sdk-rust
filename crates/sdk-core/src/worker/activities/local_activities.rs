@@ -45,7 +45,7 @@ use tokio::{
     time::{Instant as TokioInstant, sleep, sleep_until},
 };
 use tokio_stream::wrappers::UnboundedReceiverStream;
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use tracing::Span;
 
 #[allow(clippy::large_enum_variant)] // Timeouts are relatively rare
@@ -146,12 +146,17 @@ pub(crate) struct NewLocalAct {
 }
 
 impl NewLocalAct {
-    fn schedule_to_close_resolution(&self) -> LocalActivityResolution {
+    fn timeout_resolution(
+        &self,
+        kind: TimeoutType,
+        attempt: u32,
+        runtime: Duration,
+    ) -> LocalActivityResolution {
         LocalActivityResolution {
             seq: self.schedule_cmd.seq,
-            result: LocalActivityExecutionResult::timeout(TimeoutType::ScheduleToClose),
-            runtime: Default::default(),
-            attempt: self.schedule_cmd.attempt,
+            result: LocalActivityExecutionResult::timeout(kind),
+            runtime,
+            attempt,
             backoff: None,
             original_schedule_time: self.schedule_cmd.original_schedule_time,
         }
@@ -229,13 +234,22 @@ struct LocalActivityInfo {
     /// Prevents shutdown from dropping work already requested by a workflow while allowing retry
     /// backoffs to be abandoned after workflows stop.
     queued_for_dispatch: bool,
-    /// Tasks for the current backoff until the next retry, if any.
-    backing_off_task: Option<JoinHandle<()>>,
+    /// A retry or queue timeout must stop when another path resolves this attempt.
+    pending_task: Option<AbortOnDropHandle<()>>,
     timeout_bag: Option<TimeoutBag>,
     /// True once the first workflow task this LA started in has elapsed
     first_wft_has_ended: bool,
     /// Attempts at executing this LA during the current WFT
     attempts_in_wft: usize,
+}
+
+impl LocalActivityInfo {
+    fn schedule_expired(&self) -> bool {
+        self.timeout_bag
+            .as_ref()
+            .and_then(|bag| bag.schedule_deadline)
+            .is_some_and(|deadline| deadline <= TokioInstant::now())
+    }
 }
 
 struct LAMData {
@@ -326,7 +340,7 @@ impl LocalActivityManager {
             .lock()
             .la_info
             .values()
-            .filter(|lai| lai.backing_off_task.is_some())
+            .filter(|lai| !lai.queued_for_dispatch && lai.pending_task.is_some())
             .count()
     }
 
@@ -361,24 +375,27 @@ impl LocalActivityManager {
                         Entry::Vacant(ve) => {
                             match TimeoutBag::new(&act, tt.clone(), self.cancels_req_tx.clone()) {
                                 Ok(timeout_bag) => {
+                                    let attempt = act.schedule_cmd.attempt;
+                                    let scheduled = act.schedule_time;
+                                    let pending_task = PendingAttempt::enqueue(
+                                        act,
+                                        tt.clone(),
+                                        attempt,
+                                        scheduled,
+                                        timeout_bag.schedule_deadline,
+                                        &self.act_req_tx,
+                                        &self.cancels_req_tx,
+                                    )
+                                    .map(|timer| AbortOnDropHandle::new(tokio::spawn(timer)));
                                     ve.insert(LocalActivityInfo {
-                                        task_token: tt.clone(),
-                                        attempt: act.schedule_cmd.attempt,
+                                        task_token: tt,
+                                        attempt,
                                         queued_for_dispatch: true,
-                                        backing_off_task: None,
+                                        pending_task,
                                         timeout_bag: Some(timeout_bag),
                                         first_wft_has_ended: false,
                                         attempts_in_wft: 0,
                                     });
-                                    self.act_req_tx
-                                        .send(PendingAttempt {
-                                            token: tt,
-                                            attempt: act.schedule_cmd.attempt,
-                                            activity: act,
-                                        })
-                                        .expect(
-                                            "Receive half of LA request channel cannot be dropped",
-                                        );
                                 }
                                 Err(res) => immediate_resolutions.push(res),
                             }
@@ -470,16 +487,7 @@ impl LocalActivityManager {
                     dlock
                         .outstanding_activity_tasks
                         .retain(|_, info| info.la_info.workflow_exec_info.run_id != run_id);
-                    dlock.la_info.retain(|id, info| {
-                        if id.run_id == run_id {
-                            if let Some(backoff_task) = info.backing_off_task.as_ref() {
-                                backoff_task.abort();
-                            }
-                            false
-                        } else {
-                            true
-                        }
-                    });
+                    dlock.la_info.retain(|id, _| id.run_id != run_id);
                     self.set_shutdown_complete_if_ready(&mut dlock);
                     // Invalidation can empty the outstanding set, which a parked shutdown waits on
                     self.complete_notify.notify_one();
@@ -548,6 +556,8 @@ impl LocalActivityManager {
                 activity: new_la,
                 attempt,
                 token,
+                scheduled,
+                queue_deadline,
             } = pending;
             let id = ExecutingLAId {
                 run_id: new_la.workflow_exec_info.run_id.clone(),
@@ -563,47 +573,30 @@ impl LocalActivityManager {
                 continue;
             };
             // The dispatch queue and the timeout queue can both be ready.
-            if info
-                .timeout_bag
-                .as_ref()
-                .and_then(|bag| bag.schedule_deadline)
-                .is_some_and(|deadline| deadline <= TokioInstant::now())
+            if info.schedule_expired() {
+                let resolution = new_la.timeout_resolution(
+                    TimeoutType::ScheduleToClose,
+                    info.attempt,
+                    Duration::ZERO,
+                );
+                let action = self.expire_pending(&mut dat, id, resolution);
+                return Some(NextPendingLAAction::Autocomplete(action));
+            }
+            if let Some((deadline, waited)) = queue_deadline
+                && deadline <= TokioInstant::now()
             {
-                let resolution = new_la.schedule_to_close_resolution();
+                let resolution = new_la.timeout_resolution(
+                    TimeoutType::ScheduleToStart,
+                    attempt,
+                    waited + TokioInstant::now().saturating_duration_since(deadline),
+                );
                 let action = self.expire_pending(&mut dat, id, resolution);
                 return Some(NextPendingLAAction::Autocomplete(action));
             }
             info.queued_for_dispatch = false;
-            info.backing_off_task.take();
+            info.pending_task.take();
             let la_info_for_in_flight_map = new_la.clone();
-            let orig_sched_time = new_la.schedule_cmd.original_schedule_time;
             let sa = new_la.schedule_cmd;
-
-            // If this task sat in the queue for too long, return a timeout for it instead
-            if let Some(s2s) = sa.schedule_to_start_timeout.as_ref() {
-                let sat_for = new_la.schedule_time.elapsed().unwrap_or_default();
-                if sat_for > *s2s {
-                    dat.la_info.remove(&id);
-                    self.set_shutdown_complete_if_ready(&mut dat);
-                    self.complete_notify.notify_one();
-                    return Some(NextPendingLAAction::Autocomplete(
-                        LACompleteAction::Report {
-                            run_id: new_la.workflow_exec_info.run_id,
-                            resolution: LocalActivityResolution {
-                                seq: sa.seq,
-                                result: LocalActivityExecutionResult::timeout(
-                                    TimeoutType::ScheduleToStart,
-                                ),
-                                runtime: sat_for,
-                                attempt,
-                                backoff: None,
-                                original_schedule_time: orig_sched_time,
-                            },
-                            task: None,
-                        },
-                    ));
-                }
-            }
 
             let la_info = dat.la_info.get_mut(&id).expect("Activity must exist");
             let tt = la_info.task_token.clone();
@@ -643,7 +636,7 @@ impl LocalActivityManager {
                     input: sa.arguments,
                     heartbeat_details: vec![],
                     scheduled_time: Some(new_la.schedule_time.into()),
-                    current_attempt_scheduled_time: Some(new_la.schedule_time.into()),
+                    current_attempt_scheduled_time: Some(scheduled.into()),
                     started_time: Some(SystemTime::now().into()),
                     attempt,
                     schedule_to_close_timeout: schedule_to_close
@@ -669,7 +662,7 @@ impl LocalActivityManager {
         &self,
         run_id: String,
         token: TaskToken,
-        resolution: LocalActivityResolution,
+        mut resolution: LocalActivityResolution,
     ) -> Option<LACompleteAction> {
         let mut data = self.dat.lock();
         let id = ExecutingLAId {
@@ -678,9 +671,10 @@ impl LocalActivityManager {
         };
         let info = data.la_info.get(&id)?;
         // A queued deadline can outlive its attempt or an eviction of the run.
-        let expected = match resolution.result.get_timeout_type()? {
+        let kind = resolution.result.get_timeout_type()?;
+        let expected = match kind {
             TimeoutType::ScheduleToClose => &info.timeout_bag.as_ref()?.schedule_token,
-            TimeoutType::StartToClose => &info.task_token,
+            TimeoutType::StartToClose | TimeoutType::ScheduleToStart => &info.task_token,
             _ => return None,
         };
         if expected != &token {
@@ -688,12 +682,21 @@ impl LocalActivityManager {
         }
         let attempt_token = info.task_token.clone();
         if data.outstanding_activity_tasks.contains_key(&attempt_token) {
-            return Some(self.complete_locked(&mut data, &attempt_token, resolution.result));
+            // A queue timeout may already have been sent when dispatch aborted its timer.
+            return (kind != TimeoutType::ScheduleToStart)
+                .then(|| self.complete_locked(&mut data, &attempt_token, resolution.result));
         }
-        // No attempt holds a slot before dispatch or during backoff. Remove the entry so a
-        // retry already in the dispatch queue cannot start after its schedule-to-close deadline.
-        if resolution.result.get_timeout_type() != Some(TimeoutType::ScheduleToClose) {
-            return None;
+        match kind {
+            TimeoutType::ScheduleToClose => resolution.attempt = info.attempt,
+            TimeoutType::ScheduleToStart => {
+                if info.schedule_expired() {
+                    resolution.result =
+                        LocalActivityExecutionResult::timeout(TimeoutType::ScheduleToClose);
+                    resolution.attempt = info.attempt;
+                    resolution.runtime = Duration::ZERO;
+                }
+            }
+            _ => return None,
         }
         Some(self.expire_pending(&mut data, id, resolution))
     }
@@ -702,16 +705,11 @@ impl LocalActivityManager {
         &self,
         data: &mut MutexGuard<LAMData>,
         id: ExecutingLAId,
-        mut resolution: LocalActivityResolution,
+        resolution: LocalActivityResolution,
     ) -> LACompleteAction {
-        let info = data
-            .la_info
+        data.la_info
             .remove(&id)
             .expect("pending activity must exist");
-        resolution.attempt = info.attempt;
-        if let Some(backoff) = info.backing_off_task {
-            backoff.abort();
-        }
         self.set_shutdown_complete_if_ready(data);
         self.complete_notify.notify_one();
         LACompleteAction::Report {
@@ -755,11 +753,11 @@ impl LocalActivityManager {
             {
                 timer.abort();
             }
-            if let Some(ref oldlai) = maybe_old_lai
-                && let Some(ref bot) = oldlai.backing_off_task
+            if maybe_old_lai
+                .as_ref()
+                .is_some_and(|info| info.pending_task.is_some())
             {
-                dbg_panic!("Just-resolved LA should not have backoff task");
-                bot.abort();
+                dbg_panic!("A running Local Activity still has a pending timer");
             }
 
             let la_metrics = self.metrics.with_new_attrs([
@@ -892,18 +890,26 @@ impl LocalActivityManager {
                         // Immediately create a new task token for the to-be-retried LA
                         let tt = dlock.gen_next_token();
                         // Send the retry request after waiting the backoff duration
-                        let send_chan = self.act_req_tx.clone();
+                        let requests = self.act_req_tx.clone();
+                        let timeouts = self.cancels_req_tx.clone();
+                        let schedule_deadline = maybe_old_lai
+                            .as_ref()
+                            .and_then(|info| info.timeout_bag.as_ref())
+                            .and_then(|bag| bag.schedule_deadline);
                         let token = tt.clone();
                         let jh = tokio::spawn(async move {
-                            tokio::time::sleep(backoff_dur).await;
-
-                            send_chan
-                                .send(PendingAttempt {
-                                    token,
-                                    activity: info.la_info,
-                                    attempt: info.attempt + 1,
-                                })
-                                .expect("Receive half of LA request channel cannot be dropped");
+                            sleep(backoff_dur).await;
+                            if let Some(timeout) = PendingAttempt::enqueue(
+                                info.la_info,
+                                token,
+                                info.attempt + 1,
+                                SystemTime::now(),
+                                schedule_deadline,
+                                &requests,
+                                &timeouts,
+                            ) {
+                                timeout.await;
+                            }
                         });
                         dlock.la_info.insert(
                             exec_id,
@@ -911,7 +917,7 @@ impl LocalActivityManager {
                                 task_token: tt,
                                 attempt: info.attempt,
                                 queued_for_dispatch: false,
-                                backing_off_task: Some(jh),
+                                pending_task: Some(AbortOnDropHandle::new(jh)),
                                 first_wft_has_ended: maybe_old_lai
                                     .as_ref()
                                     .map(|old| old.first_wft_has_ended)
@@ -1017,8 +1023,7 @@ impl LocalActivityManager {
             backoff: None,
             original_schedule_time: None,
         };
-        if let Some(t) = lai.backing_off_task.take() {
-            t.abort();
+        if lai.pending_task.is_some() {
             // Dropping the entry makes next_pending discard a retry request the backoff task may
             // already have sent, which would otherwise start an attempt no cancel follows
             return (true, Some(cancelled_now()));
@@ -1077,6 +1082,57 @@ struct PendingAttempt {
     token: TaskToken,
     activity: NewLocalAct,
     attempt: u32,
+    scheduled: SystemTime,
+    queue_deadline: Option<(TokioInstant, Duration)>,
+}
+
+impl PendingAttempt {
+    fn enqueue(
+        activity: NewLocalAct,
+        token: TaskToken,
+        attempt: u32,
+        scheduled: SystemTime,
+        schedule_deadline: Option<TokioInstant>,
+        requests: &UnboundedSender<Self>,
+        timeouts: &UnboundedSender<CancelOrTimeout>,
+    ) -> Option<impl Future<Output = ()> + use<>> {
+        let elapsed = scheduled.elapsed().unwrap_or_default();
+        let queue_deadline = activity
+            .schedule_cmd
+            .schedule_to_start_timeout
+            .and_then(|wait| {
+                let deadline = TokioInstant::now().checked_add(wait.saturating_sub(elapsed))?;
+                schedule_deadline
+                    .is_none_or(|end| deadline < end)
+                    .then_some((deadline, elapsed.max(wait)))
+            });
+        let timeout = queue_deadline.map(|(deadline, waited)| {
+            let mut resolution =
+                activity.timeout_resolution(TimeoutType::ScheduleToStart, attempt, waited);
+            let run_id = activity.workflow_exec_info.run_id.clone();
+            let token = token.clone();
+            let timeouts = timeouts.clone();
+            async move {
+                sleep_until(deadline).await;
+                resolution.runtime += TokioInstant::now().saturating_duration_since(deadline);
+                let _ = timeouts.send(CancelOrTimeout::Timeout {
+                    run_id,
+                    token,
+                    resolution,
+                });
+            }
+        });
+        requests
+            .send(Self {
+                token,
+                activity,
+                attempt,
+                scheduled,
+                queue_deadline,
+            })
+            .ok()?;
+        timeout
+    }
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -1160,7 +1216,11 @@ impl TimeoutBag {
             .schedule_cmd
             .original_schedule_time
             .unwrap_or(new_la.schedule_time);
-        let resolution = new_la.schedule_to_close_resolution();
+        let resolution = new_la.timeout_resolution(
+            TimeoutType::ScheduleToClose,
+            new_la.schedule_cmd.attempt,
+            Duration::ZERO,
+        );
         // Remove any time already elapsed since the scheduling time
         let schedule_to_close = schedule_to_close
             .map(|s2c| s2c.saturating_sub(sched_time.elapsed().unwrap_or_default()));
@@ -1928,40 +1988,118 @@ mod tests {
         assert_eq!(lam.num_outstanding(), 1);
     }
 
-    #[tokio::test]
-    async fn sched_to_start_timeout() {
+    #[rstest::rstest]
+    #[case::first_attempt(false)]
+    #[case::retry(true)]
+    #[tokio::test(start_paused = true)]
+    async fn schedule_to_start_expires_without_a_slot(#[case] retry: bool) {
         let lam = LocalActivityManager::test(1);
-        let timeout = Duration::from_millis(100);
-        lam.enqueue([NewLocalAct {
-            schedule_cmd: ValidScheduleLA {
-                seq: 1,
-                activity_id: 1.to_string(),
-                attempt: 5,
-                retry_policy: ValidatedRetryPolicy::from_proto_with_defaults(RetryPolicy {
-                    initial_interval: Some(prost_dur!(from_millis(10))),
-                    backoff_coefficient: 1.0,
-                    ..Default::default()
-                }),
-                local_retry_threshold: Duration::from_secs(500),
-                schedule_to_start_timeout: Some(timeout),
-                ..Default::default()
-            },
-            workflow_type: "".to_string(),
-            workflow_exec_info: WorkflowExecution {
-                workflow_id: "".to_string(),
-                run_id: "run_id".to_string(),
-            },
-            schedule_time: SystemTime::now(),
-            workflow_task: None,
+        let running = retrying_activity(Duration::from_secs(2), Duration::from_secs(30));
+        let mut queued = running.clone();
+        queued.schedule_cmd.seq = 2;
+        queued.schedule_cmd.schedule_to_start_timeout = Some(Duration::from_secs(1));
+        if retry {
+            lam.enqueue([queued.into()]);
+            let first = lam.next_pending().await.unwrap().unwrap();
+            lam.complete(
+                &first.task_token.into(),
+                LocalActivityExecutionResult::Failed(Default::default()),
+            );
+            lam.enqueue([running.into()]);
+        } else {
+            lam.enqueue([running.into(), queued.into()]);
         }
-        .into()]);
+        let running = lam.next_pending().await.unwrap().unwrap();
+        let expected_attempt = if retry { 4 } else { 3 };
+        let expired = tokio::time::timeout(Duration::from_secs(4), lam.next_pending())
+            .await
+            .expect("The pending attempt must time out before a slot is free")
+            .unwrap();
+        assert_matches!(expired, NextPendingLAAction::Autocomplete(LACompleteAction::Report {
+            resolution: LocalActivityResolution { seq: 2, ref result, attempt, .. },
+            task: None, ..
+        }) if attempt == expected_attempt
+            && result.get_timeout_type() == Some(TimeoutType::ScheduleToStart));
+        lam.complete(
+            &running.task_token.into(),
+            LocalActivityExecutionResult::Completed(Default::default()),
+        );
+        assert!(lam.next_pending().now_or_never().is_none());
+    }
 
-        // Wait more than the timeout before grabbing the task
-        sleep(timeout + Duration::from_millis(10)).await;
+    #[tokio::test(start_paused = true)]
+    async fn schedule_deadline_expires_before_queued_timeout_is_polled() {
+        let lam = LocalActivityManager::test(1);
+        let mut activity = retrying_activity(Duration::from_secs(2), Duration::from_secs(5));
+        activity.schedule_cmd.schedule_to_start_timeout = Some(Duration::from_secs(1));
+        let request = activity.timeout_resolution(TimeoutType::ScheduleToStart, 4, Duration::ZERO);
+        let run_id = activity.workflow_exec_info.run_id.clone();
+        lam.enqueue([activity.into()]);
+        let first = lam.next_pending().await.unwrap().unwrap();
+        lam.complete(
+            &first.task_token.into(),
+            LocalActivityExecutionResult::Failed(Default::default()),
+        );
+        yield_now().await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        yield_now().await;
+        tokio::time::advance(Duration::from_secs(4)).await;
+        let token = lam
+            .dat
+            .lock()
+            .la_info
+            .values()
+            .next()
+            .unwrap()
+            .task_token
+            .clone();
+        assert_matches!(lam.timeout(run_id, token, request), Some(LACompleteAction::Report {
+            resolution: LocalActivityResolution { attempt: 3, result, .. }, task: None, ..
+        }) if result.get_timeout_type() == Some(TimeoutType::ScheduleToClose));
+        assert!(lam.next_pending().now_or_never().is_none());
+    }
 
-        assert!(lam.next_pending().await.unwrap().is_timeout(false));
-        assert_eq!(lam.num_in_backoff(), 0);
-        assert_eq!(lam.num_outstanding(), 0);
+    #[tokio::test(start_paused = true)]
+    async fn schedule_to_start_excludes_previous_execution_and_backoff() {
+        let lam = LocalActivityManager::test(1);
+        let mut activity = retrying_activity(Duration::from_secs(2), Duration::from_secs(30));
+        activity.schedule_cmd.schedule_to_start_timeout = Some(Duration::from_secs(1));
+        lam.enqueue([activity.into()]);
+        let first = lam.next_pending().await.unwrap().unwrap();
+        let token = first.task_token.into();
+        // Tokio's paused clock doesn't advance `SystemTime`.
+        let first_schedule = SystemTime::now() - Duration::from_secs(4);
+        lam.dat
+            .lock()
+            .outstanding_activity_tasks
+            .get_mut(&token)
+            .unwrap()
+            .la_info
+            .schedule_time = first_schedule;
+        lam.complete(
+            &token,
+            LocalActivityExecutionResult::Failed(Default::default()),
+        );
+
+        let task = lam.next_pending().await.unwrap().unwrap();
+        let token: TaskToken = task.task_token.into();
+        let late_timeout = lam.dat.lock().outstanding_activity_tasks[&token]
+            .la_info
+            .timeout_resolution(TimeoutType::ScheduleToStart, 4, Duration::from_secs(1));
+        assert!(
+            lam.timeout(String::new(), token.clone(), late_timeout)
+                .is_none()
+        );
+        let completed = lam.complete(
+            &token,
+            LocalActivityExecutionResult::Completed(Default::default()),
+        );
+        assert_matches!(completed, LACompleteAction::Report { resolution, .. }
+            if matches!(resolution.result, LocalActivityExecutionResult::Completed(_)));
+        assert_matches!(task.variant, Some(activity_task::Variant::Start(start))
+            if start.attempt == 4 && start.scheduled_time == Some(first_schedule.into())
+            && start.current_attempt_scheduled_time.and_then(|t| SystemTime::try_from(t).ok())
+                .is_some_and(|time| time > first_schedule));
     }
 
     #[rstest::rstest]
