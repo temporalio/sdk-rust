@@ -6,7 +6,7 @@ use super::{
     manager::{Call, Op, Outcome, Request, StreamResolution},
     marker::append_job,
 };
-use crate::worker::workflow::WFMachinesError;
+use crate::worker::workflow::{WFMachinesError, activation_order::ResultActivation};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fmt,
@@ -114,18 +114,17 @@ impl ReplayResults {
         Ok(())
     }
 
-    fn has_due_result(&self, activation: u64, next_local_marker: Option<u64>) -> bool {
-        self.ready.first_key_value().is_some_and(|((index, _), _)| {
-            *index <= activation && next_local_marker.is_none_or(|marker| *index < marker)
-        })
+    fn has_due_result(&self, group: ResultActivation) -> bool {
+        self.ready
+            .first_key_value()
+            .is_some_and(|((index, _), _)| group.stream_is_due(*index))
     }
 
     fn take_due_result(
         &mut self,
-        activation: u64,
-        next_local_marker: Option<u64>,
+        group: ResultActivation,
     ) -> Option<((u64, CallKey), StreamAppendResult)> {
-        if self.has_due_result(activation, next_local_marker) {
+        if self.has_due_result(group) {
             self.ready.pop_first()
         } else {
             None
@@ -273,27 +272,18 @@ impl WorkflowStreamState {
         self.leave_queue(&queue, call);
     }
 
-    /// Returns true if activation `activation` of the task has a Stream result to give. A result
-    /// from History is held back while the index of the next Local Activity marker, `marker`, is at
-    /// or below the result's own index. So a Local Activity result of an earlier activation goes
-    /// first, and one with the same index goes in the same activation.
-    pub(crate) fn has_jobs(&self, activation: u64, marker: Option<u64>) -> bool {
+    pub(in crate::worker::workflow) fn has_jobs(&self, group: ResultActivation) -> bool {
         // A run that stopped its calls gives no result, even one that History has.
         self.phase != Phase::Stopped
-            && (self.replay.has_due_result(activation, marker)
-                || (self.task.is_open() && !self.done.is_empty()))
+            && (self.replay.has_due_result(group) || (self.task.is_open() && !self.done.is_empty()))
     }
 
-    /// Returns the results for the activation at index `activation` of the task, as
-    /// [`Self::has_jobs`] decides them, each with the index that its marker has. The marker of the
-    /// activation records each live result with that index, and [`Self::take_marker`] returns it.
-    pub(crate) fn take_jobs(
+    pub(in crate::worker::workflow) fn take_jobs(
         &mut self,
-        activation: u64,
-        marker: Option<u64>,
+        group: ResultActivation,
     ) -> Vec<(u64, workflow_activation_job::Variant)> {
         let mut jobs = vec![];
-        while let Some(((index, call), entry)) = self.replay.take_due_result(activation, marker) {
+        while let Some(((index, call), entry)) = self.replay.take_due_result(group) {
             self.leave(call);
             jobs.push((index, append_job(&entry).into()));
         }
@@ -301,12 +291,12 @@ impl WorkflowStreamState {
             return jobs;
         }
         while let Some(&call) = self.done.first() {
-            let Some(job) = self.record(call, activation) else {
+            let Some(job) = self.record(call, group.index) else {
                 break;
             };
             self.done.remove(&call);
             self.leave(call);
-            jobs.push((activation, job));
+            jobs.push((group.index, job));
         }
         jobs
     }
@@ -839,9 +829,16 @@ mod tests {
         });
     }
 
+    fn result_group(index: u64) -> ResultActivation {
+        ResultActivation {
+            index,
+            next_local_marker: None,
+        }
+    }
+
     /// Returns the results of the activation at `activation`, as `append 1` or `append 2: <text>`.
     fn jobs(calls: &mut WorkflowStreamState, activation: u64) -> Vec<String> {
-        (calls.take_jobs(activation, None).into_iter())
+        (calls.take_jobs(result_group(activation)).into_iter())
             .map(|(_, job)| match job {
                 Variant::ResolveStreamAppend(ResolveStreamAppend {
                     seq,
@@ -909,11 +906,11 @@ mod tests {
         finish(&mut live, CallKey::Append(2), None);
         finish(&mut live, CallKey::Append(1), None);
         live.set_task(TaskState::Completing(task_attempt(3)));
-        assert!(!live.has_jobs(4, None));
+        assert!(!live.has_jobs(result_group(4)));
         assert_eq!(jobs(&mut live, 4), Vec::<String>::new());
         assert_eq!(live.take_marker(), None);
         next_task(&mut live, 7);
-        assert!(live.has_jobs(0, None));
+        assert!(live.has_jobs(result_group(0)));
         assert_eq!(jobs(&mut live, 0), ["append 1", "append 2"]);
         assert_eq!(entries(live.take_marker()), [(1, 0), (2, 0)]);
         live.append(append(3, "s")).unwrap();
@@ -985,9 +982,12 @@ mod tests {
             &mut self,
             commands: &[Command],
         ) -> Result<(Vec<Variant>, Option<StreamAppendMarkerData>), WFMachinesError> {
-            let jobs = (self.calls.take_jobs(self.activation, None).into_iter())
-                .map(|(_, job)| job)
-                .collect();
+            let jobs = (self
+                .calls
+                .take_jobs(result_group(self.activation))
+                .into_iter())
+            .map(|(_, job)| job)
+            .collect();
             let marker = self.calls.take_marker();
             self.activation += 1;
             for command in commands {
@@ -1044,7 +1044,7 @@ mod tests {
             let mut activations = vec![];
             let mut first = task.has_events;
             while !run.ended {
-                if !first && !run.calls.has_jobs(run.activation, None) {
+                if !first && !run.calls.has_jobs(result_group(run.activation)) {
                     // For a History with chunking off, Core sets its activation index to that of
                     // the next result from History when nothing else needs an activation.
                     match run.calls.next_ready_activation() {
@@ -1178,7 +1178,7 @@ mod tests {
         /// Runs the current task until it completes, and returns an error if it fails.
         fn run_task(&mut self) -> Result<(), ()> {
             self.task.has_events = self.history.is_empty() || self.rng.random_bool(0.6);
-            if self.task.has_events || self.run.calls.has_jobs(self.run.activation, None) {
+            if self.task.has_events || self.run.calls.has_jobs(result_group(self.run.activation)) {
                 self.activate()?;
             }
             loop {
@@ -1186,7 +1186,7 @@ mod tests {
                     self.complete();
                     return Ok(());
                 }
-                if self.run.calls.has_jobs(self.run.activation, None) {
+                if self.run.calls.has_jobs(result_group(self.run.activation)) {
                     self.activate()?;
                     continue;
                 }
