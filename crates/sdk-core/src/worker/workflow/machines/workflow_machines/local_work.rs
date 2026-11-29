@@ -108,7 +108,7 @@ impl ActivationGroups {
                 workflow_activation_job::Variant::ResolveActivity(resolved)
                     if resolved.is_local =>
                 {
-                    // A result without a recorded index belongs to the activation that delivers it.
+                    // A missing recorded index must not delay a result that's ready for delivery.
                     let index = locals.get(&resolved.seq).copied().unwrap_or(activation);
                     results.push((index, true, job));
                 }
