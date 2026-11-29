@@ -2,6 +2,7 @@
 //! lion's share of the complexity in Core). See the `ARCHITECTURE.md` file in the repo root for
 //! a diagram of the internals.
 
+mod activation_order;
 mod driven_workflow;
 mod history_update;
 mod machines;
