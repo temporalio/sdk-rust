@@ -140,7 +140,7 @@ graph can disable defaults and opt back into the integrations they use.
 - `experimental`: Rust SDK, client, and Workflow APIs that are still under development and may change or be removed. |
 - `testing`: The `testing` module, direct activity test support, and local Temporal CLI dev-server lifecycle management. |
 - `dynamic-tls`: Dynamic mTLS client-certificate resolution for transparent certificate rotation. |
-- `wasm-workflows`: Support WebAssembly workflow components through Wasmtime for workers and workflow replay. |
+- `wasm-workflows`: Experimental support for WebAssembly workflow components through Wasmtime for workers and workflow replay. Requires Rust 1.95 or later; the SDK otherwise supports Rust 1.92. |
 
 ### OpenTelemetry tracing
 
@@ -326,19 +326,110 @@ if ctx.patched("my-patch-id") {
 
 ### Nexus Operations
 
-The SDK supports starting Nexus operations from a workflow:
+Enable the `experimental` feature to call Nexus services from workflows with typed input and output.
+Service definitions use the [Nexus Rust SDK](https://crates.io/crates/nexus-rpc).
+Add it as a dependency:
 
-```rust
-let started = ctx.start_nexus_operation(NexusOperationOptions {
-    endpoint: "my-endpoint".to_string(),
-    service: "my-service".to_string(),
-    operation: "my-operation".to_string(),
-    input: Some(payload),
-    ..Default::default()
-}).await?;
+```toml
+nexus-rpc = "0.1.0"
 ```
 
-Defining Nexus handlers will be added later.
+```rust
+use nexus_rpc::service;
+use temporalio_sdk::nexus::{
+    NexusOperationOptions, NexusServiceClientOptions,
+};
+
+#[service(name = "payments")]
+pub trait PaymentService {
+    #[operation(name = "charge")]
+    fn charge(input: String) -> String;
+}
+
+let payments = ctx.nexus_client(
+    PaymentService,
+    NexusServiceClientOptions::new("payments-endpoint").build(),
+);
+
+let receipt: String = payments
+    .execute(PaymentService::charge, input, NexusOperationOptions::default())
+    .await?;
+
+let handle = payments
+    .start(PaymentService::charge, another_input, NexusOperationOptions::default())
+    .await?;
+handle.cancel();
+let receipt = handle.result().await?;
+```
+
+The `nexus_client` call returns a `NexusServiceClient` bound to the service and endpoint.
+The `#[service]` macro generates the `PaymentService::charge` value passed to `execute` or `start`.
+It identifies the operation and its service, input, and output types, so mismatched calls are rejected
+at compile time. `start` waits for the operation to be acknowledged; the handle exposes
+`operation_token()` (`None` for synchronous operations),
+`cancel()`, and a typed `result()`. Cancellation can race with completion. Options include timeouts,
+cancellation behavior, and a cancellation token; absent a token, workflow cancellation is inherited.
+Nexus request headers can be set by workflow interceptors, not by the typed call options.
+
+Calls use the workflow's payload and failure converters, with payload codecs applied at the worker
+boundary. Service and operation wire names are recorded in history, so changing them in existing
+workflow code requires the same replay-safe versioning as other command changes.
+`NexusOperationError::Failed` retains a `NexusOperationFailureError`; use `operation_failure()` to
+inspect its metadata and normalized reason, and `as_cancelled()` / `as_timeout()` to classify it.
+`NexusOperationError::Serialization` reports input or result conversion errors.
+The endpoint must already exist in the server's endpoint registry.
+
+#### Serving a Nexus service
+
+Register a handler to serve Nexus tasks on a worker. Handler method names refer to the typed
+operation markers on the service, including any wire-name overrides in its definition.
+
+```rust
+use temporalio_client::WorkflowStartOptions;
+use temporalio_sdk::nexus::{
+    NexusContext, TemporalNexusClient, TemporalOperationError, TemporalOperationResult,
+    temporal_nexus_service_handler,
+};
+
+struct PaymentHandlers;
+
+#[temporal_nexus_service_handler(service = PaymentService)]
+impl PaymentHandlers {
+    #[temporal_operation]
+    async fn charge(
+        &self,
+        _ctx: NexusContext,
+        client: TemporalNexusClient,
+        input: String,
+    ) -> Result<TemporalOperationResult<String>, TemporalOperationError> {
+        let workflow_id = format!("charge-{input}");
+        client
+            .start_workflow(
+                ChargeWorkflow::run,
+                input,
+                WorkflowStartOptions::new("payments", workflow_id).build(),
+            )
+            .await
+    }
+}
+
+let options = WorkerOptions::new("payments")
+    .register_nexus_service(PaymentHandlers)?
+    .register_workflow::<ChargeWorkflow>()?
+    .build();
+```
+
+Request metadata, including headers, request ID, deadline, and cancellation, is available on the
+`NexusInfo` returned by `ctx.info()`. Return `TemporalOperationResult::Sync(output)`
+for a synchronous result, or use `client.start_workflow`
+to attach the Nexus completion callback to a typed workflow. Nexus polling is enabled only when
+services are registered.
+
+Return `nexus_rpc::OperationError::failed(...)` or `OperationError::canceled(...)` through
+`TemporalOperationError` for terminal operation outcomes. Both support `with_source` to preserve an
+application cause and its details. `nexus_rpc::HandlerError` retains its error type, optional cause,
+and retry override. Unexpected implementation errors are retryable handler failures; direct
+application failures retain their non-retryable override as `INTERNAL` handler failures.
 
 ## Activities in detail
 

@@ -1,13 +1,14 @@
 use crate::common::{
-    CoreWfStarter, WorkflowHandleExt, activity_functions::StdActivities, init_core_and_create_wf,
-    init_core_replay_preloaded,
+    CoreWfStarter, WorkflowHandleExt, activity_functions::StdActivities, get_integ_client,
+    init_core_and_create_wf, init_core_replay_preloaded, integ_namespace, rand_6_chars,
 };
 use anyhow::anyhow;
 use assert_matches::assert_matches;
-use futures_util::{future, future::join_all};
+use futures_util::{StreamExt, future, future::join_all, stream};
 use std::{
+    cell::Cell,
     sync::{
-        LazyLock,
+        Arc, LazyLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -15,7 +16,8 @@ use std::{
 use temporalio_client::{
     Client, NamespacedClient, UntypedSignal, UntypedUpdate, UntypedWorkflow,
     WorkflowExecuteUpdateOptions, WorkflowExecutionInfo, WorkflowIdConflictPolicy,
-    WorkflowSignalOptions, WorkflowStartOptions, WorkflowUpdateWithStartOptions,
+    WorkflowQueryOptions, WorkflowSignalOptions, WorkflowStartOptions,
+    WorkflowUpdateWithStartOptions,
     errors::{WorkflowStartError, WorkflowUpdateError, WorkflowUpdateWithStartError},
     grpc::WorkflowService,
 };
@@ -26,33 +28,47 @@ use temporalio_common::{
             ActivityTaskCompletion,
             activity_result::ActivityExecutionResult,
             workflow_activation::{
-                WorkflowActivationJob, remove_from_cache::EvictionReason, workflow_activation_job,
+                WorkflowActivation, WorkflowActivationJob, remove_from_cache::EvictionReason,
+                workflow_activation_job,
             },
             workflow_commands::{
                 CompleteWorkflowExecution, ScheduleLocalActivity, UpdateResponse, update_response,
+                workflow_command,
             },
             workflow_completion::WorkflowActivationCompletion,
         },
         temporal::api::{
-            common::v1::WorkflowExecution,
-            enums::v1::{EventType, ResetReapplyType},
-            workflowservice::v1::{ResetStickyTaskQueueRequest, ResetWorkflowExecutionRequest},
+            common::v1::{WorkflowExecution, WorkflowType},
+            enums::v1::{CommandType, EventType, ResetReapplyType},
+            taskqueue::v1::TaskQueue,
+            workflowservice::v1::{
+                PollActivityTaskQueueResponse, PollNexusTaskQueueResponse,
+                ResetStickyTaskQueueRequest, ResetWorkflowExecutionRequest,
+                RespondWorkflowTaskCompletedResponse, StartWorkflowExecutionRequest,
+            },
         },
     },
     worker::WorkerTaskTypes,
 };
 use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::{
-    ActivityOptions, LocalActivityOptions, SyncWorkflowContext, WorkflowContext,
-    WorkflowContextView, WorkflowResult,
+    ActivityOptions, LocalActivityOptions, Runtime, SyncWorkflowContext, WorkerOptions,
+    WorkflowContext, WorkflowContextView, WorkflowResult,
     activities::{ActivityContext, ActivityError},
 };
 use temporalio_sdk_core::{
-    Worker, prost_dur,
-    replay::HistoryForReplay,
-    test_help::{WorkerTestHelpers, drain_pollers_and_shutdown, start_timer_cmd},
+    SlotMarkUsedContext, SlotReleaseContext, SlotReservationContext, SlotSupplier,
+    SlotSupplierPermit, TunerBuilder, Worker, WorkflowSlotKind, prost_dur,
+    replay::{HistoryForReplay, TestHistoryBuilder, default_wes_attribs},
+    test_help::{
+        MocksHolder, PollWFTRespExt, QueueResponse, ResponseType, WorkerExt, WorkerTestHelpers,
+        hist_to_poll_resp, mock_worker, mock_worker_client, start_timer_cmd,
+    },
 };
-use tokio::{join, sync::Barrier};
+use tokio::{
+    join, select,
+    sync::{Barrier, Semaphore, oneshot},
+};
 use tonic::IntoRequest;
 use uuid::Uuid;
 
@@ -189,7 +205,7 @@ async fn reapplied_updates_due_to_reset() {
     // Then the client sent a second update; we handled it and completed the workflow.
     handle_update(FailUpdate::No, CompleteWorkflow::Yes, &replay_worker, 0).await;
 
-    drain_pollers_and_shutdown(&replay_worker).await;
+    replay_worker.drain_pollers_and_shutdown().await;
 }
 
 // Start a workflow, send an update, accept the update, complete the update, complete the workflow.
@@ -332,6 +348,14 @@ async fn update_rejection() {
                 WorkflowExecuteUpdateOptions::default(),
             )
             .await;
+        handle
+            .signal(
+                UntypedSignal::new("continue"),
+                RawValue::empty(),
+                WorkflowSignalOptions::default(),
+            )
+            .await
+            .unwrap();
     };
 
     let processing_task = async {
@@ -350,13 +374,18 @@ async fn update_rejection() {
                     response: Some(update_response::Response::Rejected("bah humbug".into())),
                 }
                 .into(),
-                start_timer_cmd(1, Duration::from_millis(1)),
             ],
         ))
         .await
         .unwrap();
 
         let res = core.poll_workflow_activation().await.unwrap();
+        assert_matches!(
+            res.jobs.as_slice(),
+            [WorkflowActivationJob {
+                variant: Some(workflow_activation_job::Variant::SignalWorkflow(_)),
+            }]
+        );
         core.complete_execution(&res.run_id).await;
     };
     join!(update_task, processing_task);
@@ -650,6 +679,228 @@ async fn update_speculative_wft() {
     join!(sender_task, processing_task);
 }
 
+#[rstest::rstest]
+#[case::all_rejected(false, false)]
+#[case::accepted_update(true, false)]
+#[case::signal_and_rejection(false, true)]
+#[temporalio_macros::cloud_test_exclusion(crate::CloudTestExclusionReason::DoesNotUseServer)]
+#[tokio::test]
+async fn update_validation_gates_local_activity_dispatch(
+    #[values(1, 2)] update_count: usize,
+    #[case] accept_update: bool,
+    #[case] with_signal: bool,
+) {
+    let mut history = TestHistoryBuilder::default();
+    history.add(default_wes_attribs());
+    // A timer command keeps the heartbeat from being collapsed into the live task during replay.
+    // The LA was still running at that heartbeat, so there is no result marker.
+    history.add_full_wf_task();
+    history.add_by_type(EventType::TimerStarted);
+    let mut continuation = history.clone();
+    continuation.add_we_signaled("continue", vec![]);
+    continuation.add_workflow_task_scheduled_and_started();
+    let continuation = hist_to_poll_resp(
+        &continuation,
+        "update_validator_with_la",
+        ResponseType::AllHistory,
+    )
+    .resp;
+    if with_signal {
+        history.add_we_signaled("continue", vec![]);
+    }
+    history.add_workflow_task_scheduled_and_started();
+    let mut update_task = hist_to_poll_resp(
+        &history,
+        "update_validator_with_la",
+        ResponseType::AllHistory,
+    )
+    .resp;
+    for i in 0..update_count {
+        update_task.add_update_request(format!("update-{i}"), update_task.started_event_id - 1);
+    }
+    let (continue_tx, continue_rx) = oneshot::channel();
+    let tasks = stream::iter([update_task])
+        .chain(stream::once(async move {
+            continue_rx.await.unwrap();
+            continuation
+        }))
+        .chain(stream::pending());
+    let (reported_tx, reported_rx) = oneshot::channel();
+    let mut reported_tx = Some(reported_tx);
+    let all_rejected_only = !accept_update && !with_signal;
+    let mut client = mock_worker_client();
+    client
+        .expect_complete_workflow_task()
+        .times(if all_rejected_only { 2 } else { 1 })
+        .returning(move |completion, _| {
+            if all_rejected_only && reported_tx.is_some() {
+                assert!(completion.commands.is_empty());
+                assert!(!completion.force_create_new_workflow_task);
+                assert_eq!(completion.messages.len(), update_count);
+                assert!(completion.messages.iter().all(|message| {
+                    message
+                        .body
+                        .as_ref()
+                        .unwrap()
+                        .type_url
+                        .ends_with("Rejection")
+                }));
+                reported_tx.take().unwrap().send(()).unwrap();
+                return Ok(RespondWorkflowTaskCompletedResponse {
+                    reset_history_event_id: 3,
+                    ..Default::default()
+                });
+            }
+            let commands = completion
+                .commands
+                .iter()
+                .map(|cmd| cmd.command_type())
+                .collect::<Vec<_>>();
+            let mut expected = vec![];
+            if accept_update {
+                expected.extend([CommandType::ProtocolMessage; 2]);
+            }
+            expected.extend([
+                CommandType::RecordMarker,
+                CommandType::CompleteWorkflowExecution,
+            ]);
+            assert_eq!(commands, expected);
+            Ok(Default::default())
+        });
+    let mut mock = MocksHolder::from_client_with_custom(
+        client,
+        Some(tasks),
+        None::<Vec<QueueResponse<PollActivityTaskQueueResponse>>>,
+        None::<Vec<QueueResponse<PollNexusTaskQueueResponse>>>,
+    );
+    mock.worker_cfg(|cfg| cfg.max_cached_workflows = 1);
+    let core = mock_worker(mock);
+
+    let activation = core.poll_workflow_activation().await.unwrap();
+    assert!(activation.is_replaying);
+    assert_matches!(
+        activation.jobs.as_slice(),
+        [WorkflowActivationJob {
+            variant: Some(workflow_activation_job::Variant::InitializeWorkflow(_)),
+        }]
+    );
+    core.complete_workflow_activation(WorkflowActivationCompletion::from_cmds(
+        activation.run_id,
+        vec![
+            start_timer_cmd(1, Duration::from_secs(60)),
+            ScheduleLocalActivity {
+                seq: 1,
+                activity_id: "local".to_string(),
+                activity_type: "local".to_string(),
+                start_to_close_timeout: Some(prost_dur!(from_secs(60))),
+                ..Default::default()
+            }
+            .into(),
+        ],
+    ))
+    .await
+    .unwrap();
+
+    let activation = core.poll_workflow_activation().await.unwrap();
+    assert!(!activation.is_replaying);
+    assert_eq!(
+        activation.jobs.len(),
+        update_count + usize::from(with_signal)
+    );
+    let mut responses = vec![];
+    for job in &activation.jobs {
+        if matches!(
+            job.variant,
+            Some(workflow_activation_job::Variant::SignalWorkflow(_))
+        ) {
+            assert!(with_signal);
+        } else {
+            let update = assert_matches!(
+                job.variant.as_ref(),
+                Some(workflow_activation_job::Variant::DoUpdate(update))
+                    if update.run_validator => update
+            );
+            if accept_update && update.protocol_instance_id == "update-0" {
+                responses.push(
+                    UpdateResponse {
+                        protocol_instance_id: update.protocol_instance_id.clone(),
+                        response: Some(update_response::Response::Accepted(())),
+                    }
+                    .into(),
+                );
+                responses.push(
+                    UpdateResponse {
+                        protocol_instance_id: update.protocol_instance_id.clone(),
+                        response: Some(update_response::Response::Completed("accepted".into())),
+                    }
+                    .into(),
+                );
+            } else {
+                responses.push(
+                    UpdateResponse {
+                        protocol_instance_id: update.protocol_instance_id.clone(),
+                        response: Some(update_response::Response::Rejected("rejected".into())),
+                    }
+                    .into(),
+                );
+            }
+        }
+    }
+    let complete_validation = core.complete_workflow_activation(
+        WorkflowActivationCompletion::from_cmds(activation.run_id, responses),
+    );
+    if with_signal || accept_update {
+        complete_validation.await.unwrap();
+    } else {
+        select! {
+            biased;
+            activity = core.poll_activity_task() => {
+                panic!("Update-only task dispatched an LA before validation: {:?}", activity.unwrap());
+            }
+            completed = complete_validation => completed.unwrap(),
+        }
+    }
+
+    // Rejection-only speculative tasks may be discarded, so no LA may execute on their behalf.
+    // Wait for the actual task report rather than allowing an arbitrary dispatch timing window.
+    if all_rejected_only {
+        select! {
+            biased;
+            activity = core.poll_activity_task() => {
+                panic!("Rejected update-only task dispatched an LA: {:?}", activity.unwrap());
+            }
+            reported = reported_rx => reported.unwrap(),
+        }
+        continue_tx.send(()).unwrap();
+        let activation = core.poll_workflow_activation().await.unwrap();
+        assert_matches!(
+            activation.jobs.as_slice(),
+            [WorkflowActivationJob {
+                variant: Some(workflow_activation_job::Variant::SignalWorkflow(_)),
+            }]
+        );
+        core.complete_workflow_activation(WorkflowActivationCompletion::empty(activation.run_id))
+            .await
+            .unwrap();
+    }
+    let activity = core.poll_activity_task().await.unwrap();
+    core.complete_activity_task(ActivityTaskCompletion {
+        task_token: activity.task_token,
+        result: Some(ActivityExecutionResult::ok(vec![1].into())),
+    })
+    .await
+    .unwrap();
+    let activation = core.poll_workflow_activation().await.unwrap();
+    assert_matches!(
+        activation.jobs.as_slice(),
+        [WorkflowActivationJob {
+            variant: Some(workflow_activation_job::Variant::ResolveActivity(result)),
+        }] if result.is_local
+    );
+    core.complete_execution(&activation.run_id).await;
+    core.drain_pollers_and_shutdown().await;
+}
+
 #[tokio::test]
 async fn update_with_local_acts() {
     let wf_name = "update_with_local_acts";
@@ -797,6 +1048,121 @@ async fn update_rejection_sdk() {
     };
     join!(update, run);
     handle.fetch_history_and_replay(&mut worker).await.unwrap();
+}
+
+#[tokio::test]
+async fn rejected_update_does_not_evaluate_conditions_sdk() {
+    #[workflow]
+    #[derive(Default)]
+    struct ConditionEvaluationWf {
+        condition_evaluations: Cell<u32>,
+        done: bool,
+    }
+
+    #[workflow_methods]
+    impl ConditionEvaluationWf {
+        #[run]
+        async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<u32> {
+            ctx.wait_condition(|s| {
+                s.condition_evaluations
+                    .set(s.condition_evaluations.get() + 1);
+                s.done
+            })
+            .await?;
+            Ok(ctx.state(|s| s.condition_evaluations.get()))
+        }
+
+        #[query]
+        fn condition_evaluations(&self, _ctx: &WorkflowContextView) -> u32 {
+            self.condition_evaluations.get()
+        }
+
+        #[update_validator(finish)]
+        fn validate_finish(
+            &self,
+            _ctx: &WorkflowContextView,
+            accept: &bool,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            if *accept {
+                Ok(())
+            } else {
+                Err("rejected".into())
+            }
+        }
+
+        #[update]
+        fn finish(&mut self, _ctx: &mut SyncWorkflowContext<Self>, _accept: bool) {
+            self.done = true;
+        }
+    }
+
+    let task_queue = format!(
+        "rejected_update_does_not_evaluate_conditions_sdk_{}",
+        rand_6_chars()
+    );
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+    let client = get_integ_client(integ_namespace(), None).await;
+    let worker_options = WorkerOptions::new(task_queue.clone())
+        .register_workflow::<ConditionEvaluationWf>()
+        .unwrap()
+        .build();
+    let worker = temporalio_sdk::Worker::new(&runtime, client.clone(), worker_options).unwrap();
+    worker
+        .run_until(async {
+            let handle = client
+                .start_workflow(
+                    ConditionEvaluationWf::run,
+                    (),
+                    WorkflowStartOptions::new(task_queue.clone(), task_queue).build(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                handle
+                    .query(
+                        ConditionEvaluationWf::condition_evaluations,
+                        (),
+                        WorkflowQueryOptions::default(),
+                    )
+                    .await
+                    .unwrap(),
+                1
+            );
+
+            // Neither the rejected update nor the queries can change state, so none of their
+            // activations may evaluate the condition
+            handle
+                .execute_update(
+                    ConditionEvaluationWf::finish,
+                    false,
+                    WorkflowExecuteUpdateOptions::default(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                handle
+                    .query(
+                        ConditionEvaluationWf::condition_evaluations,
+                        (),
+                        WorkflowQueryOptions::default(),
+                    )
+                    .await
+                    .unwrap(),
+                1
+            );
+
+            handle
+                .execute_update(
+                    ConditionEvaluationWf::finish,
+                    true,
+                    WorkflowExecuteUpdateOptions::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(handle.get_result(Default::default()).await.unwrap(), 2);
+        })
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1689,4 +2055,242 @@ async fn update_with_start(#[case] scenario: UpdateWithStartScenario) {
         worker.inner_mut().run().await.unwrap();
     };
     join!(interactions, run);
+}
+/// Hands out workflow task slots only against tickets the test grants, so a worker can be kept
+/// from polling (without being shut down and losing its cache) while another worker takes a task.
+/// Released slots do not return tickets, which keeps a poll that was already in flight when the
+/// test stopped granting from taking a task the test wants another worker to get.
+struct TicketedWftSlots {
+    nonsticky: Semaphore,
+    sticky: Semaphore,
+}
+
+impl TicketedWftSlots {
+    fn tickets(&self, ctx: &dyn SlotReservationContext) -> &Semaphore {
+        if ctx.is_sticky() {
+            &self.sticky
+        } else {
+            &self.nonsticky
+        }
+    }
+
+    fn grant_all(&self) {
+        self.nonsticky.add_permits(1000);
+        self.sticky.add_permits(1000);
+    }
+}
+
+#[async_trait::async_trait]
+impl SlotSupplier for TicketedWftSlots {
+    type SlotKind = WorkflowSlotKind;
+
+    async fn reserve_slot(&self, ctx: &dyn SlotReservationContext) -> SlotSupplierPermit {
+        self.tickets(ctx).acquire().await.unwrap().forget();
+        SlotSupplierPermit::with_user_data(())
+    }
+
+    fn try_reserve_slot(&self, ctx: &dyn SlotReservationContext) -> Option<SlotSupplierPermit> {
+        self.tickets(ctx).try_acquire().ok().map(|p| {
+            p.forget();
+            SlotSupplierPermit::with_user_data(())
+        })
+    }
+
+    fn mark_slot_used(&self, _ctx: &dyn SlotMarkUsedContext<SlotKind = Self::SlotKind>) {}
+
+    fn release_slot(&self, _ctx: &dyn SlotReleaseContext<SlotKind = Self::SlotKind>) {}
+}
+
+/// A workflow started with a start delay gets its first task speculatively when an update arrives
+/// during the delay, and the server discards that task's completion when the update is rejected.
+/// The worker that handled it keeps the run cached, with initialization already run under any
+/// default-enabled lang flags it used, though history never records them. If another worker that
+/// lacks the flag (ex: an older SDK version mid-deploy) runs the first persisted task, and the
+/// cached worker later receives the full history from the normal queue, it must replay that
+/// history the same way a cold replay does.
+#[tokio::test]
+async fn cached_run_replays_other_workers_first_task_after_discarded_first_task() {
+    let lang_flag = 2;
+    let mut starter = CoreWfStarter::new("cached_run_after_discarded_first_task");
+    starter.set_core_task_types(WorkerTaskTypes::workflow_only());
+    let mut other_starter = starter.clone_no_worker();
+    other_starter.set_core_cfg_mutator(|c| c.max_cached_workflows = 0);
+
+    let slots = Arc::new(TicketedWftSlots {
+        nonsticky: Semaphore::new(1),
+        sticky: Semaphore::new(0),
+    });
+    let mut tb = TunerBuilder::default();
+    tb.workflow_slot_supplier(slots.clone());
+    starter.set_core_tuner(Arc::new(tb.build()));
+    starter.set_core_cfg_mutator(|c| {
+        c.max_cached_workflows = 10;
+        c.sticky_queue_schedule_to_start_timeout = Duration::from_secs(1);
+    });
+    let core = starter.get_core_worker().await;
+    let client = starter.get_core_client().await;
+    let workflow_id = starter.get_task_queue().to_string();
+    client
+        .clone()
+        .start_workflow_execution(
+            StartWorkflowExecutionRequest {
+                namespace: client.namespace(),
+                workflow_id: workflow_id.clone(),
+                workflow_type: Some(WorkflowType {
+                    name: "delayed".to_owned(),
+                }),
+                task_queue: Some(TaskQueue {
+                    name: workflow_id.clone(),
+                    ..Default::default()
+                }),
+                request_id: Uuid::new_v4().to_string(),
+                workflow_start_delay: Some(prost_dur!(from_secs(2))),
+                ..Default::default()
+            }
+            .into_request(),
+        )
+        .await
+        .unwrap();
+    let handle = client.get_workflow_handle::<UntypedWorkflow>(workflow_id);
+
+    // Lang uses the default-enabled flag whenever it is listed, or when running live
+    let init_cmds = |act: &WorkflowActivation| -> Vec<workflow_command::Variant> {
+        if act.available_internal_flags.contains(&lang_flag) || !act.is_replaying {
+            vec![]
+        } else {
+            vec![start_timer_cmd(1, Duration::from_secs(60 * 60))]
+        }
+    };
+
+    let update_task = async {
+        handle
+            .execute_update(
+                UntypedUpdate::new("upd"),
+                RawValue::empty(),
+                WorkflowExecuteUpdateOptions::default(),
+            )
+            .await
+    };
+    let reject_task = async {
+        let act = core.poll_workflow_activation().await.unwrap();
+        assert!(!act.is_replaying);
+        let pid = assert_matches!(
+            act.jobs.as_slice(),
+            [
+                WorkflowActivationJob {
+                    variant: Some(workflow_activation_job::Variant::InitializeWorkflow(_)),
+                },
+                WorkflowActivationJob {
+                    variant: Some(workflow_activation_job::Variant::DoUpdate(d)),
+                },
+            ] => d.protocol_instance_id.clone()
+        );
+        let mut cmds = init_cmds(&act);
+        cmds.push(
+            UpdateResponse {
+                protocol_instance_id: pid,
+                response: Some(update_response::Response::Rejected("nope".into())),
+            }
+            .into(),
+        );
+        let mut completion = WorkflowActivationCompletion::from_cmds(act.run_id, cmds);
+        completion.add_internal_flags(lang_flag);
+        core.complete_workflow_activation(completion).await.unwrap();
+    };
+    let (update_res, ()) = join!(update_task, reject_task);
+    assert!(update_res.is_err(), "Update must be rejected");
+
+    // The other worker, which lacks the flag, runs the first task that the server persists
+    let other_core = other_starter.get_core_worker().await;
+    let act = other_core.poll_workflow_activation().await.unwrap();
+    assert_matches!(
+        act.jobs.as_slice(),
+        [WorkflowActivationJob {
+            variant: Some(workflow_activation_job::Variant::InitializeWorkflow(_)),
+        }]
+    );
+    other_core
+        .complete_workflow_activation(WorkflowActivationCompletion::from_cmd(
+            act.run_id,
+            start_timer_cmd(1, Duration::from_secs(60 * 60)),
+        ))
+        .await
+        .unwrap();
+    other_core.initiate_shutdown();
+    // The other worker does not cache, so it evicts the run after completing the task
+    while let Ok(act) = other_core.poll_workflow_activation().await {
+        other_core
+            .complete_workflow_activation(WorkflowActivationCompletion::empty(act.run_id))
+            .await
+            .unwrap();
+    }
+    other_core.shutdown().await;
+
+    handle
+        .signal(
+            UntypedSignal::new("sig"),
+            RawValue::empty(),
+            WorkflowSignalOptions::default(),
+        )
+        .await
+        .unwrap();
+    slots.grant_all();
+
+    let mut evictions = vec![];
+    loop {
+        let act = core.poll_workflow_activation().await.unwrap();
+        let mut cmds = vec![];
+        let mut signaled = false;
+        for job in &act.jobs {
+            match job.variant.as_ref() {
+                Some(workflow_activation_job::Variant::InitializeWorkflow(_)) => {
+                    cmds.extend(init_cmds(&act))
+                }
+                Some(workflow_activation_job::Variant::SignalWorkflow(_)) => signaled = true,
+                Some(workflow_activation_job::Variant::RemoveFromCache(r)) => {
+                    evictions.push((r.reason(), r.message.clone()))
+                }
+                _ => {}
+            }
+        }
+        if signaled {
+            cmds.push(CompleteWorkflowExecution { result: None }.into());
+        }
+        core.complete_workflow_activation(WorkflowActivationCompletion::from_cmds(
+            act.run_id, cmds,
+        ))
+        .await
+        .unwrap();
+        if signaled {
+            break;
+        }
+    }
+    let history = starter.get_history().await;
+    let event_types: Vec<_> = history.events.iter().map(|e| e.event_type()).collect();
+
+    let replay_worker = init_core_replay_preloaded(
+        "cached_run_after_discarded_first_task_replay",
+        [HistoryForReplay::new(history, "fake".to_owned())],
+    );
+    let act = replay_worker.poll_workflow_activation().await.unwrap();
+    assert!(act.is_replaying);
+    let cmds = init_cmds(&act);
+    replay_worker
+        .complete_workflow_activation(WorkflowActivationCompletion::from_cmds(act.run_id, cmds))
+        .await
+        .unwrap();
+    let act = replay_worker.poll_workflow_activation().await.unwrap();
+    assert_matches!(
+        act.jobs.as_slice(),
+        [WorkflowActivationJob {
+            variant: Some(workflow_activation_job::Variant::SignalWorkflow(_)),
+        }],
+        "Cold replay must reach the signal. History: {event_types:?}"
+    );
+
+    assert!(
+        !event_types.contains(&EventType::WorkflowTaskFailed),
+        "Cached run must replay like a cold replay. Evictions: {evictions:?}, \
+         history: {event_types:?}"
+    );
 }

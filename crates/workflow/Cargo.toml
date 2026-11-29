@@ -1,6 +1,6 @@
 [package]
 name = "temporalio-workflow"
-version = "1.1.0"
+version = "1.3.0"
 edition = "2024"
 rust-version = "1.88.0"
 authors = ["Temporal Technologies Inc. <sdk@temporal.io>"]
@@ -15,12 +15,13 @@ categories = ["development-tools"]
 features = ["experimental"]
 
 [features]
-experimental = []
+experimental = ["dep:nexus-rpc", "temporalio-common-wasm/experimental"]
 
 [dependencies]
 anyhow = "1.0"
 bon = { workspace = true }
 derive_more = { workspace = true }
+nexus-rpc = { workspace = true, optional = true }
 futures-util = { version = "0.3", default-features = false, features = [
   "async-await-macro",
   "alloc",
@@ -37,21 +38,21 @@ serde = { version = "1.0", features = ["derive"] }
 siphasher = "1.0"
 thiserror = "2"
 uuid = { version = "1.18", default-features = false }
-wit-bindgen = { version = "0.61.1", default-features = false, features = ["macros", "std", "realloc", "bitflags"] }
+wit-bindgen = { version = "0.62.0", default-features = false, features = ["macros", "std", "realloc", "bitflags"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rand = { version = "0.10", default-features = false, features = ["thread_rng"] }
 
 [dependencies.temporalio-common-wasm]
 path = "../common-wasm"
-version = "~1.1.0"
+version = "~1.3.0"
 
 [dependencies.temporalio-macros]
 path = "../macros"
-version = "~1.1.0"
+version = "~1.3.0"
 
 [dev-dependencies]
-rstest = "0.26"
+rstest = "0.28"
 
 [lints]
 workspace = true

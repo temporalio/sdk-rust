@@ -70,6 +70,8 @@ impl LocalActivityData {
                 self.executing.insert(sa.seq);
                 LocalActRequest::New(NewLocalAct {
                     schedule_time: SystemTime::now(),
+                    // `ManagedRun` sets this when it dispatches the request.
+                    workflow_task: None,
                     schedule_cmd: sa,
                     workflow_type: wf_type.to_string(),
                     workflow_exec_info: WorkflowExecution {
@@ -136,6 +138,16 @@ impl LocalActivityData {
 
     pub(super) fn activation_dispatched(&mut self) {
         self.activation_index += 1;
+    }
+
+    pub(super) fn advance_to_next_resolution_activation(&mut self) {
+        if let Some(activation_index) = self
+            .preresolutions
+            .front()
+            .and_then(|item| item.activation_index)
+        {
+            self.activation_index = self.activation_index.max(activation_index);
+        }
     }
 
     pub(super) fn current_activation_index(&self) -> u64 {

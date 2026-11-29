@@ -127,197 +127,18 @@ impl NexusManager {
     ) -> Result<(), CompleteNexusError> {
         let removed = self.outstanding_task_map.lock().remove(&tt);
         if let Some(task_info) = removed {
+            let task_completed_notify = TaskCompletedGuard::new(self.task_completed_notify.clone());
             self.metrics
                 .nexus_task_execution_latency(task_info.start_time.elapsed());
-            task_info.timeout_task.inspect(|jh| jh.abort());
-            let (did_send, maybe_net_err) = match status {
-                nexus_task_completion::Status::Completed(mut c) => {
-                    // Server doesn't provide obvious errors for this validation, so it's done
-                    // here to make life easier for lang implementors.
-                    match &mut c.variant {
-                        Some(response::Variant::StartOperation(so)) => {
-                            #[allow(deprecated)]
-                            if let Some(start_operation_response::Variant::OperationError(oe)) =
-                                so.variant.as_ref()
-                            {
-                                // Deprecated branch left for SDKs that have not yet started using Temporal failures
-                                self.metrics
-                                    .with_new_attrs([metrics::failure_reason(
-                                        FailureReason::NexusOperation(oe.operation_state.clone()),
-                                    )])
-                                    .nexus_task_execution_failed();
-                            } else if let Some(start_operation_response::Variant::Failure(f)) =
-                                &mut so.variant
-                            {
-                                let operation_state = match &f.failure_info {
-                                    Some(FailureInfo::ApplicationFailureInfo(_)) => {
-                                        NexusOperationErrorState::Failed
-                                    }
-                                    Some(FailureInfo::CanceledFailureInfo(_)) => {
-                                        NexusOperationErrorState::Canceled
-                                    }
-                                    _ => {
-                                        return Err(CompleteNexusError::MalformedNexusCompletion {
-                                            reason: "Nexus StartOperationResponse with a failure must contain ApplicationFailureInfo or CanceledFailureInfo"
-                                                .to_string(),
-                                        });
-                                    }
-                                };
+            task_info.timeout_task.as_ref().inspect(|jh| jh.abort());
 
-                                let use_temporal_failures = task_info
-                                    .capabilities
-                                    .as_ref()
-                                    .map(|c| c.temporal_failure_responses)
-                                    .unwrap_or_default();
-
-                                if !use_temporal_failures {
-                                    // Take the failure from the StartOperationResponse variant
-                                    let failure = std::mem::take(f);
-
-                                    // Convert the failure to an UnsuccessfulOperationError
-                                    let failure =
-                                        nexus::v1::Failure::try_from(failure)
-                                        .map_err(|err| CompleteNexusError::MalformedNexusCompletion {
-                                            reason: format!(
-                                                "error converting temporal failure to nexus failure: {:?}",
-                                                err
-                                            ),
-                                        })?;
-
-                                    // Set StartOperationResponse variant to new UnsuccessfulOperationError
-                                    so.variant = Some(
-                                        #[allow(deprecated)]
-                                        start_operation_response::Variant::OperationError(
-                                            UnsuccessfulOperationError {
-                                                operation_state: operation_state.to_string(),
-                                                failure: Some(failure),
-                                            },
-                                        ),
-                                    )
-                                }
-
-                                self.metrics
-                                    .with_new_attrs([metrics::failure_reason(
-                                        FailureReason::NexusOperation(operation_state.to_string()),
-                                    )])
-                                    .nexus_task_execution_failed();
-                            }
-
-                            if task_info.request_kind != RequestKind::Start {
-                                return Err(CompleteNexusError::MalformedNexusCompletion {
-                                    reason: "Nexus response was StartOperation but request was not"
-                                        .to_string(),
-                                });
-                            }
-                        }
-                        Some(response::Variant::CancelOperation(_)) => {
-                            if task_info.request_kind != RequestKind::Cancel {
-                                return Err(CompleteNexusError::MalformedNexusCompletion {
-                                    reason:
-                                        "Nexus response was CancelOperation but request was not"
-                                            .to_string(),
-                                });
-                            }
-                        }
-                        None => {
-                            return Err(CompleteNexusError::MalformedNexusCompletion {
-                                reason: "Nexus completion must contain a status variant "
-                                    .to_string(),
-                            });
-                        }
-                    }
-                    let net_err = match client.complete_nexus_task(tt.clone(), c).await {
-                        Ok(_) => None,
-                        Err(e) => {
-                            if let Some(violation) = payload_limit_violation_from(&e) {
-                                client
-                                    .fail_nexus_task(
-                                        tt,
-                                        payloads_too_large_nexus_failure(violation),
-                                    )
-                                    .await
-                                    .err()
-                            } else {
-                                Some(e)
-                            }
-                        }
-                    };
-                    (true, net_err)
-                }
-
-                nexus_task_completion::Status::AckCancel(_) => {
-                    self.metrics
-                        .with_new_attrs([metrics::failure_reason(FailureReason::Timeout)])
-                        .nexus_task_execution_failed();
-                    (false, None)
-                }
-
-                #[allow(deprecated)]
-                nexus_task_completion::Status::Error(e) => {
-                    // Deprecated branch left for SDKs that have not yet started using Temporal failures
-                    self.metrics
-                        .with_new_attrs([metrics::failure_reason(
-                            FailureReason::NexusHandlerError(e.error_type.clone()),
-                        )])
-                        .nexus_task_execution_failed();
-                    let maybe_net_err = client
-                        .fail_nexus_task(tt, NexusTaskFailure::Legacy(e))
-                        .await
-                        .err();
-                    (true, maybe_net_err)
-                }
-
-                nexus_task_completion::Status::Failure(f) => {
-                    let use_temporal_failures = task_info
-                        .capabilities
-                        .as_ref()
-                        .map(|c| c.temporal_failure_responses)
-                        .unwrap_or_default();
-
-                    let failure_info = match &f.failure_info {
-                        Some(FailureInfo::NexusHandlerFailureInfo(failure_info)) => {
-                            failure_info.clone()
-                        }
-                        _ => {
-                            return Err(CompleteNexusError::MalformedNexusCompletion {
-                            reason: "Nexus completions with a failure must contain a NexusHandlerFailureInfo".to_string(),
-                        });
-                        }
-                    };
-
-                    self.metrics
-                        .with_new_attrs([metrics::failure_reason(
-                            FailureReason::NexusHandlerError(failure_info.r#type.clone()),
-                        )])
-                        .nexus_task_execution_failed();
-
-                    let task_failure = if use_temporal_failures {
-                        NexusTaskFailure::Temporal(f)
-                    } else {
-                        let failure = nexus::v1::Failure::try_from(f).map_err(|err| {
-                            CompleteNexusError::MalformedNexusCompletion {
-                                reason: format!(
-                                    "error converting temporal failure to nexus failure: {:?}",
-                                    err
-                                ),
-                            }
-                        })?;
-
-                        let h = nexus::v1::HandlerError {
-                            error_type: failure_info.r#type,
-                            failure: Some(failure),
-                            //NexusHandlerFailureInfo and HandlerError both use enums::v1::NexusHandlerErrorRetryBehavior
-                            retry_behavior: failure_info.retry_behavior,
-                        };
-                        NexusTaskFailure::Legacy(h)
-                    };
-
-                    let maybe_net_err = client.fail_nexus_task(tt, task_failure).await.err();
-                    (true, maybe_net_err)
-                }
-            };
-
-            self.task_completed_notify.notify_waiters();
+            // Notify on both success and error; only a future dropped before returning
+            // should trigger the guard's cancellation diagnostic.
+            let result = self
+                .send_task_completion(tt, status, &task_info, client)
+                .await;
+            task_completed_notify.notify_waiters();
+            let (did_send, maybe_net_err) = result?;
 
             if let Some(e) = maybe_net_err {
                 if e.code() == tonic::Code::NotFound {
@@ -327,7 +148,7 @@ impl NexusManager {
                     warn!(error=?e, "Network error while completing Nexus task");
                 }
             } else if did_send {
-                // Record e2e latency if we sent replied to server without an RPC error
+                // Record e2e latency if we replied to server without an RPC error
                 if let Some(elapsed) = task_info.scheduled_time.and_then(|t| t.elapsed().ok()) {
                     self.metrics.nexus_task_e2e_latency(elapsed);
                 }
@@ -341,11 +162,235 @@ impl NexusManager {
         Ok(())
     }
 
+    async fn send_task_completion(
+        &self,
+        tt: TaskToken,
+        status: nexus_task_completion::Status,
+        task_info: &NexusInFlightTask,
+        client: &dyn WorkerClient,
+    ) -> Result<(bool, Option<tonic::Status>), CompleteNexusError> {
+        let (did_send, maybe_net_err) = match status {
+            nexus_task_completion::Status::Completed(mut c) => {
+                // Server doesn't provide obvious errors for this validation, so it's done
+                // here to make life easier for lang implementors.
+                match &mut c.variant {
+                    Some(response::Variant::StartOperation(so)) => {
+                        #[allow(deprecated)]
+                        if let Some(start_operation_response::Variant::OperationError(oe)) =
+                            so.variant.as_ref()
+                        {
+                            // Deprecated branch left for SDKs that have not yet started using Temporal failures
+                            self.metrics
+                                .with_new_attrs([metrics::failure_reason(
+                                    FailureReason::NexusOperation(oe.operation_state.clone()),
+                                )])
+                                .nexus_task_execution_failed();
+                        } else if let Some(start_operation_response::Variant::Failure(f)) =
+                            &mut so.variant
+                        {
+                            let operation_state = match &f.failure_info {
+                                Some(FailureInfo::ApplicationFailureInfo(_)) => {
+                                    NexusOperationErrorState::Failed
+                                }
+                                Some(FailureInfo::CanceledFailureInfo(_)) => {
+                                    NexusOperationErrorState::Canceled
+                                }
+                                _ => {
+                                    return Err(CompleteNexusError::MalformedNexusCompletion {
+                                            reason: "Nexus StartOperationResponse with a failure must contain ApplicationFailureInfo or CanceledFailureInfo"
+                                                .to_string(),
+                                        });
+                                }
+                            };
+
+                            let use_temporal_failures = task_info
+                                .capabilities
+                                .as_ref()
+                                .map(|c| c.temporal_failure_responses)
+                                .unwrap_or_default();
+
+                            if !use_temporal_failures {
+                                // Take the failure from the StartOperationResponse variant
+                                let failure = std::mem::take(f);
+
+                                // Convert the failure to an UnsuccessfulOperationError
+                                let failure =
+                                        nexus::v1::Failure::try_from(failure)
+                                        .map_err(|err| CompleteNexusError::MalformedNexusCompletion {
+                                            reason: format!(
+                                                "error converting temporal failure to nexus failure: {:?}",
+                                                err
+                                            ),
+                                        })?;
+
+                                // Set StartOperationResponse variant to new UnsuccessfulOperationError
+                                so.variant = Some(
+                                    #[allow(deprecated)]
+                                    start_operation_response::Variant::OperationError(
+                                        UnsuccessfulOperationError {
+                                            operation_state: operation_state.to_string(),
+                                            failure: Some(failure),
+                                        },
+                                    ),
+                                )
+                            }
+
+                            self.metrics
+                                .with_new_attrs([metrics::failure_reason(
+                                    FailureReason::NexusOperation(operation_state.to_string()),
+                                )])
+                                .nexus_task_execution_failed();
+                        }
+
+                        if task_info.request_kind != RequestKind::Start {
+                            return Err(CompleteNexusError::MalformedNexusCompletion {
+                                reason: "Nexus response was StartOperation but request was not"
+                                    .to_string(),
+                            });
+                        }
+                    }
+                    Some(response::Variant::CancelOperation(_)) => {
+                        if task_info.request_kind != RequestKind::Cancel {
+                            return Err(CompleteNexusError::MalformedNexusCompletion {
+                                reason: "Nexus response was CancelOperation but request was not"
+                                    .to_string(),
+                            });
+                        }
+                    }
+                    None => {
+                        return Err(CompleteNexusError::MalformedNexusCompletion {
+                            reason: "Nexus completion must contain a status variant ".to_string(),
+                        });
+                    }
+                }
+                let net_err = match client.complete_nexus_task(tt.clone(), c).await {
+                    Ok(_) => None,
+                    Err(e) => {
+                        if let Some(violation) = payload_limit_violation_from(&e) {
+                            client
+                                .fail_nexus_task(tt, payloads_too_large_nexus_failure(violation))
+                                .await
+                                .err()
+                        } else {
+                            Some(e)
+                        }
+                    }
+                };
+                (true, net_err)
+            }
+
+            nexus_task_completion::Status::AckCancel(_) => {
+                self.metrics
+                    .with_new_attrs([metrics::failure_reason(FailureReason::Timeout)])
+                    .nexus_task_execution_failed();
+                (false, None)
+            }
+
+            #[allow(deprecated)]
+            nexus_task_completion::Status::Error(e) => {
+                // Deprecated branch left for SDKs that have not yet started using Temporal failures
+                self.metrics
+                    .with_new_attrs([metrics::failure_reason(FailureReason::NexusHandlerError(
+                        e.error_type.clone(),
+                    ))])
+                    .nexus_task_execution_failed();
+                let maybe_net_err = client
+                    .fail_nexus_task(tt, NexusTaskFailure::Legacy(e))
+                    .await
+                    .err();
+                (true, maybe_net_err)
+            }
+
+            nexus_task_completion::Status::Failure(f) => {
+                let use_temporal_failures = task_info
+                    .capabilities
+                    .as_ref()
+                    .map(|c| c.temporal_failure_responses)
+                    .unwrap_or_default();
+
+                let failure_info = match &f.failure_info {
+                    Some(FailureInfo::NexusHandlerFailureInfo(failure_info)) => {
+                        failure_info.clone()
+                    }
+                    _ => {
+                        return Err(CompleteNexusError::MalformedNexusCompletion {
+                            reason: "Nexus completions with a failure must contain a NexusHandlerFailureInfo".to_string(),
+                        });
+                    }
+                };
+
+                self.metrics
+                    .with_new_attrs([metrics::failure_reason(FailureReason::NexusHandlerError(
+                        failure_info.r#type.clone(),
+                    ))])
+                    .nexus_task_execution_failed();
+
+                let task_failure = if use_temporal_failures {
+                    NexusTaskFailure::Temporal(f)
+                } else {
+                    let failure = nexus::v1::Failure::try_from(f).map_err(|err| {
+                        CompleteNexusError::MalformedNexusCompletion {
+                            reason: format!(
+                                "error converting temporal failure to nexus failure: {:?}",
+                                err
+                            ),
+                        }
+                    })?;
+
+                    let h = nexus::v1::HandlerError {
+                        error_type: failure_info.r#type,
+                        failure: Some(failure),
+                        //NexusHandlerFailureInfo and HandlerError both use enums::v1::NexusHandlerErrorRetryBehavior
+                        retry_behavior: failure_info.retry_behavior,
+                    };
+                    NexusTaskFailure::Legacy(h)
+                };
+
+                let maybe_net_err = client.fail_nexus_task(tt, task_failure).await.err();
+                (true, maybe_net_err)
+            }
+        };
+        Ok((did_send, maybe_net_err))
+    }
+
     pub(super) async fn shutdown(&self) {
         if !self.ever_polled.load(Ordering::Relaxed) {
             return;
         }
         self.poll_returned_shutdown_token.cancelled().await;
+    }
+}
+
+/// Removing a task must wake shutdown even if the caller abandons its completion RPC.
+struct TaskCompletedGuard {
+    notify: Option<Arc<Notify>>,
+}
+
+impl TaskCompletedGuard {
+    fn new(notify: Arc<Notify>) -> Self {
+        Self {
+            notify: Some(notify),
+        }
+    }
+
+    fn notify_waiters(mut self) {
+        if let Some(notify) = self.notify.take() {
+            notify.notify_waiters();
+        }
+    }
+}
+
+impl Drop for TaskCompletedGuard {
+    fn drop(&mut self) {
+        if let Some(notify) = self.notify.take() {
+            // Wake shutdown before asserting so catching the panic cannot strand the worker.
+            notify.notify_waiters();
+            crate::abstractions::dbg_panic!(
+                "Nexus task completion future was dropped before completion. SDK implementations \
+                must await task completion futures to completion or the server may not receive \
+                the task completion."
+            );
+        }
     }
 }
 
@@ -508,7 +553,7 @@ where
                 let (grace_killer, stop_grace) = futures_util::future::abortable(async {
                     if let Some(gp) = self.grace_period {
                         tokio::time::sleep(gp).await;
-                        for (tt, _) in outstanding_task_clone.lock().iter() {
+                        for tt in outstanding_task_clone.lock().keys() {
                             let _ = cancels_tx_clone.send(CancelNexusTask {
                                 task_token: tt.clone().into_inner(),
                                 reason: NexusTaskCancelReason::WorkerShutdown.into(),
@@ -518,8 +563,14 @@ where
                 });
                 join!(
                     async {
-                        while !outstanding_task_clone.lock().is_empty() {
-                            self.task_completed_notify.notified().await;
+                        loop {
+                            // Create the future before checking the map so notify_waiters() cannot
+                            // be missed even if the final completion happens before we await it.
+                            let notified = self.task_completed_notify.notified();
+                            if outstanding_task_clone.lock().is_empty() {
+                                break;
+                            }
+                            notified.await;
                         }
                         // If we were waiting for the grace period but everything already finished,
                         // we don't need to keep waiting.

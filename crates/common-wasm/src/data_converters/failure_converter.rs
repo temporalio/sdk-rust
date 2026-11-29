@@ -18,7 +18,7 @@ use crate::{
         ActivityExecutionError, ActivityFailureError, ApplicationFailure,
         CancelExternalWorkflowError, CancelledError, ChildWorkflowExecutionError,
         ChildWorkflowFailureError, ChildWorkflowStartError, IncomingError,
-        IncomingNexusHandlerError, IncomingNexusOperationExecutionError, OutgoingActivityError,
+        IncomingNexusHandlerError, NexusOperationFailureError, OutgoingActivityError,
         OutgoingError, OutgoingWorkflowError, ResetWorkflowError, ServerError, TerminatedError,
         TimeoutError, WorkflowCancelFailureError, WorkflowSignalError, WorkflowSignalFailureError,
     },
@@ -31,6 +31,14 @@ use crate::{
             ActivityFailureInfo, ApplicationFailureInfo, CanceledFailureInfo,
             ChildWorkflowExecutionFailureInfo, Failure, failure::FailureInfo,
         },
+    },
+};
+#[cfg(feature = "experimental")]
+use crate::{
+    error::{NexusOperationError, OutgoingNexusError},
+    protos::temporal::api::{
+        enums::v1::NexusHandlerErrorRetryBehavior,
+        failure::v1::{NexusHandlerFailureInfo, TimeoutFailureInfo},
     },
 };
 
@@ -102,6 +110,64 @@ impl FailureDecodeHint for NoopDecodeHint {
 
     fn adapt(self, normalized: IncomingError) -> Self::Output {
         normalized
+    }
+}
+
+/// Decode hint preserving the workflow-side Nexus operation resolution status.
+#[cfg(feature = "experimental")]
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub enum NexusOperationDecodeHint {
+    /// The operation failed.
+    Failed,
+    /// The operation was cancelled.
+    Cancelled,
+    /// The operation timed out.
+    TimedOut,
+}
+
+#[cfg(feature = "experimental")]
+impl FailureDecodeHint for NexusOperationDecodeHint {
+    type Output = NexusOperationError;
+
+    fn adapt(self, normalized: IncomingError) -> Self::Output {
+        let operation = match normalized {
+            IncomingError::NexusOperationExecution(operation) => operation,
+            other => NexusOperationFailureError::new(other.failure().clone(), Some(other)),
+        };
+        let (failure, cause) = operation.into_parts();
+        // Core may omit failure info. Preserve the original proto while supplying the known
+        // resolution kind, without discarding a reason returned by a custom failure converter.
+        let cause = match (self, cause) {
+            (Self::Cancelled, Some(IncomingError::Cancelled(cancelled))) => {
+                Some(IncomingError::Cancelled(cancelled))
+            }
+            (Self::TimedOut, Some(IncomingError::Timeout(timeout))) => {
+                Some(IncomingError::Timeout(timeout))
+            }
+            (Self::Cancelled, cause) => Some(IncomingError::Cancelled(CancelledError::new(
+                cause
+                    .as_ref()
+                    .map_or(&failure, IncomingError::failure)
+                    .clone(),
+                CanceledFailureInfo::default(),
+                cause,
+                &PayloadConverter::default(),
+                &SerializationContextData::None,
+            ))),
+            (Self::TimedOut, cause) => Some(IncomingError::Timeout(TimeoutError::new(
+                cause
+                    .as_ref()
+                    .map_or(&failure, IncomingError::failure)
+                    .clone(),
+                TimeoutFailureInfo::default(),
+                cause,
+                &PayloadConverter::default(),
+                &SerializationContextData::None,
+            ))),
+            (Self::Failed, cause) => cause,
+        };
+        NexusOperationError::Failed(Box::new(NexusOperationFailureError::new(failure, cause)))
     }
 }
 
@@ -276,12 +342,14 @@ impl FailureConverter for DefaultFailureConverter {
             OutgoingError::Activity(activity) => {
                 encode_outgoing_activity_error(activity, payload_converter, context)
             }
+            #[cfg(feature = "experimental")]
+            OutgoingError::Nexus(error) => error.encode_failure(payload_converter, context),
             OutgoingError::Workflow(OutgoingWorkflowError::Application(app)) => {
                 app.encode_failure(payload_converter, context)
             }
-            OutgoingError::Workflow(OutgoingWorkflowError::PayloadConversion(err)) => {
-                Ok(encode_generic_application_failure(&err))
-            }
+            OutgoingError::Workflow(OutgoingWorkflowError::PayloadConversion(err)) => Ok(
+                encode_generic_application_failure(&err, payload_converter, context),
+            ),
             OutgoingError::Workflow(OutgoingWorkflowError::ActivityExecution(activity)) => {
                 activity.encode_failure(payload_converter, context)
             }
@@ -296,6 +364,10 @@ impl FailureConverter for DefaultFailureConverter {
             }
             OutgoingError::Workflow(OutgoingWorkflowError::CancelExternalWorkflow(cancel)) => {
                 cancel.encode_failure(payload_converter, context)
+            }
+            #[cfg(feature = "experimental")]
+            OutgoingError::Workflow(OutgoingWorkflowError::NexusOperation(operation)) => {
+                operation.encode_failure(payload_converter, context)
             }
         };
         let mut failure = encoded.unwrap_or_else(|converter_error| {
@@ -341,6 +413,12 @@ enum ClassifiedFailure<'a> {
     ChildWorkflowStart(&'a ChildWorkflowStartError),
     WorkflowSignal(&'a WorkflowSignalError),
     CancelExternalWorkflow(&'a CancelExternalWorkflowError),
+    #[cfg(feature = "experimental")]
+    NexusOperation(&'a NexusOperationError),
+    #[cfg(feature = "experimental")]
+    NexusOperationOutcome(&'a nexus_rpc::OperationError),
+    #[cfg(feature = "experimental")]
+    NexusHandler(&'a nexus_rpc::HandlerError),
     Generic(&'a (dyn std::error::Error + 'static)),
 }
 
@@ -356,6 +434,18 @@ fn failed_error_conversion_message(
 
 impl<'a> ClassifiedFailure<'a> {
     fn from_error(err: &'a (dyn std::error::Error + 'static)) -> Self {
+        #[cfg(feature = "experimental")]
+        if let Some(operation) = err.downcast_ref::<NexusOperationError>() {
+            return Self::NexusOperation(operation);
+        }
+        #[cfg(feature = "experimental")]
+        if let Some(operation) = err.downcast_ref::<nexus_rpc::OperationError>() {
+            return Self::NexusOperationOutcome(operation);
+        }
+        #[cfg(feature = "experimental")]
+        if let Some(handler) = err.downcast_ref::<nexus_rpc::HandlerError>() {
+            return Self::NexusHandler(handler);
+        }
         if let Some(app) = err.downcast_ref::<ApplicationFailure>() {
             Self::Application(app)
         } else if let Some(activity) = err.downcast_ref::<ActivityExecutionError>() {
@@ -373,59 +463,53 @@ impl<'a> ClassifiedFailure<'a> {
         }
     }
 
-    fn encode(self) -> Failure {
+    fn encode(
+        self,
+        payload_converter: &PayloadConverter,
+        context: &SerializationContextData,
+    ) -> Failure {
         match self {
-            Self::Application(app) => app
-                .encode_failure(
-                    &PayloadConverter::default(),
-                    &SerializationContextData::None,
-                )
-                .unwrap_or_else(|converter_error| {
-                    encode_failed_error_conversion(app, converter_error)
-                }),
-            Self::ActivityExecution(activity) => activity
-                .encode_failure(
-                    &PayloadConverter::default(),
-                    &SerializationContextData::None,
-                )
-                .unwrap_or_else(|converter_error| {
-                    encode_failed_error_conversion(activity, converter_error)
-                }),
-            Self::ChildWorkflowExecution(child) => child
-                .encode_failure(
-                    &PayloadConverter::default(),
-                    &SerializationContextData::None,
-                )
-                .unwrap_or_else(|converter_error| {
-                    encode_failed_error_conversion(child, converter_error)
-                }),
-            Self::ChildWorkflowStart(child) => child
-                .encode_failure(
-                    &PayloadConverter::default(),
-                    &SerializationContextData::None,
-                )
-                .unwrap_or_else(|converter_error| {
-                    encode_failed_error_conversion(child, converter_error)
-                }),
-            Self::WorkflowSignal(signal) => signal
-                .encode_failure(
-                    &PayloadConverter::default(),
-                    &SerializationContextData::None,
-                )
-                .unwrap_or_else(|converter_error| {
-                    encode_failed_error_conversion(signal, converter_error)
-                }),
-            Self::CancelExternalWorkflow(cancel) => cancel
-                .encode_failure(
-                    &PayloadConverter::default(),
-                    &SerializationContextData::None,
-                )
-                .unwrap_or_else(|converter_error| {
-                    encode_failed_error_conversion(cancel, converter_error)
-                }),
-            Self::Generic(err) => encode_generic_application_failure(err),
+            Self::Application(app) => encode_known_error(app, payload_converter, context),
+            Self::ActivityExecution(activity) => {
+                encode_known_error(activity, payload_converter, context)
+            }
+            Self::ChildWorkflowExecution(child) => {
+                encode_known_error(child, payload_converter, context)
+            }
+            Self::ChildWorkflowStart(child) => {
+                encode_known_error(child, payload_converter, context)
+            }
+            Self::WorkflowSignal(signal) => encode_known_error(signal, payload_converter, context),
+            Self::CancelExternalWorkflow(cancel) => {
+                encode_known_error(cancel, payload_converter, context)
+            }
+            #[cfg(feature = "experimental")]
+            Self::NexusOperation(operation) => {
+                encode_known_error(operation, payload_converter, context)
+            }
+            #[cfg(feature = "experimental")]
+            Self::NexusOperationOutcome(operation) => {
+                encode_known_error(operation, payload_converter, context)
+            }
+            #[cfg(feature = "experimental")]
+            Self::NexusHandler(handler) => encode_known_error(handler, payload_converter, context),
+            Self::Generic(err) => {
+                encode_generic_application_failure(err, payload_converter, context)
+            }
         }
     }
+}
+
+fn encode_known_error(
+    error: &(impl EncodeFailure + std::error::Error + 'static),
+    payload_converter: &PayloadConverter,
+    context: &SerializationContextData,
+) -> Failure {
+    error
+        .encode_failure(payload_converter, context)
+        .unwrap_or_else(|converter_error| {
+            encode_failed_error_conversion(error, converter_error, payload_converter, context)
+        })
 }
 
 impl EncodeFailure for ApplicationFailure {
@@ -443,7 +527,13 @@ impl EncodeFailure for ApplicationFailure {
             cause: self
                 .cause()
                 .map(|cause| Box::new(cause.failure().clone()))
-                .or_else(|| encode_application_failure_cause(self.source_error())),
+                .or_else(|| {
+                    encode_application_failure_cause(
+                        self.source_error(),
+                        payload_converter,
+                        context,
+                    )
+                }),
             failure_info: Some(FailureInfo::ApplicationFailureInfo(
                 ApplicationFailureInfo {
                     r#type: self.type_name().unwrap_or_default().to_owned(),
@@ -460,31 +550,137 @@ impl EncodeFailure for ApplicationFailure {
 
 fn encode_application_failure_cause(
     source: &(dyn std::error::Error + 'static),
+    payload_converter: &PayloadConverter,
+    context: &SerializationContextData,
 ) -> Option<Box<Failure>> {
     if matches!(
         ClassifiedFailure::from_error(source),
         ClassifiedFailure::Application(_) | ClassifiedFailure::Generic(_)
     ) {
-        source.source().map(encode_error_as_failure).map(Box::new)
+        source
+            .source()
+            .map(|source| encode_error_as_failure(source, payload_converter, context))
+            .map(Box::new)
     } else {
-        Some(Box::new(encode_error_as_failure(source)))
+        Some(Box::new(encode_error_as_failure(
+            source,
+            payload_converter,
+            context,
+        )))
     }
 }
 
-fn encode_error_as_failure(err: &(dyn std::error::Error + 'static)) -> Failure {
-    ClassifiedFailure::from_error(err).encode()
+fn encode_error_as_failure(
+    err: &(dyn std::error::Error + 'static),
+    payload_converter: &PayloadConverter,
+    context: &SerializationContextData,
+) -> Failure {
+    ClassifiedFailure::from_error(err).encode(payload_converter, context)
+}
+
+#[cfg(feature = "experimental")]
+impl EncodeFailure for OutgoingNexusError {
+    fn encode_failure(
+        &self,
+        payload_converter: &PayloadConverter,
+        context: &SerializationContextData,
+    ) -> Result<Failure, PayloadConversionError> {
+        match self {
+            Self::Operation(error) => error.encode_failure(payload_converter, context),
+            Self::Handler(error) => error.encode_failure(payload_converter, context),
+        }
+    }
+}
+
+#[cfg(feature = "experimental")]
+impl EncodeFailure for nexus_rpc::OperationError {
+    fn encode_failure(
+        &self,
+        payload_converter: &PayloadConverter,
+        context: &SerializationContextData,
+    ) -> Result<Failure, PayloadConversionError> {
+        Ok(Failure {
+            message: self.message().to_owned(),
+            stack_trace: self.stack_trace().unwrap_or_default().to_owned(),
+            cause: std::error::Error::source(self)
+                .map(|cause| Box::new(encode_error_as_failure(cause, payload_converter, context))),
+            failure_info: Some(match self.state() {
+                nexus_rpc::OperationErrorState::Failed => {
+                    FailureInfo::ApplicationFailureInfo(ApplicationFailureInfo {
+                        r#type: "OperationError".to_owned(),
+                        ..Default::default()
+                    })
+                }
+                nexus_rpc::OperationErrorState::Canceled => {
+                    FailureInfo::CanceledFailureInfo(CanceledFailureInfo::default())
+                }
+            }),
+            ..Default::default()
+        })
+    }
+}
+
+#[cfg(feature = "experimental")]
+impl EncodeFailure for nexus_rpc::HandlerError {
+    fn encode_failure(
+        &self,
+        payload_converter: &PayloadConverter,
+        context: &SerializationContextData,
+    ) -> Result<Failure, PayloadConversionError> {
+        Ok(Failure {
+            message: self.message().to_owned(),
+            stack_trace: self.stack_trace().unwrap_or_default().to_owned(),
+            cause: std::error::Error::source(self)
+                .map(|cause| Box::new(encode_error_as_failure(cause, payload_converter, context))),
+            failure_info: Some(FailureInfo::NexusHandlerFailureInfo(
+                NexusHandlerFailureInfo {
+                    r#type: self.raw_error_type().to_owned(),
+                    retry_behavior: match self.retry_behavior() {
+                        nexus_rpc::HandlerErrorRetryBehavior::Unspecified => {
+                            NexusHandlerErrorRetryBehavior::Unspecified
+                        }
+                        nexus_rpc::HandlerErrorRetryBehavior::Retryable => {
+                            NexusHandlerErrorRetryBehavior::Retryable
+                        }
+                        nexus_rpc::HandlerErrorRetryBehavior::NonRetryable => {
+                            NexusHandlerErrorRetryBehavior::NonRetryable
+                        }
+                    } as i32,
+                },
+            )),
+            ..Default::default()
+        })
+    }
+}
+
+#[cfg(feature = "experimental")]
+impl EncodeFailure for NexusOperationError {
+    fn encode_failure(
+        &self,
+        payload_converter: &PayloadConverter,
+        context: &SerializationContextData,
+    ) -> Result<Failure, PayloadConversionError> {
+        Ok(match self {
+            Self::Failed(failure) => failure.failure().clone(),
+            Self::Serialization(err) => {
+                encode_generic_application_failure(err, payload_converter, context)
+            }
+        })
+    }
 }
 
 impl EncodeFailure for ActivityExecutionError {
     fn encode_failure(
         &self,
-        _: &PayloadConverter,
-        _: &SerializationContextData,
+        payload_converter: &PayloadConverter,
+        context: &SerializationContextData,
     ) -> Result<Failure, PayloadConversionError> {
         Ok(match self {
             Self::Failed(failure) => failure.failure().clone(),
             Self::Cancelled(failure) => failure.failure().clone(),
-            Self::Serialization(err) => encode_generic_application_failure(err),
+            Self::Serialization(err) => {
+                encode_generic_application_failure(err, payload_converter, context)
+            }
         })
     }
 }
@@ -492,12 +688,14 @@ impl EncodeFailure for ActivityExecutionError {
 impl EncodeFailure for ChildWorkflowExecutionError {
     fn encode_failure(
         &self,
-        _: &PayloadConverter,
-        _: &SerializationContextData,
+        payload_converter: &PayloadConverter,
+        context: &SerializationContextData,
     ) -> Result<Failure, PayloadConversionError> {
         Ok(match self {
             Self::Failed(failure) => failure.failure().clone(),
-            Self::Serialization(_) => encode_generic_application_failure(self),
+            Self::Serialization(_) => {
+                encode_generic_application_failure(self, payload_converter, context)
+            }
         })
     }
 }
@@ -505,13 +703,13 @@ impl EncodeFailure for ChildWorkflowExecutionError {
 impl EncodeFailure for ChildWorkflowStartError {
     fn encode_failure(
         &self,
-        _: &PayloadConverter,
-        _: &SerializationContextData,
+        payload_converter: &PayloadConverter,
+        context: &SerializationContextData,
     ) -> Result<Failure, PayloadConversionError> {
         Ok(match self {
             Self::Cancelled(failure) => failure.failure().clone(),
             Self::StartFailed { .. } | Self::Serialization(_) => {
-                encode_generic_application_failure(self)
+                encode_generic_application_failure(self, payload_converter, context)
             }
         })
     }
@@ -520,12 +718,14 @@ impl EncodeFailure for ChildWorkflowStartError {
 impl EncodeFailure for WorkflowSignalError {
     fn encode_failure(
         &self,
-        _: &PayloadConverter,
-        _: &SerializationContextData,
+        payload_converter: &PayloadConverter,
+        context: &SerializationContextData,
     ) -> Result<Failure, PayloadConversionError> {
         Ok(match self {
             Self::NotFound(failure) | Self::Failed(failure) => failure.failure().clone(),
-            Self::Serialization(err) => encode_generic_application_failure(err),
+            Self::Serialization(err) => {
+                encode_generic_application_failure(err, payload_converter, context)
+            }
         })
     }
 }
@@ -533,12 +733,14 @@ impl EncodeFailure for WorkflowSignalError {
 impl EncodeFailure for CancelExternalWorkflowError {
     fn encode_failure(
         &self,
-        _: &PayloadConverter,
-        _: &SerializationContextData,
+        payload_converter: &PayloadConverter,
+        context: &SerializationContextData,
     ) -> Result<Failure, PayloadConversionError> {
         Ok(match self {
             Self::NotFound(error) | Self::Failed(error) => error.failure().clone(),
-            Self::Serialization(err) => encode_generic_application_failure(err),
+            Self::Serialization(err) => {
+                encode_generic_application_failure(err, payload_converter, context)
+            }
         })
     }
 }
@@ -565,10 +767,17 @@ fn encode_outgoing_activity_error(
     })
 }
 
-fn encode_generic_application_failure(err: &(dyn std::error::Error + 'static)) -> Failure {
+fn encode_generic_application_failure(
+    err: &(dyn std::error::Error + 'static),
+    payload_converter: &PayloadConverter,
+    context: &SerializationContextData,
+) -> Failure {
     Failure {
         message: err.to_string(),
-        cause: err.source().map(encode_error_as_failure).map(Box::new),
+        cause: err
+            .source()
+            .map(|source| encode_error_as_failure(source, payload_converter, context))
+            .map(Box::new),
         failure_info: Some(FailureInfo::ApplicationFailureInfo(
             ApplicationFailureInfo::default(),
         )),
@@ -579,10 +788,15 @@ fn encode_generic_application_failure(err: &(dyn std::error::Error + 'static)) -
 fn encode_failed_error_conversion(
     err: &(dyn std::error::Error + 'static),
     converter_error: PayloadConversionError,
+    payload_converter: &PayloadConverter,
+    context: &SerializationContextData,
 ) -> Failure {
     Failure {
         message: failed_error_conversion_message(err, &converter_error),
-        cause: err.source().map(encode_error_as_failure).map(Box::new),
+        cause: err
+            .source()
+            .map(|source| encode_error_as_failure(source, payload_converter, context))
+            .map(Box::new),
         failure_info: Some(FailureInfo::ApplicationFailureInfo(
             ApplicationFailureInfo::default(),
         )),
@@ -657,9 +871,7 @@ fn decode_failure(
             ))
         }
         Some(FailureInfo::NexusOperationExecutionFailureInfo(_)) => {
-            IncomingError::NexusOperationExecution(IncomingNexusOperationExecutionError::new(
-                failure, cause,
-            ))
+            IncomingError::NexusOperationExecution(NexusOperationFailureError::new(failure, cause))
         }
         Some(FailureInfo::NexusHandlerFailureInfo(_)) => {
             IncomingError::NexusHandler(IncomingNexusHandlerError::new(failure, cause))
@@ -670,6 +882,8 @@ fn decode_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "experimental")]
+    use crate::protos::temporal::api::enums::v1::TimeoutType as ProtoTimeoutType;
     use crate::{
         data_converters::{
             ActivitySerializationContext, GenericPayloadConverter, SerializationContext,
@@ -687,6 +901,143 @@ mod tests {
     };
     use rstest::rstest;
     use std::fmt;
+
+    #[cfg(feature = "experimental")]
+    mod nexus_outbound {
+        use super::*;
+        use crate::data_converters::{ErasedSerdePayloadConverter, NexusSerializationContext};
+        use nexus_rpc::{
+            HandlerError, HandlerErrorRetryBehavior, HandlerErrorType, OperationError,
+        };
+        use std::sync::Arc;
+
+        struct ContextualPayloadConverter;
+
+        impl ErasedSerdePayloadConverter for ContextualPayloadConverter {
+            fn to_payload(
+                &self,
+                context: &SerializationContextData,
+                value: &dyn erased_serde::Serialize,
+            ) -> Result<Payload, PayloadConversionError> {
+                assert!(matches!(context, SerializationContextData::Nexus(_)));
+                let mut data = b"nexus:".to_vec();
+                data.extend(
+                    serde_json::to_vec(value)
+                        .map_err(|error| PayloadConversionError::EncodingError(error.into()))?,
+                );
+                Ok(Payload {
+                    data,
+                    ..Default::default()
+                })
+            }
+
+            fn from_payload(
+                &self,
+                context: &SerializationContextData,
+                payload: Payload,
+            ) -> Result<Box<dyn erased_serde::Deserializer<'static>>, PayloadConversionError>
+            {
+                assert!(matches!(context, SerializationContextData::Nexus(_)));
+                let data = payload
+                    .data
+                    .strip_prefix(b"nexus:")
+                    .ok_or(PayloadConversionError::WrongEncoding)?;
+                let value: serde_json::Value = serde_json::from_slice(data)
+                    .map_err(|error| PayloadConversionError::EncodingError(error.into()))?;
+                Ok(Box::new(<dyn erased_serde::Deserializer>::erase(value)))
+            }
+        }
+
+        #[rstest]
+        fn nested_nexus_failures_preserve_context_details_and_encoded_attributes(
+            #[values(false, true)] encode_attributes: bool,
+            #[values("failed", "canceled", "handler")] kind: &str,
+        ) {
+            let payload_converter = PayloadConverter::Serde(Arc::new(ContextualPayloadConverter));
+            let context = SerializationContextData::Nexus(NexusSerializationContext::new());
+            let converter = DefaultFailureConverter::new(encode_attributes);
+            let application = ApplicationFailure::builder(TestError::new(
+                "application cause",
+                Some(Box::new(TestError::new("root cause", None))),
+            ))
+            .type_name("ApplicationCause".to_owned())
+            .non_retryable(true)
+            .details("nested detail")
+            .build();
+            let cause = HandlerError::new(HandlerErrorType::Unavailable, "nested handler")
+                .with_retry_behavior(HandlerErrorRetryBehavior::Retryable)
+                .with_source(application);
+            let error = match kind {
+                "failed" => OutgoingNexusError::Operation(
+                    OperationError::failed("operation failed")
+                        .with_stack_trace("outer trace")
+                        .with_source(cause),
+                ),
+                "canceled" => OutgoingNexusError::Operation(
+                    OperationError::canceled("operation canceled")
+                        .with_stack_trace("outer trace")
+                        .with_source(cause),
+                ),
+                _ => OutgoingNexusError::Handler(
+                    HandlerError::new(HandlerErrorType::NotFound, "outer handler")
+                        .with_stack_trace("outer trace")
+                        .with_source(cause),
+                ),
+            };
+            let failure = converter.to_failure(
+                OutgoingError::Nexus(Box::new(error)),
+                &payload_converter,
+                &context,
+            );
+            assert_eq!(failure.encoded_attributes.is_some(), encode_attributes);
+            assert_eq!(
+                failure.cause.as_ref().unwrap().encoded_attributes.is_some(),
+                encode_attributes
+            );
+            let decoded = converter
+                .to_error(failure, &payload_converter, &context)
+                .unwrap();
+            assert_eq!(
+                decoded.failure().message,
+                match kind {
+                    "failed" => "operation failed",
+                    "canceled" => "operation canceled",
+                    _ => "outer handler",
+                }
+            );
+            assert_eq!(decoded.failure().stack_trace, "outer trace");
+            match (&decoded, kind) {
+                (IncomingError::Application(app), "failed") => {
+                    assert_eq!(app.type_name(), Some("OperationError"));
+                    assert!(!app.is_non_retryable());
+                }
+                (IncomingError::Cancelled(_), "canceled")
+                | (IncomingError::NexusHandler(_), "handler") => {}
+                other => panic!("unexpected root classification: {other:?}"),
+            }
+            let IncomingError::NexusHandler(handler) = decoded.cause().unwrap() else {
+                panic!("nested HandlerError must not turn into an application failure");
+            };
+            assert_eq!(handler.failure().message, "nested handler");
+            assert!(matches!(handler.failure().failure_info.as_ref(),
+                Some(FailureInfo::NexusHandlerFailureInfo(info))
+                    if info.r#type == "UNAVAILABLE"
+                        && info.retry_behavior == NexusHandlerErrorRetryBehavior::Retryable as i32));
+            let IncomingError::Application(app) = handler.cause().unwrap() else {
+                panic!("expected immediate application cause");
+            };
+            assert_eq!(app.type_name(), Some("ApplicationCause"));
+            assert!(app.is_non_retryable());
+            assert_eq!(
+                app.details::<String>().unwrap().as_deref(),
+                Some("nested detail")
+            );
+            let root = app.cause().unwrap();
+            assert!(matches!(root, IncomingError::Application(_)));
+            assert_eq!(root.failure().message, "root cause");
+            assert!(root.cause().is_none());
+        }
+    }
 
     #[derive(Debug, Clone, Copy)]
     enum IncomingKind {
@@ -802,6 +1153,305 @@ mod tests {
             )),
             ..Default::default()
         }
+    }
+
+    #[cfg(feature = "experimental")]
+    #[test]
+    fn nexus_operation_errors_preserve_wrapper_metadata_and_normalized_cause() {
+        let cause = Failure {
+            message: "remote application failed".to_owned(),
+            source: "remote-sdk".to_owned(),
+            stack_trace: "remote stack".to_owned(),
+            failure_info: Some(FailureInfo::ApplicationFailureInfo(
+                ApplicationFailureInfo {
+                    r#type: "RemoteError".to_owned(),
+                    non_retryable: true,
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        let failure = Failure {
+            message: "operation failed".to_owned(),
+            source: "server".to_owned(),
+            cause: Some(Box::new(cause.clone())),
+            failure_info: Some(FailureInfo::NexusOperationExecutionFailureInfo(
+                NexusOperationFailureInfo {
+                    scheduled_event_id: 42,
+                    endpoint: "endpoint".to_owned(),
+                    service: "service".to_owned(),
+                    operation: "operation".to_owned(),
+                    operation_token: "token".to_owned(),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        let decoded = data_converter()
+            .to_error(
+                &SerializationContextData::Workflow(WorkflowSerializationContext::new()),
+                failure.clone(),
+                NoopDecodeHint,
+            )
+            .unwrap();
+        let operation = NexusOperationDecodeHint::Failed.adapt(decoded);
+        let operation_failure = operation.operation_failure().unwrap();
+        assert_eq!(operation_failure.failure(), &failure);
+        assert_eq!(operation_failure.endpoint(), Some("endpoint"));
+        assert_eq!(operation_failure.service(), Some("service"));
+        assert_eq!(operation_failure.operation(), Some("operation"));
+        assert_eq!(operation_failure.operation_token(), Some("token"));
+        assert_eq!(operation_failure.scheduled_event_id(), Some(42));
+        let Some(IncomingError::Application(application)) = operation_failure.reason() else {
+            panic!("expected normalized application cause");
+        };
+        assert_eq!(application.type_name(), Some("RemoteError"));
+        assert!(application.is_non_retryable());
+        assert_eq!(application.failure(), Some(&cause));
+        assert_eq!(convert(operation.into()), failure);
+    }
+
+    #[cfg(feature = "experimental")]
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    fn nexus_operation_cancellation_survives_outgoing_conversion(#[case] wrapped: bool) {
+        let cancellation = cancelled_failure("operation cancelled");
+        let failure = if wrapped {
+            Failure {
+                message: "operation failed".to_owned(),
+                cause: Some(Box::new(cancellation.clone())),
+                failure_info: Some(FailureInfo::NexusOperationExecutionFailureInfo(
+                    NexusOperationFailureInfo {
+                        endpoint: "endpoint".to_owned(),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            }
+        } else {
+            cancellation.clone()
+        };
+        let incoming = data_converter()
+            .to_error(
+                &SerializationContextData::Workflow(WorkflowSerializationContext::new()),
+                failure.clone(),
+                NoopDecodeHint,
+            )
+            .unwrap();
+        let operation = NexusOperationDecodeHint::Failed.adapt(incoming);
+        assert_eq!(
+            operation.as_cancelled().map(CancelledError::failure),
+            Some(&cancellation)
+        );
+        let outgoing = OutgoingWorkflowError::from(operation);
+        assert_eq!(
+            outgoing.as_cancelled().map(CancelledError::failure),
+            Some(&cancellation)
+        );
+        assert_eq!(convert(outgoing), failure);
+    }
+
+    #[cfg(feature = "experimental")]
+    #[rstest]
+    #[case(NexusOperationDecodeHint::Cancelled)]
+    #[case(NexusOperationDecodeHint::TimedOut)]
+    fn nexus_bare_failure_preserves_resolution_status(
+        #[case] hint: NexusOperationDecodeHint,
+        #[values(false, true)] wrapped: bool,
+    ) {
+        let failure = Failure {
+            message: "bare operation failure".to_owned(),
+            source: "core".to_owned(),
+            stack_trace: "original stack".to_owned(),
+            failure_info: wrapped.then(|| {
+                FailureInfo::NexusOperationExecutionFailureInfo(NexusOperationFailureInfo {
+                    endpoint: "endpoint".to_owned(),
+                    ..Default::default()
+                })
+            }),
+            ..Default::default()
+        };
+        let operation = data_converter()
+            .to_error(
+                &SerializationContextData::Workflow(WorkflowSerializationContext::new()),
+                failure.clone(),
+                hint,
+            )
+            .unwrap();
+        assert!(matches!(&operation, NexusOperationError::Failed(_)));
+        let operation_failure = operation.operation_failure().unwrap();
+        assert_eq!(operation_failure.failure(), &failure);
+        assert_eq!(operation_failure.endpoint(), wrapped.then_some("endpoint"));
+        match hint {
+            NexusOperationDecodeHint::Cancelled => {
+                assert_eq!(
+                    operation.as_cancelled().map(CancelledError::failure),
+                    Some(&failure)
+                );
+                assert!(operation.as_timeout().is_none());
+            }
+            NexusOperationDecodeHint::TimedOut => {
+                let timeout = operation.as_timeout().unwrap();
+                assert_eq!(timeout.failure(), &failure);
+                assert_eq!(
+                    timeout.timeout_type(),
+                    crate::error::TimeoutType::Unspecified
+                );
+                assert!(operation.as_cancelled().is_none());
+            }
+            NexusOperationDecodeHint::Failed => unreachable!(),
+        }
+        assert_eq!(convert(operation.into()), failure);
+    }
+
+    #[cfg(feature = "experimental")]
+    #[test]
+    fn nexus_unwrapped_application_failure_retains_its_reason() {
+        let nested = cancelled_failure("nested cancellation");
+        let failure = Failure {
+            message: "application failed".to_owned(),
+            cause: Some(Box::new(nested.clone())),
+            failure_info: Some(FailureInfo::ApplicationFailureInfo(
+                ApplicationFailureInfo {
+                    r#type: "PaymentRejected".to_owned(),
+                    non_retryable: true,
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        let operation = data_converter()
+            .to_error(
+                &SerializationContextData::None,
+                failure.clone(),
+                NexusOperationDecodeHint::Failed,
+            )
+            .unwrap();
+        let operation_failure = operation.operation_failure().unwrap();
+        assert_eq!(operation_failure.failure(), &failure);
+        assert!(operation.as_cancelled().is_none());
+        let Some(IncomingError::Application(application)) = operation_failure.reason() else {
+            panic!("expected the whole application error as the operation's reason");
+        };
+        assert_eq!(application.type_name(), Some("PaymentRejected"));
+        assert!(application.is_non_retryable());
+        assert_eq!(
+            application.cause().map(IncomingError::failure),
+            Some(&nested)
+        );
+        assert_eq!(convert(operation.into()), failure);
+    }
+
+    #[cfg(feature = "experimental")]
+    #[rstest]
+    #[case(NexusOperationDecodeHint::Cancelled)]
+    #[case(NexusOperationDecodeHint::TimedOut)]
+    fn nexus_wrapped_resolution_retains_details_and_metadata(
+        #[case] hint: NexusOperationDecodeHint,
+    ) {
+        let details = vec![Payload {
+            data: b"original detail".to_vec(),
+            ..Default::default()
+        }];
+        let cause = Failure {
+            message: "operation cause".to_owned(),
+            failure_info: Some(match hint {
+                NexusOperationDecodeHint::Cancelled => {
+                    FailureInfo::CanceledFailureInfo(CanceledFailureInfo {
+                        details: Some(Payloads {
+                            payloads: details.clone(),
+                        }),
+                        ..Default::default()
+                    })
+                }
+                NexusOperationDecodeHint::TimedOut => {
+                    FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo {
+                        timeout_type: ProtoTimeoutType::StartToClose as i32,
+                        last_heartbeat_details: Some(Payloads {
+                            payloads: details.clone(),
+                        }),
+                    })
+                }
+                NexusOperationDecodeHint::Failed => unreachable!(),
+            }),
+            ..Default::default()
+        };
+        let failure = Failure {
+            message: "operation resolution".to_owned(),
+            cause: Some(Box::new(cause.clone())),
+            failure_info: Some(FailureInfo::NexusOperationExecutionFailureInfo(
+                NexusOperationFailureInfo {
+                    scheduled_event_id: 42,
+                    endpoint: "endpoint".to_owned(),
+                    service: "service".to_owned(),
+                    operation: "operation".to_owned(),
+                    operation_token: "token".to_owned(),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        let operation = data_converter()
+            .to_error(
+                &SerializationContextData::Workflow(WorkflowSerializationContext::new()),
+                failure.clone(),
+                hint,
+            )
+            .unwrap();
+        let operation_failure = operation.operation_failure().unwrap();
+        assert_eq!(operation_failure.failure(), &failure);
+        assert_eq!(
+            operation_failure.cause().map(IncomingError::failure),
+            Some(&cause)
+        );
+        assert_eq!(operation_failure.endpoint(), Some("endpoint"));
+        assert_eq!(operation_failure.service(), Some("service"));
+        assert_eq!(operation_failure.operation(), Some("operation"));
+        assert_eq!(operation_failure.operation_token(), Some("token"));
+        assert_eq!(operation_failure.scheduled_event_id(), Some(42));
+        match hint {
+            NexusOperationDecodeHint::Cancelled => {
+                let cancelled = operation.as_cancelled().unwrap();
+                assert_eq!(cancelled.failure(), &cause);
+                assert_eq!(cancelled.raw_details(), Some(details.as_slice()));
+                assert!(operation.as_timeout().is_none());
+            }
+            NexusOperationDecodeHint::TimedOut => {
+                let timeout = operation.as_timeout().unwrap();
+                assert_eq!(timeout.failure(), &cause);
+                assert_eq!(
+                    timeout.timeout_type(),
+                    crate::error::TimeoutType::StartToClose
+                );
+                assert_eq!(
+                    timeout.raw_last_heartbeat_details(),
+                    Some(details.as_slice())
+                );
+                assert!(operation.as_cancelled().is_none());
+            }
+            NexusOperationDecodeHint::Failed => unreachable!(),
+        }
+        assert_eq!(convert(operation.into()), failure);
+    }
+
+    #[cfg(feature = "experimental")]
+    #[test]
+    fn nexus_payload_conversion_errors_use_generic_application_failure_encoding() {
+        let conversion =
+            PayloadConversionError::EncodingError(anyhow::anyhow!("encode boom").into());
+        let expected = convert(
+            PayloadConversionError::EncodingError(anyhow::anyhow!("encode boom").into()).into(),
+        );
+        let operation = NexusOperationError::from(conversion);
+        assert!(operation.operation_failure().is_none());
+        assert!(operation.as_cancelled().is_none());
+        let outgoing = OutgoingWorkflowError::from(operation);
+        assert!(matches!(
+            outgoing,
+            OutgoingWorkflowError::PayloadConversion(_)
+        ));
+        assert_eq!(convert(outgoing), expected);
     }
 
     #[test]
@@ -960,6 +1610,50 @@ mod tests {
             Some(FailureInfo::ApplicationFailureInfo(_))
         ));
         assert_eq!(converted.cause.unwrap().as_ref(), &activity_failure);
+    }
+
+    #[cfg(feature = "experimental")]
+    #[rstest]
+    #[case(NexusOperationDecodeHint::Failed)]
+    #[case(NexusOperationDecodeHint::Cancelled)]
+    #[case(NexusOperationDecodeHint::TimedOut)]
+    fn application_failures_preserve_nested_nexus_errors(
+        #[case] hint: NexusOperationDecodeHint,
+        #[values(false, true)] generic_wrapper: bool,
+    ) {
+        let failure = Failure {
+            message: "operation failed".to_owned(),
+            failure_info: Some(FailureInfo::NexusOperationExecutionFailureInfo(
+                NexusOperationFailureInfo {
+                    endpoint: "payments-endpoint".to_owned(),
+                    service: "payments".to_owned(),
+                    operation: "charge".to_owned(),
+                    operation_token: "operation-token".to_owned(),
+                    scheduled_event_id: 42,
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        let normalized = DefaultFailureConverter::default()
+            .to_error(
+                failure.clone(),
+                &PayloadConverter::default(),
+                &SerializationContextData::None,
+            )
+            .unwrap();
+        let operation = hint.adapt(normalized);
+        let source: Box<dyn std::error::Error + Send + Sync> = if generic_wrapper {
+            Box::new(TestError::new("outer wrapper", Some(Box::new(operation))))
+        } else {
+            Box::new(operation)
+        };
+        let converted = convert(ApplicationFailure::new(source).into());
+        assert!(matches!(
+            converted.failure_info,
+            Some(FailureInfo::ApplicationFailureInfo(_))
+        ));
+        assert_eq!(converted.cause.unwrap().as_ref(), &failure);
     }
 
     #[test]

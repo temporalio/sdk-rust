@@ -4,6 +4,8 @@
 mod failure_converter;
 mod well_known;
 
+#[cfg(feature = "experimental")]
+pub use failure_converter::NexusOperationDecodeHint;
 pub use failure_converter::{
     ActivityExecutionDecodeHint, CancelExternalWorkflowDecodeHint,
     ChildWorkflowExecutionDecodeHint, ChildWorkflowStartDecodeHint, CommonAttributes,
@@ -14,7 +16,6 @@ pub use failure_converter::{
 // are defined in this crate: drivers are implemented and invoked outside of WASM, by the worker and
 // client, never from workflow code.
 #[cfg(feature = "experimental")]
-#[doc(hidden)]
 pub use crate::external_storage::*;
 use well_known::{BINARY_NULL_ENCODING_VAL, WellKnownType, binary_null_payload};
 
@@ -32,6 +33,8 @@ pub struct DataConverter {
     #[allow(dead_code)] // Will be used for failure conversion
     failure_converter: Arc<dyn FailureConverter + Send + Sync>,
     codec: Arc<dyn PayloadCodec + Send + Sync>,
+    #[cfg(feature = "experimental")]
+    external_storage: Option<Arc<ExternalStorage>>,
 }
 
 impl std::fmt::Debug for DataConverter {
@@ -53,7 +56,25 @@ impl DataConverter {
             payload_converter,
             failure_converter: Arc::new(failure_converter),
             codec: Arc::new(codec),
+            #[cfg(feature = "experimental")]
+            external_storage: None,
         }
+    }
+
+    /// Offload payloads at or above the configured size threshold to external storage, keeping
+    /// large data out of workflow history. See [`ExternalStorage`] for how offloading works and its
+    /// current limitations.
+    #[cfg(feature = "experimental")]
+    #[must_use]
+    pub fn with_external_storage(mut self, external_storage: ExternalStorage) -> Self {
+        self.external_storage = Some(Arc::new(external_storage));
+        self
+    }
+
+    /// Returns the external storage configuration, if any.
+    #[cfg(feature = "experimental")]
+    pub fn external_storage(&self) -> Option<&ExternalStorage> {
+        self.external_storage.as_deref()
     }
 
     /// Serialize a value into a single payload, applying the codec.
@@ -279,6 +300,8 @@ pub enum PayloadConversionError {
     WrongEncoding,
     /// An error occurred during encoding or decoding.
     EncodingError(Box<dyn std::error::Error + Send + Sync>),
+    /// Storing payloads in, or retrieving them from, external storage failed.
+    ExternalStorage(ExternalStorageError),
 }
 
 impl std::fmt::Display for PayloadConversionError {
@@ -286,6 +309,9 @@ impl std::fmt::Display for PayloadConversionError {
         match self {
             PayloadConversionError::WrongEncoding => write!(f, "Wrong encoding"),
             PayloadConversionError::EncodingError(err) => write!(f, "Encoding error: {}", err),
+            PayloadConversionError::ExternalStorage(err) => {
+                write!(f, "External storage error: {}", err)
+            }
         }
     }
 }
@@ -295,8 +321,55 @@ impl std::error::Error for PayloadConversionError {
         match self {
             PayloadConversionError::WrongEncoding => None,
             PayloadConversionError::EncodingError(err) => Some(err.as_ref()),
+            PayloadConversionError::ExternalStorage(err) => Some(err),
         }
     }
+}
+
+impl From<ExternalStorageError> for PayloadConversionError {
+    fn from(err: ExternalStorageError) -> Self {
+        Self::ExternalStorage(err)
+    }
+}
+
+/// Failures raised while storing payloads in, or retrieving them from, external storage.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ExternalStorageError {
+    /// A reference to externally stored data was found, but no external storage is configured to
+    /// retrieve it.
+    #[error(
+        "[TMPRL1105] Encountered a reference to a payload in external storage, but no external \
+         storage is configured to retrieve it"
+    )]
+    NotConfigured,
+    /// A payload is marked as a reference but its contents cannot be read as one.
+    #[error("Invalid external storage reference: {0}")]
+    InvalidReference(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// A driver failed to store or retrieve.
+    #[error("Storage driver error: {0}")]
+    Driver(#[source] anyhow::Error),
+    /// Walking the message's payloads failed, outside any storage operation.
+    #[error("External storage payload walk failed: {0}")]
+    Walk(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// A reference names a driver that is not registered.
+    #[error("No storage driver is registered under the name '{0}'")]
+    UnregisteredDriver(String),
+    /// The selector returned a driver that is not one of the registered instances.
+    #[error("Selector returned a driver that is not registered: '{0}'")]
+    UnregisteredSelection(String),
+    /// A driver returned a different number of results than it was given inputs. A store is given
+    /// payloads and returns claims; a retrieve is given claims and returns payloads. Either way
+    /// there must be one result per input, in order.
+    #[error("Storage driver '{driver}' returned {returned} results for {requested} inputs")]
+    DriverContract {
+        /// Name of the driver.
+        driver: String,
+        /// How many inputs it was given.
+        requested: usize,
+        /// How many results it returned.
+        returned: usize,
+    },
 }
 
 /// Encodes and decodes payloads, enabling encryption or compression.

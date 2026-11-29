@@ -2,8 +2,8 @@
 
 use anyhow::{Context, Result};
 use changelog_release_notes::{
-    ReleaseOptions, check_fragments, core_notes, prepare_release, published_release_notes,
-    release_section, update_core,
+    ReleaseOptions, check_changelog, check_fragments, core_notes, prepare_release,
+    published_changelog_release_notes, published_release_notes, update_core,
 };
 use chrono::NaiveDate;
 use clap::{Parser, Subcommand};
@@ -31,25 +31,29 @@ enum Command {
         #[arg(long, default_value = "changelog")]
         fragments: PathBuf,
     },
-    #[command(about = "Generate complete release notes from the SDK changelog and Core commits")]
+    #[command(about = "Generate publishing notes from the changelog and optional Core commits")]
     ReleaseNotes {
         #[arg(long)]
-        submodule: PathBuf,
+        submodule: Option<PathBuf>,
         #[arg(long)]
         version: String,
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        date: Option<NaiveDate>,
         #[arg(long, default_value = "CHANGELOG.md")]
         changelog: PathBuf,
-        #[arg(long)]
+        #[arg(long, requires = "submodule")]
         from: Option<String>,
-        #[arg(long, default_value = "HEAD")]
+        #[arg(long, default_value = "HEAD", requires = "submodule")]
         to: String,
         #[arg(long)]
         output: Option<PathBuf>,
     },
-    #[command(about = "Validate fragments and optionally require a new PR fragment")]
+    #[command(about = "Validate changelog and optionally require a new PR fragment")]
     Check {
         #[arg(long, default_value = "changelog")]
         fragments: PathBuf,
+        #[arg(long)]
+        changelog: Option<PathBuf>,
         #[arg(long)]
         base: Option<String>,
         #[arg(long, default_value = "HEAD")]
@@ -67,13 +71,6 @@ enum Command {
         version: String,
         #[arg(long, value_name = "YYYY-MM-DD")]
         date: NaiveDate,
-    },
-    #[command(about = "Extract the changelog notes for a released version")]
-    Notes {
-        #[arg(long, default_value = "CHANGELOG.md")]
-        changelog: PathBuf,
-        #[arg(long)]
-        version: String,
     },
     #[command(about = "Extract Core notes using the SDK repository's Git links")]
     CoreNotes {
@@ -113,19 +110,24 @@ fn main() -> Result<()> {
         Command::ReleaseNotes {
             submodule,
             version,
+            date,
             changelog,
             from,
             to,
             output,
         } => {
-            let notes = published_release_notes(
-                &repo,
-                &changelog,
-                &submodule,
-                &version,
-                from.as_deref(),
-                &to,
-            )?;
+            let notes = match submodule {
+                Some(submodule) => published_release_notes(
+                    &repo,
+                    &changelog,
+                    &submodule,
+                    &version,
+                    date,
+                    from.as_deref(),
+                    &to,
+                )?,
+                None => published_changelog_release_notes(&repo, &changelog, &version, date)?,
+            };
             match output {
                 Some(path) => fs::write(repo.join(path), notes)?,
                 None => print!("{notes}"),
@@ -133,10 +135,17 @@ fn main() -> Result<()> {
         }
         Command::Check {
             fragments,
+            changelog,
             base,
             head,
             require_new,
-        } => check_fragments(&repo, &fragments, base.as_deref(), &head, require_new)?,
+        } => {
+            if let Some(changelog) = changelog {
+                let text = fs::read_to_string(repo.join(changelog))?;
+                check_changelog(&text)?;
+            }
+            check_fragments(&repo, &fragments, base.as_deref(), &head, require_new)?;
+        }
         Command::Prepare {
             fragments,
             changelog,
@@ -153,11 +162,6 @@ fn main() -> Result<()> {
                 },
             )?;
             println!("Prepared release {version}; consumed {count} changelog fragments");
-        }
-        Command::Notes { changelog, version } => {
-            let text = fs::read_to_string(repo.join(changelog))?;
-            let notes = release_section(&text, &version)?;
-            print!("{notes}");
         }
         Command::CoreNotes {
             submodule,

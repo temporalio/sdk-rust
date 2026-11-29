@@ -88,6 +88,10 @@ fsm! {
     Canceled --(ActivityTaskStarted(i64), shared on_activity_task_started) --> Canceled;
     Canceled --(ActivityTaskCompleted(ActivityTaskCompletedEventAttributes),
         shared on_activity_task_completed) --> Canceled;
+    Canceled --(ActivityTaskFailed(ActivityTaskFailedEventAttributes),
+        shared on_activity_task_failed) --> Canceled;
+    Canceled --(ActivityTaskTimedOut(ActivityTaskTimedOutEventAttributes),
+        shared on_activity_task_timed_out) --> Canceled;
 }
 
 #[derive(Debug, derive_more::Display)]
@@ -182,16 +186,6 @@ impl ActivityMachine {
                 | ActivityMachineState::TimedOut(_)
         ) {
             // Ignore attempted cancels in terminal states
-            #[cfg(feature = "antithesis_assertions")]
-            crate::antithesis::assert_always!(
-                true,
-                "Activity cancel ignored in terminal state",
-                ::serde_json::json!({
-                    "seq": self.shared_state.attrs.seq,
-                    "state": format!("{}", self.state())
-                })
-            );
-
             debug!(
                 "Attempted to cancel already resolved activity (seq {})",
                 self.shared_state.attrs.seq
@@ -443,15 +437,6 @@ impl ScheduledEventRecorded {
         dat: &mut SharedState,
         attrs: ActivityTaskTimedOutEventAttributes,
     ) -> ActivityMachineTransition<TimedOut> {
-        #[cfg(feature = "antithesis_assertions")]
-        crate::antithesis::assert_sometimes!(
-            true,
-            "Activity timed out before starting",
-            ::serde_json::json!({
-                "activity_id": dat.attrs.activity_id,
-                "state": "ScheduledEventRecorded"
-            })
-        );
         notify_lang_activity_timed_out(dat, attrs)
     }
 
@@ -459,27 +444,12 @@ impl ScheduledEventRecorded {
         self,
         dat: &mut SharedState,
     ) -> ActivityMachineTransition<ScheduledActivityCancelCommandCreated> {
-        #[cfg(feature = "antithesis_assertions")]
-        crate::antithesis::assert_sometimes!(
-            true,
-            "Activity cancelled in scheduled state",
-            ::serde_json::json!({
-                "activity_id": dat.attrs.activity_id,
-                "cancellation_type": format!("{:?}", dat.cancellation_type)
-            })
-        );
         create_request_cancel_activity_task_command(
             dat,
             ScheduledActivityCancelCommandCreated::default(),
         )
     }
     pub(super) fn on_abandoned(self) -> ActivityMachineTransition<Canceled> {
-        #[cfg(feature = "antithesis_assertions")]
-        crate::antithesis::assert_sometimes!(
-            true,
-            "Activity abandoned",
-            ::serde_json::json!({"mode": "Abandon"})
-        );
         notify_lang_activity_cancelled(None)
     }
 }
@@ -492,14 +462,6 @@ impl Started {
         self,
         attrs: ActivityTaskCompletedEventAttributes,
     ) -> ActivityMachineTransition<Completed> {
-        #[cfg(feature = "antithesis_assertions")]
-        crate::antithesis::assert_sometimes!(
-            true,
-            "Activity completed successfully",
-            ::serde_json::json!({
-                "has_result": attrs.result.is_some()
-            })
-        );
         ActivityMachineTransition::ok(
             vec![ActivityMachineCommand::Complete(attrs.result)],
             Completed::default(),
@@ -510,16 +472,6 @@ impl Started {
         dat: &mut SharedState,
         attrs: ActivityTaskFailedEventAttributes,
     ) -> ActivityMachineTransition<Failed> {
-        #[cfg(feature = "antithesis_assertions")]
-        crate::antithesis::assert_sometimes!(
-            true,
-            "Activity task failed",
-            ::serde_json::json!({
-                "activity_id": dat.attrs.activity_id,
-                "activity_type": dat.attrs.activity_type,
-                "retry_state": attrs.retry_state
-            })
-        );
         ActivityMachineTransition::ok(
             vec![ActivityMachineCommand::Fail(new_failure(dat, attrs))],
             Failed::default(),
@@ -531,15 +483,6 @@ impl Started {
         dat: &mut SharedState,
         attrs: ActivityTaskTimedOutEventAttributes,
     ) -> ActivityMachineTransition<TimedOut> {
-        #[cfg(feature = "antithesis_assertions")]
-        crate::antithesis::assert_sometimes!(
-            true,
-            "Activity timed out after starting",
-            ::serde_json::json!({
-                "activity_id": dat.attrs.activity_id,
-                "state": "Started"
-            })
-        );
         notify_lang_activity_timed_out(dat, attrs)
     }
 
@@ -547,27 +490,12 @@ impl Started {
         self,
         dat: &mut SharedState,
     ) -> ActivityMachineTransition<StartedActivityCancelCommandCreated> {
-        #[cfg(feature = "antithesis_assertions")]
-        crate::antithesis::assert_sometimes!(
-            true,
-            "Activity cancelled after started",
-            ::serde_json::json!({
-                "activity_id": dat.attrs.activity_id,
-                "cancellation_type": format!("{:?}", dat.cancellation_type)
-            })
-        );
         create_request_cancel_activity_task_command(
             dat,
             StartedActivityCancelCommandCreated::default(),
         )
     }
     pub(super) fn on_abandoned(self) -> ActivityMachineTransition<Canceled> {
-        #[cfg(feature = "antithesis_assertions")]
-        crate::antithesis::assert_sometimes!(
-            true,
-            "Activity abandoned in started state",
-            ::serde_json::json!({"state": "Started"})
-        );
         notify_lang_activity_cancelled(None)
     }
 }
@@ -584,14 +512,6 @@ impl ScheduledActivityCancelEventRecorded {
         dat: &mut SharedState,
         attrs: ActivityTaskCanceledEventAttributes,
     ) -> ActivityMachineTransition<Canceled> {
-        #[cfg(feature = "antithesis_assertions")]
-        crate::antithesis::assert_sometimes!(
-            true,
-            "Activity cancellation completed",
-            ::serde_json::json!({
-                "has_details": attrs.details.is_some()
-            })
-        );
         notify_if_not_already_cancelled(dat, |_| notify_lang_activity_cancelled(Some(attrs)))
     }
 
@@ -622,14 +542,6 @@ impl StartedActivityCancelEventRecorded {
         dat: &mut SharedState,
         attrs: ActivityTaskCompletedEventAttributes,
     ) -> ActivityMachineTransition<Completed> {
-        #[cfg(feature = "antithesis_assertions")]
-        crate::antithesis::assert_sometimes!(
-            true,
-            "Activity completed despite cancel request",
-            ::serde_json::json!({
-                "cancellation_type": format!("{:?}", dat.cancellation_type)
-            })
-        );
         notify_if_not_already_cancelled(dat, |_| {
             TransitionResult::commands(vec![ActivityMachineCommand::Complete(attrs.result)])
         })
@@ -639,14 +551,6 @@ impl StartedActivityCancelEventRecorded {
         dat: &mut SharedState,
         attrs: ActivityTaskFailedEventAttributes,
     ) -> ActivityMachineTransition<Failed> {
-        #[cfg(feature = "antithesis_assertions")]
-        crate::antithesis::assert_sometimes!(
-            true,
-            "Activity failed despite cancel request",
-            ::serde_json::json!({
-                "cancellation_type": format!("{:?}", dat.cancellation_type)
-            })
-        );
         notify_if_not_already_cancelled(dat, |dat| {
             TransitionResult::commands(vec![ActivityMachineCommand::Fail(new_failure(dat, attrs))])
         })
@@ -753,15 +657,6 @@ impl Canceled {
     ) -> ActivityMachineTransition<Canceled> {
         // Abandoned activities might start anyway. Ignore the result.
         if dat.cancellation_type == ActivityCancellationType::Abandon {
-            #[cfg(feature = "antithesis_assertions")]
-            crate::antithesis::assert_always!(
-                true,
-                "Abandoned activity can start after cancellation",
-                ::serde_json::json!({
-                    "seq_num": seq_num,
-                    "cancellation_type": "Abandon"
-                })
-            );
             TransitionResult::default()
         } else {
             TransitionResult::Err(nondeterminism!(
@@ -777,18 +672,40 @@ impl Canceled {
     ) -> ActivityMachineTransition<Canceled> {
         // Abandoned activities might complete anyway. Ignore the result.
         if dat.cancellation_type == ActivityCancellationType::Abandon {
-            #[cfg(feature = "antithesis_assertions")]
-            crate::antithesis::assert_always!(
-                true,
-                "Abandoned activity can complete after cancellation",
-                ::serde_json::json!({
-                    "activity_id": dat.attrs.activity_id
-                })
-            );
             TransitionResult::default()
         } else {
             TransitionResult::Err(nondeterminism!(
                 "Non-Abandon cancel mode activities cannot be completed after being cancelled: {attrs:?}"
+            ))
+        }
+    }
+    pub(super) fn on_activity_task_failed(
+        self,
+        dat: &mut SharedState,
+        attrs: ActivityTaskFailedEventAttributes,
+    ) -> ActivityMachineTransition<Canceled> {
+        // The server keeps running abandoned activities, so they might still fail for good (a
+        // non-retryable failure, or retries exhausted). Ignore the result.
+        if dat.cancellation_type == ActivityCancellationType::Abandon {
+            TransitionResult::default()
+        } else {
+            TransitionResult::Err(nondeterminism!(
+                "Non-Abandon cancel mode activities cannot fail after being cancelled: {attrs:?}"
+            ))
+        }
+    }
+    pub(super) fn on_activity_task_timed_out(
+        self,
+        dat: &mut SharedState,
+        attrs: ActivityTaskTimedOutEventAttributes,
+    ) -> ActivityMachineTransition<Canceled> {
+        // The server keeps enforcing the timeouts of abandoned activities, so they might still
+        // time out. Ignore the result.
+        if dat.cancellation_type == ActivityCancellationType::Abandon {
+            TransitionResult::default()
+        } else {
+            TransitionResult::Err(nondeterminism!(
+                "Non-Abandon cancel mode activities cannot time out after being cancelled: {attrs:?}"
             ))
         }
     }
@@ -924,6 +841,7 @@ mod test {
         internal_flags::InternalFlags,
         worker::workflow::{OutgoingJob, machines::Machines},
     };
+    use rstest::rstest;
     use std::{cell::RefCell, mem::discriminant, rc::Rc};
     use temporalio_common::protos::coresdk::workflow_activation::workflow_activation_job;
 
@@ -988,5 +906,47 @@ mod test {
         );
         let curstate = s.state();
         assert!(matches!(curstate, &ActivityMachineState::Canceled(_)));
+    }
+
+    // Abandoned activities keep running on the server, so any outcome may still be recorded after
+    // cancellation. Other cancellation types only reach `Canceled` once the server has nothing more
+    // to report, so a late outcome means history doesn't match the workflow.
+    #[rstest]
+    #[case::abandon(ActivityCancellationType::Abandon, true)]
+    #[case::try_cancel(ActivityCancellationType::TryCancel, false)]
+    #[case::wait_cancellation_completed(ActivityCancellationType::WaitCancellationCompleted, false)]
+    fn late_events_after_cancellation(
+        #[case] cancellation_type: ActivityCancellationType,
+        #[case] ignored: bool,
+    ) {
+        for event in [
+            ActivityMachineEvents::ActivityTaskStarted(6),
+            ActivityMachineEvents::ActivityTaskCompleted(Default::default()),
+            ActivityMachineEvents::ActivityTaskFailed(Default::default()),
+            ActivityMachineEvents::ActivityTaskTimedOut(Default::default()),
+        ] {
+            let mut s = ActivityMachine::from_parts(
+                Canceled {}.into(),
+                SharedState {
+                    scheduled_event_id: 5,
+                    started_event_id: 0,
+                    attrs: Default::default(),
+                    cancellation_type,
+                    cancelled_before_sent: false,
+                    internal_flags: Rc::new(RefCell::new(InternalFlags::default())),
+                    annotations: Default::default(),
+                },
+            );
+            let res = OnEventWrapper::on_event_mut(&mut s, event);
+            if ignored {
+                assert_matches!(res, Ok(cmds) if cmds.is_empty());
+                assert!(matches!(s.state(), ActivityMachineState::Canceled(_)));
+            } else {
+                assert_matches!(
+                    res,
+                    Err(MachineError::Underlying(WFMachinesError::Nondeterminism(_)))
+                );
+            }
+        }
     }
 }

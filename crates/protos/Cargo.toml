@@ -1,6 +1,6 @@
 [package]
 name = "temporalio-protos"
-version = "0.10.0"
+version = "0.12.0"
 edition = "2024"
 rust-version = "1.88.0"
 authors = ["Temporal Technologies Inc. <sdk@temporal.io>"]
@@ -24,6 +24,7 @@ anyhow = "1.0"
 base64 = "0.23"
 derive_more = { workspace = true }
 http = "1"
+percent-encoding = "2"
 prost = { workspace = true }
 prost-types = { workspace = true }
 serde = { version = "1.0", features = ["derive"] }

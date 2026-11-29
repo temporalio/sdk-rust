@@ -283,7 +283,7 @@ pub mod coresdk {
                 write!(
                     f,
                     "WorkflowActivationCompletion(run_id: {}, status: ",
-                    &self.run_id
+                    self.run_id
                 )?;
                 match &self.status {
                     None => write!(f, "empty")?,
@@ -354,6 +354,9 @@ pub mod coresdk {
                             priority: r.priority,
                             is_local: false,
                             run_id: r.activity_run_id,
+                            propagated_nexus_serialization_context: r
+                                .propagated_nexus_serialization_context,
+                            workflow_task: None,
                         },
                     )),
                 }
@@ -725,7 +728,7 @@ pub mod coresdk {
                 coresdk::activity_result::activity_resolution::Status,
                 temporal::api::{
                     common::v1::Payload,
-                    enums::v1::TimeoutType,
+                    enums::v1::{ActivityTaskFailedCause, TimeoutType},
                     failure::v1::{CanceledFailureInfo, Failure as APIFailure, failure},
                 },
             };
@@ -1347,6 +1350,8 @@ pub mod coresdk {
                     root_workflow: attrs.root_workflow_execution,
                     priority: attrs.priority,
                     original_execution_run_id: attrs.original_execution_run_id,
+                    propagated_nexus_serialization_context: attrs
+                        .propagated_nexus_serialization_context,
                 }
             }
         }
@@ -2072,6 +2077,11 @@ pub mod temporal {
                     tonic::include_proto!("temporal.api.cloud.operation.v1");
                 }
             }
+            pub mod project {
+                pub mod v1 {
+                    tonic::include_proto!("temporal.api.cloud.project.v1");
+                }
+            }
             pub mod region {
                 pub mod v1 {
                     tonic::include_proto!("temporal.api.cloud.region.v1");
@@ -2690,6 +2700,7 @@ pub mod temporal {
                     };
                     use anyhow::{anyhow, bail};
                     use http::Uri;
+                    use percent_encoding::percent_decode_str;
                     #[cfg(feature = "serde_serialize")]
                     use prost::Name;
                     #[cfg(feature = "serde_serialize")]
@@ -2735,7 +2746,7 @@ pub mod temporal {
 
                     static SCHEME_PREFIX: &str = "temporal://";
 
-                    /// Attempt to parse a nexus lint into a workflow event link
+                    /// Attempt to parse a Nexus link into a workflow event link.
                     pub fn workflow_event_link_from_nexus(
                         l: &Link,
                     ) -> Result<common::v1::Link, anyhow::Error> {
@@ -2769,6 +2780,13 @@ pub mod temporal {
                         if path_parts.get(6) != Some(&"history") {
                             bail!("Invalid path for nexus link, no history segment: {:?}", l);
                         }
+                        // Decode after splitting so an encoded slash remains part of its ID.
+                        let decode_segment = |segment| {
+                            percent_decode_str(segment)
+                                .decode_utf8()
+                                .map(|decoded| decoded.into_owned())
+                                .map_err(|err| anyhow!("Invalid UTF-8 in nexus link path: {err}"))
+                        };
                         let reference = if let Some(query) = path.query() {
                             let mut eventref = workflow_event::EventReference::default();
                             let query_parts = query.split('&').collect::<Vec<_>>();
@@ -2808,9 +2826,9 @@ pub mod temporal {
                         Ok(common::v1::Link {
                             variant: Some(common::v1::link::Variant::WorkflowEvent(
                                 WorkflowEvent {
-                                    namespace: namespace.to_string(),
-                                    workflow_id: workflow_id.to_string(),
-                                    run_id: run_id.to_string(),
+                                    namespace: decode_segment(namespace)?,
+                                    workflow_id: decode_segment(workflow_id)?,
+                                    run_id: decode_segment(run_id)?,
                                     reference,
                                 },
                             )),
@@ -3077,6 +3095,50 @@ mod sdk_helpers {
             assert!(start.run_id.is_empty());
             // workflow_execution is preserved and distinct from run_id
             assert_eq!(start.workflow_execution.unwrap().run_id, "wf-run-456");
+        }
+
+        #[test]
+        fn start_from_poll_resp_propagates_nexus_serialization_context() {
+            use crate::protos::temporal::api::nexus::v1::PropagatedSerializationContext;
+            let ctx = PropagatedSerializationContext {
+                endpoint: "my-endpoint".to_string(),
+                service: "my-service".to_string(),
+                operation: "my-operation".to_string(),
+            };
+            let resp = PollActivityTaskQueueResponse {
+                activity_run_id: "test-run-id-123".to_string(),
+                propagated_nexus_serialization_context: Some(ctx.clone()),
+                ..Default::default()
+            };
+            let task = ActivityTask::start_from_poll_resp(resp);
+            let start = match task.variant {
+                Some(activity_task::activity_task::Variant::Start(s)) => s,
+                _ => panic!("expected Start variant"),
+            };
+            assert_eq!(start.propagated_nexus_serialization_context, Some(ctx));
+        }
+
+        #[test]
+        fn start_workflow_from_attribs_propagates_nexus_serialization_context() {
+            use crate::protos::{
+                coresdk::workflow_activation::start_workflow_from_attribs,
+                temporal::api::{
+                    history::v1::WorkflowExecutionStartedEventAttributes,
+                    nexus::v1::PropagatedSerializationContext,
+                },
+            };
+            let ctx = PropagatedSerializationContext {
+                endpoint: "my-endpoint".to_string(),
+                service: "my-service".to_string(),
+                operation: "my-operation".to_string(),
+            };
+            let attrs = WorkflowExecutionStartedEventAttributes {
+                propagated_nexus_serialization_context: Some(ctx.clone()),
+                ..Default::default()
+            };
+            let init =
+                start_workflow_from_attribs(attrs, "wf-id".to_string(), 1, Default::default());
+            assert_eq!(init.propagated_nexus_serialization_context, Some(ctx));
         }
 
         #[test]

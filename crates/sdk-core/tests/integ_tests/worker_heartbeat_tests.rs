@@ -1,9 +1,10 @@
 use crate::common::{
-    ANY_PORT, CoreWfStarter, activity_functions::StdActivities, eventually,
-    get_integ_server_options, get_integ_telem_options,
+    ANY_PORT, CoreWfStarter, activity_functions::StdActivities, eventually, get_integ_connection,
+    get_integ_server_options, get_integ_telem_options, integ_namespace,
 };
 use anyhow::anyhow;
 use crossbeam_utils::atomic::AtomicCell;
+use futures::future::{self, BoxFuture};
 use prost_types::{Duration as PbDuration, Timestamp};
 use std::{
     collections::HashSet,
@@ -15,14 +16,19 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use temporalio_client::{
-    Client, NamespacedClient, WorkflowExecutionInfo, WorkflowSignalOptions, WorkflowStartOptions,
-    grpc::WorkflowService,
+    Client, ClientOptions, NamespacedClient, WorkflowExecutionInfo, WorkflowSignalOptions,
+    WorkflowStartOptions, grpc::WorkflowService,
 };
 use temporalio_common::{
+    data_converters::{
+        DataConverter, ExternalStorage, StorageDriver, StorageDriverClaim, StorageDriverError,
+        StorageDriverRetrieveContext, StorageDriverSelectContext, StorageDriverSelector,
+        StorageDriverStoreContext,
+    },
     protos::{
         coresdk::AsJsonPayloadExt,
         temporal::api::{
-            common::v1::RetryPolicy,
+            common::v1::{Payload, RetryPolicy},
             enums::v1::WorkerStatus,
             worker::v1::{
                 PluginInfo, StorageDriverInfo, WorkerHeartbeat,
@@ -89,26 +95,35 @@ fn to_system_time(ts: Timestamp) -> SystemTime {
 #[allow(deprecated)]
 async fn list_worker_heartbeats(client: &Client, query: impl Into<String>) -> Vec<WorkerHeartbeat> {
     let mut raw_client = client.clone();
-    let response = WorkflowService::list_workers(
-        &mut raw_client,
-        ListWorkersRequest {
-            namespace: client.namespace().to_owned(),
-            page_size: 200,
-            next_page_token: Vec::new(),
-            query: query.into(),
-            include_system_workers: false,
+    let query = query.into();
+    let mut next_page_token = Vec::new();
+    let mut heartbeats = Vec::new();
+    loop {
+        let response = WorkflowService::list_workers(
+            &mut raw_client,
+            ListWorkersRequest {
+                namespace: client.namespace().to_owned(),
+                page_size: 200,
+                next_page_token,
+                query: query.clone(),
+                include_system_workers: false,
+            }
+            .into_request(),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        heartbeats.extend(
+            response
+                .workers_info
+                .into_iter()
+                .filter_map(|info| info.worker_heartbeat),
+        );
+        next_page_token = response.next_page_token;
+        if next_page_token.is_empty() {
+            return heartbeats;
         }
-        .into_request(),
-    )
-    .await
-    .unwrap()
-    .into_inner();
-    #[allow(deprecated)]
-    let workers_info = response.workers_info;
-    workers_info
-        .into_iter()
-        .filter_map(|info| info.worker_heartbeat)
-        .collect()
+    }
 }
 
 fn assert_worker_environment(heartbeat: &WorkerHeartbeat) {
@@ -214,6 +229,14 @@ async fn worker_heartbeat_basic(backing: &str) {
     let wf_name = format!("worker_heartbeat_basic_{backing}");
     let mut starter = CoreWfStarter::new_with_runtime(&wf_name, rt);
     starter.sdk_config.max_cached_workflows = 5_usize;
+    // Sticky caching requires at least two workflow pollers, split one per queue here.
+    starter.sdk_config.workflow_task_poller_behavior = Some(PollerBehavior::SimpleMaximum(2));
+    starter.sdk_config.activity_task_poller_behavior = Some(PollerBehavior::SimpleMaximum(1));
+    starter.sdk_config.nexus_task_poller_behavior = Some(PollerBehavior::SimpleMaximum(1));
+    // Eager delivery would bypass the activity poll whose timestamp the heartbeat must report.
+    starter
+        .sdk_config
+        .max_eager_activity_reservations_per_workflow_task = 0;
     starter.set_core_tuner(Arc::new(TunerHolder::fixed_size(5, 5, 100, 0)));
     starter.set_core_cfg_mutator(|c| {
         c.plugins = vec![
@@ -272,7 +295,6 @@ async fn worker_heartbeat_basic(backing: &str) {
     #[workflow_methods]
     impl HeartbeatBasicWf {
         #[run]
-        #[allow(dead_code)]
         async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
             let _ = ctx
                 .execute_activity(
@@ -302,12 +324,14 @@ async fn worker_heartbeat_basic(backing: &str) {
     let test_fut = async {
         acts_started.notified().await;
         let client = starter.get_core_client().await;
-        let raw_client = client.clone();
         let heartbeat = eventually(
             || {
                 let client = client.clone();
                 async move {
-                    let heartbeat = list_worker_heartbeats(&client, String::new())
+                    let heartbeat = list_worker_heartbeats(
+                        &client,
+                        format!("WorkerInstanceKey=\"{worker_instance_key}\""),
+                    )
                         .await
                         .into_iter()
                         .find(|heartbeat| {
@@ -346,34 +370,18 @@ async fn worker_heartbeat_basic(backing: &str) {
         // The worker stays alive (join! waits for both futures) so heartbeats keep firing.
         eventually(
             || {
-                let mut rc = raw_client.clone();
-                let ns = client.namespace().to_owned();
+                let client = client.clone();
                 async move {
-                    let workers_list = WorkflowService::list_workers(
-                        &mut rc,
-                        ListWorkersRequest {
-                            namespace: ns,
-                            page_size: 100,
-                            next_page_token: Vec::new(),
-                            query: String::new(),
-                            include_system_workers: false,
-                        }
-                        .into_request(),
+                    let hb = list_worker_heartbeats(
+                        &client,
+                        format!("WorkerInstanceKey=\"{worker_instance_key}\""),
                     )
                     .await
-                    .unwrap()
-                    .into_inner();
-                    #[allow(deprecated)]
-                    let hb = workers_list
-                        .workers_info
-                        .iter()
-                        .find_map(|wi| {
-                            wi.worker_heartbeat.as_ref().filter(|hb| {
-                                hb.worker_instance_key == worker_instance_key.to_string()
-                            })
-                        })
-                        .unwrap()
-                        .clone();
+                    .into_iter()
+                    .find(|heartbeat| {
+                        heartbeat.worker_instance_key == worker_instance_key.to_string()
+                    })
+                    .ok_or_else(|| anyhow!("worker shutdown heartbeat has not been recorded"))?;
                     let tasks_done = hb
                         .workflow_task_slots_info
                         .as_ref()
@@ -457,7 +465,6 @@ async fn docker_worker_heartbeat_tuner() {
     #[workflow_methods]
     impl HeartbeatTunerWf {
         #[run]
-        #[allow(dead_code)]
         async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
             let _ = ctx
                 .execute_activity(
@@ -490,7 +497,7 @@ async fn docker_worker_heartbeat_tuner() {
             namespace: client.namespace().to_owned(),
             page_size: 100,
             next_page_token: Vec::new(),
-            query: String::new(),
+            query: format!("WorkerInstanceKey=\"{worker_instance_key}\""),
             include_system_workers: false,
         }
         .into_request(),
@@ -498,8 +505,6 @@ async fn docker_worker_heartbeat_tuner() {
     .await
     .unwrap()
     .into_inner();
-    // Since list_workers finds all workers in the namespace, must find specific worker used in this
-    // test
     #[allow(deprecated)]
     let worker_info = workers_list
         .workers_info
@@ -743,7 +748,6 @@ async fn worker_heartbeat_sticky_cache_miss() {
     #[workflow_methods]
     impl StickyCacheMissWf {
         #[run]
-        #[allow(dead_code)]
         async fn run(ctx: &mut WorkflowContext<Self>, wf_marker: String) -> WorkflowResult<()> {
             let _ = ctx
                 .execute_activity(
@@ -872,7 +876,6 @@ async fn worker_heartbeat_multiple_workers() {
     #[workflow_methods]
     impl MultiWorkersWf {
         #[run]
-        #[allow(dead_code)]
         async fn run(_ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
             Ok(())
         }
@@ -1198,7 +1201,6 @@ async fn worker_heartbeat_no_runtime_heartbeat() {
     #[workflow_methods]
     impl NoRuntimeHeartbeatWf {
         #[run]
-        #[allow(dead_code)]
         async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
             let _ = ctx
                 .execute_activity(
@@ -1231,7 +1233,7 @@ async fn worker_heartbeat_no_runtime_heartbeat() {
             namespace: client.namespace().to_owned(),
             page_size: 100,
             next_page_token: Vec::new(),
-            query: String::new(),
+            query: format!("WorkerInstanceKey=\"{worker_instance_key}\""),
             include_system_workers: false,
         }
         .into_request(),
@@ -1279,7 +1281,6 @@ async fn worker_heartbeat_skip_client_worker_set_check() {
     #[workflow_methods]
     impl SkipClientWorkerSetCheckWf {
         #[run]
-        #[allow(dead_code)]
         async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
             let _ = ctx
                 .execute_activity(
@@ -1305,7 +1306,7 @@ async fn worker_heartbeat_skip_client_worker_set_check() {
             namespace: client.namespace().to_owned(),
             page_size: 100,
             next_page_token: Vec::new(),
-            query: String::new(),
+            query: format!("WorkerInstanceKey=\"{worker_instance_key}\""),
             include_system_workers: false,
         }
         .into_request(),
@@ -1332,5 +1333,135 @@ async fn worker_heartbeat_skip_client_worker_set_check() {
             .unwrap()
             .environment
             .is_none()
+    );
+}
+
+struct HeartbeatDriver {
+    name: &'static str,
+    driver_type: &'static str,
+}
+
+impl StorageDriver for HeartbeatDriver {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn driver_type(&self) -> &str {
+        self.driver_type
+    }
+
+    fn store(
+        &self,
+        _context: &StorageDriverStoreContext,
+        _payloads: Vec<Payload>,
+    ) -> BoxFuture<'static, Result<Vec<StorageDriverClaim>, StorageDriverError>> {
+        Box::pin(future::ready(Err(anyhow!("not used").into())))
+    }
+
+    fn retrieve(
+        &self,
+        _context: &StorageDriverRetrieveContext,
+        _claims: Vec<StorageDriverClaim>,
+    ) -> BoxFuture<'static, Result<Vec<Payload>, StorageDriverError>> {
+        Box::pin(future::ready(Err(anyhow!("not used").into())))
+    }
+}
+
+struct PassThroughSelector;
+
+impl StorageDriverSelector for PassThroughSelector {
+    fn select_driver(
+        &self,
+        _context: &StorageDriverSelectContext,
+        _payload: &Payload,
+    ) -> Option<Arc<dyn StorageDriver>> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn worker_heartbeat_reports_storage_driver_types() {
+    let drivers: Vec<Arc<dyn StorageDriver>> = vec![
+        Arc::new(HeartbeatDriver {
+            name: "s3-a",
+            driver_type: "aws.s3driver",
+        }),
+        Arc::new(HeartbeatDriver {
+            name: "s3-b",
+            driver_type: "aws.s3driver",
+        }),
+        Arc::new(HeartbeatDriver {
+            name: "gcs",
+            driver_type: "gcp.gcsdriver",
+        }),
+    ];
+    let storage = ExternalStorage::with_selector(drivers, Arc::new(PassThroughSelector)).unwrap();
+    let client = Client::new(
+        get_integ_connection(None).await,
+        ClientOptions::new(integ_namespace())
+            .data_converter(DataConverter::default().with_external_storage(storage))
+            .build(),
+    )
+    .unwrap();
+    let runtime_options = RuntimeOptions::builder()
+        .telemetry_options(TelemetryOptions::builder().build())
+        .heartbeat_interval(Some(Duration::from_secs(1)))
+        .build()
+        .unwrap();
+    let mut starter = CoreWfStarter::new_with_overrides(
+        "worker_heartbeat_storage_drivers",
+        Some(CoreRuntime::new_assume_tokio(runtime_options).unwrap()),
+        Some(client.clone()),
+    );
+    starter
+        .sdk_config
+        .register_workflow::<StorageDriversWf>()
+        .unwrap();
+
+    #[workflow]
+    #[derive(Default)]
+    struct StorageDriversWf;
+
+    #[workflow_methods]
+    impl StorageDriversWf {
+        #[run]
+        async fn run(_ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
+            Ok(())
+        }
+    }
+
+    let mut worker = starter.worker().await;
+    let worker_key = worker.worker_instance_key().to_string();
+    starter
+        .start_with_worker(StorageDriversWf::name(), &mut worker)
+        .await;
+    worker.run_until_done().await.unwrap();
+
+    let heartbeat = eventually(
+        || {
+            let client = client.clone();
+            let worker_key = worker_key.clone();
+            async move {
+                list_worker_heartbeats(&client, format!("WorkerInstanceKey=\"{worker_key}\""))
+                    .await
+                    .into_iter()
+                    .find(|heartbeat| heartbeat.status == WorkerStatus::ShuttingDown as i32)
+                    .ok_or("final worker heartbeat has not been recorded")
+            }
+        },
+        Duration::from_secs(7),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        heartbeat.drivers,
+        vec![
+            StorageDriverInfo {
+                r#type: "aws.s3driver".to_owned(),
+            },
+            StorageDriverInfo {
+                r#type: "gcp.gcsdriver".to_owned(),
+            },
+        ]
     );
 }

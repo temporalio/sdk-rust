@@ -1,21 +1,24 @@
-//! External storage contracts: offloading large payloads to a user-supplied driver, which replaces
-//! them on the wire with a small reference so the payload data never reaches the Temporal server.
+//! External storage contracts: offloading large payloads to a user-supplied driver instead of
+//! sending them inline to the Temporal server. A small reference takes each payload's place.
 //!
 //! This module is private. The contracts are published from [`crate::data_converters`], beside the
 //! [`DataConverter`](crate::data_converters::DataConverter) the configuration hangs off, which is
 //! the only reason they are defined in this crate: drivers are implemented and invoked outside of
 //! WASM, by the worker and client, never from workflow code. The reference wire format lives in
-//! `temporalio-common`, alongside the payload visitor and the proto JSON support it needs. Nothing
-//! here is wired into the SDK yet.
+//! `temporalio-common`, alongside the payload visitor and the proto JSON support it needs.
 
-use crate::protos::temporal::api::common::v1::Payload;
+use crate::{data_converters::ExternalStorageError, protos::temporal::api::common::v1::Payload};
 use futures::future::BoxFuture;
-use std::{collections::HashMap, fmt, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    sync::Arc,
+};
 
-/// Shared with every other SDK, so the same payload offloads regardless of which one wrote it.
 const DEFAULT_PAYLOAD_SIZE_THRESHOLD: usize = 256 * 1024;
 
-/// Driver-defined reference to an externally stored payload, used to retrieve it later.
+/// What a driver returns for a stored payload, used to retrieve it later. The SDK wraps it in the
+/// reference that replaces the payload on the wire.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct StorageDriverClaim {
@@ -33,7 +36,8 @@ impl StorageDriverClaim {
 
 /// Identity of the workflow a payload is being stored on behalf of. Also used for workflow
 /// activities, which store against their owning workflow rather than themselves.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, bon::Builder)]
+#[builder(state_mod(vis = "pub"))]
 #[non_exhaustive]
 pub struct StorageDriverWorkflowInfo {
     /// Workflow namespace.
@@ -48,7 +52,8 @@ pub struct StorageDriverWorkflowInfo {
 }
 
 /// Identity of a standalone activity a payload is being stored on behalf of.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, bon::Builder)]
+#[builder(state_mod(vis = "pub"))]
 #[non_exhaustive]
 pub struct StorageDriverActivityInfo {
     /// Activity namespace.
@@ -71,20 +76,139 @@ pub enum StorageDriverTargetInfo {
     Activity(StorageDriverActivityInfo),
 }
 
+/// Held for the duration of one storage request. The limit is released when this is dropped.
+#[must_use = "the permit is released as soon as it is dropped; bind it for the whole request"]
+pub struct StorageDriverPermit {
+    _guard: Box<dyn Send>,
+}
+
+impl StorageDriverPermit {
+    /// Wrap whatever a limiter uses to hold the permit.
+    pub fn new(guard: Box<dyn Send>) -> Self {
+        Self { _guard: guard }
+    }
+}
+
+impl fmt::Debug for StorageDriverPermit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StorageDriverPermit")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Bounds how many external storage requests are in flight at once. The SDK supplies one on
+/// [`StorageDriverStoreContext`] and [`StorageDriverRetrieveContext`]; a driver calls it rather
+/// than implementing it.
+///
+/// The SDK cannot see the requests a driver makes, so the limit works only if the driver acquires
+/// a permit for each request.
+pub trait StorageDriverLimiter<Item>: Send + Sync {
+    /// Acquire a permit for one request, waiting until the limits allow it.
+    ///
+    /// Holding a single permit across a fan out satisfies the signature while quietly defeating
+    /// the limit. Do not acquire more than one permit for a given request: at the limit, every
+    /// holder would be waiting for a permit only another holder can release.
+    ///
+    /// `item` is what the request covers, a payload when storing and a claim when retrieving.
+    fn acquire<'a>(
+        &'a self,
+        item: &'a Item,
+    ) -> BoxFuture<'a, Result<StorageDriverPermit, StorageDriverError>>;
+}
+
+const DEFAULT_MAX_DRIVER_OPERATIONS: usize = 64;
+const DEFAULT_MAX_OPERATIONS_PER_MESSAGE: usize = 8;
+
+fn check_limit(value: usize, name: &str) -> Result<(), ExternalStorageConfigError> {
+    if value == 0 {
+        return Err(ExternalStorageConfigError(format!(
+            "{name} must be at least 1"
+        )));
+    }
+    Ok(())
+}
+
+/// The external storage configuration is not usable.
+#[derive(Debug, thiserror::Error)]
+#[error("Invalid external storage configuration: {0}")]
+pub struct ExternalStorageConfigError(String);
+
+/// Limits on how many external storage requests may be in flight at once.
+// Crate-private, along with the methods that set and read it, until the SDK enforces these limits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub(crate) struct ExternalStorageConcurrency {
+    /// Maximum requests in flight at once across every driver registered on the owning
+    /// [`ExternalStorage`]. Each worker and each client gets its own concurrency limit of this
+    /// size. Defaults to 64.
+    pub max_driver_operations: usize,
+    /// Maximum requests in flight at once on behalf of a single message, such as one activation,
+    /// activity task, Nexus operation, or client request. Every message gets its own concurrency
+    /// limit of this size, which stops a message carrying many large payloads from starving the
+    /// rest. Defaults to 8.
+    pub max_operations_per_message: usize,
+}
+
+impl Default for ExternalStorageConcurrency {
+    fn default() -> Self {
+        Self {
+            max_driver_operations: DEFAULT_MAX_DRIVER_OPERATIONS,
+            max_operations_per_message: DEFAULT_MAX_OPERATIONS_PER_MESSAGE,
+        }
+    }
+}
+
+#[bon::bon]
+impl ExternalStorageConcurrency {
+    /// Create concurrency limits. Each must be at least 1, and each defaults when omitted.
+    #[allow(dead_code)]
+    #[builder]
+    pub(crate) fn new(
+        #[builder(default = DEFAULT_MAX_DRIVER_OPERATIONS)] max_driver_operations: usize,
+        #[builder(default = DEFAULT_MAX_OPERATIONS_PER_MESSAGE)] max_operations_per_message: usize,
+    ) -> Result<Self, ExternalStorageConfigError> {
+        check_limit(max_driver_operations, "max_driver_operations")?;
+        check_limit(max_operations_per_message, "max_operations_per_message")?;
+        Ok(Self {
+            max_driver_operations,
+            max_operations_per_message,
+        })
+    }
+}
+
 /// Context given to [`StorageDriver::store`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, bon::Builder)]
+#[builder(state_mod(vis = "pub"))]
 #[non_exhaustive]
 pub struct StorageDriverStoreContext {
-    /// The execution the payloads are being stored on behalf of, when there is one.
+    /// The execution the payloads are being stored on behalf of. `None` when the SDK cannot tell,
+    /// such as when an activity is completed through the client by its task token.
     pub target: Option<StorageDriverTargetInfo>,
+    /// The namespace of the client or worker performing the store. `None` when it is not known.
+    pub namespace: Option<String>,
+    /// Limiter for this driver's store requests.
+    pub limiter: Arc<dyn StorageDriverLimiter<Payload>>,
+}
+
+impl fmt::Debug for StorageDriverStoreContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StorageDriverStoreContext")
+            .field("target", &self.target)
+            .field("namespace", &self.namespace)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Context given to [`StorageDriverSelector::select_driver`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, bon::Builder)]
+#[builder(state_mod(vis = "pub"))]
 #[non_exhaustive]
 pub struct StorageDriverSelectContext {
-    /// The execution the payload is being stored on behalf of, when there is one.
+    /// The execution the payload is being stored on behalf of. `None` when the SDK cannot tell,
+    /// such as when an activity is completed through the client by its task token.
     pub target: Option<StorageDriverTargetInfo>,
+    /// The namespace of the client or worker performing the store. `None` when it is not known.
+    pub namespace: Option<String>,
 }
 
 /// Context given to [`StorageDriver::retrieve`].
@@ -92,9 +216,52 @@ pub struct StorageDriverSelectContext {
 /// This deliberately carries no target. A payload must be retrievable from its
 /// [`StorageDriverClaim`] alone, since the same payload can be read from a different execution than
 /// the one that stored it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, bon::Builder)]
+#[builder(state_mod(vis = "pub"))]
 #[non_exhaustive]
-pub struct StorageDriverRetrieveContext {}
+pub struct StorageDriverRetrieveContext {
+    /// Limiter for this driver's retrieve requests.
+    pub limiter: Arc<dyn StorageDriverLimiter<StorageDriverClaim>>,
+}
+
+impl fmt::Debug for StorageDriverRetrieveContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StorageDriverRetrieveContext")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Returned as errors from storage drivers.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum StorageDriverError {
+    /// Any driver failure.
+    Other(anyhow::Error),
+}
+
+impl StorageDriverError {
+    /// The error the driver reported.
+    pub fn into_source(self) -> anyhow::Error {
+        match self {
+            Self::Other(source) => source,
+        }
+    }
+}
+
+impl<E> From<E> for StorageDriverError
+where
+    E: Into<anyhow::Error>,
+{
+    fn from(source: E) -> Self {
+        Self::Other(source.into())
+    }
+}
+
+impl From<StorageDriverError> for ExternalStorageError {
+    fn from(error: StorageDriverError) -> Self {
+        Self::Driver(error.into_source())
+    }
+}
 
 /// Stores and retrieves payloads in an external storage system.
 ///
@@ -116,7 +283,7 @@ pub trait StorageDriver: Send + Sync {
         &self,
         context: &StorageDriverStoreContext,
         payloads: Vec<Payload>,
-    ) -> BoxFuture<'static, Result<Vec<StorageDriverClaim>, ExternalStorageError>>;
+    ) -> BoxFuture<'static, Result<Vec<StorageDriverClaim>, StorageDriverError>>;
 
     /// Retrieve the payloads for the given claims, returning one payload per claim in the same
     /// order.
@@ -124,7 +291,7 @@ pub trait StorageDriver: Send + Sync {
         &self,
         context: &StorageDriverRetrieveContext,
         claims: Vec<StorageDriverClaim>,
-    ) -> BoxFuture<'static, Result<Vec<Payload>, ExternalStorageError>>;
+    ) -> BoxFuture<'static, Result<Vec<Payload>, StorageDriverError>>;
 }
 
 /// Chooses which driver stores a payload, or returns `None` to pass the payload through.
@@ -137,42 +304,35 @@ pub trait StorageDriverSelector: Send + Sync {
     ) -> Option<Arc<dyn StorageDriver>>;
 }
 
-/// Failures raised by the external storage machinery.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum ExternalStorageError {
-    /// A reference to externally stored data was found, but no external storage is configured to
-    /// retrieve it.
-    #[error(
-        "[TMPRL1105] Encountered a reference to a payload in external storage, but no external \
-         storage is configured to retrieve it"
-    )]
-    NotConfigured,
-    /// A payload is marked as a reference but its contents cannot be read as one.
-    #[error("Invalid external storage reference: {0}")]
-    InvalidReference(#[source] Box<dyn std::error::Error + Send + Sync>),
-    /// The configuration is not usable.
-    #[error("Invalid external storage configuration: {0}")]
-    InvalidConfiguration(String),
-    /// A driver failed to store or retrieve.
-    #[error("Storage driver error: {0}")]
-    Driver(#[source] Box<dyn std::error::Error + Send + Sync>),
-}
-
-/// Configuration for offloading large payloads to an external storage system.
+/// Configuration for offloading large payloads to an external storage system instead of sending
+/// them inline to the Temporal server.
 ///
-/// This and the driver and selector traits it holds are defined in this crate only so that it can
-/// be configured on a [`DataConverter`](crate::data_converters::DataConverter). Drivers are
-/// implemented and invoked outside of WASM, by the worker and client, never from workflow code.
+/// A payload at or above [`Self::payload_size_threshold`] is handed to a [`StorageDriver`] and
+/// replaced on the wire by a small reference to what the driver stored. Workers and clients swap
+/// references back for the payloads they point at when they read them, except that a workflow's
+/// fetched history is returned as stored, references included. Configure it with
+/// [`DataConverter::with_external_storage`](crate::data_converters::DataConverter::with_external_storage).
+/// Drivers are called by the worker and the client, never from workflow code.
 ///
 /// Validated when constructed rather than when used, so a misconfiguration surfaces at startup
 /// instead of on the first payload large enough to offload.
+///
+/// # Limitations
+///
+/// This API is experimental and may change without notice. For now:
+///
+/// - Up to 8 of a message's payload fields are stored or retrieved at once. Storage requests are not
+///   otherwise limited.
+/// - References are not passed through the payload codec, so the
+///   [`claim_data`](StorageDriverClaim::claim_data) they carry is written to history unencrypted,
+///   and a reference that another SDK encoded with a codec is not recognized.
+/// - Replaying a workflow stores its payloads again.
 #[derive(Clone)]
 pub struct ExternalStorage {
     drivers: Vec<Arc<dyn StorageDriver>>,
-    drivers_by_name: HashMap<String, Arc<dyn StorageDriver>>,
     driver_selector: Arc<dyn StorageDriverSelector>,
     payload_size_threshold: usize,
+    concurrency: ExternalStorageConcurrency,
 }
 
 impl fmt::Debug for ExternalStorage {
@@ -183,13 +343,14 @@ impl fmt::Debug for ExternalStorage {
                 &self.drivers.iter().map(|d| d.name()).collect::<Vec<_>>(),
             )
             .field("payload_size_threshold", &self.payload_size_threshold)
+            .field("concurrency", &self.concurrency)
             .finish_non_exhaustive()
     }
 }
 
 impl ExternalStorage {
     /// Configure external storage with a single driver that stores every eligible payload.
-    pub fn new(driver: Arc<dyn StorageDriver>) -> Result<Self, ExternalStorageError> {
+    pub fn new(driver: Arc<dyn StorageDriver>) -> Result<Self, ExternalStorageConfigError> {
         let selected = Arc::clone(&driver);
         Self::with_selector(vec![driver], Arc::new(SingleDriverSelector(selected)))
     }
@@ -201,36 +362,33 @@ impl ExternalStorage {
     pub fn with_selector(
         drivers: Vec<Arc<dyn StorageDriver>>,
         driver_selector: Arc<dyn StorageDriverSelector>,
-    ) -> Result<Self, ExternalStorageError> {
+    ) -> Result<Self, ExternalStorageConfigError> {
         if drivers.is_empty() {
-            return Err(ExternalStorageError::InvalidConfiguration(
+            return Err(ExternalStorageConfigError(
                 "at least one driver is required".to_owned(),
             ));
         }
-        let mut drivers_by_name = HashMap::with_capacity(drivers.len());
+        let mut names = HashSet::with_capacity(drivers.len());
         for driver in &drivers {
             let name = driver.name();
             // The name is the routing key written into history, so a driver without one can never
             // be resolved on the retrieval side.
             if name.is_empty() {
-                return Err(ExternalStorageError::InvalidConfiguration(
+                return Err(ExternalStorageConfigError(
                     "driver name cannot be empty".to_owned(),
                 ));
             }
-            if drivers_by_name
-                .insert(name.to_owned(), Arc::clone(driver))
-                .is_some()
-            {
-                return Err(ExternalStorageError::InvalidConfiguration(format!(
+            if !names.insert(name) {
+                return Err(ExternalStorageConfigError(format!(
                     "multiple drivers given with name '{name}'"
                 )));
             }
         }
         Ok(Self {
             drivers,
-            drivers_by_name,
             driver_selector,
             payload_size_threshold: DEFAULT_PAYLOAD_SIZE_THRESHOLD,
+            concurrency: ExternalStorageConcurrency::default(),
         })
     }
 
@@ -241,6 +399,28 @@ impl ExternalStorage {
     pub fn with_payload_size_threshold(mut self, payload_size_threshold: usize) -> Self {
         self.payload_size_threshold = payload_size_threshold;
         self
+    }
+
+    /// Set the limits on how many storage requests may be in flight at once.
+    #[allow(dead_code)]
+    #[must_use]
+    pub(crate) fn with_concurrency(mut self, concurrency: ExternalStorageConcurrency) -> Self {
+        self.concurrency = concurrency;
+        self
+    }
+
+    /// The limits on how many storage requests may be in flight at once.
+    #[allow(dead_code)]
+    pub(crate) fn concurrency(&self) -> &ExternalStorageConcurrency {
+        &self.concurrency
+    }
+
+    /// How many of one message's payload fields may be stored or retrieved at once.
+    // Hidden rather than crate-private because the SDK applies it from another crate. Remove once
+    // the concurrency configuration is public.
+    #[doc(hidden)]
+    pub fn max_operations_per_message(&self) -> usize {
+        self.concurrency.max_operations_per_message
     }
 
     /// The registered drivers.
@@ -260,7 +440,7 @@ impl ExternalStorage {
 
     /// The driver registered under the given name, if any.
     pub fn driver(&self, name: &str) -> Option<&Arc<dyn StorageDriver>> {
-        self.drivers_by_name.get(name)
+        self.drivers.iter().find(|d| d.name() == name)
     }
 }
 
@@ -294,14 +474,14 @@ mod tests {
             &self,
             _context: &StorageDriverStoreContext,
             _payloads: Vec<Payload>,
-        ) -> BoxFuture<'static, Result<Vec<StorageDriverClaim>, ExternalStorageError>> {
+        ) -> BoxFuture<'static, Result<Vec<StorageDriverClaim>, StorageDriverError>> {
             Box::pin(future::ready(Ok(vec![])))
         }
         fn retrieve(
             &self,
             _context: &StorageDriverRetrieveContext,
             _claims: Vec<StorageDriverClaim>,
-        ) -> BoxFuture<'static, Result<Vec<Payload>, ExternalStorageError>> {
+        ) -> BoxFuture<'static, Result<Vec<Payload>, StorageDriverError>> {
             Box::pin(future::ready(Ok(vec![])))
         }
     }
@@ -323,21 +503,66 @@ mod tests {
     }
 
     #[test]
+    fn concurrency_defaults_to_the_spec_values_and_each_limit_overrides_alone() {
+        // The spec's defaults; `#[non_exhaustive]` makes the builder the only way to set one limit
+        // without restating the other.
+        let defaults = ExternalStorageConcurrency::default();
+        assert_eq!(defaults.max_driver_operations, 64);
+        assert_eq!(defaults.max_operations_per_message, 8);
+        assert_eq!(
+            ExternalStorage::new(Arc::new(FakeDriver("mem")))
+                .unwrap()
+                .concurrency(),
+            &defaults
+        );
+
+        let only_shared = ExternalStorageConcurrency::builder()
+            .max_driver_operations(10)
+            .build()
+            .unwrap();
+        assert_eq!(only_shared.max_driver_operations, 10);
+        assert_eq!(only_shared.max_operations_per_message, 8);
+
+        let only_message = ExternalStorageConcurrency::builder()
+            .max_operations_per_message(2)
+            .build()
+            .unwrap();
+        assert_eq!(only_message.max_driver_operations, 64);
+        assert_eq!(only_message.max_operations_per_message, 2);
+    }
+
+    #[test]
+    fn a_limit_of_zero_is_rejected() {
+        assert!(matches!(
+            ExternalStorageConcurrency::builder()
+                .max_driver_operations(0)
+                .build(),
+            Err(ExternalStorageConfigError(_))
+        ));
+        assert!(matches!(
+            ExternalStorageConcurrency::builder()
+                .max_operations_per_message(0)
+                .build(),
+            Err(ExternalStorageConfigError(_))
+        ));
+    }
+
+    #[test]
     fn configuration_is_validated_when_built() {
         assert!(matches!(
             ExternalStorage::with_selector(vec![], Arc::new(NullSelector)),
-            Err(ExternalStorageError::InvalidConfiguration(_))
+            Err(ExternalStorageConfigError(_))
         ));
         assert!(matches!(
             ExternalStorage::with_selector(vec![driver("")], Arc::new(NullSelector)),
-            Err(ExternalStorageError::InvalidConfiguration(_))
+            Err(ExternalStorageConfigError(_))
         ));
         assert!(matches!(
             ExternalStorage::with_selector(
                 vec![driver("dup"), driver("dup")],
                 Arc::new(NullSelector)
             ),
-            Err(ExternalStorageError::InvalidConfiguration(_))
+            Err(ExternalStorageConfigError(_))
         ));
     }
 }

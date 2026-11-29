@@ -1,5 +1,5 @@
 use crate::{
-    PollError, PollWorkflowOptions, Worker, advance_fut,
+    PollError, PollWorkflowOptions, Worker, WorkflowErrorType, advance_fut,
     internal_flags::CoreInternalFlags,
     job_assert,
     replay::{TestHistoryBuilder, canned_histories, default_act_sched, default_wes_attribs},
@@ -7,10 +7,10 @@ use crate::{
         CounterRecordingMeter, FakeWfResponses, MockPollCfg, MocksHolder, ResponseType, WorkerExt,
         WorkerTestHelpers,
         WorkflowCachingPolicy::{self, AfterEveryReply, NonSticky},
-        build_fake_worker, build_mock_pollers, build_multihist_mock_sg, drain_pollers_and_shutdown,
-        fanout_tasks, gen_assert_and_fail, gen_assert_and_reply, hist_to_poll_resp, mock_worker,
-        poll_and_reply, poll_and_reply_clears_outstanding_evicts, schedule_local_activity_cmd,
-        single_hist_mock_sg, start_timer_cmd, test_worker_cfg,
+        build_fake_worker, build_mock_pollers, build_multihist_mock_sg, fanout_tasks,
+        gen_assert_and_fail, gen_assert_and_reply, hist_to_poll_resp, mock_worker, poll_and_reply,
+        poll_and_reply_clears_outstanding_evicts, schedule_local_activity_cmd, single_hist_mock_sg,
+        start_timer_cmd, test_worker_cfg,
     },
     worker::{
         PollerBehavior, SlotMarkUsedContext, SlotReleaseContext, SlotReservationContext,
@@ -20,6 +20,7 @@ use crate::{
 };
 use futures_util::{FutureExt, stream};
 use mockall::TimesRange;
+use parking_lot::Mutex;
 use rstest::{fixture, rstest};
 use siphasher::sip::SipHasher13;
 use std::{
@@ -45,7 +46,8 @@ use temporalio_common::{
             common::{VersioningIntent, extract_local_activity_marker_details},
             workflow_activation::{
                 FireTimer, InitializeWorkflow, ResolveActivity, UpdateRandomSeed,
-                WorkflowActivationJob, remove_from_cache::EvictionReason, workflow_activation_job,
+                WorkflowActivation, WorkflowActivationJob, remove_from_cache::EvictionReason,
+                workflow_activation_job,
             },
             workflow_commands::{
                 ActivityCancellationType, CancelTimer, CompleteWorkflowExecution,
@@ -59,9 +61,10 @@ use temporalio_common::{
         temporal::api::{
             command::v1::command::Attributes,
             common::v1::{Payload, RetryPolicy},
-            enums::v1::{CommandType, EventType, WorkflowTaskFailedCause},
+            enums::v1::{CommandType, EventType, RetryState, WorkflowTaskFailedCause},
             failure::v1::Failure,
             history::v1::{
+                ActivityTaskFailedEventAttributes, ActivityTaskTimedOutEventAttributes,
                 TimerFiredEventAttributes, WorkflowPropertiesModifiedExternallyEventAttributes,
                 history_event,
             },
@@ -474,6 +477,133 @@ async fn started_activity_cancellation_abandon(hist_batches: &'static [usize]) {
     verify_activity_cancellation(&core, activity_id, ActivityCancellationType::Abandon).await;
 }
 
+#[derive(Clone, Copy)]
+enum LateActivityEvent {
+    Started,
+    Completed,
+    Failed,
+    TimedOut,
+}
+
+// The server keeps running an abandoned activity, so whatever eventually happens to it still lands
+// in history after the workflow was told the activity was cancelled.
+#[rstest]
+#[case::scheduled_then_completed(false, &[LateActivityEvent::Started, LateActivityEvent::Completed])]
+#[case::scheduled_then_failed(false, &[LateActivityEvent::Started, LateActivityEvent::Failed])]
+#[case::scheduled_then_timed_out(false, &[LateActivityEvent::Started, LateActivityEvent::TimedOut])]
+#[case::scheduled_then_timed_out_unstarted(false, &[LateActivityEvent::TimedOut])]
+#[case::started_then_completed(true, &[LateActivityEvent::Completed])]
+#[case::started_then_failed(true, &[LateActivityEvent::Failed])]
+#[case::started_then_timed_out(true, &[LateActivityEvent::TimedOut])]
+#[tokio::test]
+async fn abandoned_activity_ignores_late_events(
+    #[case] started_before_abandon: bool,
+    #[case] late_events: &[LateActivityEvent],
+    #[values(false, true)] replay: bool,
+) {
+    let activity_seq = 1;
+    let timer_seq = 1;
+
+    let mut t = TestHistoryBuilder::default();
+    t.add_by_type(EventType::WorkflowExecutionStarted);
+    t.add_full_wf_task();
+    let scheduled_event_id = t.add_activity_task_scheduled(activity_seq.to_string());
+    let mut started_event_id = if started_before_abandon {
+        t.add_activity_task_started(scheduled_event_id)
+    } else {
+        0
+    };
+    t.add_we_signaled("abandon", vec![]);
+    t.add_full_wf_task();
+    let timer_started_event_id = t.add_timer_started(timer_seq.to_string());
+    for event in late_events {
+        match event {
+            LateActivityEvent::Started => {
+                started_event_id = t.add_activity_task_started(scheduled_event_id);
+            }
+            LateActivityEvent::Completed => {
+                t.add_activity_task_completed(
+                    scheduled_event_id,
+                    started_event_id,
+                    Default::default(),
+                );
+            }
+            LateActivityEvent::Failed => {
+                t.add(ActivityTaskFailedEventAttributes {
+                    scheduled_event_id,
+                    started_event_id,
+                    failure: Some(Failure {
+                        message: "failed after being abandoned".to_string(),
+                        ..Default::default()
+                    }),
+                    retry_state: RetryState::MaximumAttemptsReached.into(),
+                    ..Default::default()
+                });
+            }
+            LateActivityEvent::TimedOut => {
+                t.add(ActivityTaskTimedOutEventAttributes {
+                    scheduled_event_id,
+                    started_event_id,
+                    retry_state: RetryState::Timeout.into(),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    t.add_full_wf_task();
+    t.add_timer_fired(timer_started_event_id, timer_seq.to_string());
+    t.add_full_wf_task();
+    t.add_workflow_execution_completed();
+
+    let response_batches = if replay {
+        vec![ResponseType::AllHistory]
+    } else {
+        vec![1.into(), 2.into(), 3.into(), 4.into()]
+    };
+    let core = build_fake_worker("fake_wf_id", t, response_batches);
+
+    poll_and_reply(
+        &core,
+        NonSticky,
+        &[
+            gen_assert_and_reply(
+                &job_assert!(workflow_activation_job::Variant::InitializeWorkflow(_)),
+                vec![
+                    ScheduleActivity {
+                        seq: activity_seq,
+                        activity_id: activity_seq.to_string(),
+                        cancellation_type: ActivityCancellationType::Abandon as i32,
+                        ..default_act_sched()
+                    }
+                    .into(),
+                ],
+            ),
+            gen_assert_and_reply(
+                &job_assert!(workflow_activation_job::Variant::SignalWorkflow(_)),
+                vec![RequestCancelActivity { seq: activity_seq }.into()],
+            ),
+            gen_assert_and_reply(
+                &job_assert!(workflow_activation_job::Variant::ResolveActivity(
+                    ResolveActivity {
+                        result: Some(ActivityResolution {
+                            status: Some(activity_resolution::Status::Cancelled(..)),
+                        }),
+                        ..
+                    }
+                )),
+                vec![start_timer_cmd(timer_seq, Duration::from_secs(1))],
+            ),
+            // The activity was already resolved as cancelled, so the late events must not resolve
+            // it again.
+            gen_assert_and_reply(
+                &job_assert!(workflow_activation_job::Variant::FireTimer(_)),
+                vec![CompleteWorkflowExecution { result: None }.into()],
+            ),
+        ],
+    )
+    .await;
+}
+
 #[rstest(hist_batches, case::incremental(&[1, 3]), case::replay(&[3]))]
 #[tokio::test]
 async fn scheduled_activity_cancellation_try_cancel_task_canceled(hist_batches: &'static [usize]) {
@@ -756,7 +886,7 @@ async fn complete_activation_with_failure(
         ],
     )
     .await;
-    core.shutdown().await;
+    core.drain_pollers_and_shutdown().await;
 }
 
 #[rstest(hist_batches, case::incremental(&[1, 2]), case::replay(&[2]))]
@@ -1058,7 +1188,7 @@ async fn lots_of_workflows() {
         }
     });
     join!(killer, poller);
-    worker.shutdown().await;
+    worker.drain_pollers_and_shutdown_ref().await;
 }
 
 #[rstest(hist_batches, case::incremental(&[1, 2]), case::replay(&[2]))]
@@ -1136,7 +1266,7 @@ async fn complete_after_eviction() {
     .await
     .unwrap();
 
-    core.shutdown().await;
+    core.drain_pollers_and_shutdown().await;
 }
 
 #[tokio::test]
@@ -1162,7 +1292,68 @@ async fn sends_appropriate_sticky_task_queue_responses() {
     ))
     .await
     .unwrap();
-    core.shutdown().await;
+    core.drain_pollers_and_shutdown().await;
+}
+
+#[tokio::test]
+async fn completions_carry_workflow_resource_id() {
+    let t = canned_histories::single_timer("1");
+    let mut mock_cfg =
+        MockPollCfg::from_resp_batches("resource-wf", t, [1, 2], mock_worker_client());
+    mock_cfg.num_expected_completions = Some(2.into());
+    mock_cfg.completion_asserts_from_expectations(|mut asserts| {
+        asserts
+            .then(|wft| assert_eq!(wft.resource_id, "workflow:resource-wf"))
+            .then(|wft| assert_eq!(wft.resource_id, "workflow:resource-wf"));
+    });
+    let mut mock = build_mock_pollers(mock_cfg);
+    mock.worker_cfg(|wc| wc.max_cached_workflows = 1);
+    let core = mock_worker(mock);
+
+    let activation = core.poll_workflow_activation().await.unwrap();
+    core.complete_workflow_activation(WorkflowActivationCompletion::from_cmd(
+        activation.run_id,
+        start_timer_cmd(1, Duration::from_secs(1)),
+    ))
+    .await
+    .unwrap();
+    let activation = core.poll_workflow_activation().await.unwrap();
+    core.complete_workflow_activation(WorkflowActivationCompletion::from_cmd(
+        activation.run_id,
+        CompleteWorkflowExecution { result: None }.into(),
+    ))
+    .await
+    .unwrap();
+    core.drain_pollers_and_shutdown().await;
+}
+
+#[tokio::test]
+async fn task_failures_carry_workflow_resource_id() {
+    let t = canned_histories::single_timer("1");
+    let mut mock_client = mock_worker_client();
+    mock_client
+        .expect_fail_workflow_task()
+        .times(1)
+        .returning(|task, _, _| {
+            assert_eq!(task.resource_id, "workflow:resource-wf");
+            Ok(Default::default())
+        });
+    let mock_cfg =
+        MockPollCfg::from_resp_batches("resource-wf", t, [ResponseType::AllHistory], mock_client);
+    let core = mock_worker(build_mock_pollers(mock_cfg));
+
+    let activation = core.poll_workflow_activation().await.unwrap();
+    core.complete_workflow_activation(WorkflowActivationCompletion::fail(
+        activation.run_id,
+        Failure {
+            message: "Simulated workflow task failure".to_string(),
+            ..Default::default()
+        },
+        None,
+    ))
+    .await
+    .unwrap();
+    core.drain_pollers_and_shutdown().await;
 }
 
 #[tokio::test]
@@ -1250,6 +1441,7 @@ async fn buffered_work_drained_on_shutdown() {
         ))
         .await
         .unwrap();
+        core.drain_workflow_poller().await;
     };
     let complete_first = async move {
         // If the first complete is sent too fast, we may not have had a chance to buffer work.
@@ -1323,7 +1515,196 @@ async fn fail_wft_then_recover() {
     ))
     .await
     .unwrap();
-    core.shutdown().await;
+    core.drain_pollers_and_shutdown().await;
+}
+
+/// Runs the tasks of `mh` with `WorkflowErrorType::Nondeterminism` in `workflow_failure_errors`,
+/// so nondeterminism fails the workflow rather than the task, and completes each activation with
+/// `lang` until the run is evicted. Returns the type of each command of each completion, with the
+/// message of its failure if any.
+async fn run_failing_workflow_on_nondeterminism(
+    mut mh: MockPollCfg,
+    mut lang: impl FnMut(&WorkflowActivation) -> WorkflowActivationCompletion,
+) -> Vec<Vec<(CommandType, Option<String>)>> {
+    let sent = Arc::new(Mutex::new(vec![]));
+    let kept = sent.clone();
+    mh.completion_mock_fn = Some(Box::new(move |c| {
+        let commands = c.commands.iter().map(|command| {
+            let failure = match &command.attributes {
+                Some(Attributes::FailWorkflowExecutionCommandAttributes(fail)) => {
+                    fail.failure.as_ref().map(|failure| failure.message.clone())
+                }
+                _ => None,
+            };
+            (command.command_type(), failure)
+        });
+        kept.lock().push(commands.collect::<Vec<_>>());
+        Ok(Default::default())
+    }));
+    let mut mock = build_mock_pollers(mh);
+    mock.worker_cfg(|wc| {
+        wc.max_cached_workflows = 1;
+        wc.workflow_failure_errors = HashSet::from([WorkflowErrorType::Nondeterminism]);
+    });
+    let core = mock_worker(mock);
+
+    loop {
+        let act = core.poll_workflow_activation().await.unwrap();
+        if act.is_only_eviction() {
+            core.complete_workflow_activation(WorkflowActivationCompletion::empty(act.run_id))
+                .await
+                .unwrap();
+            break;
+        }
+        core.complete_workflow_activation(lang(&act)).await.unwrap();
+    }
+    core.drain_pollers_and_shutdown().await;
+    sent.lock().clone()
+}
+
+/// Fails `act` with the nondeterminism error that lang found.
+fn langs_nondeterminism_failure(act: &WorkflowActivation) -> WorkflowActivationCompletion {
+    WorkflowActivationCompletion::fail(
+        act.run_id.clone(),
+        "changed".into(),
+        Some(WorkflowTaskFailedCause::NonDeterministicError),
+    )
+}
+
+/// Returns the completions that the server must get for lang's nondeterminism failure: one,
+/// with only that fail command.
+fn fails_with_langs_error() -> Vec<Vec<(CommandType, Option<String>)>> {
+    let fail = (
+        CommandType::FailWorkflowExecution,
+        Some("changed".to_string()),
+    );
+    vec![vec![fail]]
+}
+
+/// The first event in history after the task that lang fails.
+#[derive(Clone, Copy, Debug)]
+enum EventAfterTheFailure {
+    TimerStarted,
+    LocalActivityMarker,
+}
+
+// Lang's error is the cause, so the workflow fails once, with that error. The events that follow
+// must not fail the workflow again, activate lang again, or replace the cause.
+#[rstest]
+#[case::timer(EventAfterTheFailure::TimerStarted)]
+#[case::local_activity_marker(EventAfterTheFailure::LocalActivityMarker)]
+#[tokio::test]
+async fn a_nondeterminism_failure_fails_the_workflow_once_with_langs_error(
+    #[case] event: EventAfterTheFailure,
+) {
+    let mut t = TestHistoryBuilder::default();
+    t.add_by_type(EventType::WorkflowExecutionStarted);
+    t.add_full_wf_task();
+    if let EventAfterTheFailure::LocalActivityMarker = event {
+        t.add_local_activity_result_marker(1, "1", "done".into());
+    }
+    let started = t.add_timer_started("1".to_string());
+    t.add_timer_fired(started, "1".to_string());
+    t.add_workflow_task_scheduled_and_started();
+    // All of history comes in one poll, so lang fails the first activation while replaying.
+    let mh = MockPollCfg::from_resp_batches(
+        "fake_wf_id",
+        t,
+        [ResponseType::AllHistory],
+        mock_worker_client(),
+    );
+    let sent = run_failing_workflow_on_nondeterminism(mh, langs_nondeterminism_failure).await;
+    assert_eq!(
+        sent,
+        fails_with_langs_error(),
+        "Expected exactly one completion, containing only a FailWorkflowExecution with lang's error"
+    );
+}
+
+// History already records the commands that a replayed task sent before lang failed it. Sending
+// them again would start a second timer with the same id.
+#[tokio::test]
+async fn a_nondeterminism_failure_in_a_later_activation_of_a_replayed_task_sends_one_command() {
+    let mut t = TestHistoryBuilder::default();
+    t.add_by_type(EventType::WorkflowExecutionStarted);
+    t.add_full_wf_task();
+    let started = t.add_timer_started("1".to_string());
+    t.add_local_activity_result_marker(1, "1", "done".into());
+    t.add_timer_fired(started, "1".to_string());
+    t.add_workflow_task_scheduled_and_started();
+    let mh = MockPollCfg::from_resp_batches(
+        "fake_wf_id",
+        t,
+        [ResponseType::AllHistory],
+        mock_worker_client(),
+    );
+    // The local activity resolves from its marker, so lang gets a second activation in task 1.
+    let lang = |act: &WorkflowActivation| match &act.jobs[0].variant {
+        Some(workflow_activation_job::Variant::InitializeWorkflow(_)) => {
+            let commands = vec![
+                start_timer_cmd(1, Duration::from_secs(1)),
+                schedule_local_activity_cmd(
+                    1,
+                    "1",
+                    ActivityCancellationType::TryCancel,
+                    Duration::from_secs(60),
+                ),
+            ];
+            WorkflowActivationCompletion::from_cmds(act.run_id.clone(), commands)
+        }
+        _ => langs_nondeterminism_failure(act),
+    };
+    let sent = run_failing_workflow_on_nondeterminism(mh, lang).await;
+    assert_eq!(
+        sent,
+        fails_with_langs_error(),
+        "Expected exactly one completion, containing only a FailWorkflowExecution with lang's error"
+    );
+}
+
+// History has no event for the commands of a live task, so the server must get them with the
+// failure.
+#[tokio::test]
+async fn a_nondeterminism_failure_in_a_later_activation_of_a_live_task_keeps_its_commands() {
+    let mut t = TestHistoryBuilder::default();
+    t.add_by_type(EventType::WorkflowExecutionStarted);
+    t.add_workflow_task_scheduled_and_started();
+    let mh = MockPollCfg::from_resp_batches(
+        "fake_wf_id",
+        t,
+        [ResponseType::AllHistory],
+        mock_worker_client(),
+    );
+    // A cancel of an activity that Core never sent resolves at once, in a second activation.
+    let lang = |act: &WorkflowActivation| match &act.jobs[0].variant {
+        Some(workflow_activation_job::Variant::InitializeWorkflow(_)) => {
+            let activity = ScheduleActivity {
+                seq: 2,
+                activity_id: "2".to_string(),
+                cancellation_type: ActivityCancellationType::TryCancel as i32,
+                ..default_act_sched()
+            };
+            let commands = vec![
+                start_timer_cmd(1, Duration::from_secs(1)),
+                activity.into(),
+                RequestCancelActivity { seq: 2 }.into(),
+            ];
+            WorkflowActivationCompletion::from_cmds(act.run_id.clone(), commands)
+        }
+        _ => langs_nondeterminism_failure(act),
+    };
+    let sent = run_failing_workflow_on_nondeterminism(mh, lang).await;
+    let timer = (CommandType::StartTimer, None);
+    let fail = (
+        CommandType::FailWorkflowExecution,
+        Some("changed".to_string()),
+    );
+    assert_eq!(
+        sent,
+        [vec![timer, fail]],
+        "Expected exactly one completion, containing the live task's StartTimer followed by a \
+         FailWorkflowExecution with lang's error"
+    );
 }
 
 #[tokio::test]
@@ -1357,7 +1738,7 @@ async fn default_wft_fail_cause_is_worker_unhandled() {
     .await
     .unwrap();
 
-    core.shutdown().await;
+    core.drain_pollers_and_shutdown().await;
 }
 
 #[tokio::test]
@@ -1447,7 +1828,7 @@ async fn lang_slower_than_wft_timeouts() {
     ))
     .await
     .unwrap();
-    core.shutdown().await;
+    core.drain_pollers_and_shutdown().await;
 }
 
 #[tokio::test]
@@ -1590,7 +1971,7 @@ async fn la_resolution_after_wft_not_found_during_eviction() {
     ))
     .await
     .unwrap();
-    core.shutdown().await;
+    core.drain_pollers_and_shutdown_ref().await;
 }
 
 fn la_cancel_mock_cfg() -> MockPollCfg {
@@ -1681,7 +2062,7 @@ async fn la_cancel_delivered_before_eviction_activation() {
     .unwrap();
     assert_eq!(core.cached_workflows().await, 0);
     assert_eq!(core.outstanding_workflow_tasks().await, 0);
-    drain_pollers_and_shutdown(&core).await;
+    core.drain_pollers_and_shutdown_ref().await;
 }
 
 #[rstest::rstest]
@@ -1804,7 +2185,7 @@ async fn eviction_requested_during_activation_cancels_la_before_evicting(
         advance_fut!(wf_poll);
     }
     assert_eq!(core.outstanding_workflow_tasks().await, 0);
-    drain_pollers_and_shutdown(&core).await;
+    core.drain_pollers_and_shutdown_ref().await;
 }
 
 #[tokio::test]
@@ -1926,7 +2307,7 @@ async fn abandoned_la_cancel_delivered_before_workflow_completion_eviction() {
     .await
     .unwrap();
     assert_eq!(core.cached_workflows().await, 0);
-    drain_pollers_and_shutdown(&core).await;
+    core.drain_pollers_and_shutdown_ref().await;
 }
 
 #[rstest]
@@ -2035,7 +2416,7 @@ async fn la_results_during_withheld_eviction_do_not_surface(
     .await
     .unwrap();
     assert_eq!(core.cached_workflows().await, 0);
-    drain_pollers_and_shutdown(&core).await;
+    core.drain_pollers_and_shutdown_ref().await;
 }
 
 #[tokio::test]
@@ -2082,7 +2463,7 @@ async fn la_result_before_its_cancel_is_polled_releases_withheld_eviction() {
     // Core's local-activity polling discards the stale cancellation without returning it to lang.
     // The drain helper verifies this implicitly by requiring the next activity poll to return
     // PollError::ShutDown.
-    drain_pollers_and_shutdown(&core).await;
+    core.drain_pollers_and_shutdown().await;
 }
 
 #[rstest]
@@ -2155,7 +2536,7 @@ async fn la_success_after_its_cancel_is_polled_does_not_surface(
         advance_fut!(wf_poll);
     }
     assert_eq!(core.outstanding_workflow_tasks().await, 0);
-    drain_pollers_and_shutdown(&core).await;
+    core.drain_pollers_and_shutdown_ref().await;
 }
 
 #[tokio::test]
@@ -2208,7 +2589,7 @@ async fn queued_la_cancelled_by_eviction_does_not_surface() {
     .await
     .unwrap();
     assert_eq!(core.cached_workflows().await, 0);
-    drain_pollers_and_shutdown(&core).await;
+    core.drain_pollers_and_shutdown_ref().await;
 }
 
 #[tokio::test]
@@ -2265,7 +2646,7 @@ async fn backing_off_la_cancelled_by_eviction_does_not_surface() {
         .await
         .unwrap();
     assert_eq!(core.cached_workflows().await, 0);
-    drain_pollers_and_shutdown(&core).await;
+    core.drain_pollers_and_shutdown().await;
 }
 
 #[tokio::test]
@@ -2332,7 +2713,7 @@ async fn queued_la_cancelled_by_workflow_completion_does_not_surface() {
         .await
         .unwrap();
     assert_eq!(core.cached_workflows().await, 0);
-    drain_pollers_and_shutdown(&core).await;
+    core.drain_pollers_and_shutdown().await;
 }
 
 #[tokio::test]
@@ -2385,7 +2766,7 @@ async fn tries_cancel_of_completed_activity() {
     .await
     .unwrap();
 
-    core.shutdown().await;
+    core.drain_pollers_and_shutdown().await;
 }
 
 #[tokio::test]
@@ -2438,7 +2819,7 @@ async fn failing_wft_doesnt_eat_permit_forever() {
         ))
         .await
         .unwrap();
-    worker.shutdown().await;
+    worker.drain_pollers_and_shutdown_ref().await;
     assert_eq!(worker.available_wft_permits(), Some(2));
 }
 
@@ -2529,7 +2910,7 @@ async fn cache_miss_will_fetch_history() {
         .await
         .unwrap();
     assert_eq!(worker.outstanding_workflow_tasks().await, 0);
-    worker.shutdown().await;
+    worker.drain_pollers_and_shutdown().await;
 }
 
 #[tokio::test]
@@ -2618,7 +2999,7 @@ async fn tasks_from_completion_are_delivered() {
     ))
     .await
     .unwrap();
-    core.shutdown().await;
+    core.drain_pollers_and_shutdown().await;
 }
 
 #[tokio::test]
@@ -2671,7 +3052,7 @@ async fn pagination_works_with_tasks_from_completion() {
     ))
     .await
     .unwrap();
-    core.shutdown().await;
+    core.drain_pollers_and_shutdown().await;
 }
 
 #[tokio::test]
@@ -2852,7 +3233,7 @@ async fn eviction_waits_until_replay_finished() {
     .await
     .unwrap();
 
-    core.shutdown().await;
+    core.drain_pollers_and_shutdown().await;
 }
 
 #[tokio::test]
@@ -2918,7 +3299,7 @@ async fn autocompletes_wft_no_work() {
         PollError::ShutDown
     );
 
-    core.shutdown().await;
+    core.drain_pollers_and_shutdown().await;
 }
 
 #[tokio::test]
@@ -2948,15 +3329,11 @@ async fn no_race_acquiring_permits() {
         .returning(|_, _| async move { Ok(Default::default()) }.boxed());
 
     let worker = Worker::new_test(
-        {
-            let mut cfg = test_worker_cfg()
-                .max_outstanding_workflow_tasks(2_usize)
-                .max_cached_workflows(0_usize)
-                .build()
-                .unwrap();
-            cfg.ignore_evicts_on_shutdown = false;
-            cfg
-        },
+        test_worker_cfg()
+            .max_outstanding_workflow_tasks(2_usize)
+            .max_cached_workflows(0_usize)
+            .build()
+            .unwrap(),
         mock_client,
     );
 
@@ -2993,9 +3370,6 @@ async fn no_race_acquiring_permits() {
     join!(poll_1_f, poll_2_f, other_f);
     // Deal with eviction due to cache being full
     worker.handle_eviction().await;
-    // Complete workflow (otherwise, this test can encounter a rare shutdown-related race that is
-    // only possible with the `ignore_evicts_on_shutdown` flag set true, as it is to make tests
-    // more convenient).
     let r = worker.poll_workflow_activation().await.unwrap();
     worker
         .complete_workflow_activation(WorkflowActivationCompletion::from_cmd(
@@ -3057,7 +3431,7 @@ async fn continue_as_new_preserves_some_values() {
         ))
         .await
         .unwrap();
-    worker.shutdown().await;
+    worker.drain_pollers_and_shutdown().await;
 }
 
 #[rstest]
@@ -3245,7 +3619,10 @@ async fn ensure_fetching_fail_during_complete_sends_task_failure() {
         })
         .times(1);
     mock.expect_fail_workflow_task()
-        .returning(|_, _, _| Ok(Default::default()))
+        .returning(|task, _, _| {
+            assert_eq!(task.resource_id, "workflow:fake_wf_id");
+            Ok(Default::default())
+        })
         .times(1);
 
     let mut mock = single_hist_mock_sg(wfid, t, [ResponseType::Raw(first_poll)], mock, true);
@@ -3266,8 +3643,11 @@ async fn ensure_fetching_fail_during_complete_sends_task_failure() {
             variant: Some(workflow_activation_job::Variant::RemoveFromCache(c)),
         }] if c.message.contains("Fetching history")
     );
+    core.complete_workflow_activation(WorkflowActivationCompletion::empty(wf_task.run_id))
+        .await
+        .unwrap();
 
-    core.shutdown().await;
+    core.drain_pollers_and_shutdown().await;
 }
 
 #[tokio::test]
@@ -3311,7 +3691,7 @@ async fn lang_internal_flags() {
     let act = core.poll_workflow_activation().await.unwrap();
     assert_matches!(act.available_internal_flags.as_slice(), [1, 2]);
     core.complete_execution(&act.run_id).await;
-    core.shutdown().await;
+    core.drain_pollers_and_shutdown().await;
 }
 
 #[tokio::test]
@@ -3394,6 +3774,10 @@ async fn core_internal_flags() {
                 .copied()
                 .collect::<HashSet<_>>(),
             CoreInternalFlags::all_except_too_high()
+                .filter(|f| {
+                    *f != CoreInternalFlags::DisableWorkflowTaskChunking
+                        || cfg!(feature = "disable_workflow_task_chunking")
+                })
                 .map(|f| f as u32)
                 .collect()
         );
@@ -3405,7 +3789,7 @@ async fn core_internal_flags() {
 
     let act = core.poll_workflow_activation().await.unwrap();
     core.complete_execution(&act.run_id).await;
-    core.shutdown().await;
+    core.drain_pollers_and_shutdown().await;
 }
 
 #[tokio::test]
@@ -3510,10 +3894,7 @@ async fn _do_post_terminal_commands_test(
     .await
     .unwrap();
 
-    core.initiate_shutdown();
-    let act = core.poll_workflow_activation().await;
-    assert_matches!(act.unwrap_err(), PollError::ShutDown);
-    core.shutdown().await;
+    core.drain_pollers_and_shutdown().await;
 }
 
 // Lang expects to always see jobs in this order:
@@ -3763,7 +4144,7 @@ async fn use_compatible_version_flag(
         .complete_workflow_activation(WorkflowActivationCompletion::from_cmd(r.run_id, cmd))
         .await
         .unwrap();
-    worker.shutdown().await;
+    worker.drain_pollers_and_shutdown().await;
 }
 
 #[tokio::test]
@@ -4192,7 +4573,7 @@ async fn unstored_wft_fetch_failure_doesnt_spam_task_fails() {
         core.poll_workflow_activation().await.unwrap_err(),
         PollError::ShutDown
     );
-    core.shutdown().await;
+    core.drain_pollers_and_shutdown().await;
     assert_eq!(fails.load(Ordering::Relaxed), 1);
     assert_eq!(
         meter.counter_total(
@@ -4268,7 +4649,7 @@ async fn cached_run_fetch_failure_doesnt_spam_task_fails() {
             .await
             .unwrap();
     }
-    core.shutdown().await;
+    core.drain_pollers_and_shutdown().await;
     assert_eq!(fails.load(Ordering::Relaxed), 1);
     assert_eq!(
         meter.counter_total(

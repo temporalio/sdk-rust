@@ -35,7 +35,6 @@ pub(super) struct WFStream {
 
     history_fetch_refcounter: Arc<HistfetchRC>,
     shutdown_token: CancellationToken,
-    ignore_evicts_on_shutdown: bool,
 
     metrics: MetricsContext,
 }
@@ -96,7 +95,6 @@ impl WFStream {
                 basics.metrics.clone(),
             ),
             shutdown_token: basics.shutdown_token,
-            ignore_evicts_on_shutdown: basics.worker_config.ignore_evicts_on_shutdown,
             metrics: basics.metrics,
             runs_needing_fetching: Default::default(),
             history_fetch_refcounter: Arc::new(HistfetchRC {}),
@@ -174,6 +172,7 @@ impl WFStream {
                                 run_id,
                                 report: Box::new(FailedActivationWFTReport::new(
                                     info.task_token,
+                                    info.workflow_id,
                                     info.attempt,
                                     WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure,
                                     ApiFailure::application_failure(message, true).into(),
@@ -422,18 +421,21 @@ impl WFStream {
             let mut maybe_wfts = maybe_ready_wft.unwrap_or_default();
             if let Some(first_wft) = maybe_wfts.pop() {
                 res = self.instantiate_or_update(first_wft);
-                // We accept that there might be query tasks remaining in the buffer if we evicted
-                // and re-instantiated here. It's likely those tasks are now invalidated anyway.
-                if maybe_buffered.has_tasks() && should_evict {
-                    warn!("There were leftover buffered tasks when evicting run");
-                }
             }
             // If there happened to be more than one buffered WFT for this run, move them into the
             // now-instantiated run's buffer.
-            for wft in maybe_wfts {
-                let should_be_nothing = self.instantiate_or_update(wft);
-                if should_be_nothing.is_some() {
-                    dbg_panic!("Extra buffered run should not have produced an activation");
+            for wft in maybe_wfts
+                .into_iter()
+                .chain(maybe_buffered.into_buffer_order())
+            {
+                // _instantiate_or_update may defer the first task for a history fetch, so
+                // a later task with full history can produce the first activation instead.
+                match self.instantiate_or_update(wft) {
+                    Some(activation) if res.is_none() => res = Some(activation),
+                    Some(_) => {
+                        dbg_panic!("Extra buffered run should not have produced an activation")
+                    }
+                    None => {}
                 }
             }
         }
@@ -608,10 +610,7 @@ impl WFStream {
                 // Don't exit if there are outstanding fetch requests
                 return false;
             }
-            let all_runs_ready = self
-                .runs
-                .handles()
-                .all(|r| !r.has_any_pending_work(self.ignore_evicts_on_shutdown, false));
+            let all_runs_ready = self.runs.handles().all(|r| !r.has_any_pending_work(false));
             if all_runs_ready {
                 return true;
             }

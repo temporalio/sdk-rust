@@ -29,11 +29,12 @@ use crate::{
             WFMachinesError, WorkflowStartedInfo, fatal,
             history_update::NextWFT,
             machines::{
-                HistEventData, activity_state_machine::ActivityMachine,
+                HistEventData,
+                activity_state_machine::ActivityMachine,
                 child_workflow_state_machine::ChildWorkflowMachine,
                 modify_workflow_properties_state_machine::modify_workflow_properties,
                 nexus_operation_state_machine::NexusOperationMachine,
-                update_state_machine::UpdateMachine,
+                update_state_machine::{REJECTION_TYPE_URL, UpdateMachine},
                 upsert_search_attributes_state_machine::upsert_search_attrs_internal,
             },
             nondeterminism,
@@ -45,7 +46,7 @@ use siphasher::sip::SipHasher13;
 use slotmap::{SlotMap, SparseSecondaryMap};
 use std::{
     cell::RefCell,
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     convert::TryInto,
     hash::{Hash, Hasher},
     iter::Peekable,
@@ -61,7 +62,7 @@ use temporalio_common::{
             workflow_activation::{
                 self, NotifyHasPatch, UpdateRandomSeed, WorkflowActivation, workflow_activation_job,
             },
-            workflow_commands::ContinueAsNewWorkflowExecution,
+            workflow_commands::{ContinueAsNewWorkflowExecution, update_response},
         },
         temporal::api::{
             command::v1::{Command as ProtoCommand, command::Attributes as ProtoCmdAttrs},
@@ -78,6 +79,19 @@ use temporalio_common::{
 type Result<T, E = WFMachinesError> = std::result::Result<T, E>;
 
 slotmap::new_key_type! { struct MachineKey; }
+
+/// The maximum number of failed workflow tasks in a local activity start.
+const MAX_FAILED_WFTS: usize = 100;
+
+/// One workflow task attempt, from its scheduled and started events.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WftAttempt {
+    scheduled_event_id: i64,
+    pub(crate) started_event_id: i64,
+    pub(crate) attempt: u32,
+    pub(crate) started_time: Option<SystemTime>,
+}
+
 /// Handles all the logic for driving a workflow. It orchestrates many state machines that together
 /// comprise the logic of an executing workflow. One instance will exist per currently executing
 /// (or cached) workflow on the worker.
@@ -86,6 +100,13 @@ pub(crate) struct WorkflowMachines {
     /// kept because the lang side polls & completes for every workflow task, but we do not need
     /// to poll the server that often during replay.
     last_history_from_server: HistoryUpdate,
+    /// The started event ids of the run's failed and timed out workflow tasks.
+    failed_wft_started_ids: BTreeSet<i64>,
+    /// The newest workflow task in history. When its completed event comes, it becomes
+    /// `completed_wft`.
+    last_wft: WftAttempt,
+    /// The newest workflow task that completed.
+    completed_wft: Option<WftAttempt>,
     /// Protocol messages that have yet to be processed for the current WFT.
     protocol_msgs: Vec<IncomingProtocolMessage>,
     /// EventId of the last handled WorkflowTaskStarted event
@@ -100,6 +121,11 @@ pub(crate) struct WorkflowMachines {
     pub(crate) last_processed_event: i64,
     /// True if the workflow is replaying from history
     pub(crate) replaying: bool,
+    /// Legacy queries cannot produce commands, so catching up on their history must not cause any
+    /// side effects, like dispatching LA requests.
+    preparing_legacy_query: bool,
+    /// Rejection-only tasks can be discarded, so they must not release LAs waiting on replay.
+    update_only_task: bool,
     /// Workflow identifier
     pub(crate) workflow_id: String,
     /// Workflow type identifier. (Function name, class, etc)
@@ -258,7 +284,7 @@ macro_rules! cancel_machine {
 }
 
 impl WorkflowMachines {
-    pub(crate) fn new(basics: RunBasics, driven_wf: DrivenWorkflow) -> Self {
+    pub(crate) fn new(basics: RunBasics) -> Self {
         let replaying = basics.history.previous_wft_started_id > 0;
         let mut observed_internal_flags = InternalFlags::new(
             basics.capabilities,
@@ -271,12 +297,17 @@ impl WorkflowMachines {
         };
         Self {
             last_history_from_server: basics.history,
+            failed_wft_started_ids: BTreeSet::new(),
+            last_wft: WftAttempt::default(),
+            completed_wft: None,
             protocol_msgs: vec![],
             workflow_id: basics.workflow_id,
             workflow_type: basics.workflow_type,
             run_id: basics.run_id,
-            drive_me: driven_wf,
+            drive_me: DrivenWorkflow::default(),
             replaying,
+            preparing_legacy_query: false,
+            update_only_task: false,
             metrics: basics.metrics,
             // In an ideal world one could say ..Default::default() here and it'd still work.
             current_started_event_id: 0,
@@ -325,18 +356,24 @@ impl WorkflowMachines {
         &mut self,
         update: HistoryUpdate,
         protocol_messages: Vec<IncomingProtocolMessage>,
+        preparing_legacy_query: bool,
     ) -> Result<()> {
         if !self.protocol_msgs.is_empty() {
             dbg_panic!("There are unprocessed protocol messages while receiving new work");
         }
         self.protocol_msgs = protocol_messages;
+        self.preparing_legacy_query = preparing_legacy_query;
+        self.update_only_task = false;
         self.new_history_from_server(update)?;
         Ok(())
     }
 
-    pub(crate) fn new_history_from_server(&mut self, update: HistoryUpdate) -> Result<()> {
+    pub(crate) fn new_history_from_server(&mut self, mut update: HistoryUpdate) -> Result<()> {
+        self.note_wft_events(update.get_events());
+        update.chunking_disabled |= self.last_history_from_server.chunking_disabled;
         self.last_history_from_server = update;
-        self.replaying = self.last_history_from_server.previous_wft_started_id > 0;
+        self.replaying = self.preparing_legacy_query
+            || self.last_history_from_server.previous_wft_started_id > 0;
         self.apply_next_wft_from_history()?;
         Ok(())
     }
@@ -406,6 +443,72 @@ impl WorkflowMachines {
         self.current_started_event_id
     }
 
+    pub(crate) fn failed_wft_started_ids(&self) -> Vec<i64> {
+        self.failed_wft_started_ids.iter().copied().collect()
+    }
+
+    pub(crate) fn completed_wft(&self) -> Option<WftAttempt> {
+        self.completed_wft
+    }
+
+    /// Notes the failed and the completed workflow tasks. Keeps only the last `MAX_FAILED_WFTS`
+    /// failed ids, so that the list stays small on a long run.
+    fn note_wft_events(&mut self, events: &[HistoryEvent]) {
+        for event in events {
+            match &event.attributes {
+                Some(history_event::Attributes::WorkflowTaskScheduledEventAttributes(a)) => {
+                    self.last_wft = WftAttempt {
+                        scheduled_event_id: event.event_id,
+                        attempt: a.attempt.max(0) as u32,
+                        ..Default::default()
+                    };
+                }
+                Some(history_event::Attributes::WorkflowTaskStartedEventAttributes(a))
+                    if a.scheduled_event_id == self.last_wft.scheduled_event_id =>
+                {
+                    self.last_wft.started_event_id = event.event_id;
+                    // This is the conversion of the poll response's started time, so the two
+                    // are equal.
+                    self.last_wft.started_time = event.event_time.and_then(|t| t.try_into().ok());
+                }
+                Some(history_event::Attributes::WorkflowTaskCompletedEventAttributes(a)) => {
+                    let wft = self.last_wft;
+                    let newer = self
+                        .completed_wft
+                        .is_none_or(|c| c.started_event_id < wft.started_event_id);
+                    if a.scheduled_event_id == wft.scheduled_event_id
+                        && wft.started_event_id > 0
+                        && newer
+                    {
+                        self.completed_wft = Some(wft);
+                    }
+                }
+                Some(history_event::Attributes::WorkflowTaskFailedEventAttributes(a)) => {
+                    self.note_failed_wft(a.scheduled_event_id);
+                }
+                Some(history_event::Attributes::WorkflowTaskTimedOutEventAttributes(a)) => {
+                    self.note_failed_wft(a.scheduled_event_id);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Notes the task that failed or timed out, by the started event that history has for it. A
+    /// task that timed out before it started dispatched no local activity, so it adds nothing.
+    fn note_failed_wft(&mut self, scheduled_event_id: i64) {
+        let wft = self.last_wft;
+        if wft.scheduled_event_id != scheduled_event_id || wft.started_event_id == 0 {
+            return;
+        }
+        self.failed_wft_started_ids.insert(wft.started_event_id);
+        // Past the cap, the oldest id goes. That also drops an old id from a page that Core reads
+        // again.
+        if self.failed_wft_started_ids.len() > MAX_FAILED_WFTS {
+            self.failed_wft_started_ids.pop_first();
+        }
+    }
+
     pub(crate) fn history_size_bytes(&self) -> u64 {
         self.history_size_bytes
     }
@@ -413,7 +516,7 @@ impl WorkflowMachines {
     pub(crate) fn prepare_for_wft_response(&mut self) -> MachinesWFTResponseContent<'_> {
         MachinesWFTResponseContent {
             replaying: self.replaying,
-            has_pending_jobs: self.has_pending_jobs(),
+            activation_needed: self.activation_needed(),
             have_seen_terminal_event: self.have_seen_terminal_event,
             have_pending_la_resolutions: self.has_pending_la_resolutions(),
             me: self,
@@ -442,13 +545,21 @@ impl WorkflowMachines {
     /// The job list may be empty, in which case it is expected the caller handles what to do in a
     /// "no work" situation. Possibly, it may know about some work the machines don't, like queries.
     pub(crate) fn get_wf_activation(&mut self) -> WorkflowActivation {
-        let jobs = self.drive_me.drain_jobs();
+        let jobs = if self.activation_needed() {
+            self.drive_me.drain_jobs()
+        } else {
+            vec![]
+        };
+        // Deferred LA results can add ordinary workflow work after history application.
+        if Self::has_non_update_jobs(&jobs) {
+            self.update_only_task = false;
+        }
         // Even though technically we may have satisfied all the criteria to be done with replay,
         // query only activations are always "replaying" to keep things sane.
         let all_query = jobs.iter().all(|j| {
             matches!(
                 j.variant,
-                Some(workflow_activation_job::Variant::QueryWorkflow(_))
+                workflow_activation_job::Variant::QueryWorkflow(_)
             )
         });
         // Query-only activations are never recorded in history, so replay can't count them.
@@ -456,6 +567,17 @@ impl WorkflowMachines {
             self.local_activity_data.activation_dispatched();
         }
         let is_replaying = self.replaying || all_query;
+        // Replayed history may have been produced by a worker that never saw lang flags from one of
+        // this run's discarded completions, so replay must offer only what history recorded, as a
+        // cold replay would. Queries never reach history and see the run as lang left it.
+        let available_internal_flags = {
+            let flags = (*self.observed_internal_flags).borrow();
+            if self.replaying && !all_query {
+                flags.all_lang().collect()
+            } else {
+                flags.all_lang_for_activation().collect()
+            }
+        };
         let deployment_version_for_current_task = if is_replaying {
             self.current_wft_deployment_info.clone()
         } else {
@@ -467,11 +589,8 @@ impl WorkflowMachines {
             is_replaying,
             run_id: self.run_id.clone(),
             history_length: self.last_processed_event as u32,
-            jobs,
-            available_internal_flags: (*self.observed_internal_flags)
-                .borrow()
-                .all_lang()
-                .collect(),
+            jobs: jobs.into_iter().map(Into::into).collect(),
+            available_internal_flags,
             history_size_bytes: self.history_size_bytes,
             continue_as_new_suggested: self.continue_as_new_suggested,
             deployment_version_for_current_task: deployment_version_for_current_task
@@ -486,8 +605,24 @@ impl WorkflowMachines {
         }
     }
 
-    pub(crate) fn has_pending_jobs(&self) -> bool {
-        !self.drive_me.peek_pending_jobs().is_empty()
+    pub(crate) fn activation_needed(&self) -> bool {
+        self.drive_me.peek_pending_jobs().iter().any(|job| {
+            // Avoid sending activations containing only patch notifications: they exist only on
+            // replay and would poll workflow routines when live execution did not. Keep them
+            // queued until another job, such as an LA resolution, needs to activate lang.
+            !self.last_history_from_server.chunking_disabled
+                || !matches!(
+                    job.variant,
+                    workflow_activation_job::Variant::NotifyHasPatch(_)
+                )
+        })
+    }
+
+    fn has_non_update_jobs(jobs: &[OutgoingJob]) -> bool {
+        jobs.iter().any(|job| {
+            !matches!(&job.variant, workflow_activation_job::Variant::DoUpdate(update)
+                if update.run_validator)
+        })
     }
 
     pub(crate) fn has_pending_la_resolutions(&self) -> bool {
@@ -502,9 +637,14 @@ impl WorkflowMachines {
         // current build ID, so that if we get a query before any new history, we properly can
         // report that our ID was the one used for the completion.
         self.current_wft_deployment_info = self.worker_config.computed_deployment_version();
-        (*self.observed_internal_flags)
-            .borrow_mut()
-            .gather_for_wft_complete()
+        let mut flags = (*self.observed_internal_flags).borrow_mut();
+        if cfg!(feature = "disable_workflow_task_chunking")
+            && !self.replaying
+            && self.last_history_from_server.previous_wft_started_id == 0
+        {
+            flags.try_use(CoreInternalFlags::DisableWorkflowTaskChunking, true);
+        }
+        flags.gather_for_wft_complete()
     }
 
     pub(crate) fn add_lang_used_flags(&self, flags: Vec<u32>) {
@@ -541,10 +681,28 @@ impl WorkflowMachines {
         }
     }
 
-    /// Iterate the state machines, which consists of grabbing any pending outgoing commands from
-    /// the workflow code, handling them, and preparing them to be sent off to the server.
-    pub(crate) fn iterate_machines(&mut self) -> Result<()> {
-        let results = self.drive_me.fetch_workflow_iteration_output();
+    /// Apply the language SDK's workflow commands and prepare the resulting commands for the server.
+    pub(crate) fn iterate_machines(&mut self, results: Vec<WFCommand>) -> Result<()> {
+        debug!(in_cmds = %results.display(), "wf bridge iteration fetch");
+        if self.update_only_task {
+            let accepts_update = results.iter().any(|cmd| {
+                matches!(&cmd.variant, WFCommandVariant::UpdateResponse(response)
+                    if matches!(response.response, Some(update_response::Response::Accepted(_))))
+            });
+            if accepts_update {
+                self.update_only_task = false;
+            } else if results.iter().any(|cmd| {
+                !matches!(
+                    &cmd.variant,
+                    WFCommandVariant::UpdateResponse(response)
+                        if matches!(response.response, Some(update_response::Response::Rejected(_)))
+                )
+            }) {
+                return Err(nondeterminism!(
+                    "Update-only activation produced commands without accepting an update"
+                ));
+            }
+        }
         self.handle_driven_results(results)?;
         self.apply_local_activity_peeked_resolutions(false)?;
         self.release_held_local_activity_resolutions_if_idle()?;
@@ -572,7 +730,7 @@ impl WorkflowMachines {
         // final WFT.
         if self.have_seen_terminal_event {
             // Replay clearly counts as done now, since we return here and never do anything else.
-            self.replaying = false;
+            self.replaying = self.preparing_legacy_query;
             return Ok(0);
         }
 
@@ -650,7 +808,7 @@ impl WorkflowMachines {
 
         // We're caught up on replay if there are no new events to process
         if events.is_empty() {
-            self.replaying = false;
+            self.replaying = self.preparing_legacy_query;
         }
         // Track if we were replaying before processing events. We only want to record replay
         // latency if we actually did replay work (i.e., started with replaying=true).
@@ -688,6 +846,7 @@ impl WorkflowMachines {
             // history, and we want to ignore it and its associated commands since we "produced"
             // them.
             if self.replaying
+                && !self.preparing_legacy_query
                 && has_final_event
                 && eid > self.last_history_from_server.previous_wft_started_id
                 && event.event_type() != EventType::WorkflowTaskCompleted
@@ -839,6 +998,24 @@ impl WorkflowMachines {
             }
         }
         self.release_held_local_activity_resolutions_if_idle()?;
+
+        let pending_jobs = self.drive_me.peek_pending_jobs();
+        if !self.replaying && !pending_jobs.is_empty() {
+            self.update_only_task = !Self::has_non_update_jobs(pending_jobs);
+        }
+        // Wait until marker lookahead is applied before starting LAs without recorded results.
+        // This also covers a live task whose started event was already consumed by a legacy query.
+        if !self.replaying && !self.update_only_task {
+            let mut resps = vec![];
+            for (k, mach) in self.all_machines.iter_mut() {
+                if let Machines::LocalActivityMachine(lam) = mach {
+                    resps.push((k, lam.encountered_non_replay_wft()?));
+                }
+            }
+            for (mkey, resp_set) in resps {
+                self.process_machine_responses(mkey, resp_set)?;
+            }
+        }
 
         // Only record replay latency if we actually did replay work. This avoids recording
         // near-zero latencies for the first workflow task (which has no history to replay) or
@@ -1180,7 +1357,7 @@ impl WorkflowMachines {
                     task_started_event_id,
                     time,
                 } => {
-                    self.task_started(task_started_event_id, time)?;
+                    self.task_started(task_started_event_id, time);
                 }
                 MachineResponse::UpdateRunIdOnWorkflowReset { run_id: new_run_id } => {
                     self.drive_me.send_job(
@@ -1303,26 +1480,10 @@ impl WorkflowMachines {
 
     /// Called when a workflow task started event has triggered. Ensures we are tracking the ID
     /// of the current started event as well as workflow time properly.
-    fn task_started(&mut self, task_started_event_id: i64, time: SystemTime) -> Result<()> {
+    fn task_started(&mut self, task_started_event_id: i64, time: SystemTime) {
         self.current_started_event_id = task_started_event_id;
         self.wft_start_time = Some(time);
         self.set_current_time(time);
-
-        // Notify local activity machines that we started a non-replay WFT, which will allow any
-        // which were waiting for a marker to instead decide to execute the LA since it clearly
-        // will not be resolved via marker.
-        if !self.replaying {
-            let mut resps = vec![];
-            for (k, mach) in self.all_machines.iter_mut() {
-                if let Machines::LocalActivityMachine(lam) = mach {
-                    resps.push((k, lam.encountered_non_replay_wft()?));
-                }
-            }
-            for (mkey, resp_set) in resps {
-                self.process_machine_responses(mkey, resp_set)?;
-            }
-        }
-        Ok(())
     }
 
     /// Handles results of the workflow activation, delegating work to the appropriate state
@@ -1586,7 +1747,6 @@ impl WorkflowMachines {
                         annotations
                     );
                 }
-                WFCommandVariant::NoCommandsFromLang => (),
             }
         }
         Ok(())
@@ -1708,13 +1868,24 @@ impl WorkflowMachines {
         }
     }
 
-    /// Held resolutions wait for a later activation, but with no pending jobs there won't be one.
-    /// That only happens if replay produced different activations than the original execution,
-    /// in which case the resolutions are delivered the way ungrouped markers are, rather than
-    /// never.
+    /// Held LA resolutions can have a recorded activation index beyond the current one.
+    /// If replay has no other jobs, no activation can advance that index; release the next
+    /// recorded resolutions so the task can make progress.
     fn release_held_local_activity_resolutions_if_idle(&mut self) -> Result<()> {
-        if !self.has_pending_jobs() {
-            self.apply_local_activity_peeked_resolutions(true)?;
+        if !self.activation_needed() {
+            if self.last_history_from_server.chunking_disabled {
+                // Advance to the next marker's activation index without sending an empty activation.
+                // Stop there so resolutions recorded in later activations remain separate.
+                if let Some(seq) = self.local_activity_data.peek_preresolution_seq(true)
+                    && self.get_machine_key(CommandID::LocalActivity(seq)).is_ok()
+                {
+                    self.local_activity_data
+                        .advance_to_next_resolution_activation();
+                    self.apply_local_activity_peeked_resolutions(false)?;
+                }
+            } else {
+                self.apply_local_activity_peeked_resolutions(true)?;
+            }
         }
         Ok(())
     }
@@ -1755,7 +1926,7 @@ impl WorkflowMachines {
 pub(crate) struct MachinesWFTResponseContent<'a> {
     me: &'a mut WorkflowMachines,
     pub(crate) replaying: bool,
-    pub(crate) has_pending_jobs: bool,
+    pub(crate) activation_needed: bool,
     pub(crate) have_seen_terminal_event: bool,
     pub(crate) have_pending_la_resolutions: bool,
 }
@@ -1767,6 +1938,17 @@ impl MachinesWFTResponseContent<'_> {
 
     pub(crate) fn has_messages(&self) -> bool {
         !self.me.message_outbox.is_empty()
+    }
+
+    /// True if the response would have no commands, and all its messages reject updates
+    pub(crate) fn only_rejects_updates(&self) -> bool {
+        self.commands().peek().is_none()
+            && self.has_messages()
+            && self.me.message_outbox.iter().all(|m| {
+                m.body
+                    .as_ref()
+                    .is_some_and(|b| b.type_url == REJECTION_TYPE_URL)
+            })
     }
 
     pub(crate) fn messages(&mut self) -> Vec<ProtocolMessage> {
