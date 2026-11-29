@@ -34,6 +34,7 @@ mod integ_tests {
     mod poll_loop_tests;
     mod polling_tests;
     mod queries_tests;
+    mod query_history_deletion_tests;
     mod schedule_tests;
     mod standalone_activity_tests;
     mod update_tests;

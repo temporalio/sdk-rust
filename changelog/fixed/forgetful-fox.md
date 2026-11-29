@@ -1,1 +1,1 @@
-Workers discard failed legacy-query replays so queries can retry from fresh state.
+Workers stop sending invalid Workflow Task failures when a legacy query cannot fetch its History.

@@ -3574,9 +3574,10 @@ async fn fetching_error_evicts_wf() {
     );
 }
 
-#[rstest]
+/// This test verifies that if we fail to fetch a page during a completion, that we don't get stuck
+/// in the complete waiting for the completion to finish.
 #[tokio::test]
-async fn fetch_failure_during_completion_evicts_the_run(#[values(false, true)] legacy_query: bool) {
+async fn ensure_fetching_fail_during_complete_sends_task_failure() {
     let wfid = "fake_wf_id";
     let mut t = TestHistoryBuilder::default();
     t.add_by_type(EventType::WorkflowExecutionStarted);
@@ -3584,18 +3585,20 @@ async fn fetch_failure_during_completion_evicts_the_run(#[values(false, true)] l
     t.add_we_signaled("sig1", vec![]);
     t.add_full_wf_task(); // started 7
 
-    // The command lets the Worker start replay before the next fetch.
+    // Need a command event after here so the paginator will know it has two complete WFTs and
+    // processing can begin before needing to fetch again
     t.add_by_type(EventType::TimerStarted);
     t.add_full_wf_task(); // started 11
     t.add_workflow_execution_completed();
 
     let mut first_poll = hist_to_poll_resp(&t, wfid, ResponseType::OneTask(4)).resp;
-    // Use an earlier task boundary so replay starts before the failing fetch.
+    // History is partial so fetch will happen. We have to lie here and make up a previous started
+    // which really makes no sense, otherwise the paginator eagerly fetches and will fail before we
+    // ever start anything -- which is good -- but this test wants to make sure a fetching failure
+    // during a completion is handled correctly. That may no longer actually be a thing that can
+    // happen.
     first_poll.previous_started_event_id = 0;
     first_poll.started_event_id = 11;
-    if legacy_query {
-        first_poll.query = Some(Default::default());
-    }
 
     let mut next_page: GetWorkflowExecutionHistoryResponse =
         t.get_full_history_info().unwrap().into();
@@ -3604,17 +3607,23 @@ async fn fetch_failure_during_completion_evicts_the_run(#[values(false, true)] l
 
     let mut mock = mock_worker_client();
     mock.expect_get_workflow_execution_history()
-        .returning(move |_, _, _| Ok(next_page.clone()))
+        .returning(move |_, _, _| {
+            error!("Called fetch!");
+            Ok(next_page.clone())
+        })
         .times(1);
     mock.expect_get_workflow_execution_history()
-        .returning(move |_, _, _| Err(tonic::Status::not_found("history page unavailable")))
+        .returning(move |_, _, _| {
+            error!("Called fetch second time!");
+            Err(tonic::Status::not_found("Ahh broken"))
+        })
         .times(1);
     mock.expect_fail_workflow_task()
         .returning(|task, _, _| {
             assert_eq!(task.resource_id, "workflow:fake_wf_id");
             Ok(Default::default())
         })
-        .times(usize::from(!legacy_query));
+        .times(1);
 
     let mut mock = single_hist_mock_sg(wfid, t, [ResponseType::Raw(first_poll)], mock, true);
     mock.make_wft_stream_interminable();
@@ -3626,15 +3635,13 @@ async fn fetch_failure_during_completion_evicts_the_run(#[values(false, true)] l
         .await
         .unwrap();
 
-    let wf_task = tokio::time::timeout(Duration::from_secs(3), core.poll_workflow_activation())
-        .await
-        .expect("failed page fetch must evict the run")
-        .unwrap();
+    // Expect to see eviction b/c of history fetching error here.
+    let wf_task = core.poll_workflow_activation().await.unwrap();
     assert_matches!(
         wf_task.jobs.as_slice(),
         [WorkflowActivationJob {
             variant: Some(workflow_activation_job::Variant::RemoveFromCache(c)),
-        }] if c.reason == EvictionReason::PaginationOrHistoryFetch as i32
+        }] if c.message.contains("Fetching history")
     );
     core.complete_workflow_activation(WorkflowActivationCompletion::empty(wf_task.run_id))
         .await

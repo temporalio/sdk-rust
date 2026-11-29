@@ -37,8 +37,8 @@ relevant information.
 ## Unreleased
 
 ### Fixed
-* A Worker evicts a run when replay fails during a retryable legacy query. The server can retry
-  the query on a fresh replay.
+* A failed History fetch for an uncached legacy query no longer sends its token to the Workflow
+  Task failure RPC, which the server rejects.
 * Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,
   matching live execution.
 
