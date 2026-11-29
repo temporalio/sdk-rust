@@ -238,7 +238,7 @@ impl ManagedRun {
         self.paginator = Some(pwft.paginator);
         if !was_legacy_query {
             let task = TaskState::Open(task_attempt(&wft_info));
-            self.wfm.machines.stream_calls.set_task(task);
+            self.wfm.machines.set_stream_task(task);
             self.read_limit.reset();
         }
         self.wft = Some(OutstandingTask {
@@ -740,7 +740,7 @@ impl ManagedRun {
         // History gets no marker from a failed task, so Workflow code must not get any of its
         // Stream results.
         if !is_no_report_query_fail {
-            self.streams.stop(&mut self.wfm.machines.stream_calls);
+            self.stop_streams();
         }
         self.reply_to_complete(
             ActivationCompleteOutcome::ReportWFTFail(Box::new(FailedActivationWFTReport::new(
@@ -906,11 +906,7 @@ impl ManagedRun {
 
             self.check_read_tasks()?;
             if !forces_next_task {
-                let hold = self.wfm.machines.has_work_for_server();
-                self.wfm.machines.stream_calls.hold_check_pages(hold);
-                if self.wfm.machines.outstanding_local_work() == 0 {
-                    self.wfm.machines.stream_calls.check_open_reads()?;
-                }
+                self.wfm.machines.prepare_stream_read_checks()?;
             }
             // A read of a task that completes now starts only if the completion lets it go on.
             if self.wfm.machines.outstanding_local_work() == 0 {
@@ -923,7 +919,7 @@ impl ManagedRun {
                     if let Some(outage) = self.streams.outage() {
                         return Err(WFMachinesError::Stream(outage));
                     }
-                    self.wfm.machines.stream_calls.check_read_outage()?;
+                    self.wfm.machines.check_stream_read_outage()?;
                 }
                 let wft_timeout: Duration = self
                     .wfm
@@ -1051,8 +1047,13 @@ impl ManagedRun {
         }
     }
 
+    fn stop_streams(&mut self) {
+        self.wfm.machines.stop_streams();
+        self.streams.cancel();
+    }
+
     fn check_read_tasks(&self) -> Result<()> {
-        if self.wfm.machines.stream_calls.read_runs() {
+        if self.wfm.machines.has_running_stream_read() {
             self.streams.check_read_tasks()?;
         }
         Ok(())
@@ -1064,7 +1065,7 @@ impl ManagedRun {
         }
         if let Err(error) = self
             .check_read_tasks()
-            .and_then(|()| self.wfm.machines.stream_calls.read_limit())
+            .and_then(|()| self.wfm.machines.end_stream_read_wait())
         {
             return self.update_to_acts(Err(error.into()));
         }
@@ -1078,7 +1079,7 @@ impl ManagedRun {
     }
 
     fn sync_read_limit(&mut self) {
-        if self.wft.is_none() || self.am_broken || !self.wfm.machines.stream_calls.read_runs() {
+        if self.wft.is_none() || self.am_broken || !self.wfm.machines.has_running_stream_read() {
             return;
         }
         self.set_read_limit();
@@ -1086,12 +1087,11 @@ impl ManagedRun {
     }
 
     fn set_read_limit(&mut self) {
-        if self.wfm.machines.stream_calls.is_live()
+        if let Some(settings) = self.wfm.machines.live_stream_settings()
             && let Some(wft) = self.wft.as_ref()
             && let Some(timeout) =
                 (self.wfm.machines.get_started_info()).and_then(|attrs| attrs.workflow_task_timeout)
         {
-            let settings = self.wfm.machines.stream_calls.settings();
             self.read_limit.set(settings, wft.start_time, timeout);
         }
     }
@@ -1099,7 +1099,8 @@ impl ManagedRun {
     fn dispatch_stream_calls(&mut self) {
         self.set_read_limit();
         let time_left = self.read_limit.left();
-        (self.streams).dispatch(&mut self.wfm.machines.stream_calls, time_left);
+        self.streams
+            .dispatch(self.wfm.machines.drain_stream_requests(time_left));
     }
 
     pub(super) fn heartbeat_timeout(&mut self) -> RunUpdateAct {
@@ -1194,8 +1195,7 @@ impl ManagedRun {
             .fold(machines.get_last_wft_started_id(), i64::max);
         let after_other_tasks = update.is_real() && update.previous_wft_started_id > held;
         (replaces_held_task || after_other_tasks)
-            && (machines.stream_calls.needs_next_task()
-                || machines.stream_calls.has_marker()
+            && (machines.has_unrecorded_stream_work()
                 || update.get_events().iter().any(is_stream_marker))
     }
 
@@ -1205,7 +1205,7 @@ impl ManagedRun {
         // A broken run doesn't give lang a query, and a run with a legacy query must still answer
         // it before it's evicted.
         if !self.pending_work_is_legacy_query() {
-            self.streams.stop(&mut self.wfm.machines.stream_calls);
+            self.stop_streams();
             // A replay that went on with no Stream result would end in a false nondeterminism
             // error.
             self.am_broken = true;
@@ -1253,7 +1253,7 @@ impl ManagedRun {
                     "Eviction requested while local activities are still in flight; local activities when using max_cached_workflows=0 are cancelled and will be re-executed on replay"
                 );
             }
-            let outstanding_stream_calls = self.wfm.machines.stream_calls.outstanding(false);
+            let outstanding_stream_calls = self.wfm.machines.outstanding_stream_operations();
             if outstanding_stream_calls > 0 && self.config.max_cached_workflows == 0 {
                 warn!(
                     run_id=%info.run_id,
@@ -1486,7 +1486,7 @@ impl ManagedRun {
         // An evicted run with an open Stream call completes its task, and doesn't let it time out.
         // Other runs ask for a new task for an open append, and for a read only if its Stream has
         // more Records for it or the read result budget of the task holds it back.
-        let stream_calls_open = self.wfm.machines.stream_calls.needs_next_task();
+        let stream_calls_open = self.wfm.machines.streams_need_next_task();
         let mut machines_wft_response = self.wfm.prepare_for_wft_response();
         let eviction_has_output = can_report_eviction
             && (machines_wft_response.commands().peek().is_some()
@@ -1575,10 +1575,10 @@ impl ManagedRun {
         let replaying = machines_wft_response.replaying;
         if matches!(outcome, ActivationCompleteOutcome::ReportWFTSuccess(_)) {
             self.wfm.hold_local_resolutions_until_next_wft();
-            self.wfm.machines.stream_calls.set_task(TaskState::NoTask);
+            self.wfm.machines.set_stream_task(TaskState::NoTask);
             // The task is over, so a read that starts now asks the Store not to wait.
             self.streams
-                .dispatch(&mut self.wfm.machines.stream_calls, Duration::ZERO);
+                .dispatch(self.wfm.machines.drain_stream_requests(Duration::ZERO));
         }
         if evict_after_report {
             // The activation is still outstanding, so the eviction is only issued once the
@@ -1607,7 +1607,7 @@ impl ManagedRun {
     fn complete_stream_task(&mut self) {
         if let Some(wft) = self.wft.as_ref() {
             let task = TaskState::Completing(task_attempt(&wft.info));
-            self.wfm.machines.stream_calls.set_task(task);
+            self.wfm.machines.set_stream_task(task);
         }
     }
 
