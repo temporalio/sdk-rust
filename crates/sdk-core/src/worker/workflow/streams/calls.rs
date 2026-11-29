@@ -9,7 +9,7 @@ use super::{
     read::{After, ReadDone, read_job},
     replay::{ReplayError, needs_records, offset_text},
 };
-use crate::worker::workflow::{WFMachinesError, machines::HasActivationIndex};
+use crate::worker::workflow::WFMachinesError;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fmt, mem,
@@ -154,21 +154,119 @@ struct HeldRead {
     records: Result<Vec<StreamRecord>, ReplayError>,
 }
 
-/// Marker entries from History whose calls Workflow code hasn't issued yet, by seq.
 #[derive(Default)]
-struct Held {
-    appends: HashMap<u32, StreamAppendResult>,
-    reads: HashMap<u32, HeldRead>,
+struct ReplayResults {
+    // A marker can arrive before Workflow code issues its command.
+    unmatched_appends: HashMap<u32, StreamAppendResult>,
+    unmatched_reads: HashMap<u32, HeldRead>,
+    ready: BTreeMap<(u64, CallKey), Ready>,
 }
 
-impl Held {
-    /// Returns the activation and the call of the first result, in the order of the first run.
-    fn first_result(&self) -> Option<(u64, CallKey)> {
-        let appends =
-            (self.appends.iter()).map(|(seq, a)| (a.activation_index, CallKey::Append(*seq)));
-        let reads =
-            (self.reads.iter()).map(|(seq, r)| (r.entry.activation_index, CallKey::Read(*seq)));
+impl ReplayResults {
+    fn insert_append(&mut self, entry: StreamAppendResult) -> Result<(), WFMachinesError> {
+        let seq = entry.seq;
+        if self.unmatched_appends.insert(seq, entry).is_some() {
+            return Err(second("result", CallKey::Append(seq)));
+        }
+        Ok(())
+    }
+
+    fn insert_read(&mut self, read: HeldRead) -> Result<(), WFMachinesError> {
+        let seq = read.entry.seq;
+        if self.unmatched_reads.insert(seq, read).is_some() {
+            return Err(second("result", CallKey::Read(seq)));
+        }
+        Ok(())
+    }
+
+    fn first_unmatched(&self) -> Option<(u64, CallKey)> {
+        let appends = (self.unmatched_appends.iter())
+            .map(|(seq, a)| (a.activation_index, CallKey::Append(*seq)));
+        let reads = (self.unmatched_reads.iter())
+            .map(|(seq, r)| (r.entry.activation_index, CallKey::Read(*seq)));
         appends.chain(reads).min()
+    }
+
+    fn match_append(&mut self, seq: u32, append: &mut Append) -> Result<(), WFMachinesError> {
+        let Some(entry) = self.unmatched_appends.remove(&seq) else {
+            return Ok(());
+        };
+        let call = CallKey::Append(seq);
+        if append.stream.store.is_empty() {
+            append.stream.store.clone_from(&entry.store);
+        }
+        check_stream(call, &append.stream, &entry.stream_id, &entry.store)?;
+        if !matches!(append.state, AppendState::Waiting { .. }) {
+            return Err(second("result", call));
+        }
+        append.state = AppendState::Replayed;
+        let at = (entry.activation_index, call);
+        self.ready.insert(at, Ready::Append(entry));
+        Ok(())
+    }
+
+    fn match_read(&mut self, seq: u32, read: &mut Read) -> Result<(), WFMachinesError> {
+        let Some(held) = self.unmatched_reads.remove(&seq) else {
+            return Ok(());
+        };
+        let (call, entry) = (CallKey::Read(seq), &held.entry);
+        if read.stream.store.is_empty() {
+            read.stream.store.clone_from(&entry.store);
+        }
+        check_stream(call, &read.stream, &entry.stream_id, &entry.store)?;
+        let after_offset = &read.request.after_offset;
+        if entry.after_offset != *after_offset {
+            return Err(WFMachinesError::Nondeterminism(format!(
+                "Stream read {seq} gives the Records after {}, and History has them after {}",
+                offset_text(after_offset),
+                offset_text(&entry.after_offset)
+            )));
+        }
+        if !matches!(read.state, ReadState::Waiting) {
+            return Err(second("result", call));
+        }
+        let records = held.records?;
+        read.state = ReadState::Replayed;
+        let at = (entry.activation_index, call);
+        self.ready.insert(at, Ready::Read(held.entry, records));
+        Ok(())
+    }
+
+    fn has_due_result(&self, activation: u64, next_local_marker: Option<u64>) -> bool {
+        self.ready.first_key_value().is_some_and(|((index, _), _)| {
+            *index <= activation && next_local_marker.is_none_or(|marker| *index < marker)
+        })
+    }
+
+    fn take_due_result(
+        &mut self,
+        activation: u64,
+        next_local_marker: Option<u64>,
+    ) -> Option<((u64, CallKey), Ready)> {
+        if self.has_due_result(activation, next_local_marker) {
+            self.ready.pop_first()
+        } else {
+            None
+        }
+    }
+
+    fn validate_consumed(&self) -> Result<(), WFMachinesError> {
+        let appends = self
+            .unmatched_appends
+            .keys()
+            .map(|seq| CallKey::Append(*seq));
+        let reads = self.unmatched_reads.keys().map(|seq| CallKey::Read(*seq));
+        if let Some(call) = appends.chain(reads).min() {
+            return Err(WFMachinesError::Nondeterminism(format!(
+                "History has a result of Stream {call} that Workflow code never issued"
+            )));
+        }
+        if let Some((_, call)) = self.ready.keys().next() {
+            return Err(WFMachinesError::Nondeterminism(format!(
+                "History has a result of Stream {call} that Workflow code never got"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -179,13 +277,6 @@ enum Ready {
 }
 
 impl Ready {
-    fn entry(&self) -> &dyn HasActivationIndex {
-        match self {
-            Ready::Append(entry) => entry,
-            Ready::Read(entry, _) => entry,
-        }
-    }
-
     fn job(self) -> workflow_activation_job::Variant {
         match self {
             Ready::Append(entry) => append_job(&entry).into(),
@@ -194,8 +285,7 @@ impl Ready {
     }
 }
 
-/// The Stream calls of one run. A call is removed from the run once its result is in a marker.
-pub(crate) struct StreamCalls {
+pub(in crate::worker::workflow) struct WorkflowStreamState {
     /// The Producer of the run. A write adds the attempt of its Workflow Task.
     producer: WorkflowProducer,
     runtimes: StreamRuntimes,
@@ -223,9 +313,7 @@ pub(crate) struct StreamCalls {
     more_after: HashMap<(String, String), Vec<u8>>,
     /// The live calls whose result waits for an activation.
     done: BTreeSet<CallKey>,
-    held: Held,
-    /// Results from History whose calls Workflow code has issued, by the activation that gets them.
-    ready: BTreeMap<(u64, CallKey), Ready>,
+    replay: ReplayResults,
     /// The live results of the activation in hand, which its markers record.
     marker: StreamAppendMarkerData,
     read_marker: StreamReadMarkerData,
@@ -234,7 +322,7 @@ pub(crate) struct StreamCalls {
     requests: Vec<Request>,
 }
 
-impl StreamCalls {
+impl WorkflowStreamState {
     /// Creates the calls of a new run, which writes as the Workflow Producer with these ids.
     pub(crate) fn new(
         namespace: &str,
@@ -266,8 +354,7 @@ impl StreamCalls {
             held_pages: BTreeSet::new(),
             more_after: HashMap::new(),
             done: BTreeSet::new(),
-            held: Held::default(),
-            ready: BTreeMap::new(),
+            replay: ReplayResults::default(),
             marker: StreamAppendMarkerData::default(),
             read_marker: StreamReadMarkerData::default(),
             marked: false,
@@ -467,7 +554,7 @@ impl StreamCalls {
     pub(crate) fn has_jobs(&self, activation: u64, marker: Option<u64>) -> bool {
         // A run that stopped its calls gives no result, even one that History has.
         self.phase != Phase::Stopped
-            && ((self.ready.keys().next()).is_some_and(|key| Self::is_due(key, activation, marker))
+            && (self.replay.has_due_result(activation, marker)
                 || (self.task.is_open() && self.done.first().is_some_and(|c| self.fits(*c))))
     }
 
@@ -481,12 +568,9 @@ impl StreamCalls {
         marker: Option<u64>,
     ) -> Vec<(u64, workflow_activation_job::Variant)> {
         let mut jobs = vec![];
-        while let Some(key) = self.ready.keys().next().copied()
-            && Self::is_due(&key, activation, marker)
-        {
-            let ready = self.ready.remove(&key).expect("The key was just read");
-            self.leave(key.1);
-            jobs.push((key.0, ready.job()));
+        while let Some(((index, call), ready)) = self.replay.take_due_result(activation, marker) {
+            self.leave(call);
+            jobs.push((index, ready.job()));
         }
         if !self.task.is_open() {
             return jobs;
@@ -513,9 +597,7 @@ impl StreamCalls {
             PeekedMarker::Append(data) => {
                 for append in data.appends {
                     let seq = append.seq;
-                    if self.held.appends.insert(seq, append).is_some() {
-                        return Err(second("result", CallKey::Append(seq)));
-                    }
+                    self.replay.insert_append(append)?;
                     self.match_append(seq)?;
                 }
             }
@@ -532,9 +614,7 @@ impl StreamCalls {
                         Ok(vec![])
                     };
                     let held = HeldRead { entry, records };
-                    if self.held.reads.insert(seq, held).is_some() {
-                        return Err(second("result", CallKey::Read(seq)));
-                    }
+                    self.replay.insert_read(held)?;
                     self.match_read(seq)?;
                 }
             }
@@ -545,24 +625,12 @@ impl StreamCalls {
     /// Handles the event of a marker. Each entry of the markers of its task must already have its
     /// call, and Workflow code must have its result.
     pub(crate) fn marker_recorded(&mut self) -> Result<(), WFMachinesError> {
-        let appends = self.held.appends.keys().map(|seq| CallKey::Append(*seq));
-        let reads = self.held.reads.keys().map(|seq| CallKey::Read(*seq));
-        if let Some(call) = appends.chain(reads).min() {
-            return Err(WFMachinesError::Nondeterminism(format!(
-                "History has a result of Stream {call} that Workflow code never issued"
-            )));
-        }
-        if let Some((_, call)) = self.ready.keys().next() {
-            return Err(WFMachinesError::Nondeterminism(format!(
-                "History has a result of Stream {call} that Workflow code never got"
-            )));
-        }
-        Ok(())
+        self.replay.validate_consumed()
     }
 
     /// Ends the replay. Each waiting call gets the attempt of the current task, and the head of
     /// each queue and each waiting read start.
-    pub(crate) fn go_live(&mut self) -> Result<(), WFMachinesError> {
+    pub(crate) fn start_unrecorded_operations(&mut self) -> Result<(), WFMachinesError> {
         if self.phase != Phase::Replaying {
             return Ok(());
         }
@@ -813,24 +881,15 @@ impl StreamCalls {
         Ok(())
     }
 
-    /// Returns the first result from History whose call Workflow code issued.
-    pub(crate) fn next_ready(&self) -> Option<&dyn HasActivationIndex> {
-        self.ready.values().next().map(Ready::entry)
-    }
-
     /// Returns the activation of the first result from History whose call Workflow code issued.
     pub(crate) fn next_ready_activation(&self) -> Option<u64> {
-        self.ready.keys().next().map(|(at, _)| *at)
+        self.replay.ready.keys().next().map(|(at, _)| *at)
     }
 
     /// Returns the activation of the first result from History whose call Workflow code hasn't
     /// issued.
     pub(crate) fn first_held_activation(&self) -> Option<u64> {
-        self.held.first_result().map(|(at, _)| at)
-    }
-
-    fn is_due(key: &(u64, CallKey), activation: u64, marker: Option<u64>) -> bool {
-        key.0 <= activation && marker.is_none_or(|marker| key.0 < marker)
+        self.replay.first_unmatched().map(|(at, _)| at)
     }
 
     /// Returns the append marker of the live results that the last [`Self::take_jobs`] gave, if it
@@ -895,8 +954,7 @@ impl StreamCalls {
     pub(crate) fn stop(&mut self) {
         self.stop_for_terminal();
         self.task = TaskState::NoTask;
-        self.held = Held::default();
-        self.ready.clear();
+        self.replay = ReplayResults::default();
         self.marker = StreamAppendMarkerData::default();
         self.read_marker = StreamReadMarkerData::default();
         self.marked = false;
@@ -930,21 +988,7 @@ impl StreamCalls {
         let Some(append) = self.appends.get_mut(&seq) else {
             return Ok(());
         };
-        let Some(entry) = self.held.appends.remove(&seq) else {
-            return Ok(());
-        };
-        let call = CallKey::Append(seq);
-        if append.stream.store.is_empty() {
-            append.stream.store.clone_from(&entry.store);
-        }
-        check_stream(call, &append.stream, &entry.stream_id, &entry.store)?;
-        if !matches!(append.state, AppendState::Waiting { .. }) {
-            return Err(second("result", call));
-        }
-        append.state = AppendState::Replayed;
-        let at = (entry.activation_index, call);
-        self.ready.insert(at, Ready::Append(entry));
-        Ok(())
+        self.replay.match_append(seq, append)
     }
 
     /// Gives a replayed read the result that History has for it. An entry of another read is a
@@ -953,30 +997,7 @@ impl StreamCalls {
         let Some(read) = self.reads.get_mut(&seq) else {
             return Ok(());
         };
-        let Some(held) = self.held.reads.remove(&seq) else {
-            return Ok(());
-        };
-        let (call, entry) = (CallKey::Read(seq), &held.entry);
-        if read.stream.store.is_empty() {
-            read.stream.store.clone_from(&entry.store);
-        }
-        check_stream(call, &read.stream, &entry.stream_id, &entry.store)?;
-        let after_offset = &read.request.after_offset;
-        if entry.after_offset != *after_offset {
-            return Err(WFMachinesError::Nondeterminism(format!(
-                "Stream read {seq} gives the Records after {}, and History has them after {}",
-                offset_text(after_offset),
-                offset_text(&entry.after_offset)
-            )));
-        }
-        if !matches!(read.state, ReadState::Waiting) {
-            return Err(second("result", call));
-        }
-        let records = held.records?;
-        read.state = ReadState::Replayed;
-        let at = (entry.activation_index, call);
-        self.ready.insert(at, Ready::Read(held.entry, records));
-        Ok(())
+        self.replay.match_read(seq, read)
     }
 
     fn run_read(&mut self, seq: u32) {
@@ -1393,14 +1414,14 @@ mod tests {
         }))
     }
 
-    fn calls(phase: Phase, task: i64) -> StreamCalls {
-        let mut calls = StreamCalls::new("n", "w", "r", runtimes(&["mem"]), phase);
+    fn calls(phase: Phase, task: i64) -> WorkflowStreamState {
+        let mut calls = WorkflowStreamState::new("n", "w", "r", runtimes(&["mem"]), phase);
         calls.set_task(TaskState::Open(task_attempt(task)));
         calls
     }
 
     /// Completes the current task, and opens the next one.
-    fn next_task(calls: &mut StreamCalls, task: i64) {
+    fn next_task(calls: &mut WorkflowStreamState, task: i64) {
         calls.set_task(TaskState::NoTask);
         calls.set_task(TaskState::Open(task_attempt(task)));
     }
@@ -1505,7 +1526,7 @@ mod tests {
 
     /// Returns the calls that started since the last look, as `append 1 of s at 3` with the
     /// started event id of their attempt, or as `read 1 of s`.
-    fn started(calls: &mut StreamCalls) -> Vec<String> {
+    fn started(calls: &mut WorkflowStreamState) -> Vec<String> {
         let mut started: Vec<String> = (calls.take_requests().into_iter())
             .map(|request| {
                 let (call, stream, producer) = match request {
@@ -1533,7 +1554,7 @@ mod tests {
     }
 
     /// Gives a running append its result, a failure with `message` if there is one.
-    fn finish(calls: &mut StreamCalls, seq: u32, message: Option<&str>) {
+    fn finish(calls: &mut WorkflowStreamState, seq: u32, message: Option<&str>) {
         let failed = message.map(refused);
         let AppendState::Running(call_id) = calls.appends[&seq].state else {
             panic!("append {seq} doesn't run");
@@ -1551,7 +1572,7 @@ mod tests {
             .unwrap();
     }
 
-    fn answer_read(calls: &mut StreamCalls, seq: u32, done: ReadDone) {
+    fn answer_read(calls: &mut WorkflowStreamState, seq: u32, done: ReadDone) {
         let ReadState::Running(call_id, ..) = calls.reads[&seq].state else {
             panic!("read {seq} doesn't run");
         };
@@ -1566,7 +1587,7 @@ mod tests {
 
     /// Returns the results of the activation at `activation`, as `append 1`, `append 2: <text>` or
     /// `read 3 of 2`, with the number of its Records.
-    fn jobs(calls: &mut StreamCalls, activation: u64) -> Vec<String> {
+    fn jobs(calls: &mut WorkflowStreamState, activation: u64) -> Vec<String> {
         (calls.take_jobs(activation, None).into_iter())
             .map(|(_, job)| match job {
                 Variant::ResolveStreamAppend(ResolveStreamAppend {
@@ -1599,7 +1620,7 @@ mod tests {
     }
 
     /// Moves the calls that the run starts into `in_flight`, and drops the ones that it stops.
-    fn dispatch(calls: &mut StreamCalls, in_flight: &mut Vec<Call>) {
+    fn dispatch(calls: &mut WorkflowStreamState, in_flight: &mut Vec<Call>) {
         for request in calls.take_requests() {
             match request {
                 Request::Run(call) => in_flight.push(call),
@@ -1854,7 +1875,7 @@ mod tests {
 
     /// A run that a generated test drives as the machines of Core do.
     struct Run {
-        calls: StreamCalls,
+        calls: WorkflowStreamState,
         /// The index of the next activation of the current task.
         activation: u64,
         /// True once Workflow code sent its last command.
@@ -1911,7 +1932,7 @@ mod tests {
         given: &Given,
         live: WorkflowTaskAttempt,
     ) -> Result<Replayed, WFMachinesError> {
-        let calls = StreamCalls::new("n", "w", "r", runtimes(&["mem"]), Phase::Replaying);
+        let calls = WorkflowStreamState::new("n", "w", "r", runtimes(&["mem"]), Phase::Replaying);
         let mut run = Run {
             calls,
             activation: 0,
@@ -1959,7 +1980,7 @@ mod tests {
             run.calls.marker_recorded()?;
         }
         run.activation = 0;
-        run.calls.go_live()?;
+        run.calls.start_unrecorded_operations()?;
         Ok(Replayed {
             jobs: replayed,
             sent_in,
@@ -2024,7 +2045,8 @@ mod tests {
     impl<'a> FirstRun<'a> {
         fn new(seed: u64, seen: &'a mut Seen) -> Self {
             let mut rng = StdRng::seed_from_u64(seed);
-            let mut calls = StreamCalls::new("n", "w", "r", runtimes(&["mem"]), Phase::Live);
+            let mut calls =
+                WorkflowStreamState::new("n", "w", "r", runtimes(&["mem"]), Phase::Live);
             if rng.random_bool(0.3) {
                 calls.runtimes.settings.max_task_record_bytes = rng.random_range(1..400);
             }
@@ -2165,7 +2187,7 @@ mod tests {
                     }
                     39..=42 => {
                         self.seen.read_limits += 1;
-                        self.check_outage(StreamCalls::read_limit)?;
+                        self.check_outage(WorkflowStreamState::read_limit)?;
                         self.dispatch();
                     }
                     43..=46 => self.fail_a_try(),
@@ -2182,7 +2204,7 @@ mod tests {
                 .filter(|(_, read)| matches!(read.state, ReadState::Waiting))
                 .map(|(seq, _)| *seq)
                 .collect();
-            self.check_outage(StreamCalls::check_open_reads)?;
+            self.check_outage(WorkflowStreamState::check_open_reads)?;
             let checks: Vec<u32> = (self.run.calls.requests.iter())
                 .filter_map(|r| match r {
                     Request::Run(Call {
@@ -2207,7 +2229,7 @@ mod tests {
         /// only for such a read.
         fn check_outage(
             &mut self,
-            step: impl FnOnce(&mut StreamCalls) -> Result<(), WFMachinesError>,
+            step: impl FnOnce(&mut WorkflowStreamState) -> Result<(), WFMachinesError>,
         ) -> Result<(), ()> {
             let in_outage = (self.run.calls.reads.values()).any(|read| match &read.state {
                 ReadState::Running(_, last_try, _) => last_try.lock().is_some(),
@@ -2265,7 +2287,7 @@ mod tests {
                 }
                 Err(error) => panic!("seed {}: {error:?}", self.seed),
             }
-            let seq_parked = |calls: &StreamCalls| {
+            let seq_parked = |calls: &WorkflowStreamState| {
                 (calls.reads.values())
                     .filter(|read| matches!(read.state, ReadState::Waiting))
                     .count()
@@ -2511,7 +2533,7 @@ mod tests {
             // A completion that asks for no new task leaves no read running.
             let running = |call: &Call| matches!(call.op, Op::Read(_));
             assert!(forced || !in_flight.iter().any(running), "seed {seed}");
-            assert!(self.run.calls.ready.is_empty(), "seed {seed}");
+            assert!(self.run.calls.replay.ready.is_empty(), "seed {seed}");
             let queued = self.run.calls.queues.values().flatten();
             let waiting = self.run.calls.done.iter().chain(queued);
             assert!(
@@ -2819,7 +2841,7 @@ mod tests {
             command
         };
         for stores in [&[][..], &["mem", "other"][..]] {
-            let mut live = StreamCalls::new("n", "w", "r", runtimes(stores), Phase::Live);
+            let mut live = WorkflowStreamState::new("n", "w", "r", runtimes(stores), Phase::Live);
             live.set_task(TaskState::Open(task_attempt(3)));
             assert!(matches!(
                 live.append(nameless(1)),
@@ -2828,7 +2850,8 @@ mod tests {
             assert!(live.appends.is_empty());
         }
         for stores in [&[][..], &["other"][..], &["mem", "other"][..]] {
-            let mut replay = StreamCalls::new("n", "w", "r", runtimes(stores), Phase::ReplayOnly);
+            let mut replay =
+                WorkflowStreamState::new("n", "w", "r", runtimes(stores), Phase::ReplayOnly);
             replay.append(nameless(1)).unwrap();
             replay.peeked(marker(0, 1, "s"), vec![]).unwrap();
             assert_eq!(jobs(&mut replay, 0), ["append 1"]);
@@ -2852,7 +2875,7 @@ mod tests {
         replaying.append(nameless(1)).unwrap();
         replaying.append(append(2, "s")).unwrap();
         replaying.append(nameless(3)).unwrap();
-        replaying.go_live().unwrap();
+        replaying.start_unrecorded_operations().unwrap();
         for seq in 1..=3 {
             let requests = replaying.take_requests();
             let [Request::Run(call)] = requests.as_slice() else {
@@ -2871,7 +2894,7 @@ mod tests {
             command
         };
         for stores in [&[][..], &["mem", "other"][..]] {
-            let mut calls = StreamCalls::new("n", "w", "r", runtimes(stores), Phase::Live);
+            let mut calls = WorkflowStreamState::new("n", "w", "r", runtimes(stores), Phase::Live);
             calls.set_task(TaskState::Open(task_attempt(3)));
             assert!(matches!(
                 calls.read(nameless(1)),
@@ -2882,7 +2905,7 @@ mod tests {
         for phase in [Phase::Live, Phase::Replaying] {
             let mut calls = calls(phase, 3);
             calls.read(nameless(1)).unwrap();
-            calls.go_live().unwrap();
+            calls.start_unrecorded_operations().unwrap();
             let requests = calls.take_requests();
             let [
                 Request::Run(Call {
@@ -2912,7 +2935,8 @@ mod tests {
             })
         };
         for stores in [&[][..], &["other"][..], &["mem", "other"][..]] {
-            let mut replay = StreamCalls::new("n", "w", "r", runtimes(stores), Phase::ReplayOnly);
+            let mut replay =
+                WorkflowStreamState::new("n", "w", "r", runtimes(stores), Phase::ReplayOnly);
             replay.read(nameless(1)).unwrap();
             replay.peeked(marker(), vec![]).unwrap();
             assert_eq!(jobs(&mut replay, 0), ["read 1: failed"]);
@@ -2936,11 +2960,11 @@ mod tests {
             command
         };
         let with_default = |phase| {
-            let mut calls = StreamCalls::new("n", "w", "r", runtimes(&["", "mem"]), phase);
+            let mut calls = WorkflowStreamState::new("n", "w", "r", runtimes(&["", "mem"]), phase);
             calls.set_task(TaskState::Open(task_attempt(3)));
             calls
         };
-        let running = |calls: &mut StreamCalls| -> Vec<(String, String)> {
+        let running = |calls: &mut WorkflowStreamState| -> Vec<(String, String)> {
             (calls.take_requests().into_iter())
                 .map(|request| match request {
                     Request::Run(Call {
@@ -2958,7 +2982,7 @@ mod tests {
 
         let mut replaying = with_default(Phase::Replaying);
         replaying.read(nameless(1)).unwrap();
-        replaying.go_live().unwrap();
+        replaying.start_unrecorded_operations().unwrap();
         assert_eq!(running(&mut replaying), [(String::new(), String::new())]);
 
         let marker = |store: &str| {
@@ -2990,11 +3014,11 @@ mod tests {
             command
         };
         let with_default = |phase| {
-            let mut calls = StreamCalls::new("n", "w", "r", runtimes(&["", "mem"]), phase);
+            let mut calls = WorkflowStreamState::new("n", "w", "r", runtimes(&["", "mem"]), phase);
             calls.set_task(TaskState::Open(task_attempt(3)));
             calls
         };
-        let running = |calls: &mut StreamCalls| -> Vec<(u32, String)> {
+        let running = |calls: &mut WorkflowStreamState| -> Vec<(u32, String)> {
             (calls.take_requests().into_iter())
                 .map(|request| match request {
                     Request::Run(call) => (call.seq, call.store),
@@ -3015,7 +3039,7 @@ mod tests {
 
         let mut replaying = with_default(Phase::Replaying);
         replaying.append(nameless(1)).unwrap();
-        replaying.go_live().unwrap();
+        replaying.start_unrecorded_operations().unwrap();
         assert_eq!(running(&mut replaying), [(1, String::new())]);
 
         let mut replay = with_default(Phase::ReplayOnly);
@@ -3035,7 +3059,7 @@ mod tests {
     #[test]
     fn a_named_append_needs_its_runtime_when_it_goes_live() {
         let without_runtimes = |phase| {
-            let mut calls = StreamCalls::new("n", "w", "r", runtimes(&[]), phase);
+            let mut calls = WorkflowStreamState::new("n", "w", "r", runtimes(&[]), phase);
             calls.set_task(TaskState::Open(task_attempt(3)));
             calls
         };
@@ -3054,7 +3078,7 @@ mod tests {
         second.stream.as_mut().unwrap().store = "other".into();
         replaying.append(second).unwrap();
         assert_eq!(
-            replaying.go_live(),
+            replaying.start_unrecorded_operations(),
             Err(WFMachinesError::Stream(missing.into()))
         );
         assert!(replaying.take_requests().is_empty());
@@ -3065,7 +3089,7 @@ mod tests {
         assert_eq!(jobs(&mut replay, 0), ["append 1"]);
         replay.marker_recorded().unwrap();
         replay.append(append(2, "t")).unwrap();
-        replay.go_live().unwrap();
+        replay.start_unrecorded_operations().unwrap();
         assert!(replay.take_requests().is_empty());
     }
 
@@ -3079,7 +3103,7 @@ mod tests {
             let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
             (name.to_string(), Arc::new(runtime))
         }));
-        let mut calls = StreamCalls::new("n", "w", "r", runtimes.clone(), Phase::Live);
+        let mut calls = WorkflowStreamState::new("n", "w", "r", runtimes.clone(), Phase::Live);
         calls.set_task(TaskState::Open(task_attempt(3)));
         calls.append(append(1, "first")).unwrap();
         let mut second = append(2, "second");

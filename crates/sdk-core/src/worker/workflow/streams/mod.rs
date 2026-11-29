@@ -10,7 +10,9 @@ mod replay;
 #[cfg(test)]
 mod test_store;
 
-pub(crate) use calls::{Phase, StreamCalls, is_stream_replay_failure, set_replay_failure_type};
+pub(in crate::worker::workflow) use calls::{Phase, WorkflowStreamState};
+pub(crate) use calls::{is_stream_replay_failure, set_replay_failure_type};
+pub(in crate::worker::workflow) use manager::Request as StreamRequest;
 pub(crate) use manager::{StreamManager, StreamResolution};
 #[cfg(test)]
 pub(crate) use marker::peeked_read_marker;
@@ -82,7 +84,7 @@ const REPLAY_READ_RUNS: usize = 4;
 
 /// The share of the time to a deadline that a read uses. The rest leaves room for the answer of a
 /// Store that answers at the end of its wait, before the deadline.
-const READ_WAIT_SHARE: f32 = 0.9;
+pub(in crate::worker::workflow) const READ_WAIT_SHARE: f32 = 0.9;
 
 /// A marker records the Store name of each call, so a longer name fails the Workflow Task, and a
 /// runtime with a longer name fails the start of its Worker.
@@ -380,20 +382,10 @@ impl RunStreams {
         }
     }
 
-    /// Starts and stops the Stream calls that the machines decided on. A read that starts asks the
-    /// Store to wait at most a share of `time_left`, the time that its task has left to its read
-    /// limit.
-    pub(super) fn dispatch(&self, calls: &mut StreamCalls, time_left: Duration) {
-        calls.limit_read_waits(time_left.mul_f32(READ_WAIT_SHARE));
-        let requests = calls.take_requests();
+    pub(super) fn dispatch(&self, requests: Vec<StreamRequest>) {
         if !requests.is_empty() {
             self.streams.manager.dispatch(&self.run_id, requests);
         }
-    }
-
-    pub(super) fn stop(&self, calls: &mut StreamCalls) {
-        calls.stop();
-        self.cancel();
     }
 
     /// Stops every call of the run in the manager. The calls of the machines stay as they are.

@@ -102,18 +102,13 @@ impl LocalActivityData {
         self.preresolutions.front().map(|item| &item.marker_dat)
     }
 
-    /// Returns the seq of the next peeked resolution, unless it was recorded for an activation
-    /// after `activation_index` in this WFT and `include_held` is false.
-    pub(super) fn peek_preresolution_seq(
+    pub(super) fn next_due_resolution(
         &self,
+        activation: u64,
         include_held: bool,
-        activation_index: u64,
-    ) -> Option<u32> {
-        let item = self.next_resolution()?;
-        if !include_held && is_held(item, activation_index) {
-            return None;
-        }
-        Some(item.seq)
+    ) -> Option<&LocalActivityMarkerData> {
+        self.next_resolution()
+            .filter(|marker| include_held || !is_held(marker, activation))
     }
 
     pub(super) fn has_held_preresolution(&self, seq: u32, activation_index: u64) -> bool {
