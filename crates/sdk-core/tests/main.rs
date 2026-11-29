@@ -32,6 +32,7 @@ mod integ_tests {
     mod pagination_tests;
     mod plugin_tests;
     mod poll_loop_tests;
+    mod poll_shutdown_tests;
     mod polling_tests;
     mod queries_tests;
     mod schedule_tests;
