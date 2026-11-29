@@ -731,6 +731,163 @@ async fn cancel_after_act_starts(
 }
 
 #[rstest::rstest]
+#[case::close_while_queued(true, true)]
+#[case::start_while_queued(true, false)]
+#[case::close_during_backoff(false, true)]
+#[case::start_after_backoff(false, false)]
+#[tokio::test]
+async fn local_deadline_before_dispatch(#[case] queued: bool, #[case] close: bool) {
+    struct DeadlineActivities;
+    #[activities]
+    impl DeadlineActivities {
+        #[activity]
+        async fn hold_slot(ctx: ActivityContext) -> Result<bool, ActivityError> {
+            // A missed deadline must still let the Workflow close so the test can inspect History.
+            Ok(
+                tokio::time::timeout(Duration::from_secs(5), ctx.cancelled())
+                    .await
+                    .is_ok(),
+            )
+        }
+
+        #[activity]
+        async fn target(ctx: ActivityContext, retry: bool) -> Result<(), ActivityError> {
+            if retry && ctx.info().attempt == 1 {
+                return Err(anyhow!("Retry this attempt").into());
+            }
+            Ok(())
+        }
+    }
+
+    #[workflow]
+    #[derive(Default)]
+    struct LocalDeadlineWorkflow;
+    #[workflow_methods]
+    impl LocalDeadlineWorkflow {
+        #[run]
+        async fn run(
+            ctx: &mut WorkflowContext<Self>,
+            (queued, close): (bool, bool),
+        ) -> WorkflowResult<()> {
+            let blocker = queued.then(|| {
+                ctx.execute_local_activity(
+                    DeadlineActivities::hold_slot,
+                    (),
+                    LocalActivityOptions::builder()
+                        .cancel_type(ActivityCancellationType::WaitCancellationCompleted)
+                        .schedule_to_close_timeout(Duration::from_secs(30))
+                        .build(),
+                )
+            });
+            let deadline = Duration::from_secs(1);
+            let _ = ctx
+                .execute_local_activity(
+                    DeadlineActivities::target,
+                    !queued,
+                    LocalActivityOptions::builder()
+                        .activity_id("target".to_owned())
+                        .maybe_schedule_to_start_timeout((!close).then_some(deadline))
+                        .schedule_to_close_timeout(if close {
+                            deadline
+                        } else {
+                            Duration::from_secs(30)
+                        })
+                        .timer_backoff_threshold(Duration::from_secs(10))
+                        .retry_policy(
+                            RetryPolicy {
+                                initial_interval: Some(prost_dur!(from_secs(2))),
+                                maximum_attempts: 2,
+                                ..Default::default()
+                            }
+                            .into(),
+                        )
+                        .build(),
+                )
+                .await;
+            if let Some(blocker) = blocker {
+                let mut blocker = std::pin::pin!(blocker);
+                if blocker.as_mut().now_or_never().is_none() {
+                    blocker.cancel();
+                    let _ = blocker.await;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let name = format!("local_deadline_before_dispatch_{queued}_{close}");
+    let mut starter = CoreWfStarter::new(&name);
+    starter.set_core_tuner(Arc::new(TunerHolder::fixed_size(5, 1, 1, 1)));
+    starter.sdk_config.register_activities(DeadlineActivities);
+    starter
+        .sdk_config
+        .register_workflow::<LocalDeadlineWorkflow>()
+        .unwrap();
+    let mut worker = starter.worker().await;
+    let handle = worker
+        .submit_workflow(
+            LocalDeadlineWorkflow::run,
+            (queued, close),
+            WorkflowStartOptions::new(starter.get_task_queue(), name)
+                .execution_timeout(Duration::from_secs(20))
+                .build(),
+        )
+        .await
+        .unwrap();
+    worker.run_until_done().await.unwrap();
+    let events = handle
+        .fetch_history(Default::default())
+        .into_events()
+        .await
+        .unwrap();
+    assert_eq!(
+        events.last().unwrap().event_type(),
+        EventType::WorkflowExecutionCompleted
+    );
+    let markers = events
+        .iter()
+        .filter_map(|event| {
+            let MarkerRecordedEventAttributes(marker) = event.attributes.as_ref()? else {
+                return None;
+            };
+            let data = extract_local_activity_marker_data(&marker.details)?;
+            Some((data, marker))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(markers.len(), if queued { 2 } else { 1 });
+    let (target, marker) = markers
+        .iter()
+        .find(|(data, _)| data.activity_id == "target")
+        .unwrap();
+    let timeout = marker.failure.as_ref().map(|failure| {
+        let Some(FailureInfo::TimeoutFailureInfo(timeout)) = failure.failure_info.as_ref() else {
+            panic!("Expected a timeout in the Local Activity marker, got {failure:?}");
+        };
+        timeout.timeout_type()
+    });
+    let expected = match (queued, close) {
+        (_, true) => Some(ProtoTimeoutType::ScheduleToClose),
+        (true, false) => Some(ProtoTimeoutType::ScheduleToStart),
+        (false, false) => None,
+    };
+    assert_eq!(
+        (timeout, target.attempt),
+        (expected, if expected.is_some() { 1 } else { 2 })
+    );
+    if queued {
+        let (_, marker) = markers
+            .iter()
+            .find(|(data, _)| data.activity_id != "target")
+            .unwrap();
+        let (_, result) = extract_local_activity_marker_details(&mut marker.details.clone());
+        assert!(
+            bool::from_json_payload(&result.unwrap()).unwrap(),
+            "Slot released before timeout"
+        );
+    }
+}
+
+#[rstest::rstest]
 #[case::schedule(true)]
 #[case::start(false)]
 #[tokio::test]
