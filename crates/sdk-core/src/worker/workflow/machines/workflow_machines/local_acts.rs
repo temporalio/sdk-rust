@@ -1,7 +1,9 @@
 use super::super::local_activity_state_machine::ResolveDat;
 use crate::{
     protosext::{CompleteLocalActivityData, ValidScheduleLA},
-    worker::{ExecutingLAId, LocalActRequest, NewLocalAct},
+    worker::{
+        ExecutingLAId, LocalActRequest, NewLocalAct, workflow::activation_order::ResultActivation,
+    },
 };
 use std::{
     collections::{HashSet, VecDeque},
@@ -102,19 +104,10 @@ impl LocalActivityData {
         self.preresolutions.front().map(|item| &item.marker_dat)
     }
 
-    pub(super) fn next_due_resolution(
-        &self,
-        activation: u64,
-        include_held: bool,
-    ) -> Option<&LocalActivityMarkerData> {
-        self.next_resolution()
-            .filter(|marker| include_held || !is_held(marker, activation))
-    }
-
-    pub(super) fn has_held_preresolution(&self, seq: u32, activation_index: u64) -> bool {
-        self.preresolutions
-            .iter()
-            .any(|item| item.marker_dat.seq == seq && is_held(&item.marker_dat, activation_index))
+    pub(super) fn has_held_preresolution(&self, seq: u32, group: ResultActivation) -> bool {
+        self.preresolutions.iter().any(|item| {
+            item.marker_dat.seq == seq && group.holds_local(item.marker_dat.activation_index)
+        })
     }
 
     pub(super) fn remove_from_queue(&mut self, seq: u32) -> Option<ValidScheduleLA> {
@@ -129,10 +122,4 @@ impl LocalActivityData {
     pub(super) fn indicate_terminating(&mut self) {
         self.am_terminating = true;
     }
-}
-
-fn is_held(marker: &LocalActivityMarkerData, activation_index: u64) -> bool {
-    marker
-        .activation_index
-        .is_some_and(|group| group > activation_index)
 }
