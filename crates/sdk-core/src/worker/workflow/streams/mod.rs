@@ -5,7 +5,8 @@ mod calls;
 mod manager;
 mod marker;
 
-pub(crate) use calls::{Phase, StreamCalls};
+pub(in crate::worker::workflow) use calls::{Phase, WorkflowStreamState};
+pub(in crate::worker::workflow) use manager::Request as StreamRequest;
 pub(crate) use manager::{StreamManager, StreamResolution};
 pub(crate) use marker::{is_stream_marker, marker_details, peeked_marker};
 
@@ -213,16 +214,10 @@ impl RunStreams {
     }
 
     /// Starts and stops the Stream calls that the machines decided on.
-    pub(super) fn dispatch(&self, calls: &mut StreamCalls) {
-        let requests = calls.take_requests();
+    pub(super) fn dispatch(&self, requests: Vec<StreamRequest>) {
         if !requests.is_empty() {
             self.streams.manager.dispatch(&self.run_id, requests);
         }
-    }
-
-    pub(super) fn stop(&self, calls: &mut StreamCalls) {
-        calls.stop();
-        self.cancel();
     }
 
     /// Stops every call of the run in the manager. The calls of the machines stay as they are.
