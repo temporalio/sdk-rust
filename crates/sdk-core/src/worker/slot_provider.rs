@@ -7,6 +7,9 @@ use crate::{
     protosext::ValidPollWFTQResponse,
     worker::{WorkflowSlotKind, workflow::wft_poller::validate_wft},
 };
+use parking_lot::Mutex;
+use slotmap::{DefaultKey, SlotMap};
+use std::sync::Arc;
 use temporalio_client::worker::Slot as SlotTrait;
 use temporalio_common::{
     protos::temporal::api::workflowservice::v1::PollWorkflowTaskQueueResponse,
@@ -25,20 +28,24 @@ type WFTStreamSender = UnboundedSender<
     >,
 >;
 
+// Client RPCs can outlive shutdown, so the Worker owns unaccepted permits.
+type PendingSlots = Mutex<Option<SlotMap<DefaultKey, OwnedMeteredSemPermit<WorkflowSlotKind>>>>;
+
 struct Slot {
-    permit: OwnedMeteredSemPermit<WorkflowSlotKind>,
+    key: DefaultKey,
+    pending: Arc<PendingSlots>,
     external_wft_tx: WFTStreamSender,
 }
 
-impl Slot {
-    fn new(
-        permit: OwnedMeteredSemPermit<WorkflowSlotKind>,
-        external_wft_tx: WFTStreamSender,
-    ) -> Self {
-        Self {
-            permit,
-            external_wft_tx,
-        }
+impl Drop for Slot {
+    fn drop(&mut self) {
+        // Permit release callbacks must not run while the reservation table is locked.
+        let unused = self
+            .pending
+            .lock()
+            .as_mut()
+            .and_then(|slots| slots.remove(self.key));
+        drop(unused);
     }
 }
 
@@ -48,8 +55,16 @@ impl SlotTrait for Slot {
         task: PollWorkflowTaskQueueResponse,
     ) -> Result<(), anyhow::Error> {
         let wft = validate_wft(task)?;
-        self.external_wft_tx.send(Ok((wft, self.permit)))?;
-        Ok(())
+        let sent = {
+            let mut pending = self.pending.lock();
+            let permit = pending
+                .as_mut()
+                .and_then(|slots| slots.remove(self.key))
+                .ok_or_else(|| anyhow::anyhow!("Worker stopped accepting eager Workflow tasks"))?;
+            // A concurrent close must see either the pending reservation or an already queued task.
+            self.external_wft_tx.send(Ok((wft, permit)))
+        };
+        sent.map_err(|_| anyhow::anyhow!("Worker stopped accepting eager Workflow tasks"))
     }
 }
 
@@ -58,6 +73,7 @@ impl SlotTrait for Slot {
 pub(super) struct SlotProvider {
     namespace: String,
     task_queue: String,
+    pending: Arc<PendingSlots>,
     wft_semaphore: MeteredPermitDealer<WorkflowSlotKind>,
     external_wft_tx: WFTStreamSender,
     deployment_options: Option<WorkerDeploymentOptions>,
@@ -74,6 +90,7 @@ impl SlotProvider {
         Self {
             namespace,
             task_queue,
+            pending: Arc::new(Mutex::new(Some(SlotMap::new()))),
             wft_semaphore,
             external_wft_tx,
             deployment_options,
@@ -86,10 +103,21 @@ impl SlotProvider {
         &self.task_queue
     }
     pub(super) fn try_reserve_wft_slot(&self) -> Option<Box<dyn SlotTrait + Send>> {
-        match self.wft_semaphore.try_acquire_owned().ok() {
-            Some(permit) => Some(Box::new(Slot::new(permit, self.external_wft_tx.clone()))),
-            None => None,
+        if self.pending.lock().is_none() {
+            return None;
         }
+        let permit = self.wft_semaphore.try_acquire_owned().ok()?;
+        let key = self.pending.lock().as_mut()?.insert(permit);
+        Some(Box::new(Slot {
+            key,
+            pending: self.pending.clone(),
+            external_wft_tx: self.external_wft_tx.clone(),
+        }))
+    }
+
+    pub(super) fn close(&self) {
+        let unused = self.pending.lock().take();
+        drop(unused);
     }
     pub(super) fn deployment_options(&self) -> Option<WorkerDeploymentOptions> {
         self.deployment_options.clone()
@@ -121,7 +149,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn slot_propagates_through_channel() {
+    async fn closing_keeps_accepted_eager_tasks_and_rejects_late_responses() {
         let wft_semaphore = fixed_size_permit_dealer(2);
         let (external_wft_tx, mut external_wft_rx) = unbounded_channel();
 
@@ -136,9 +164,15 @@ mod tests {
         let slot = provider
             .try_reserve_wft_slot()
             .expect("failed to reserve slot");
-        let p = slot.schedule_wft(new_validatable_response());
-        assert!(p.is_ok());
-        assert!(external_wft_rx.recv().await.is_some());
+        let late = provider.try_reserve_wft_slot().unwrap();
+        slot.schedule_wft(new_validatable_response()).unwrap();
+        provider.close();
+
+        assert!(late.schedule_wft(new_validatable_response()).is_err());
+        assert!(provider.try_reserve_wft_slot().is_none());
+        let (task, _permit) = external_wft_rx.recv().await.unwrap().unwrap();
+        assert_eq!(task.task_token.into_inner(), vec![1, 3, 3, 7]);
+        assert!(external_wft_rx.try_recv().is_err());
     }
 
     #[tokio::test]

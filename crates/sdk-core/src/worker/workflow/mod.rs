@@ -264,6 +264,10 @@ impl Workflows {
                                         .send(Ok(action))
                                         .expect("Activation processor channel not dropped");
                                 }
+                                if o.shutdown_done {
+                                    info!("Workflow shutdown is done");
+                                    break;
+                                }
                             }
                             Err(e) => {
                                 let _ = activation_tx.send(Err(e)).inspect_err(|e| {
@@ -358,10 +362,6 @@ impl Workflows {
                 WorkflowStreamAction::FailUnstoredWft { run_id, report } => {
                     self.handle_activation_failed(&run_id, Instant::now(), *report)
                         .await;
-                    if self.shutdown_token.is_cancelled() {
-                        // No cached run remains to wake shutdown after this reply.
-                        self.bump_stream();
-                    }
                 }
             }
         }
@@ -982,6 +982,7 @@ struct NextPageReq {
 
 #[derive(Debug)]
 struct WFStreamOutput {
+    shutdown_done: bool,
     actions: VecDeque<WorkflowStreamAction>,
     fetch_histories: VecDeque<HistoryFetchReq>,
 }

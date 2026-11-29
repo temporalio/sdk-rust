@@ -10,7 +10,7 @@ use crate::{
     },
 };
 use futures_util::{Stream, StreamExt, stream, stream::PollNext};
-use std::{collections::VecDeque, fmt::Debug, future, sync::Arc};
+use std::{collections::VecDeque, fmt::Debug, sync::Arc};
 use temporalio_common::protos::{
     coresdk::workflow_activation::remove_from_cache::EvictionReason,
     temporal::api::{enums::v1::WorkflowTaskFailedCause, failure::v1::Failure as ApiFailure},
@@ -215,29 +215,20 @@ impl WFStream {
                         .map(WorkflowStreamAction::Activation),
                 );
 
-                // A failed fetch can need a reply even when no run remains cached.
-                if actions.is_empty() && state.shutdown_done() {
-                    info!("Workflow shutdown is done");
-                    return Err(PollError::ShutDown);
-                }
-
                 Ok(WFStreamOutput {
+                    shutdown_done: state.shutdown_done(),
                     actions: actions.into(),
                     fetch_histories: std::mem::take(&mut state.runs_needing_fetching),
                 })
             })
             .inspect(|o| {
-                if let Some(e) = o.as_ref().err()
-                    && !matches!(e, PollError::ShutDown)
-                {
+                if let Err(e) = o {
                     error!(
                         "Workflow processing encountered fatal error and must shut down {:?}",
                         e
                     );
                 }
             })
-            // Stop the stream once we have shut down
-            .take_while(|o| future::ready(!matches!(o, Err(PollError::ShutDown))))
     }
 
     /// Instantiate or update run machines with a new WFT

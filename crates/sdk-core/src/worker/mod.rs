@@ -1633,6 +1633,7 @@ impl Worker {
             );
         }
         let already_initiated_shutdown = self.shutdown_token.is_cancelled();
+        self.client_worker_registrator.slot_provider.close();
         self.shutdown_token.cancel();
         {
             *self.status.write() = WorkerStatus::ShuttingDown;
@@ -2585,6 +2586,25 @@ mod tests {
         namespace::v1::namespace_info::Capabilities,
         workflowservice::v1::PollActivityTaskQueueResponse,
     };
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_releases_an_eager_slot_before_the_client_rpc_returns() {
+        let mut config = test_worker_cfg().build().unwrap();
+        config.task_types = WorkerTaskTypes::workflow_only();
+        let worker = Worker::new_test(config, mock_worker_client());
+        let reservation = worker
+            .client_worker_registrator
+            .try_reserve_wft_slot()
+            .unwrap();
+
+        worker.shutdown().await;
+
+        assert_eq!(
+            *worker.all_permits_tracker.lock().await.wft_permits.borrow(),
+            0
+        );
+        drop(reservation);
+    }
 
     #[tokio::test]
     async fn activity_timeouts_maintain_permit() {
