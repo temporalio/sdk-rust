@@ -889,7 +889,14 @@ async fn a_stream_marker_with_no_call_fails_the_workflow_with_one_command() {
     t.add_workflow_task_completed();
     let completed = t.current_event_id();
     let appends = vec![appended(1, "s", vec![7], 1)];
-    add_stream_marker(&mut t, completed, &StreamAppendMarkerData { appends });
+    add_stream_marker(
+        &mut t,
+        completed,
+        &StreamAppendMarkerData {
+            appends,
+            ..Default::default()
+        },
+    );
     t.add_workflow_task_scheduled_and_started();
     let mut opts = StartOpts::new(&store);
     opts.served = None;
