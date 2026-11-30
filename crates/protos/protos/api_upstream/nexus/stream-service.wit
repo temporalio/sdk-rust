@@ -67,14 +67,16 @@ interface stream-service {
     attempt: s32,
   }
 
-  /// @nexus.doc "The Producer of a Workflow run."
+  /// @nexus.doc "Workflow Task retries share this Producer. Separate tasks have different ids."
   /// @nexus.proto "temporal.api.stream.v1.WorkflowProducer"
   record workflow-producer {
     namespace: string,
     workflow-id: string,
     /// @nexus.doc "The id of this run, not the first run id of its chain."
     run-id: string,
-    // The SDK fills this from the Workflow Task.
+    /// @nexus.doc "Stable across retries. Zero identifies the first Workflow Task in a run."
+    workflow-task-id: s64,
+    // Workflow code leaves these values for the SDK to set from the current Workflow Task.
     attempt: option<workflow-task-attempt>,
   }
 

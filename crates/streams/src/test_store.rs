@@ -118,8 +118,9 @@ pub(crate) fn producer(kind: Kind) -> Producer {
     producer
 }
 
-pub(crate) fn workflow(attempt: Option<WorkflowTaskAttempt>) -> Producer {
+pub(crate) fn workflow(workflow_task_id: i64, attempt: Option<WorkflowTaskAttempt>) -> Producer {
     producer(Kind::Workflow(WorkflowProducer {
+        workflow_task_id,
         attempt,
         ..Default::default()
     }))

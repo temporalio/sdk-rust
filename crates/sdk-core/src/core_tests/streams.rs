@@ -750,12 +750,13 @@ fn command_types(completion: &WorkflowTaskCompletion) -> Vec<CommandType> {
         .collect()
 }
 
-fn producer(run_id: &str, attempt: WorkflowTaskAttempt) -> Producer {
+fn producer(run_id: &str, workflow_task_id: i64, attempt: WorkflowTaskAttempt) -> Producer {
     Producer {
         kind: Some(ProducerKind::Workflow(WorkflowProducer {
             namespace: NAMESPACE.to_string(),
             workflow_id: "fake_wf_id".to_string(),
             run_id: run_id.to_string(),
+            workflow_task_id,
             attempt: Some(attempt),
         })),
     }
@@ -780,7 +781,7 @@ async fn an_append_writes_as_its_workflow_task_and_replays_from_its_marker() {
         attempt: 1,
         started_time,
     };
-    assert_eq!(records[0].producer, Some(producer(&run_id, attempt)));
+    assert_eq!(records[0].producer, Some(producer(&run_id, 0, attempt)));
     let bodies: Vec<&[u8]> = (records.iter())
         .map(|record| &record.body.as_ref().unwrap().data[..])
         .collect();
@@ -1973,7 +1974,7 @@ async fn a_run_on_a_new_attempt_or_worker_writes_above_each_earlier_attempt(
         };
         let write = AppendRecordsRequest {
             stream_id: "s".to_string(),
-            producer: Some(producer(&run_id, attempt)),
+            producer: Some(producer(&run_id, 3, attempt)),
             records: vec![AppendRecord::default()],
         };
         store.append_records(write, "x".to_string()).await.unwrap();
@@ -2053,15 +2054,21 @@ async fn a_run_on_a_new_attempt_or_worker_writes_above_each_earlier_attempt(
         )
     });
     assert!(appended, "{jobs:?}");
-    let id = producer_key(&producer(&run_id, Default::default())).unwrap();
+    let id = producer_key(&producer(&run_id, 3, Default::default())).unwrap();
     let (earlier_task, go_live) = match earlier {
         EarlierAttempt::LaterRetryOfAFailedTask => ((10, 1), (10, 2)),
         EarlierAttempt::UpdateRejected => ((7, 1), (13, 1)),
         _ => ((7, 1), (10, 1)),
     };
+    let next_id = match earlier {
+        EarlierAttempt::ForcedTaskOfAnotherWorker | EarlierAttempt::Eviction => 7,
+        EarlierAttempt::UpdateRejected => 10,
+        _ => 3,
+    };
+    let next_key = producer_key(&producer(&run_id, next_id, Default::default())).unwrap();
     let mut expected = vec![
-        (id.clone(), earlier_task.0, earlier_task.1),
-        (id.clone(), go_live.0, go_live.1),
+        (id, earlier_task.0, earlier_task.1),
+        (next_key, go_live.0, go_live.1),
     ];
     if let EarlierAttempt::UpdateAccepted = earlier {
         expected.push(expected[1].clone());
@@ -2314,7 +2321,7 @@ async fn a_call_of_an_update_handler_runs_after_the_update_is_accepted(#[case] c
         matches!(jobs.last().unwrap()[..], [Job::ResolveStreamAppend(_)]),
         "{jobs:?}"
     );
-    let id = producer_key(&producer(&run_id, Default::default())).unwrap();
+    let id = producer_key(&producer(&run_id, 3, Default::default())).unwrap();
     assert_eq!(writers(&store, "s"), [(id, 7, 1)]);
     // A completion at the heartbeat would force a new task.
     let sent = run.sent();

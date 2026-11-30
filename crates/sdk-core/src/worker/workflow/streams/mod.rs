@@ -316,6 +316,12 @@ impl StreamSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WorkflowTask {
+    workflow_task_id: i64,
+    attempt: WorkflowTaskAttempt,
+}
+
 /// The state of the run's current Workflow Task, as its Stream calls see it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum TaskState {
@@ -323,10 +329,10 @@ pub(crate) enum TaskState {
     #[default]
     NoTask,
     /// Calls start, and each call that Workflow code makes writes with the attempt of the task.
-    Open(WorkflowTaskAttempt),
+    Open(WorkflowTask),
     /// The run completes the task as soon as it can. Until the next task, no call starts and
     /// Workflow code gets no live result.
-    Completing(WorkflowTaskAttempt),
+    Completing(WorkflowTask),
 }
 
 impl TaskState {
@@ -334,9 +340,9 @@ impl TaskState {
         matches!(self, TaskState::Open(_))
     }
 
-    fn attempt(&self) -> Option<WorkflowTaskAttempt> {
+    fn task(&self) -> Option<WorkflowTask> {
         match self {
-            TaskState::Open(attempt) | TaskState::Completing(attempt) => Some(*attempt),
+            TaskState::Open(task) | TaskState::Completing(task) => Some(*task),
             TaskState::NoTask => None,
         }
     }
@@ -492,12 +498,17 @@ impl Drop for ReadLimit {
     }
 }
 
-/// Returns the attempt of a Workflow Task, from its poll response.
-pub(super) fn task_attempt(info: &WorkflowTaskInfo) -> WorkflowTaskAttempt {
-    WorkflowTaskAttempt {
-        started_event_id: info.started_event_id,
-        attempt: i32::try_from(info.attempt).unwrap_or(i32::MAX),
-        started_time: info.started_time.map(Into::into),
+impl From<&WorkflowTaskInfo> for WorkflowTask {
+    fn from(info: &WorkflowTaskInfo) -> Self {
+        Self {
+            // Failed or timed-out attempts do not advance the last completed Workflow Task.
+            workflow_task_id: info.previous_started_event_id,
+            attempt: WorkflowTaskAttempt {
+                started_event_id: info.started_event_id,
+                attempt: i32::try_from(info.attempt).unwrap_or(i32::MAX),
+                started_time: info.started_time.map(Into::into),
+            },
+        }
     }
 }
 

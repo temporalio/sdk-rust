@@ -356,7 +356,7 @@ mod tests {
     fn valid_append() -> sdk::AppendRecordsRequest {
         sdk::AppendRecordsRequest {
             r#ref: stream_ref("s", "x"),
-            producer: Some(workflow(Some(task(3, 1, 0)))),
+            producer: Some(workflow(0, Some(task(3, 1, 0)))),
             records: vec![record(); 2],
         }
     }
@@ -455,7 +455,7 @@ mod tests {
                 invalid("The request has no Producer"),
             ),
             (
-                append(|r| r.producer = Some(workflow(None))).await,
+                append(|r| r.producer = Some(workflow(0, None))).await,
                 invalid("The Producer has no Workflow Task attempt"),
             ),
             (

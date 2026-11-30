@@ -52,8 +52,7 @@ pub fn validate_offset(offset: &[u8], what: &str, reason: AnyReason) -> Result<(
 }
 
 /// Checks the Producer of a write. It needs a kind, every text id of that kind, and the fields of
-/// its attempt. A number id can be zero, which means that the SDK doesn't have it, but not
-/// negative. Stores and readers tell Producers apart by their ids, and the attempts of a Producer
+/// its attempt. Numeric ids must be nonnegative. Stores and readers tell Producers apart by their ids, and the attempts of a Producer
 /// by the fields of the attempt, so both have to be complete. The started time of a Workflow Task
 /// is the one optional field, because the server doesn't always send it. Each time of the attempt
 /// must be at or after the Unix epoch and have nanos from 0 to 999,999,999.
@@ -175,7 +174,7 @@ mod tests {
         let workflow_run = [(0, "namespace"), (1, "Workflow id"), (2, "run id")];
         let of_activity = [workflow_run.as_slice(), &[(3, "Activity id")]].concat();
         let kinds: [(Producer, &[(usize, &str)]); 6] = [
-            (workflow(Some(task(3, 1, 0))), &workflow_run),
+            (workflow(0, Some(task(3, 1, 0))), &workflow_run),
             (local_activity(task(3, 1, 0), 1), &of_activity),
             (activity(0, 0, 1), &of_activity),
             (with_scheduled_event_id(activity(0, 0, 1), 5), &of_activity),
@@ -233,7 +232,10 @@ mod tests {
             })
         };
         // The started time of a Workflow Task is optional.
-        for producer in [workflow(no_time(3, 1)), local(dispatched(no_time(3, 1), 1))] {
+        for producer in [
+            workflow(0, no_time(3, 1)),
+            local(dispatched(no_time(3, 1), 1)),
+        ] {
             assert_eq!(validate_producer(Some(&producer)), Ok(&producer));
         }
         let started_event_id = "The Workflow Task attempt has no started event id";
@@ -243,22 +245,26 @@ mod tests {
                 "The attempt scheduled time is before the Unix epoch",
             ),
             (
-                Some(workflow(Some(task(1, 1, -1)))),
+                Some(workflow(0, Some(task(1, 1, -1)))),
                 "The started time of the Workflow Task is before the Unix epoch",
             ),
             (None, "The request has no Producer"),
+            (
+                Some(workflow(-1, Some(task(3, 1, 0)))),
+                "The Workflow Task id is -1, and it must be 0 or more",
+            ),
             (
                 Some(with_scheduled_event_id(activity(0, 0, 1), -1)),
                 "The scheduled event id is -1, and it must be 0 or more",
             ),
             (Some(Producer::default()), "The Producer has no kind"),
             (
-                Some(workflow(None)),
+                Some(workflow(0, None)),
                 "The Producer has no Workflow Task attempt",
             ),
-            (Some(workflow(no_time(0, 1))), started_event_id),
+            (Some(workflow(0, no_time(0, 1))), started_event_id),
             (
-                Some(workflow(no_time(3, 0))),
+                Some(workflow(0, no_time(3, 0))),
                 "The Workflow Task attempt number is 0, and it must be 1 or more",
             ),
             (Some(local(None)), "The Producer has no attempt"),
@@ -285,7 +291,7 @@ mod tests {
                 "The attempt scheduled time has -1 nanos, and it must have 0 to 999999999",
             ),
             (
-                Some(workflow(task_at(nanos(1_000_000_000)))),
+                Some(workflow(0, task_at(nanos(1_000_000_000)))),
                 "The started time of the Workflow Task has 1000000000 nanos, and it must have 0 to \
                  999999999",
             ),
