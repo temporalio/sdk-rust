@@ -20,9 +20,14 @@ use temporalio_common::protos::{
     },
     temporal::api::{
         common::v1::{Memo, Payload, WorkflowExecution},
-        enums::v1::EventType,
+        enums::v1::{EventType, WorkflowTaskFailedCause},
         history::v1::{History, history_event::Attributes},
-        workflowservice::v1::GetWorkflowExecutionHistoryRequest,
+        taskqueue::v1::TaskQueue,
+        workflowservice::v1::{
+            GetWorkflowExecutionHistoryRequest, PollWorkflowTaskQueueRequest,
+            PollWorkflowTaskQueueResponse, RespondWorkflowTaskCompletedRequest,
+            RespondWorkflowTaskFailedRequest, SignalWorkflowExecutionRequest,
+        },
     },
 };
 use temporalio_sdk_core::{
@@ -34,7 +39,7 @@ use temporalio_streams::{
     attempt::{ATTEMPT_KEY_LEN, attempt_key, producer_key},
     proto::{
         AppendRecord, AppendRecordsRequest, ClientProducer, CreateStreamRequest, Producer,
-        ReadRecordsRequest, producer::Kind, sdk::StreamRef,
+        ReadRecordsRequest, WorkflowProducer, WorkflowTaskAttempt, producer::Kind, sdk::StreamRef,
     },
     record::StoreLimits,
 };
@@ -706,4 +711,107 @@ async fn workflow_task_producers_survive_eviction_and_replace_only_failed_attemp
     assert_eq!(visible, [0, 1, 3]);
     let history = starter.get_history().await;
     assert_eq!(count_of(&history, EventType::WorkflowTaskFailed), 1);
+}
+
+#[tokio::test]
+async fn workflow_task_attempt_order_survives_a_transient_attempt_counter_reset() {
+    let mut starter = CoreWfStarter::new("stream_transient_task_attempt_reset");
+    let mut client = starter.get_core_client().await;
+    let run_id = starter.start_wf().await;
+    let namespace = client.namespace();
+    let poll = PollWorkflowTaskQueueRequest {
+        namespace: namespace.clone(),
+        task_queue: Some(TaskQueue {
+            name: starter.get_task_queue().to_string(),
+            ..Default::default()
+        }),
+        identity: "stream-test".to_string(),
+        ..Default::default()
+    };
+    let poll_task = |mut client: temporalio_client::Client| {
+        let poll = poll.clone();
+        async move {
+            WorkflowService::poll_workflow_task_queue(&mut client, tonic::Request::new(poll))
+                .await
+                .unwrap()
+                .into_inner()
+        }
+    };
+    let first = poll_task(client.clone()).await;
+    WorkflowService::respond_workflow_task_completed(
+        &mut client,
+        tonic::Request::new(RespondWorkflowTaskCompletedRequest {
+            namespace: namespace.clone(),
+            task_token: first.task_token,
+            force_create_new_workflow_task: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let fail_task = |mut client: temporalio_client::Client, task_token| {
+        let request = RespondWorkflowTaskFailedRequest {
+            namespace: namespace.clone(),
+            task_token,
+            cause: WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure.into(),
+            ..Default::default()
+        };
+        async move {
+            WorkflowService::respond_workflow_task_failed(
+                &mut client,
+                tonic::Request::new(request),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    let second = poll_task(client.clone()).await;
+    fail_task(client.clone(), second.task_token).await;
+    let transient = poll_task(client.clone()).await;
+    assert_eq!(transient.attempt, 2);
+    // Flushing a buffered signal converts the transient retry to a normal task.
+    WorkflowService::signal_workflow_execution(
+        &mut client,
+        tonic::Request::new(SignalWorkflowExecutionRequest {
+            namespace: namespace.clone(),
+            workflow_execution: Some(WorkflowExecution {
+                workflow_id: starter.get_wf_id().to_string(),
+                run_id,
+            }),
+            signal_name: "advance-history".to_string(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    fail_task(client.clone(), transient.task_token.clone()).await;
+    let normal = poll_task(client.clone()).await;
+    assert_eq!(normal.attempt, 1);
+    assert_eq!(transient.previous_started_event_id, first.started_event_id);
+    assert_eq!(normal.previous_started_event_id, first.started_event_id);
+    assert!(normal.started_event_id > transient.started_event_id);
+    let order = |task: PollWorkflowTaskQueueResponse| {
+        let workflow = task.workflow_execution.unwrap();
+        let producer = Producer {
+            kind: Some(Kind::Workflow(WorkflowProducer {
+                namespace: namespace.clone(),
+                workflow_id: workflow.workflow_id,
+                run_id: workflow.run_id,
+                workflow_task_id: task.previous_started_event_id,
+                attempt: Some(WorkflowTaskAttempt {
+                    started_event_id: task.started_event_id,
+                    attempt: task.attempt,
+                    started_time: task.started_time,
+                }),
+            })),
+        };
+        (
+            producer_key(&producer).unwrap(),
+            attempt_key(producer.kind.as_ref()),
+        )
+    };
+    let before = order(transient);
+    let after = order(normal);
+    assert_eq!(before.0, after.0);
+    assert!(before.1 < after.1);
 }
