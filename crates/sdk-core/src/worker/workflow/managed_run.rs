@@ -365,9 +365,8 @@ impl ManagedRun {
             && self.wfm.machines.replaying
             && !self.wfm.ready_to_apply_next_wft()
         {
-            // Replay can exhaust a page without producing jobs. Autocomplete reaches the same
-            // fetch path as a language completion, without running workflow code again.
-            Ok(Some(ActivationOrAuto::Autocomplete {
+            // With no language completion to drive replay, fetch without waiting in the poll loop.
+            Ok(Some(ActivationOrAuto::FetchReplayPage {
                 run_id: self.run_id().to_string(),
             }))
         } else if self.waiting_on_la.is_some()
@@ -546,6 +545,7 @@ impl ManagedRun {
                     Err(Box::new(NextPageReq {
                         paginator,
                         span: Span::current(),
+                        replay_completion: None,
                     }))
                 } else {
                     Ok(self.update_to_acts(Err(RunUpdateErr {
@@ -1121,7 +1121,9 @@ impl ManagedRun {
                         }
                     }
                     a @ Some(
-                        ActivationOrAuto::Autocomplete { .. } | ActivationOrAuto::AutoFail { .. },
+                        ActivationOrAuto::Autocomplete { .. }
+                        | ActivationOrAuto::AutoFail { .. }
+                        | ActivationOrAuto::FetchReplayPage { .. },
                     ) => a,
                     None => {
                         if let Some(reason) = self.trying_to_evict.clone() {
@@ -1242,9 +1244,9 @@ impl ManagedRun {
                     OutstandingActivation::Normal
                 }
             }
-            ActivationOrAuto::Autocomplete { .. } | ActivationOrAuto::AutoFail { .. } => {
-                OutstandingActivation::Autocomplete
-            }
+            ActivationOrAuto::Autocomplete { .. }
+            | ActivationOrAuto::AutoFail { .. }
+            | ActivationOrAuto::FetchReplayPage { .. } => OutstandingActivation::Autocomplete,
         };
         if let Some(old_act) = self.activation {
             // This is a panic because we have screwed up core logic if this is violated. It must be
