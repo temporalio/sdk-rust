@@ -23,7 +23,7 @@ use crate::proto::{
 /// The ids of each kind are:
 ///
 /// - A Workflow has a namespace, a Workflow id, a run id and a Workflow Task id.
-/// - A Local Activity has a namespace, a Workflow id, a run id and an Activity id.
+/// - A Local Activity adds its original Activity id to the scheduling Workflow Task’s ids.
 /// - An Activity that a Workflow scheduled has a namespace, a Workflow id, a run id, an Activity
 ///   id, and the id of its scheduled event as a number id.
 /// - A Standalone Activity has a namespace, an Activity id and a run id.
@@ -80,6 +80,7 @@ pub(crate) fn kind_ids(kind: &Kind) -> (u8, Vec<(&'static str, Id<'_>)>) {
             namespace,
             workflow_id,
             run_id,
+            workflow_task_id,
             activity_id,
             attempt: _,
         }) => (
@@ -88,6 +89,7 @@ pub(crate) fn kind_ids(kind: &Kind) -> (u8, Vec<(&'static str, Id<'_>)>) {
                 (namespace_id, Id::Text(namespace)),
                 (workflow, Id::Text(workflow_id)),
                 (run, Id::Text(run_id)),
+                ("Workflow Task id", Id::Number(*workflow_task_id)),
                 (activity, Id::Text(activity_id)),
             ],
         ),
@@ -257,7 +259,7 @@ mod tests {
                         workflows.push((started, workflow(0, Some(task))));
                         for local in attempts {
                             let order = (started_event_id, attempt, at, 0, local);
-                            locals.push((order, local_activity(task, local)));
+                            locals.push((order, local_activity(0, task, local)));
                         }
                     }
                 }
@@ -290,13 +292,13 @@ mod tests {
             // fields, as places in the ids of `set_ids`.
             let kinds: [(u8, &[usize], Producer); 5] = [
                 (1, &[0, 1, 2], workflow(0, Some(task(3, attempt, 0)))),
-                (2, &[0, 1, 2, 3], local_activity(task(3, 1, 0), attempt)),
+                (2, &[0, 1, 2, 3], local_activity(0, task(3, 1, 0), attempt)),
                 (3, &[0, 1, 2, 3], activity(0, 0, attempt)),
                 (4, &[0, 3, 2], standalone_activity(0, 0, attempt)),
                 (5, &[0, 3], client()),
             ];
             for (number, order, mut producer) in kinds {
-                let event_ids: &[i64] = if matches!(number, 1 | 3) {
+                let event_ids: &[i64] = if matches!(number, 1..=3) {
                     &[0, 1, -1]
                 } else {
                     &[0]
@@ -308,6 +310,8 @@ mod tests {
                     for event_id in event_ids {
                         if let Some(Kind::Workflow(w)) = producer.kind.as_mut() {
                             w.workflow_task_id = *event_id;
+                        } else if let Some(Kind::LocalActivity(a)) = producer.kind.as_mut() {
+                            a.workflow_task_id = *event_id;
                         } else if number == 3 {
                             producer = with_scheduled_event_id(producer, *event_id);
                         }
@@ -358,8 +362,8 @@ mod tests {
                 "0000000000000008000000020000000068e778000000000500000000",
             ),
             (
-                local_activity(WorkflowTaskAttempt { attempt: 1, ..task }, 3),
-                Some(format!("02{n}{w}{r}{a}")),
+                local_activity(0, WorkflowTaskAttempt { attempt: 1, ..task }, 3),
+                Some(format!("02{n}{w}{r}000000080000000000000000{a}")),
                 "0000000000000008000000010000000068e778000000000500000003",
             ),
             (
