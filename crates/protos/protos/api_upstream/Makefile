@@ -178,7 +178,7 @@ system-nexus-wit-install:
 
 nex-gen-install:
 	printf $(COLOR) "Install nexgen if missing..."
-	command -v $(NEX_GEN) >/dev/null || cargo install nexgen --version ^0.2 --features advanced
+	command -v $(NEX_GEN) >/dev/null || cargo install nexgen --version "=0.2.14" --features advanced
 
 ##### Clean #####
 clean:
