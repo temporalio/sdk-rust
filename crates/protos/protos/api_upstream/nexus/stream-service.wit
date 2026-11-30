@@ -215,9 +215,8 @@ interface stream-service {
 
   /// @nexus.proto "temporal.api.streamservice.v1.ReadRecordsResponse"
   record read-records-response {
+    /// @nexus.doc "Resume after the last Record. An empty page keeps the request offset."
     records: list<stream-record>,
-    /// @nexus.doc "The next read starts here. If empty, use the last Record or request offset."
-    last-offset: option<list<u8>>,
   }
 
   /// @nexus.proto "temporal.api.sdk.v1.DescribeStreamRequest"
@@ -227,7 +226,7 @@ interface stream-service {
 
   /// @nexus.proto "temporal.api.streamservice.v1.DescribeStreamResponse"
   record describe-stream-response {
-    /// @nexus.doc "The newest offset. A read from it gives only later Records. Empty with none."
+    /// @nexus.doc "The newest Record's offset. Read after it for later Records. Empty with none."
     last-offset: option<list<u8>>,
   }
 
