@@ -2,7 +2,7 @@
 //! and the Worker's [`StreamManager`](super::StreamManager) runs the requests that they start.
 
 use super::{
-    MAX_STORE_NAME_BYTES, StreamRuntimes, TaskState,
+    MAX_STORE_NAME_BYTES, StreamRuntimes, TaskState, WorkflowTask,
     manager::{Call, Op, Outcome, Request, StreamResolution},
     marker::append_job,
 };
@@ -25,7 +25,7 @@ use temporalio_streams::{
     attempt::attempt_key,
     ids::validate_stream_id,
     proto::{
-        AppendRecord, Producer, WorkflowProducer, WorkflowTaskAttempt,
+        AppendRecord, Producer, WorkflowProducer,
         producer::Kind,
         sdk::{AppendRecordsRequest, StreamRef},
     },
@@ -72,7 +72,7 @@ enum AppendState {
     /// The append is in its queue. A replayed one gets its attempt at go-live.
     Waiting {
         bodies: Vec<Payload>,
-        attempt: Option<WorkflowTaskAttempt>,
+        task: Option<WorkflowTask>,
     },
     Running(u64),
     /// The result waits for an activation, in the form that the marker records it.
@@ -148,7 +148,7 @@ impl ReplayResults {
 }
 
 pub(in crate::worker::workflow) struct WorkflowStreamState {
-    /// The Producer of the run. A write adds the attempt of its Workflow Task.
+    /// Queued appends share these run ids but keep the task that issued each command.
     producer: WorkflowProducer,
     runtimes: StreamRuntimes,
     phase: Phase,
@@ -182,7 +182,7 @@ impl WorkflowStreamState {
                 namespace: namespace.to_string(),
                 workflow_id: workflow_id.to_string(),
                 run_id: run_id.to_string(),
-                attempt: None,
+                ..Default::default()
             },
             runtimes,
             phase,
@@ -224,11 +224,11 @@ impl WorkflowStreamState {
                 return Err(no_runtime(&stream));
             }
         }
-        let attempt = match self.phase {
-            Phase::Live => self.task.attempt(),
+        let task = match self.phase {
+            Phase::Live => self.task.task(),
             Phase::Replaying | Phase::ReplayOnly | Phase::Stopped => None,
         };
-        let state = AppendState::Waiting { bodies, attempt };
+        let state = AppendState::Waiting { bodies, task };
         let queue = key(&stream);
         if self.phase == Phase::Live {
             self.queues
@@ -341,17 +341,14 @@ impl WorkflowStreamState {
             }
             resolved.push((seq, stream));
         }
-        let attempt = self.task.attempt();
+        let task = self.task.task();
         for (seq, stream) in resolved {
             let append = self
                 .appends
                 .get_mut(&seq)
                 .expect("The waiting append is present");
-            if let AppendState::Waiting {
-                attempt: waiting, ..
-            } = &mut append.state
-            {
-                *waiting = attempt;
+            if let AppendState::Waiting { task: waiting, .. } = &mut append.state {
+                *waiting = task;
             }
             self.queues
                 .entry(key(&stream))
@@ -536,8 +533,7 @@ impl WorkflowStreamState {
                     return;
                 };
                 let AppendState::Waiting {
-                    attempt: Some(attempt),
-                    ..
+                    task: Some(task), ..
                 } = append.state
                 else {
                     return;
@@ -549,7 +545,7 @@ impl WorkflowStreamState {
                 else {
                     return;
                 };
-                let producer = producer(&self.producer, attempt);
+                let producer = producer(&self.producer, task);
                 let request_id = request_id(&self.producer.run_id, &producer, seq);
                 let request = AppendRecordsRequest {
                     r#ref: Some(append.stream.clone()),
@@ -666,10 +662,11 @@ fn second(what: &str, call: CallKey) -> WFMachinesError {
     WFMachinesError::Nondeterminism(format!("History has a second {what} of Stream {call}"))
 }
 
-fn producer(run: &WorkflowProducer, attempt: WorkflowTaskAttempt) -> Producer {
+fn producer(run: &WorkflowProducer, task: WorkflowTask) -> Producer {
     Producer {
         kind: Some(Kind::Workflow(WorkflowProducer {
-            attempt: Some(attempt),
+            workflow_task_id: task.workflow_task_id,
+            attempt: Some(task.attempt),
             ..run.clone()
         })),
     }
@@ -701,7 +698,9 @@ mod tests {
         external_data::{StreamAppendOffsets, StreamFailure, stream_append_result},
         workflow_activation::{ResolveStreamAppend, resolve_stream_append},
     };
-    use temporalio_streams::{AnyError, StreamRuntime, record::StoreLimits};
+    use temporalio_streams::{
+        AnyError, StreamRuntime, proto::WorkflowTaskAttempt, record::StoreLimits,
+    };
     use tokio::{
         runtime::Handle,
         sync::mpsc,
@@ -731,11 +730,14 @@ mod tests {
         calls.set_task(TaskState::Open(task_attempt(task)));
     }
 
-    fn task_attempt(task: i64) -> WorkflowTaskAttempt {
-        WorkflowTaskAttempt {
-            started_event_id: task,
-            attempt: 1,
-            started_time: None,
+    fn task_attempt(started_event_id: i64) -> WorkflowTask {
+        WorkflowTask {
+            workflow_task_id: (started_event_id - 4).max(0),
+            attempt: WorkflowTaskAttempt {
+                started_event_id,
+                attempt: 1,
+                started_time: None,
+            },
         }
     }
 
@@ -804,6 +806,7 @@ mod tests {
                     panic!("{call} has no Workflow Producer");
                 };
                 let at = workflow.attempt.unwrap().started_event_id;
+                assert_eq!(workflow.workflow_task_id, task_attempt(at).workflow_task_id);
                 format!("{call} of {} at {at}", stream.unwrap().id)
             })
             .collect();
@@ -1021,7 +1024,7 @@ mod tests {
     fn replay(
         seed: u64,
         history: &[Task],
-        live: WorkflowTaskAttempt,
+        live: WorkflowTask,
     ) -> Result<Replayed, WFMachinesError> {
         let calls = WorkflowStreamState::new("n", "w", "r", runtimes(&["mem"]), Phase::Replaying);
         let mut run = Run {
@@ -1099,7 +1102,7 @@ mod tests {
         run: Run,
         history: Vec<Task>,
         task: Task,
-        task_attempt: WorkflowTaskAttempt,
+        task_attempt: WorkflowTask,
         /// The Store calls in flight, which the Store answers in any order.
         in_flight: Vec<Call>,
         /// Results that arrived while the run had no task. Core applies them after the events of
@@ -1148,11 +1151,8 @@ mod tests {
                             return;
                         }
                         self.between_tasks();
-                        self.task_attempt = WorkflowTaskAttempt {
-                            started_event_id: self.task_attempt.started_event_id + 4,
-                            attempt: 1,
-                            started_time: None,
-                        };
+                        self.task_attempt =
+                            task_attempt(self.task_attempt.attempt.started_event_id + 4);
                         started = false;
                     }
                     Err(()) => {
@@ -1397,13 +1397,13 @@ mod tests {
             self.deferred.clear();
             (self.last_append, self.unresolved) = self.committed.clone();
             self.task = Task::default();
-            self.task_attempt.attempt += 1;
+            self.task_attempt.attempt.attempt += 1;
             self.run = self.check_replay(self.task_attempt);
             self.dispatch();
         }
 
         /// Replays History, checks it against the first run, and returns the replayed run.
-        fn check_replay(&self, live: WorkflowTaskAttempt) -> Run {
+        fn check_replay(&self, live: WorkflowTask) -> Run {
             let seed = self.seed;
             let Replayed {
                 jobs: replayed,
@@ -1447,10 +1447,7 @@ mod tests {
         for seed in 0..SEEDS {
             let mut first = FirstRun::new(seed, &mut seen);
             first.play(12);
-            let live = WorkflowTaskAttempt {
-                started_event_id: first.task_attempt.started_event_id + 4,
-                ..first.task_attempt
-            };
+            let live = task_attempt(first.task_attempt.attempt.started_event_id + 4);
             first.check_replay(live);
         }
         // The scripts reach each case that the test is for.
