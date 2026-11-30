@@ -4605,6 +4605,7 @@ mod tests {
                             attempt: 2,
                             backoff_duration: Some(Duration::from_secs(5).try_into().unwrap()),
                             original_schedule_time: None,
+                            local_activity_origin: None,
                         },
                     )),
                 }),

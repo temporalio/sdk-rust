@@ -38,12 +38,13 @@ use temporalio_common::{
     payload_limits::{LimitClass, LimitSeverity, PayloadLimitViolation},
     protos::{
         coresdk::{
-            ActivityTaskCompletion,
+            ActivityTaskCompletion, FromJsonPayloadExt,
             activity_result::{
                 self as ar, ActivityExecutionResult, ActivityResolution, activity_resolution,
             },
             activity_task::{ActivityCancelReason, Cancel, activity_task},
             common::{VersioningIntent, extract_local_activity_marker_details},
+            external_data::PendingLocalActivityOrigins,
             workflow_activation::{
                 FireTimer, InitializeWorkflow, ResolveActivity, UpdateRandomSeed,
                 WorkflowActivation, WorkflowActivationJob, remove_from_cache::EvictionReason,
@@ -2075,14 +2076,23 @@ async fn eviction_requested_during_activation_cancels_la_before_evicting(
     let mut mock_cfg = la_cancel_mock_cfg();
     mock_cfg.num_expected_completions = Some(1.into());
     mock_cfg.completion_mock_fn = Some(Box::new(|c| {
-        let [marker] = c.commands.as_slice() else {
+        let [origin, result] = c.commands.as_slice() else {
             panic!(
-                "Expected only the completed LA's marker, got {:?}",
+                "Expected the pending origin and completed LA result, got {:?}",
                 c.commands
             );
         };
-        let Some(Attributes::RecordMarkerCommandAttributes(marker)) = &marker.attributes else {
-            panic!("Expected LA marker, got {marker:?}");
+        let Some(Attributes::RecordMarkerCommandAttributes(origin)) = &origin.attributes else {
+            panic!("Expected pending origin marker, got {origin:?}");
+        };
+        assert_eq!(origin.marker_name, "core_local_activity_origins");
+        let origins =
+            PendingLocalActivityOrigins::from_json_payload(&origin.details["data"].payloads[0])
+                .unwrap();
+        assert_eq!(origins.workflow_task_id, 0);
+        assert_eq!(origins.seqs, [2]);
+        let Some(Attributes::RecordMarkerCommandAttributes(marker)) = &result.attributes else {
+            panic!("Expected LA result marker, got {result:?}");
         };
         assert!(marker.failure.is_none());
         let (metadata, result) = extract_local_activity_marker_details(&mut marker.details.clone());
