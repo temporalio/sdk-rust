@@ -313,6 +313,7 @@ impl TestHistoryBuilder {
         detail_mutator: impl FnOnce(&mut LocalActivityMarkerData),
     ) {
         let mut lamd = LocalActivityMarkerData {
+            local_activity_origin: None,
             seq,
             attempt: 1,
             activity_id: activity_id.to_string(),

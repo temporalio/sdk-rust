@@ -1286,6 +1286,9 @@ impl ManagedRun {
                 (vec![], vec![])
             } else {
                 let mut commands: Vec<_> = machines_wft_response.commands().collect();
+                if let Some(marker) = machines_wft_response.take_local_activity_origins() {
+                    commands.insert(0, marker);
+                }
                 // The server already has the replayed task that lang's queued commands came from,
                 // so sending them again would repeat or contradict its history. Core pushes the
                 // forced FailWorkflow after anything lang queued.
