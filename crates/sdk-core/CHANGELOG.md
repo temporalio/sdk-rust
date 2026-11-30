@@ -48,6 +48,8 @@ relevant information.
   the workflow. A nondeterminism error that Core finds during replay no longer sends lang's
   commands of the replayed task, such as its `CompleteWorkflowExecution`, next to Core's fail
   command.
+* When configured to fail workflows on nondeterminism, report the failure even if replay still
+  needs more history pages.
 
 ## [0.12.0] - 2026-11-23
 
