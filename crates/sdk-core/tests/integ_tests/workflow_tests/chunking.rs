@@ -22,15 +22,15 @@ use temporalio_common::{
         },
         temporal::api::{
             common::v1::WorkflowExecution,
-            enums::v1::{EventType, TaskQueueKind, TaskQueueType},
+            enums::v1::EventType,
             history::v1::{
                 History, TimerStartedEventAttributes, WorkflowExecutionCompletedEventAttributes,
             },
             sdk::v1::WorkflowTaskCompletedMetadata,
-            taskqueue::v1::{StickyExecutionAttributes, TaskQueue},
+            taskqueue::v1::TaskQueue,
             workflowservice::v1::{
-                DescribeTaskQueueRequest, GetWorkflowExecutionHistoryRequest,
-                PollWorkflowTaskQueueRequest, RespondWorkflowTaskCompletedRequest,
+                GetWorkflowExecutionHistoryRequest, PollWorkflowTaskQueueRequest,
+                RespondWorkflowTaskCompletedRequest,
             },
         },
     },
@@ -187,24 +187,18 @@ async fn stale_cache_miss_replays_server_history_newer_than_polled_task(#[case] 
     // Keep Cloud setup latency out of the replay deadline.
     let (handle, stale, mut pages, expired) =
         tokio::time::timeout(Duration::from_secs(300), async {
-            let mut client = get_integ_client(integ_namespace(), None).await;
+            let client = get_integ_client(integ_namespace(), None).await;
             let namespace = client.namespace().to_owned();
             let workflow_id = format!("stale-cache-miss-{}", uuid::Uuid::new_v4());
-            let normal_queue = TaskQueue {
+            let task_queue = TaskQueue {
                 name: workflow_id.clone(),
-                kind: TaskQueueKind::Normal.into(),
                 ..Default::default()
-            };
-            let sticky_queue = TaskQueue {
-                name: format!("{workflow_id}-sticky"),
-                normal_name: normal_queue.name.clone(),
-                kind: TaskQueueKind::Sticky.into(),
             };
             let handle = client
                 .start_workflow(
                     UntypedWorkflow::new(DEFAULT_WORKFLOW_TYPE),
                     RawValue::empty(),
-                    WorkflowStartOptions::new(normal_queue.name.clone(), workflow_id.clone())
+                    WorkflowStartOptions::new(task_queue.name.clone(), workflow_id.clone())
                         .task_timeout(Duration::from_secs(5))
                         .build(),
                 )
@@ -214,24 +208,21 @@ async fn stale_cache_miss_replays_server_history_newer_than_polled_task(#[case] 
                 workflow_id,
                 run_id: handle.run_id().unwrap().to_owned(),
             };
-            let poll = |queue: TaskQueue| {
-                let mut client = client.clone();
-                let namespace = namespace.clone();
-                async move {
-                    client
-                        .poll_workflow_task_queue(
-                            PollWorkflowTaskQueueRequest {
-                                namespace,
-                                task_queue: Some(queue),
-                                identity: "stale-cache-miss".to_owned(),
-                                ..Default::default()
-                            }
-                            .into_request(),
-                        )
-                        .await
-                        .unwrap()
-                        .into_inner()
-                }
+            let poll = async || {
+                client
+                    .clone()
+                    .poll_workflow_task_queue(
+                        PollWorkflowTaskQueueRequest {
+                            namespace: namespace.clone(),
+                            task_queue: Some(task_queue.clone()),
+                            identity: "stale-cache-miss".to_owned(),
+                            ..Default::default()
+                        }
+                        .into_request(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_inner()
             };
             let signal = |name: &str| {
                 handle.signal(
@@ -240,78 +231,53 @@ async fn stale_cache_miss_replays_server_history_newer_than_polled_task(#[case] 
                     WorkflowSignalOptions::default(),
                 )
             };
-            let complete =
-                |token: Vec<u8>,
-                 sticky_attributes: Option<StickyExecutionAttributes>,
-                 sdk_metadata: Option<WorkflowTaskCompletedMetadata>| {
-                    let mut client = client.clone();
-                    let namespace = namespace.clone();
-                    async move {
-                        client
-                            .respond_workflow_task_completed(
-                                RespondWorkflowTaskCompletedRequest {
-                                    namespace,
-                                    task_token: token,
-                                    identity: "stale-cache-miss".to_owned(),
-                                    sticky_attributes,
-                                    force_create_new_workflow_task: true,
-                                    sdk_metadata,
-                                    ..Default::default()
-                                }
-                                .into_request(),
-                            )
-                            .await
-                            .unwrap();
-                    }
-                };
-            let sticky_poll = tokio::spawn(poll(sticky_queue.clone()));
-            loop {
-                let description = client
+            let complete = async |task_token, sdk_metadata, return_new_workflow_task| {
+                client
                     .clone()
-                    .describe_task_queue(
-                        DescribeTaskQueueRequest {
+                    .respond_workflow_task_completed(
+                        RespondWorkflowTaskCompletedRequest {
                             namespace: namespace.clone(),
-                            task_queue: Some(sticky_queue.clone()),
-                            task_queue_type: TaskQueueType::Workflow.into(),
+                            task_token,
+                            identity: "stale-cache-miss".to_owned(),
+                            force_create_new_workflow_task: true,
+                            return_new_workflow_task,
+                            sdk_metadata,
                             ..Default::default()
                         }
                         .into_request(),
                     )
                     .await
-                    .unwrap()
-                    .into_inner();
-                if !description.pollers.is_empty() {
-                    break;
-                }
-            }
-            let first = poll(normal_queue.clone()).await;
+                    .map(|response| response.into_inner().workflow_task)
+            };
+            let first = poll().await;
             signal("polled").await.unwrap();
-            complete(
+            // The inline follow-up contains incremental history, just like a sticky poll.
+            let stale = complete(
                 first.task_token,
-                Some(StickyExecutionAttributes {
-                    worker_task_queue: Some(sticky_queue.clone()),
-                    schedule_to_start_timeout: Some(Duration::from_secs(30).try_into().unwrap()),
-                }),
                 unchunked.then_some(WorkflowTaskCompletedMetadata {
                     core_used_flags: vec![CoreInternalFlags::DisableWorkflowTaskChunking as u32],
                     ..Default::default()
                 }),
+                true,
             )
-            .await;
-            let stale = sticky_poll.await.unwrap();
+            .await
+            .unwrap()
+            .unwrap();
             assert_eq!(stale.previous_started_event_id, first.started_event_id);
             assert!(stale.history.as_ref().unwrap().events[0].event_id > 1);
             assert!(stale.next_page_token.is_empty());
 
             // A buffered signal makes the timeout and retry visible in persisted history.
             signal("after-timeout").await.unwrap();
-            let retry = poll(normal_queue.clone()).await;
+            let retry = poll().await;
             signal("later").await.unwrap();
-            complete(retry.task_token, None, None).await;
-            let next = poll(normal_queue.clone()).await;
+            let next = complete(retry.task_token, None, true)
+                .await
+                .unwrap()
+                .unwrap();
             assert!(next.started_event_id > stale.started_event_id);
             signal("last").await.unwrap();
-            complete(next.task_token, None, None).await;
+            complete(next.task_token, None, false).await.unwrap();
             // Leave the replacement task unpolled so signals persist and history cannot gain a
             // start-to-close timeout while we fetch its pages.
             stream::iter(0..PAGE_FILLER_SIGNALS)
@@ -322,6 +288,7 @@ async fn stale_cache_miss_replays_server_history_newer_than_polled_task(#[case] 
             let mut token = vec![];
             loop {
                 let response = client
+                    .clone()
                     .get_workflow_execution_history(
                         GetWorkflowExecutionHistoryRequest {
                             namespace: namespace.clone(),
@@ -343,31 +310,20 @@ async fn stale_cache_miss_replays_server_history_newer_than_polled_task(#[case] 
                 token = next;
             }
             assert!(pages.len() > 1, "fresh history must span server pages");
-            assert!(
+            let events = || {
                 pages
                     .iter()
                     .flat_map(|(_, response)| &response.history.as_ref().unwrap().events)
-                    .any(|event| event.event_type() == EventType::WorkflowTaskTimedOut)
-            );
+            };
+            assert!(events().any(|event| event.event_type() == EventType::WorkflowTaskTimedOut));
             assert!(
-                pages
-                    .iter()
-                    .flat_map(|(_, response)| &response.history.as_ref().unwrap().events)
-                    .any(|event| {
-                        event.event_id == next.started_event_id
-                            && event.event_type() == EventType::WorkflowTaskStarted
-                    }),
+                events().any(|event| {
+                    event.event_id == next.started_event_id
+                        && event.event_type() == EventType::WorkflowTaskStarted
+                }),
                 "paginated history must include the later workflow task"
             );
-            let expired = client
-                .respond_workflow_task_completed(
-                    RespondWorkflowTaskCompletedRequest {
-                        namespace: namespace.clone(),
-                        task_token: stale.task_token.clone(),
-                        ..Default::default()
-                    }
-                    .into_request(),
-                )
+            let expired = complete(stale.task_token.clone(), None, false)
                 .await
                 .unwrap_err();
             assert_eq!(expired.code(), tonic::Code::NotFound);
@@ -390,16 +346,17 @@ async fn stale_cache_miss_replays_server_history_newer_than_polled_task(#[case] 
                 count.fetch_add(1, Ordering::Relaxed);
                 Ok(response)
             });
-        let (reported, mut reports) = tokio::sync::mpsc::unbounded_channel();
+        let stale_token = stale.task_token.clone();
+        let count = fetches.clone();
         mock.expect_complete_workflow_task()
             .times(1)
             .returning(move |request, _| {
-                reported.send(request).unwrap();
+                assert_eq!(count.load(Ordering::Relaxed), total_pages);
+                assert_eq!(request.task_token.into_inner(), stale_token);
                 Err(expired.clone())
             });
         mock.expect_fail_workflow_task()
             .returning(|_, _, failure| panic!("server history failed replay: {failure:?}"));
-        let stale_token = stale.task_token.clone();
         let mocks =
             MocksHolder::from_wft_stream(mock, stream::iter([stale]).chain(stream::pending()));
         let core = mock_worker(mocks);
@@ -431,11 +388,6 @@ async fn stale_cache_miss_replays_server_history_newer_than_polled_task(#[case] 
             }
         }
         assert_eq!(signals, PAGE_FILLER_SIGNALS + 4);
-        assert_eq!(fetches.load(Ordering::Relaxed), total_pages);
-        let report = reports
-            .try_recv()
-            .expect("history must finish before stale-task reporting");
-        assert_eq!(report.task_token.into_inner(), stale_token);
         core.drain_pollers_and_shutdown().await;
         handle
             .terminate(
