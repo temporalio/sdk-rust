@@ -2190,7 +2190,7 @@ impl MachinesWFTResponseContent<'_> {
     /// outstanding Activity was scheduled before replay can combine that task with a later one.
     pub(crate) fn take_local_activity_origins(&mut self) -> Option<ProtoCommand> {
         let seqs = std::mem::take(&mut self.me.local_activities.pending_origins);
-        if seqs.is_empty() {
+        if seqs.is_empty() || self.me.workflow_is_finished() {
             return None;
         }
         let origins = PendingLocalActivityOrigins {
