@@ -9816,7 +9816,7 @@ components:
           format: date-time
         lastStartedTime:
           type: string
-          description: Time the last attempt was started.
+          description: Time the current attempt started, or the final attempt if the activity has closed; unset while waiting for a retry.
           format: date-time
         attempt:
           type: integer
@@ -10138,6 +10138,12 @@ components:
           description: |-
             If set, update the retry policy of the activity, replacing it with the specified one.
              The number of attempts at the activity is preserved.
+    ActivitySessionOptions:
+      type: object
+      properties: {}
+      description: |-
+        EXPERIMENTAL. Subject to redesign or removal.
+         Resolved activity placement. Unset = normal task-queue routing.
     ActivityTaskCancelRequestedEventAttributes:
       type: object
       properties:
@@ -10309,6 +10315,12 @@ components:
           description: |-
             Priority metadata. If this message is not present, or any fields are not
              present, they inherit the values from the workflow.
+        sessionOptions:
+          allOf:
+            - $ref: '#/components/schemas/ActivitySessionOptions'
+          description: |-
+            Preserves the scheduling command's session routing options so activity state
+             can be reconstructed from history.
     ActivityTaskStartedEventAttributes:
       type: object
       properties:
@@ -10480,6 +10492,18 @@ components:
       description: |-
         BatchOperationCancelActivities sends cancel requests to a batch of activities.
          Keep the parameter in sync with temporal.api.workflowservice.v1.RequestCancelActivityExecutionRequest.
+    BatchOperationCancelNexusOperations:
+      type: object
+      properties:
+        identity:
+          type: string
+          description: The identity of the worker/client.
+        reason:
+          type: string
+          description: Reason for requesting the cancellation, recorded and available via the DescribeNexusOperationExecution API.
+      description: |-
+        BatchOperationCancelNexusOperations sends cancel requests to a batch of Nexus operations.
+         Keep the parameter in sync with temporal.api.workflowservice.v1.RequestCancelNexusOperationExecutionRequest.
     BatchOperationCancellation:
       type: object
       properties:
@@ -10496,6 +10520,12 @@ components:
       description: |-
         BatchOperationDeleteActivities sends deletion requests to a batch of activities.
          Keep the parameter in sync with temporal.api.workflowservice.v1.DeleteActivityExecutionRequest.
+    BatchOperationDeleteNexusOperations:
+      type: object
+      properties: {}
+      description: |-
+        BatchOperationDeleteNexusOperations sends deletion requests to a batch of Nexus operations.
+         Keep the parameter in sync with temporal.api.workflowservice.v1.DeleteNexusOperationExecutionRequest.
     BatchOperationDeletion:
       type: object
       properties:
@@ -10549,6 +10579,9 @@ components:
             - BATCH_OPERATION_TYPE_TERMINATE_ACTIVITY
             - BATCH_OPERATION_TYPE_CANCEL_ACTIVITY
             - BATCH_OPERATION_TYPE_DELETE_ACTIVITY
+            - BATCH_OPERATION_TYPE_TERMINATE_NEXUS_OPERATION
+            - BATCH_OPERATION_TYPE_CANCEL_NEXUS_OPERATION
+            - BATCH_OPERATION_TYPE_DELETE_NEXUS_OPERATION
           type: string
           description: Operation type
           format: enum
@@ -10660,6 +10693,18 @@ components:
       description: |-
         BatchOperationTerminateActivities sends terminate requests to a batch of activities.
          Keep the parameter in sync with temporal.api.workflowservice.v1.TerminateActivityExecutionRequest.
+    BatchOperationTerminateNexusOperations:
+      type: object
+      properties:
+        identity:
+          type: string
+          description: The identity of the worker/client.
+        reason:
+          type: string
+          description: Reason for requesting the termination, recorded in the operation's result failure outcome.
+      description: |-
+        BatchOperationTerminateNexusOperations sends terminate requests to a batch of Nexus operations.
+         Keep the parameter in sync with temporal.api.workflowservice.v1.TerminateNexusOperationExecutionRequest.
     BatchOperationTermination:
       type: object
       properties:
@@ -10971,7 +11016,7 @@ components:
 
              There are restrictions on the maxium payload size a single callback can carry, as well as the
              total sum of all source context payloads attached to an execution. See dynamic configuration:
-             "callback.nexusHandler.sourceContext.maxSize", "callback.nexusHandler.sourceContext.aggregateMaxSize".
+             "callback.nexusHandler.sourceContext.maxSize", "callback.totalMaxSizePerExecution".
       description: |-
         NexusHandler callbacks are requests to invoke a specific shape of Nexus operation on a Temporal worker.
          The specified Nexus operation must have the following:
@@ -11908,6 +11953,9 @@ components:
             - BATCH_OPERATION_TYPE_TERMINATE_ACTIVITY
             - BATCH_OPERATION_TYPE_CANCEL_ACTIVITY
             - BATCH_OPERATION_TYPE_DELETE_ACTIVITY
+            - BATCH_OPERATION_TYPE_TERMINATE_NEXUS_OPERATION
+            - BATCH_OPERATION_TYPE_CANCEL_NEXUS_OPERATION
+            - BATCH_OPERATION_TYPE_DELETE_NEXUS_OPERATION
           type: string
           description: Batch operation type
           format: enum
@@ -11953,7 +12001,7 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Execution'
-          description: Executions is the list of workflow OR standalone activity executions to apply the batch operation
+          description: Executions is the list of workflow, standalone activity, or standalone Nexus operation executions to apply the batch operation
     DescribeDeploymentResponse:
       type: object
       properties:
@@ -12630,6 +12678,14 @@ components:
 
              If this duration exceeds the remaining execution timeout, time will not pass beyond the end
              of the execution, and the fast-forward won't have a chance to complete.
+        enableFastForwardPropagation:
+          type: boolean
+          description: |-
+            By default, a fast-forward is confined to the current execution (including its chain of runs) and is not
+             propagated to other transitively related executions (e.g. child workflows, or workflows started by a schedule).
+             Set this to true to make the fast-forward target time apply to those related executions as well.
+             Note that different executions may complete the fast-forward at different physical times, so poll the
+             specific execution you are waiting on.
       description: |-
         Controls a time-skipping fast-forward for an execution.
          Experimental. Might change in the future.
@@ -13575,6 +13631,13 @@ components:
                  aip.dev/not-precedent: Negative values make no sense to represent. --)
           format: uint32
       description: Metadata relevant for metering purposes
+    MultiSessionOptions:
+      type: object
+      properties: {}
+      description: |-
+        EXPERIMENTAL. Subject to redesign or removal.
+         Service any number of sessions concurrently. Future admission knobs (e.g.
+         session slots) belong here.
     NamespaceConfig:
       type: object
       properties:
@@ -13705,6 +13768,9 @@ components:
         standaloneActivityOperatorCommands:
           type: boolean
           description: True if the namespace supports standalone activity operator commands.
+        standaloneNexusOperationBatchOperations:
+          type: boolean
+          description: True if the namespace supports batch operations on standalone Nexus operations.
       description: Namespace capability details. Should contain what features are enabled in a namespace.
     NamespaceInfo_Limits:
       type: object
@@ -14524,6 +14590,7 @@ components:
           format: date-time
         lastStartedTime:
           type: string
+          description: Time the current attempt started, or the final attempt if the activity has closed; unset while waiting for a retry.
           format: date-time
         attempt:
           type: integer
@@ -16799,6 +16866,25 @@ components:
       properties:
         nonRetryable:
           type: boolean
+    SessionInfo:
+      type: object
+      properties:
+        exclusiveWorker:
+          type: boolean
+          description: |-
+            True when the workflow is bound to a single-session worker. Such a
+             binding never moves to another worker.
+        workerQueue:
+          type: string
+          description: |-
+            The sticky queue of the worker the workflow is bound to: the stable
+             identity of a single-session worker, or the worker instance key of a
+             multi-session worker. History has no other record of it, so the server
+             needs it to restore the binding when it rebuilds the workflow from
+             history. Always set.
+      description: |-
+        EXPERIMENTAL. Subject to redesign or removal.
+         How a workflow is bound to a worker.
     SetCurrentDeploymentRequest:
       type: object
       properties:
@@ -17282,6 +17368,27 @@ components:
             Link to be associated with the WorkflowExecutionSignaled event.
              Added on the response to propagate the backlink.
              Available from Temporal server 1.31 and up.
+    SingleSessionOptions:
+      type: object
+      properties:
+        stableIdentity:
+          type: string
+          description: |-
+            Identity the binding is stored under. Required; must be non-empty.
+             Reuse it across restarts of the same session, not across concurrently
+             running workers. If multiple workers poll with the same stable_identity
+             concurrently, the server treats them as pollers of a single worker and
+             process affinity is lost.
+
+             Note: this is the name of the worker's sticky queue, specified by the user.
+             Note: we are currently unsure how this will evolve. May be deprecated as
+             the session model develops.
+      description: |-
+        EXPERIMENTAL. Subject to redesign or removal.
+         Service exactly one session for the worker's lifetime, including across
+         process restarts with the same stable_identity. The first workflow this
+         worker picks up is bound to it, and from then on the worker only receives
+         that workflow's tasks, even after the workflow completes.
     StartActivityExecutionRequest:
       type: object
       properties:
@@ -17503,6 +17610,12 @@ components:
           $ref: '#/components/schemas/BatchOperationTerminateActivities'
         deleteActivitiesOperation:
           $ref: '#/components/schemas/BatchOperationDeleteActivities'
+        cancelNexusOperationsOperation:
+          $ref: '#/components/schemas/BatchOperationCancelNexusOperations'
+        terminateNexusOperationsOperation:
+          $ref: '#/components/schemas/BatchOperationTerminateNexusOperations'
+        deleteNexusOperationsOperation:
+          $ref: '#/components/schemas/BatchOperationDeleteNexusOperations'
     StartBatchOperationResponse:
       type: object
       properties: {}
@@ -17948,6 +18061,23 @@ components:
              Time-skipping state propagated by the execution that started this workflow.
              This field is intended for use by the Temporal server, for example when a schedule
              starts a workflow, and is not intended to be set by external clients.
+        eagerWorkerControlTaskQueue:
+          type: string
+          description: |-
+            Experimental. A dedicated per-worker Nexus task queue for control tasks sent to
+             the worker processing the eager Workflow Task. Used only when eager execution is accepted.
+        eagerWorkerCapabilities:
+          allOf:
+            - $ref: '#/components/schemas/StartWorkflowExecutionRequest_Capabilities'
+          description: |-
+            Experimental. SDK capabilities of the worker processing the eager Workflow Task.
+             Used only when eager execution is accepted.
+    StartWorkflowExecutionRequest_Capabilities:
+      type: object
+      properties:
+        supportsWorkflowHeartbeatNotification:
+          type: boolean
+          description: Experimental. Whether this worker supports Workflow heartbeat notifications.
     StartWorkflowExecutionResponse:
       type: object
       properties:
@@ -19936,6 +20066,13 @@ components:
           allOf:
             - $ref: '#/components/schemas/EnvironmentInfo'
           description: Information about the environment this SDK is running in.
+        sessionOptions:
+          allOf:
+            - $ref: '#/components/schemas/WorkerSessionOptions'
+          description: |-
+            The worker's session options, as sent on its polls. Lets the server recognize a multi-session worker that has
+             stopped, so it can move the workflows bound to it to other workers. Unset for a worker without sessions.
+             Not used in the case of single-session workers.
       description: |-
         Worker info message, contains information about the worker and its current state.
          All information is provided by the worker itself.
@@ -20058,7 +20195,7 @@ components:
           type: integer
           description: |-
             Number of pollers this poller pool is currently targeting, which may differ from current_pollers.
-             0 if unknown, such as a poller pool of fixed size.
+             0 if the SDK does not report a target. See is_autoscaling for whether the target can change.
           format: int32
     WorkerSelector:
       type: object
@@ -20070,6 +20207,31 @@ components:
         This is used to send commands to a specific worker or a group of workers.
          Right now, it is used to send commands to a specific worker instance.
          Will be extended to be able to send command to multiple workers.
+    WorkerSessionOptions:
+      type: object
+      properties:
+        singleSession:
+          allOf:
+            - $ref: '#/components/schemas/SingleSessionOptions'
+          description: If specified, the worker only polls for work belonging to its session.
+        multiSession:
+          allOf:
+            - $ref: '#/components/schemas/MultiSessionOptions'
+          description: If specified, the worker can service multiple sessions at once.
+      description: |-
+        EXPERIMENTAL. Subject to redesign or removal.
+         Sent on workflow and activity polls. Presence means this worker can service
+         sessions. Currently, the only supported Session type is Workflow Session
+         (aka Workflow-as-Session). A Workflow that is bound to a worker servicing sessions
+         can receive both workflow tasks and activity tasks of an execution.
+
+         The server routes a session's work to the worker's sticky queue, so the
+         sticky queue name depends on the admission mode:
+           * single_session: the worker polls only its sticky queue, named after
+             SingleSessionOptions.stable_identity.
+           * multi_session: the worker polls the normal queue and its sticky queue,
+             named after the poll's worker_instance_key.
+         The server rejects sticky polls whose name does not follow this rule.
     WorkerSlotsInfo:
       type: object
       properties:
@@ -21030,6 +21192,15 @@ components:
           allOf:
             - $ref: '#/components/schemas/PropagatedSerializationContext'
           description: Serialization context propagated from the Nexus caller that started this workflow.
+        inheritedSessionInfo:
+          allOf:
+            - $ref: '#/components/schemas/SessionInfo'
+          description: |-
+            Session info this run inherited from the previous run (continue-as-new or retry), so the server
+             can rebuild it from history. Nil when the previous run was not bound or this run is on a different
+             task queue. Child workflows never inherit it.
+             Used internally by the server; SDKs should not read or interpret this field.
+             EXPERIMENTAL. Subject to redesign or removal.
       description: Always the first event in workflow history
     WorkflowExecutionTerminatedEventAttributes:
       type: object
@@ -21710,6 +21881,14 @@ components:
             Used by server internally to properly reapply build ID redirects to an execution
              when rebuilding it from events.
              Deprecated. This field should be cleaned up when versioning-2 API is removed. [cleanup-experimental-wv]
+        sessionInfo:
+          allOf:
+            - $ref: '#/components/schemas/SessionInfo'
+          description: |-
+            Session info of this workflow as of this task start, so the server can rebuild it from history (for
+             example on reset). Nil when the workflow is not bound to a worker.
+             Used internally by the server; SDKs should not read or interpret this field.
+             EXPERIMENTAL. Subject to redesign or removal.
     WorkflowTaskTimedOutEventAttributes:
       type: object
       properties:
