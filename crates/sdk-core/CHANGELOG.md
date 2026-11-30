@@ -48,17 +48,11 @@ relevant information.
   the workflow. A nondeterminism error that Core finds during replay no longer sends lang's
   commands of the replayed task, such as its `CompleteWorkflowExecution`, next to Core's fail
   command.
-* Consume buffered events through a known Workflow Task boundary before fetching another history
-  page, preventing out-of-order history failures when a cache-miss reload outlives its polled task.
-* Preserve unread history while fetching marker lookahead during replay, preventing missing patch
-  markers and out-of-order history failures when a cache-miss reload outlives its polled task.
-* Continue fetching history after replaying Workflow Tasks with no activation jobs instead of
-  failing replay.
-* Process activations queued by activity cancellation before advancing replay after a history page
-  fetch, avoiding false nondeterminism in cancellation handlers.
-* Avoid stalled activation completions when fail-on-nondeterminism reporting encounters a page
-  boundary.
-* Reject history updates that omit unread buffered events before replacing buffered history.
+* Fix replay failures on paginated cache-miss reloads when history has advanced beyond the polled
+  Workflow Task. Replay preserves patch markers, continues through tasks with no activation jobs,
+  and delivers activity cancellation activations before advancing past their task.
+* When configured to fail workflows on nondeterminism, report the failure even if replay still
+  needs more history pages.
 
 ## [0.12.0] - 2026-11-23
 
