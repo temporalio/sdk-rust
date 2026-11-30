@@ -57,15 +57,11 @@ pub(crate) struct Model {
     pub(crate) ignores_wait: bool,
     /// The reads that run now, and the maximum that ran at the same time.
     pub(crate) reading: (usize, usize),
-    /// The offset that an answer with no Records moved to, where the next read must start.
-    pub(crate) moved_to: Option<Vec<u8>>,
     /// The offset of an answer with nothing after it, and the end of that read's wait. A read from
     /// that offset must not come before then.
     pub(crate) empty_until: Option<(Vec<u8>, tokio::time::Instant)>,
     /// The answers with nothing that came before the read's wait was up.
     pub(crate) answered_early: usize,
-    /// The `last_offset` of the last answer.
-    pub(crate) last_offset: Vec<u8>,
     pub(crate) violations: Vec<String>,
 }
 
@@ -85,10 +81,8 @@ impl Model {
             fault: Box::new(fault),
             ignores_wait: false,
             reading: (0, 0),
-            moved_to: None,
             empty_until: None,
             answered_early: 0,
-            last_offset: vec![],
             violations: vec![],
         }
     }
@@ -134,17 +128,10 @@ impl ModelStore {
                 rng,
                 fault,
                 ignores_wait,
-                moved_to,
                 empty_until,
                 violations,
                 ..
             } = &mut *model;
-            if moved_to
-                .as_ref()
-                .is_some_and(|to| *to != request.after_offset)
-            {
-                violations.push("A read didn't start where an empty answer moved to".to_string());
-            }
             if (empty_until.as_ref())
                 .is_some_and(|(offset, until)| *offset == request.after_offset && asked < *until)
             {
@@ -170,7 +157,9 @@ impl ModelStore {
             } else {
                 wait
             };
-        let after = |entry: &&Entry| entry.offset.as_slice() > request.after_offset.as_slice();
+        let after = |entry: &&Entry| {
+            entry.record.is_some() && entry.offset.as_slice() > request.after_offset.as_slice()
+        };
         // The read waits until an entry after its offset comes, or its wait ends.
         loop {
             let next = (self.model.lock().entries.iter().find(after)).map(|entry| entry.at);
@@ -188,10 +177,8 @@ impl ModelStore {
             rng,
             entries,
             closed,
-            moved_to,
             empty_until,
             answered_early,
-            last_offset: last_answer,
             ..
         } = &mut *model;
         let now = tokio::time::Instant::now();
@@ -234,19 +221,10 @@ impl ModelStore {
             .map(|record| field_len(record.encoded_len()))
             .sum();
         self.answered.fetch_add(given, Ordering::Relaxed);
-        let last_offset = page
-            .last()
-            .map_or(request.after_offset, |e| e.offset.clone());
-        *moved_to = records.is_empty().then(|| last_offset.clone());
         let done = *closed && take == later.len();
-        *empty_until = (take == 0 && !done).then(|| (last_offset.clone(), asked + wait));
+        *empty_until = (take == 0 && !done).then(|| (request.after_offset, asked + wait));
         *answered_early += usize::from(empty_until.is_some() && now < asked + wait);
-        last_answer.clone_from(&last_offset);
-        Ok(ReadRecordsResponse {
-            records,
-            last_offset,
-            done,
-        })
+        Ok(ReadRecordsResponse { records, done })
     }
 }
 

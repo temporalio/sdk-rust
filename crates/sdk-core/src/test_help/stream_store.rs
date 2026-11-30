@@ -396,8 +396,6 @@ impl StreamStore for MemoryStore {
                         .collect();
                     ReadRecordsResponse {
                         done: stream.closed && records.len() == after.len(),
-                        last_offset: (records.last())
-                            .map_or(request.after_offset.clone(), |r| r.offset.clone()),
                         records,
                     }
                 };

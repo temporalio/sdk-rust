@@ -497,7 +497,7 @@ message CloseStream {
 // * no Records and `done`, if the Stream is closed and has none after `after_offset`
 // * no Records, if none came within `wait`
 //
-// To read on, lang sends a new `ReadStream` whose `after_offset` is the `last_offset` of the page.
+// To read on, lang sends a new `ReadStream` after the last Record, or at the same offset for an empty page.
 //
 // What a read costs:
 // * Each page takes a command, an activation and an entry in the ledger of its Workflow Task.

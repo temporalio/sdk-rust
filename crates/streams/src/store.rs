@@ -161,15 +161,14 @@ pub trait StreamStore: Send + Sync + 'static {
     ///   total (zero means no limit). A page always has its first Record, even when that Record
     ///   alone is over `max_bytes`. The runtime measures a Record as the page encodes it, with the
     ///   tag and the length of its field. It trims a page that is over a limit.
-    /// - A page's `last_offset` is where the next read continues. It's never below `after_offset` or
-    ///   the offset of a Record in the page, and it never skips a Record.
+    /// - Resume after the last Record. An empty page keeps the request's `after_offset`.
     /// - A page is `done` when the Stream is closed and no Record comes after the page. That holds
     ///   for an empty page too.
     /// - A read with nothing after `after_offset` answers once 1) an entry becomes available, 2) the
     ///   Stream is closed, or 3) its `wait` is up. With no `wait` (or a zero `wait`), it answers
     ///   immediately.
     /// - A Store takes every offset that a response returned as the `after_offset` of a read. These
-    ///   are 1) the offset of a Record, 2) an offset of an append, and 3) a `last_offset`. It fails
+    ///   are 1) the offset of a Record, 2) an offset of an append, and 3) the offset from a describe. It fails
     ///   a read with [`ReadReason::OffsetTooHigh`](crate::ReadReason::OffsetTooHigh) only when
     ///   `after_offset` is past the end of the Stream, which a caller sees after the Store lost its
     ///   newest Records, for example in a failover.
@@ -194,8 +193,7 @@ pub trait StreamStore: Send + Sync + 'static {
         request: CloseStreamRequest,
     ) -> BoxFuture<'_, Result<CloseStreamResponse, CloseError>>;
 
-    /// Returns the status of a Stream, and the offset of its newest Record as `last_offset`. That
-    /// `last_offset` is never below the offset of the newest Record.
+    /// Returns the status of a Stream, and the offset of its newest Record as `last_offset`.
     fn describe_stream(
         &self,
         request: DescribeStreamRequest,

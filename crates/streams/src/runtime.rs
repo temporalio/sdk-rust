@@ -190,7 +190,6 @@ fn fit_page(
     }
     if keep < page.records.len() {
         page.records.truncate(keep);
-        page.last_offset = page.records[keep - 1].offset.clone();
         page.done = false;
     }
     let mut newest = after_offset;
@@ -236,19 +235,6 @@ fn fit_page(
             ));
         }
         newest = &record.offset;
-    }
-    validate_offset(
-        &page.last_offset,
-        "The last offset from the Store",
-        AnyReason::StoreCorrupt,
-    )?;
-    if page.last_offset.as_slice() < newest {
-        return Err(StreamError::store_corrupt(if page.records.is_empty() {
-            "The Store gave an empty page with a last_offset that is lower than the after_offset \
-             of the read"
-        } else {
-            "The Store gave a last_offset that is lower than the offset of the last Record"
-        }));
     }
     Ok(page)
 }
@@ -318,7 +304,7 @@ mod tests {
         Some(prost_types::Duration { seconds, nanos: 0 })
     }
 
-    fn page(offsets: &[&str], last_offset: &str, done: bool) -> ReadRecordsResponse {
+    fn page(offsets: &[&str], done: bool) -> ReadRecordsResponse {
         let record = |offset: &&str| StreamRecord {
             producer: Some(client()),
             body: Some(Payload::default()),
@@ -326,7 +312,6 @@ mod tests {
         };
         ReadRecordsResponse {
             records: offsets.iter().map(record).collect(),
-            last_offset: last_offset.as_bytes().to_vec(),
             done,
         }
     }
@@ -462,11 +447,7 @@ mod tests {
         for seed in 0..400 {
             let mut rng = StdRng::seed_from_u64(seed);
             let count = rng.random_range(0..=offsets.len());
-            let last_offset = match rng.random_bool(0.5) {
-                true => "z",
-                false => offsets[..count].last().copied().unwrap_or(""),
-            };
-            let mut answer = page(&offsets[..count], last_offset, rng.random_bool(0.5));
+            let mut answer = page(&offsets[..count], rng.random_bool(0.5));
             for record in &mut answer.records {
                 record.body.as_mut().unwrap().data = vec![0; rng.random_range(0..200)];
             }
@@ -501,7 +482,6 @@ mod tests {
             let mut expected = answer.clone();
             if keep < count {
                 expected.records.truncate(keep);
-                expected.last_offset = expected.records[keep - 1].offset.clone();
                 expected.done = false;
             }
             store.answers.lock().page = answer;
@@ -536,13 +516,9 @@ mod tests {
                      after_offset of the read";
         let second = "The Store gave Record 1 with an offset that is not higher than the one \
                       before it";
-        let below_record =
-            "The Store gave a last_offset that is lower than the offset of the last Record";
-        let below_after = "The Store gave an empty page with a last_offset that is lower than the \
-                          after_offset of the read";
         let incomplete = "The Store gave Record 1 with no Producer or no body";
         let broken = |change: fn(&mut StreamRecord)| {
-            let mut answer = page(&["a", "b"], "b", false);
+            let mut answer = page(&["a", "b"], false);
             change(&mut answer.records[1]);
             answer
         };
@@ -553,11 +529,11 @@ mod tests {
         };
         let size = stored.encoded_len();
         let reads = [
-            ("", page(&["a", "b"], "b", false), None),
-            ("a", page(&["b"], "z", true), None),
-            ("m", page(&[], "m", false), None),
-            ("m", page(&[], "z", true), None),
-            ("", page(&[&longest], &longest, false), None),
+            ("", page(&["a", "b"], false), None),
+            ("a", page(&["b"], true), None),
+            ("m", page(&[], false), None),
+            ("m", page(&[], true), None),
+            ("", page(&[&longest], false), None),
             (
                 "",
                 broken(|r| r.producer.as_mut().unwrap().kind = None),
@@ -565,16 +541,13 @@ mod tests {
             ),
             (
                 "",
-                page(&[""], "", false),
+                page(&[""], false),
                 Some("The Store gave a Record with no offset"),
             ),
-            ("", page(&[&long], &long, false), Some(long_offset)),
-            ("", page(&["a"], &long, false), Some(long_last)),
-            ("a", page(&["a"], "a", false), Some(first)),
-            ("", page(&["b", "a"], "b", false), Some(second)),
-            ("", page(&["a", "a"], "a", false), Some(second)),
-            ("a", page(&["b"], "", false), Some(below_record)),
-            ("m", page(&[], "a", false), Some(below_after)),
+            ("", page(&[&long], false), Some(long_offset)),
+            ("a", page(&["a"], false), Some(first)),
+            ("", page(&["b", "a"], false), Some(second)),
+            ("", page(&["a", "a"], false), Some(second)),
             ("", broken(|r| r.producer = None), Some(incomplete)),
             ("", broken(|r| r.body = None), Some(incomplete)),
         ];

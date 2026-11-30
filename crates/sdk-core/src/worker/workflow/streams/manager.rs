@@ -347,12 +347,6 @@ async fn read_page(
         if !page.records.is_empty() || page.done {
             return Ok(page);
         }
-        // A try that passed entries which aren't Records may have stopped short of a Record, so
-        // the read tries again from where that try ended.
-        if page.last_offset != request.after_offset {
-            request.after_offset = page.last_offset;
-            continue;
-        }
         if wait_until.is_some_and(|at| at <= Instant::now()) {
             return Ok(page);
         }
@@ -789,12 +783,12 @@ mod tests {
             .collect()
     }
 
-    // Workflow code reads a Stream with one read for each page, from the `last_offset` of the page
-    // before. A read waits out its wait, so a Store that answers immediately gets no read in a
+    // Workflow code reads a Stream with one read for each page, after the last Record of the
+    // previous page. A read waits out its wait, so a Store that answers immediately gets no read in a
     // loop.
     #[tokio::test(start_paused = true)]
     async fn a_read_gives_the_next_records_or_none_once_its_wait_is_over() {
-        let (mut ends, mut outages, mut early, mut loops, mut moved) = ([0; 3], 0, 0, 0, 0);
+        let (mut ends, mut outages, mut early, mut loops) = ([0; 3], 0, 0, 0);
         for seed in 0..300 {
             let mut rng = StdRng::seed_from_u64(seed);
             let entries = entries(&mut rng);
@@ -919,11 +913,9 @@ mod tests {
                     bytes <= max_bytes as usize || page.records.len() == 1,
                     "seed {seed}"
                 );
-                // The page ends where the last answer of the Store ended, also with no Record.
-                let answered = store.model.lock().last_offset.clone();
-                assert_eq!(page.last_offset, answered, "seed {seed}");
-                moved += usize::from(page.records.is_empty() && page.last_offset > cursor);
-                cursor.clone_from(&page.last_offset);
+                if let Some(last) = page.records.last() {
+                    cursor.clone_from(&last.offset);
+                }
                 let came = !page.records.is_empty();
                 got.extend(page.records);
                 let all = store.records_after(&after_offset);
@@ -951,8 +943,8 @@ mod tests {
             early += store.model.lock().answered_early;
         }
         // The scripts reach each kind of end, an outage, a Store that answers before the wait, a
-        // Stream that takes several reads, and a page with no Record that ends past its start.
-        let reached = [outages, early, loops, moved];
+        // Stream that takes several reads.
+        let reached = [outages, early, loops];
         assert!(
             ends.iter().chain(&reached).all(|count| *count > 0),
             "{ends:?} {reached:?}"
