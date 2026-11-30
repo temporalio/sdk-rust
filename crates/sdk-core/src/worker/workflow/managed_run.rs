@@ -536,7 +536,7 @@ impl ManagedRun {
             // Verify we can actually apply the next workflow task, which will happen as part of
             // applying the completion to machines. If we can't, return early indicating we need
             // to fetch a page.
-            if !self.wfm.ready_to_apply_next_wft() {
+            if !activation_was_only_eviction && !self.wfm.ready_to_apply_next_wft() {
                 return if let Some(mut paginator) = self.paginator.take() {
                     debug!("Need to fetch a history page before next WFT can be applied");
                     let unread = self.wfm.machines.take_buffered_history();
@@ -609,23 +609,16 @@ impl ManagedRun {
     }
     fn _fetched_page_completion(
         &mut self,
-        mut update: HistoryUpdate,
-        mut paginator: HistoryPaginator,
+        update: HistoryUpdate,
+        paginator: HistoryPaginator,
     ) -> Result<Option<FulfillableActivationComplete>, RunUpdateErr> {
         if let Some(d) = self.completion_waiting_on_page_fetch.take() {
             let update_len = update.get_events().len();
             if update_len < d.unread_history_len {
-                // Extraction can split the history between the update and the paginator queue.
-                let mut unread: Vec<_> = update.take_events().collect();
-                unread.extend(paginator.drain_event_prefix(d.unread_history_len - update_len));
-                self.wfm.machines.restore_buffered_history(unread);
-                return Err(RunUpdateErr {
-                    source: WFMachinesError::Fatal(
-                        "Refusing to replace unprocessed history events with a truncated update"
-                            .to_string(),
-                    ),
-                    complete_resp_chan: d.resp_chan,
-                });
+                dbg_panic!(
+                    "Fetched history update has {update_len} events, expected at least {} unread events",
+                    d.unread_history_len,
+                );
             }
             self.paginator = Some(paginator);
             self._process_completion(d, Some(update))
