@@ -25,7 +25,7 @@ use temporalio_common::protos::{
         activity_result::{
             ActivityResolution, Cancellation, DoBackoff, Failure as ActFail, Success,
         },
-        common::build_local_activity_marker_details,
+        common::{LocalActivityOrigin, build_local_activity_marker_details},
         external_data::LocalActivityMarkerData,
         workflow_activation::ResolveActivity,
         workflow_commands::ActivityCancellationType,
@@ -110,6 +110,7 @@ fsm! {
 
 #[derive(Debug, Clone)]
 pub(super) struct ResolveDat {
+    local_activity_origin: Option<LocalActivityOrigin>,
     pub(super) result: LocalActivityExecutionResult,
     pub(super) complete_time: Option<SystemTime>,
     pub(super) attempt: u32,
@@ -146,6 +147,7 @@ impl From<CompleteLocalActivityData> for ResolveDat {
                     }
                 }
             },
+            local_activity_origin: d.marker_dat.local_activity_origin,
             complete_time: d.marker_dat.complete_time.try_into_or_none(),
             attempt: d.marker_dat.attempt,
             backoff: d.marker_dat.backoff,
@@ -199,6 +201,20 @@ pub(super) fn new_local_activity(
 }
 
 impl LocalActivityMachine {
+    pub(super) fn seq(&self) -> u32 {
+        self.shared_state.attrs.seq
+    }
+
+    pub(super) fn restore_origin(&mut self, workflow_task_id: i64) {
+        let attrs = &mut self.shared_state.attrs;
+        attrs
+            .local_activity_origin
+            .get_or_insert_with(|| LocalActivityOrigin {
+                workflow_task_id,
+                activity_id: attrs.activity_id.clone(),
+            });
+    }
+
     /// Is called to check if, while handling the LA marker event, we should avoid doing normal
     /// command-event processing - instead simply applying the event to this machine and then
     /// skipping over the rest. If this machine is in the `ResultNotified` state, that means
@@ -266,6 +282,7 @@ impl LocalActivityMachine {
         self._try_resolve(
             ResolveDat {
                 result,
+                local_activity_origin: self.shared_state.attrs.local_activity_origin.clone(),
                 complete_time: self.shared_state.wf_time_when_started.map(|t| t + runtime),
                 attempt,
                 backoff,
@@ -362,6 +379,7 @@ impl SharedState {
             // advance the clock. Seems like that's fine, since you can only cancel after awaiting
             // some other command, which would have appropriately advanced the clock anyway.
             complete_time: None,
+            local_activity_origin: self.attrs.local_activity_origin.clone(),
             attempt: self.attrs.attempt,
             backoff: None,
             original_schedule_time: self.attrs.original_schedule_time,
@@ -617,6 +635,7 @@ impl WFMachinesAdapter for LocalActivityMachine {
                 Ok(vec![MachineResponse::QueueLocalActivity(act)])
             }
             LocalActivityCommand::Resolved(ResolveDat {
+                local_activity_origin,
                 result,
                 complete_time,
                 attempt,
@@ -646,6 +665,7 @@ impl WFMachinesAdapter for LocalActivityMachine {
                     ActivityResolution {
                         status: Some(
                             DoBackoff {
+                                local_activity_origin: local_activity_origin.clone(),
                                 attempt: attempt + 1,
                                 backoff_duration: Some(*b),
                                 original_schedule_time: original_schedule_time.map(Into::into),
@@ -735,6 +755,7 @@ impl WFMachinesAdapter for LocalActivityMachine {
                 if record_marker {
                     let mut details = build_local_activity_marker_details(
                         LocalActivityMarkerData {
+                            local_activity_origin: backoff.as_ref().and(local_activity_origin),
                             seq: self.shared_state.attrs.seq,
                             attempt,
                             activity_id: self.shared_state.attrs.activity_id.clone(),

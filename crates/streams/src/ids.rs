@@ -172,7 +172,7 @@ mod tests {
         let of_activity = [workflow_run.as_slice(), &[(3, "Activity id")]].concat();
         let kinds: [(Producer, &[(usize, &str)]); 6] = [
             (workflow(0, Some(task(3, 1, 0))), &workflow_run),
-            (local_activity(task(3, 1, 0), 1), &of_activity),
+            (local_activity(0, task(3, 1, 0), 1), &of_activity),
             (activity(0, 0, 1), &of_activity),
             (with_scheduled_event_id(activity(0, 0, 1), 5), &of_activity),
             (
@@ -246,6 +246,10 @@ mod tests {
                 "The started time of the Workflow Task is before the Unix epoch",
             ),
             (None, "The request has no Producer"),
+            (
+                Some(local_activity(-1, task(3, 1, 0), 1)),
+                "The Workflow Task id is -1, and it must be 0 or more",
+            ),
             (
                 Some(workflow(-1, Some(task(3, 1, 0)))),
                 "The Workflow Task id is -1, and it must be 0 or more",
