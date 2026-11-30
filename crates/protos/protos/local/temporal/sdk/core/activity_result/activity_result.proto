@@ -4,6 +4,7 @@ package coresdk.activity_result;
 option ruby_package = "Temporalio::Internal::Bridge::Api::ActivityResult";
 
 import "google/protobuf/duration.proto";
+import "temporal/sdk/core/common/common.proto";
 import "google/protobuf/timestamp.proto";
 import "temporal/api/common/v1/message.proto";
 import "temporal/api/enums/v1/failed_cause.proto";
@@ -77,4 +78,6 @@ message DoBackoff {
     // The time the first attempt of this local activity was scheduled. Must be passed with attempt
     // to the retry LA.
     google.protobuf.Timestamp original_schedule_time = 3;
+    // Pass this origin to the retry so the timer cannot change its Producer identity.
+    coresdk.common.LocalActivityOrigin local_activity_origin = 4;
 }

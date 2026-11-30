@@ -73,6 +73,8 @@ message Start {
     // For a local activity, the workflow task in which Core dispatched this execution. Retries that
     // Core runs locally keep the value. Unset for other activities.
     WorkflowTaskAttempt workflow_task = 21;
+    // Local Activity Stream writes keep their scheduling identity across retries.
+    coresdk.common.LocalActivityOrigin local_activity_origin = 23;
 }
 
 // One attempt of a workflow task, from the poll response and the history of that attempt.

@@ -328,6 +328,7 @@ pub mod coresdk {
                     task_token: r.task_token,
                     variant: Some(activity_task::activity_task::Variant::Start(
                         activity_task::Start {
+                            local_activity_origin: None,
                             workflow_namespace: r.workflow_namespace,
                             workflow_type: r
                                 .workflow_type
