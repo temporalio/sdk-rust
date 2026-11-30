@@ -11,7 +11,7 @@ use futures_util::future::BoxFuture;
 /// Stream id. A Nexus operation carries the create or append request id in its envelope. These
 /// methods take it as a separate argument. See the [Store request and response messages][wire].
 ///
-/// [wire]: https://github.com/temporalio/api/tree/54e7cbe/temporal/api/streamservice/v1
+/// [wire]: https://github.com/temporalio/api/tree/b946f0e/temporal/api/streamservice/v1
 ///
 /// # Record order
 ///
@@ -23,6 +23,8 @@ use futures_util::future::BoxFuture;
 ///
 /// [`producer_key`](crate::attempt::producer_key) identifies a Producer.
 /// [`attempt_key`](crate::attempt::attempt_key) identifies and orders attempts of that Producer.
+/// Each Workflow Task has its own Producer. Its retries can replace earlier attempts' output
+/// for readers while preserving output from other Workflow Tasks.
 /// A Store may fence older attempts. Always keep the Producer and attempt with the Record.
 ///
 /// # Concurrent calls and failures

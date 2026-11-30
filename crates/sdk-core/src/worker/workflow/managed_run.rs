@@ -17,7 +17,7 @@ use crate::{
             machines::{MachinesWFTResponseContent, WorkflowMachines},
             streams::{
                 ReadLimit, ReplayReader, RunStreams, Streams, TaskState, is_stream_marker,
-                is_stream_replay_failure, task_attempt,
+                is_stream_replay_failure,
             },
             wft_extraction::FetchedPage,
         },
@@ -237,7 +237,7 @@ impl ManagedRun {
 
         self.paginator = Some(pwft.paginator);
         if !was_legacy_query {
-            let task = TaskState::Open(task_attempt(&wft_info));
+            let task = TaskState::Open((&wft_info).into());
             self.wfm.machines.set_stream_task(task);
             self.read_limit.reset();
         }
@@ -1606,7 +1606,7 @@ impl ManagedRun {
     /// Until the next task, no call starts and Workflow code gets no live result.
     fn complete_stream_task(&mut self) {
         if let Some(wft) = self.wft.as_ref() {
-            let task = TaskState::Completing(task_attempt(&wft.info));
+            let task = TaskState::Completing((&wft.info).into());
             self.wfm.machines.set_stream_task(task);
         }
     }

@@ -190,7 +190,7 @@ mod tests {
             ..Default::default()
         });
         let producers = [
-            workflow(Some(task)),
+            workflow(0, Some(task)),
             local_activity(task, 4),
             activity(1_760_000_001, 999_999_999, 3),
             standalone_activity(1_760_000_001, 999_999_999, 3),

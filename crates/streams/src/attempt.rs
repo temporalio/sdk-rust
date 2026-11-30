@@ -17,12 +17,12 @@ use crate::proto::{
 ///    - its length in bytes, as a big-endian number (4 bytes)
 ///    - its bytes, which are UTF-8 for a text id, and big-endian for a number id (8 bytes)
 ///
-/// The key leaves out a number id of zero, which means that the SDK doesn't have the id. So adding
-/// a number id to a kind doesn't change the keys of that kind that Stores keep.
+/// A Workflow Activity's scheduled event id is omitted when unavailable (zero). A Workflow's
+/// task id is always present, since zero identifies the first task.
 ///
 /// The ids of each kind are:
 ///
-/// - A Workflow has a namespace, a Workflow id and a run id.
+/// - A Workflow has a namespace, a Workflow id, a run id and a Workflow Task id.
 /// - A Local Activity has a namespace, a Workflow id, a run id and an Activity id.
 /// - An Activity that a Workflow scheduled has a namespace, a Workflow id, a run id, an Activity
 ///   id, and the id of its scheduled event as a number id.
@@ -41,7 +41,6 @@ pub fn producer_key(producer: &Producer) -> Option<Vec<u8>> {
     for (_, id) in ids {
         match id {
             Id::Text(text) => push(text.as_bytes()),
-            Id::Number(0) => {}
             Id::Number(number) => push(&number.to_be_bytes()),
         }
     }
@@ -66,6 +65,7 @@ pub(crate) fn kind_ids(kind: &Kind) -> (u8, Vec<(&'static str, Id<'_>)>) {
             namespace,
             workflow_id,
             run_id,
+            workflow_task_id,
             attempt: _,
         }) => (
             1,
@@ -73,6 +73,7 @@ pub(crate) fn kind_ids(kind: &Kind) -> (u8, Vec<(&'static str, Id<'_>)>) {
                 (namespace_id, Id::Text(namespace)),
                 (workflow, Id::Text(workflow_id)),
                 (run, Id::Text(run_id)),
+                ("Workflow Task id", Id::Number(*workflow_task_id)),
             ],
         ),
         Kind::LocalActivity(LocalActivityProducer {
@@ -97,16 +98,18 @@ pub(crate) fn kind_ids(kind: &Kind) -> (u8, Vec<(&'static str, Id<'_>)>) {
             activity_id,
             scheduled_event_id,
             attempt: _,
-        }) => (
-            3,
-            vec![
+        }) => {
+            let mut ids = vec![
                 (namespace_id, Id::Text(namespace)),
                 (workflow, Id::Text(workflow_id)),
                 (run, Id::Text(run_id)),
                 (activity, Id::Text(activity_id)),
-                ("scheduled event id", Id::Number(*scheduled_event_id)),
-            ],
-        ),
+            ];
+            if *scheduled_event_id != 0 {
+                ids.push(("scheduled event id", Id::Number(*scheduled_event_id)));
+            }
+            (3, ids)
+        }
         Kind::StandaloneActivity(StandaloneActivityProducer {
             namespace,
             activity_id,
@@ -251,7 +254,7 @@ mod tests {
                             started_time: Some(Timestamp { seconds, nanos }),
                         };
                         let started = (started_event_id, attempt, at, 0, 0);
-                        workflows.push((started, workflow(Some(task))));
+                        workflows.push((started, workflow(0, Some(task))));
                         for local in attempts {
                             let order = (started_event_id, attempt, at, 0, local);
                             locals.push((order, local_activity(task, local)));
@@ -286,22 +289,26 @@ mod tests {
             // The proto field number of each kind, and its text ids in the order of their proto
             // fields, as places in the ids of `set_ids`.
             let kinds: [(u8, &[usize], Producer); 5] = [
-                (1, &[0, 1, 2], workflow(Some(task(3, attempt, 0)))),
+                (1, &[0, 1, 2], workflow(0, Some(task(3, attempt, 0)))),
                 (2, &[0, 1, 2, 3], local_activity(task(3, 1, 0), attempt)),
                 (3, &[0, 1, 2, 3], activity(0, 0, attempt)),
                 (4, &[0, 3, 2], standalone_activity(0, 0, attempt)),
                 (5, &[0, 3], client()),
             ];
             for (number, order, mut producer) in kinds {
-                // Only a Workflow's Activity has a scheduled event id, and zero means that the SDK
-                // doesn't have it.
-                let event_ids: &[i64] = if number == 3 { &[0, 1, -1] } else { &[0] };
+                let event_ids: &[i64] = if matches!(number, 1 | 3) {
+                    &[0, 1, -1]
+                } else {
+                    &[0]
+                };
                 for at in 0..81 {
                     let ids = [at, at / 3, at / 9, at / 27].map(|place| texts[place % 3]);
                     set_ids(&mut producer, ids);
                     let same: Vec<&str> = order.iter().map(|at| ids[*at]).collect();
                     for event_id in event_ids {
-                        if number == 3 {
+                        if let Some(Kind::Workflow(w)) = producer.kind.as_mut() {
+                            w.workflow_task_id = *event_id;
+                        } else if number == 3 {
                             producer = with_scheduled_event_id(producer, *event_id);
                         }
                         let key = producer_key(&producer).unwrap();
@@ -341,8 +348,13 @@ mod tests {
         let zero = "0".repeat(56);
         let keys = [
             (
-                workflow(Some(task)),
-                Some(format!("01{n}{w}{r}")),
+                workflow(0, Some(task)),
+                Some(format!("01{n}{w}{r}000000080000000000000000")),
+                "0000000000000008000000020000000068e778000000000500000000",
+            ),
+            (
+                workflow(5, Some(task)),
+                Some(format!("01{n}{w}{r}{e}")),
                 "0000000000000008000000020000000068e778000000000500000000",
             ),
             (

@@ -1184,8 +1184,12 @@ mod tests {
         let (given, result) = replay_one_record(0, 10, settings, fault).await;
         assert_eq!(result, vec![Some(Ok(vec![given]))]);
     }
+
+    #[rstest::rstest]
+    #[case::task_id(true)]
+    #[case::started_time(false)]
     #[tokio::test]
-    async fn replay_rejects_changed_optional_producer_timestamp() {
+    async fn replay_rejects_changed_workflow_producer(#[case] change_id: bool) {
         let mut original = record(&[1], 0, 10);
         original.producer = Some(temporalio_streams::proto::Producer {
             kind: Some(temporalio_streams::proto::producer::Kind::Workflow(
@@ -1193,6 +1197,7 @@ mod tests {
                     namespace: "n".to_string(),
                     workflow_id: "w".to_string(),
                     run_id: "r".to_string(),
+                    workflow_task_id: 0,
                     attempt: Some(temporalio_streams::proto::WorkflowTaskAttempt {
                         started_event_id: 3,
                         attempt: 1,
@@ -1205,8 +1210,12 @@ mod tests {
         if let Some(temporalio_streams::proto::producer::Kind::Workflow(workflow)) =
             changed.producer.as_mut().unwrap().kind.as_mut()
         {
-            workflow.attempt.as_mut().unwrap().started_time =
-                Some(prost_types::Timestamp::default());
+            if change_id {
+                workflow.workflow_task_id = 1;
+            } else {
+                workflow.attempt.as_mut().unwrap().started_time =
+                    Some(prost_types::Timestamp::default());
+            }
         }
         assert_ne!(original, changed);
         for record in [&original, &changed] {

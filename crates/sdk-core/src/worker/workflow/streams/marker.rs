@@ -152,6 +152,19 @@ fn decode_append(
     marker: &MarkerRecordedEventAttributes,
 ) -> Result<StreamAppendMarkerData, WFMachinesError> {
     let data: StreamAppendMarkerData = data(marker)?;
+    if let Some(origin) = data.pending_origin
+        && (origin.first_seq == 0
+            || origin.first_seq > origin.last_seq
+            || origin.workflow_task_id < 0
+            || origin.started_event_id <= 0
+            || origin.attempt <= 0
+            || origin
+                .started_time
+                .is_some_and(|t| t.seconds < 0 || !(0..1_000_000_000).contains(&t.nanos)))
+    {
+        return Err(bad("has an invalid pending append origin".to_string()));
+    }
+
     check(data.appends.iter().map(|append| Entry {
         kind: "append",
         seq: append.seq,
@@ -272,6 +285,7 @@ mod tests {
             result: Some(result),
         };
         let marker = StreamAppendMarkerData {
+            pending_origin: None,
             appends: vec![entry(3, "orders", appended), entry(4, "audit", failed)],
         };
         let json = [
@@ -348,6 +362,7 @@ mod tests {
             message,
         };
         check(|message| StreamAppendMarkerData {
+            pending_origin: None,
             appends: vec![StreamAppendResult {
                 seq: 1,
                 stream_id: "s".to_string(),
@@ -402,6 +417,7 @@ mod tests {
     #[test]
     fn marker_entries_accept_boundary_values_and_reject_invalid_data() {
         let append = StreamAppendMarkerData {
+            pending_origin: None,
             appends: vec![StreamAppendResult {
                 seq: 99,
                 stream_id: "é\n\"".into(),

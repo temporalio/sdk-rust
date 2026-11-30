@@ -96,6 +96,7 @@ fn producer_fields(h: &mut Sha256, kind: Option<&Kind>) {
             for id in [&w.namespace, &w.workflow_id, &w.run_id] {
                 part(h, id.as_bytes());
             }
+            h.update(w.workflow_task_id.to_be_bytes());
             return optional(h, w.attempt, task);
         }
         Kind::LocalActivity(a) => {
@@ -181,6 +182,7 @@ mod tests {
                 namespace: "n".to_string(),
                 workflow_id: "w".to_string(),
                 run_id: "r".to_string(),
+                workflow_task_id: 0,
                 attempt: Some(WorkflowTaskAttempt {
                     started_event_id,
                     attempt: 1,
@@ -288,15 +290,15 @@ mod tests {
             (vec![], "8c2574892063f995fdf756bce07f46c1"),
             (
                 vec![record(1, Some(3), hello.clone())],
-                "feb9724c35dca60543545e64b0f6c73c",
+                "be35f9dec796c27c68cec61f9abbf852",
             ),
             (
                 vec![record(2, Some(3), hello.clone())],
-                "ed95e938a53f4e89df137036522ae391",
+                "dd314e28380a3dbc59021f72d8646492",
             ),
             (
                 vec![record(1, Some(9), hello.clone())],
-                "13f76d43b5d109bce524ef39de005d99",
+                "6ac264199287a750b05b5b3a8eddc0b9",
             ),
             (
                 vec![record(2, None, None)],
@@ -305,16 +307,16 @@ mod tests {
             (vec![no_kind], "72e5fac1ea4ba4577bc9d8033cbda804"),
             (
                 vec![record(1, Some(3), six_keys.clone())],
-                "9c27fb0c7c87d6e67206cc2b6fe20084",
+                "33a450d0ad3319ccc536d780df98f4ac",
             ),
             (
                 vec![record(1, Some(3), hello), record(9, Some(3), six_keys)],
-                "51bf77c0e966964ed24b858959250f2e",
+                "16061477ce965bff8ae75ea148910446",
             ),
         ];
         let versioned: Vec<u8> = vec![
-            1, 0xc8, 0x5e, 0x3b, 0xfa, 0x92, 0x65, 0xb9, 0x91, 0x67, 0xef, 0x81, 0xe3, 0xcb, 0xef,
-            0x06, 0x79,
+            1, 0xe2, 0x1c, 0xf0, 0x8, 0x97, 0xd9, 0xd, 0x24, 0x75, 0xd9, 0x57, 0x6c, 0x48, 0x3d,
+            0xcc, 0xe8,
         ];
         assert_eq!(digest(&cases[1].0), versioned);
         for (records, expected) in cases {

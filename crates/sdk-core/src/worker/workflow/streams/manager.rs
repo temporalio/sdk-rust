@@ -642,6 +642,7 @@ pub(super) mod tests {
                 namespace: "n".to_string(),
                 workflow_id: "w".to_string(),
                 run_id: "r".to_string(),
+                workflow_task_id: 0,
                 attempt: Some(WorkflowTaskAttempt {
                     started_event_id: 3,
                     attempt: 1,
