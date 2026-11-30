@@ -2503,7 +2503,7 @@ async fn la_resolved_while_answering_attached_query_replays_like_live(
     let query_completion = run.next_completion().await;
     assert_eq!(query_completion.query_responses.len(), 1);
     assert!(query_completion.force_create_new_workflow_task);
-    // The result marker belongs to the workflow task in which lang receives the result.
+    // Recording the result here would make replay deliver it before Workflow code saw it.
     assert!(after_pending_origins(&query_completion, 3, &[1]).is_empty());
 
     let forced_task_queries: &[&str] = if query_on_forced_task { &["q2"] } else { &[] };
