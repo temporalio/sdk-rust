@@ -54,6 +54,10 @@ relevant information.
   markers and out-of-order history failures when a cache-miss reload outlives its polled task.
 * Continue fetching history after replaying Workflow Tasks with no activation jobs instead of
   failing replay.
+* Process activations queued by activity cancellation before advancing replay after a history page
+  fetch, avoiding false nondeterminism in cancellation handlers.
+* Avoid stalled activation completions when fail-on-nondeterminism reporting encounters a page
+  boundary.
 * Reject history updates that omit unread buffered events before replacing buffered history.
 
 ## [0.12.0] - 2026-11-23

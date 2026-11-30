@@ -204,7 +204,7 @@ async fn stale_cache_miss_replays_server_history_newer_than_polled_task(#[case] 
                     UntypedWorkflow::new(DEFAULT_WORKFLOW_TYPE),
                     RawValue::empty(),
                     WorkflowStartOptions::new(normal_queue.name.clone(), workflow_id.clone())
-                        .task_timeout(Duration::from_secs(2))
+                        .task_timeout(Duration::from_secs(5))
                         .build(),
                 )
                 .await
@@ -308,15 +308,15 @@ async fn stale_cache_miss_replays_server_history_newer_than_polled_task(#[case] 
             signal("later").await.unwrap();
             complete(retry.task_token, None, None).await;
             let next = poll(normal_queue.clone()).await;
+            assert!(next.started_event_id > stale.started_event_id);
             signal("last").await.unwrap();
             complete(next.task_token, None, None).await;
-            // Without a running task, signals persist individually even when sent concurrently.
+            // Leave the replacement task unpolled so signals persist and history cannot gain a
+            // start-to-close timeout while we fetch its pages.
             // Overlap Cloud RPC latency while exceeding the default history page size.
             stream::iter(0..PAGE_FILLER_SIGNALS)
                 .for_each_concurrent(8, |_| async { signal("padding").await.unwrap() })
                 .await;
-            let current = poll(normal_queue.clone()).await;
-            assert!(current.started_event_id > stale.started_event_id);
 
             let mut pages = VecDeque::new();
             let mut token = vec![];
@@ -351,19 +351,15 @@ async fn stale_cache_miss_replays_server_history_newer_than_polled_task(#[case] 
                     .flat_map(|(_, response)| &response.history.as_ref().unwrap().events)
                     .any(|event| event.event_type() == EventType::WorkflowTaskTimedOut)
             );
-            assert_eq!(
+            assert!(
                 pages
-                    .back()
-                    .unwrap()
-                    .1
-                    .history
-                    .as_ref()
-                    .unwrap()
-                    .events
-                    .last()
-                    .unwrap()
-                    .event_id,
-                current.started_event_id
+                    .iter()
+                    .flat_map(|(_, response)| &response.history.as_ref().unwrap().events)
+                    .any(|event| {
+                        event.event_id == next.started_event_id
+                            && event.event_type() == EventType::WorkflowTaskStarted
+                    }),
+                "paginated history must include the later workflow task"
             );
             let expired = client
                 .respond_workflow_task_completed(

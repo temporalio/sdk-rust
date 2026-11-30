@@ -74,6 +74,14 @@ impl HistoryUpdate {
     pub(crate) fn get_events(&self) -> &[HistoryEvent] {
         self.events.as_slice()
     }
+
+    pub(super) fn take_events(&mut self) -> vec::IntoIter<HistoryEvent> {
+        mem::take(&mut self.events)
+    }
+
+    pub(super) fn restore_events(&mut self, events: Vec<HistoryEvent>) {
+        self.events = events.into_iter();
+    }
 }
 
 #[derive(Debug)]
@@ -228,10 +236,17 @@ impl HistoryPaginator {
         }
     }
 
-    pub(crate) fn prepend_events(&mut self, events: &[HistoryEvent]) {
-        for event in events.iter().rev() {
-            self.event_queue.push_front(event.clone());
+    pub(super) fn prepend_events(&mut self, events: vec::IntoIter<HistoryEvent>) {
+        for event in events.rev() {
+            self.event_queue.push_front(event);
         }
+    }
+
+    pub(super) fn drain_event_prefix(
+        &mut self,
+        len: usize,
+    ) -> impl Iterator<Item = HistoryEvent> + '_ {
+        self.event_queue.drain(..len)
     }
 
     /// Return at least the next two WFT sequences (as determined by the passed-in ID) as a
@@ -292,6 +307,7 @@ impl HistoryPaginator {
                     seen_enough_events,
                     "We expected to be able to fetch more events but server says there are none"
                 );
+                self.event_queue = current_events;
                 return Err(EMPTY_FETCH_ERR.clone());
             }
             let first_event_id = current_events.front().unwrap().event_id;
@@ -1096,7 +1112,7 @@ mod tests {
                 if from_id == last_started_id {
                     break;
                 }
-                paginator.prepend_events(update.get_events());
+                paginator.prepend_events(update.take_events());
             }
             assert_eq!(boundaries, expected, "page size {page_size}");
         }
@@ -1273,7 +1289,7 @@ mod tests {
                 match update.take_next_wft_sequence(last_started_id) {
                     NextWFT::WFT(seq, _) => seq,
                     NextWFT::NeedFetch => {
-                        paginator.prepend_events(update.get_events());
+                        paginator.prepend_events(update.take_events());
                         update = paginator.extract_next_update().await.unwrap();
                         update
                             .take_next_wft_sequence(last_started_id)
@@ -1374,7 +1390,7 @@ mod tests {
                     last_id = seq.last().unwrap().event_id;
                 }
                 NextWFT::NeedFetch => {
-                    paginator.prepend_events(update.get_events());
+                    paginator.prepend_events(update.take_events());
                     update = paginator.extract_next_update().await.unwrap();
                 }
                 NextWFT::ReplayOver => break,
