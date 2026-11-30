@@ -52,8 +52,8 @@ pub fn validate_offset(offset: &[u8], what: &str, reason: AnyReason) -> Result<(
 }
 
 /// Checks the Producer of a write. It needs a kind, every text id of that kind, and the fields of
-/// its attempt. Numeric ids must be nonnegative. Stores and readers tell Producers apart by their ids, and the attempts of a Producer
-/// by the fields of the attempt, so both have to be complete. The started time of a Workflow Task
+/// its attempt. Numeric ids must be nonnegative. Stores and readers compare Producers by id and
+/// order their writes by attempt, so both have to be complete. The started time of a Workflow Task
 /// is the one optional field, because the server doesn't always send it. Each time of the attempt
 /// must be at or after the Unix epoch and have nanos from 0 to 999,999,999.
 pub(crate) fn validate_producer(producer: Option<&Producer>) -> Result<&Producer, AnyError> {
