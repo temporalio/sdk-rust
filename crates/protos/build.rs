@@ -155,6 +155,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         // All external data is useful to be able to JSON serialize, so it can render in web UI
         .type_attribute(".coresdk.external_data", ALWAYS_SERDE)
+        .type_attribute(".coresdk.common.LocalActivityOrigin", ALWAYS_SERDE)
+        .field_attribute(
+            "coresdk.external_data.LocalActivityMarkerData.local_activity_origin",
+            "#[serde(skip_serializing_if = \"Option::is_none\")]",
+        )
         .field_attribute(
             "coresdk.external_data.LocalActivityMarkerData.complete_time",
             "#[serde(with = \"sdk_helpers::opt_timestamp\")]",

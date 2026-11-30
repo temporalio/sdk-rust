@@ -76,6 +76,8 @@ message Start {
     // For an activity that a workflow scheduled, the event id of its ActivityTaskScheduled event.
     // 0 for a local activity, for a standalone activity, and when Core can't read it.
     int64 scheduled_event_id = 22;
+    // Local Activity Stream writes keep their scheduling identity across retries.
+    coresdk.common.LocalActivityOrigin local_activity_origin = 23;
 }
 
 // One attempt of a workflow task, from the poll response and the history of that attempt.

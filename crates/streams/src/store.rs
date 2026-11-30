@@ -11,7 +11,7 @@ use futures_util::future::BoxFuture;
 /// Stream id. A Nexus operation carries the create or append request id in its envelope. These
 /// methods take it as a separate argument. See the [Store request and response messages][wire].
 ///
-/// [wire]: https://github.com/temporalio/api/tree/b946f0e/temporal/api/streamservice/v1
+/// [wire]: https://github.com/temporalio/api/tree/34151f8/temporal/api/streamservice/v1
 ///
 /// # Record order
 ///

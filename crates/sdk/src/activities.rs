@@ -243,6 +243,7 @@ impl ActivityContext {
             propagated_nexus_serialization_context: _,
             workflow_task: _,
             scheduled_event_id: _,
+            local_activity_origin: _,
         } = task;
         let deadline = calculate_deadline(
             scheduled_time.as_ref(),
