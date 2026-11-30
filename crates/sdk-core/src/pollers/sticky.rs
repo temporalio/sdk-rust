@@ -1,6 +1,5 @@
 use super::{LongPollBuffer, Poller};
 use crate::{
-    WorkerConfig,
     abstractions::OwnedMeteredSemPermit,
     worker::{PollerBehavior, SlotKind},
 };
@@ -9,10 +8,11 @@ use tokio::sync::watch;
 
 /// Given an already-resolved task poller `behavior` (see
 /// [crate::worker::resolve_effective_behavior]), applies the sticky/non-sticky split when it is a
-/// [PollerBehavior::SimpleMaximum]; other behaviors are returned unchanged.
+/// [PollerBehavior::SimpleMaximum]; other behaviors are returned unchanged. `nonsticky_ratio` is
+/// the share of the maximum given to the non-sticky poller.
 pub(crate) fn sticky_poller_behavior(
     behavior: PollerBehavior,
-    config: &WorkerConfig,
+    nonsticky_ratio: f32,
     is_sticky: bool,
 ) -> PollerBehavior {
     fn calc_max_nonsticky(max_polls: usize, ratio: f32) -> usize {
@@ -21,13 +21,10 @@ pub(crate) fn sticky_poller_behavior(
 
     if let PollerBehavior::SimpleMaximum(m) = behavior {
         if !is_sticky {
-            PollerBehavior::SimpleMaximum(calc_max_nonsticky(
-                m,
-                config.nonsticky_to_sticky_poll_ratio,
-            ))
+            PollerBehavior::SimpleMaximum(calc_max_nonsticky(m, nonsticky_ratio))
         } else {
             PollerBehavior::SimpleMaximum(
-                m.saturating_sub(calc_max_nonsticky(m, config.nonsticky_to_sticky_poll_ratio))
+                m.saturating_sub(calc_max_nonsticky(m, nonsticky_ratio))
                     .max(1),
             )
         }
@@ -205,28 +202,31 @@ impl StickyPollerShared {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_help::test_worker_cfg;
 
     #[test]
     fn max_polls_calculated_properly() {
-        let cfg = test_worker_cfg().build().unwrap();
         assert_eq!(
-            sticky_poller_behavior(PollerBehavior::SimpleMaximum(5), &cfg, false),
+            sticky_poller_behavior(PollerBehavior::SimpleMaximum(5), 0.2, false),
             PollerBehavior::SimpleMaximum(1)
         );
         assert_eq!(
-            sticky_poller_behavior(PollerBehavior::SimpleMaximum(5), &cfg, true),
+            sticky_poller_behavior(PollerBehavior::SimpleMaximum(5), 0.2, true),
             PollerBehavior::SimpleMaximum(4)
+        );
+        assert_eq!(
+            sticky_poller_behavior(PollerBehavior::SimpleMaximum(5), 0.5, false),
+            PollerBehavior::SimpleMaximum(2)
+        );
+        assert_eq!(
+            sticky_poller_behavior(PollerBehavior::SimpleMaximum(5), 0.5, true),
+            PollerBehavior::SimpleMaximum(3)
         );
         let autoscaling = PollerBehavior::Autoscaling {
             minimum: 1,
             maximum: 10,
             initial: 3,
         };
-        assert_eq!(
-            sticky_poller_behavior(autoscaling, &cfg, false),
-            autoscaling
-        );
-        assert_eq!(sticky_poller_behavior(autoscaling, &cfg, true), autoscaling);
+        assert_eq!(sticky_poller_behavior(autoscaling, 0.2, false), autoscaling);
+        assert_eq!(sticky_poller_behavior(autoscaling, 0.2, true), autoscaling);
     }
 }

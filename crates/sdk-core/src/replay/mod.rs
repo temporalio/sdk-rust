@@ -141,7 +141,12 @@ mod tests {
             workflow_commands::{CompleteWorkflowExecution, ScheduleActivity},
             workflow_completion::WorkflowActivationCompletion,
         },
-        temporal::api::session::v1::{ActivitySessionOptions, activity_session_options},
+        temporal::api::{
+            common::v1::ActivityType,
+            enums::v1::EventType,
+            history::v1::ActivityTaskScheduledEventAttributes,
+            session::v1::{ActivitySessionOptions, activity_session_options},
+        },
     };
 
     #[rstest::rstest]
@@ -207,6 +212,71 @@ mod tests {
             worker.drain_pollers_and_shutdown().await;
             return;
         }
+        let resolved = worker.poll_workflow_activation().await.unwrap();
+        assert!(matches!(
+            resolved.jobs[0].variant,
+            Some(workflow_activation_job::Variant::ResolveActivity(_))
+        ));
+        worker
+            .complete_workflow_activation(WorkflowActivationCompletion::from_cmds(
+                resolved.run_id,
+                vec![CompleteWorkflowExecution::default().into()],
+            ))
+            .await
+            .unwrap();
+        worker.drain_pollers_and_shutdown().await;
+    }
+
+    /// Placement is not compared on replay: a workflow that stopped using sessions replays on a
+    /// worker without session options, even if its history recorded a session activity.
+    #[tokio::test]
+    async fn replay_recorded_session_activity_without_session_in_code() {
+        let mut history = TestHistoryBuilder::default();
+        history.add_by_type(EventType::WorkflowExecutionStarted);
+        history.add_full_wf_task();
+        let scheduled = history.add(ActivityTaskScheduledEventAttributes {
+            activity_id: "activity".to_owned(),
+            activity_type: Some(ActivityType {
+                name: DEFAULT_ACTIVITY_TYPE.to_owned(),
+            }),
+            session_options: Some(ActivitySessionOptions {
+                placement: Some(activity_session_options::Placement::WorkflowSession(())),
+            }),
+            ..Default::default()
+        });
+        let started = history.add_activity_task_started(scheduled);
+        history.add_activity_task_completed(scheduled, started, Default::default());
+        history.add_full_wf_task();
+        history.add_workflow_execution_completed();
+        let config = WorkerConfig::builder()
+            .namespace("default")
+            .task_queue("queue")
+            .versioning_strategy(crate::WorkerVersioningStrategy::None {
+                build_id: String::new(),
+            })
+            .task_types(WorkerTaskTypes::all())
+            .max_cached_workflows(2_usize)
+            .build()
+            .unwrap();
+        let mut input = ReplayWorkerInput::new(config, stream::iter([history.into()]));
+        input.client_override = Some(mock_manual_worker_client());
+        let worker = input.into_core_worker().unwrap();
+        let start = worker.poll_workflow_activation().await.unwrap();
+        worker
+            .complete_workflow_activation(WorkflowActivationCompletion::from_cmds(
+                start.run_id,
+                vec![
+                    ScheduleActivity {
+                        seq: 1,
+                        activity_id: "activity".to_owned(),
+                        activity_type: DEFAULT_ACTIVITY_TYPE.to_owned(),
+                        ..Default::default()
+                    }
+                    .into(),
+                ],
+            ))
+            .await
+            .unwrap();
         let resolved = worker.poll_workflow_activation().await.unwrap();
         assert!(matches!(
             resolved.jobs[0].variant,

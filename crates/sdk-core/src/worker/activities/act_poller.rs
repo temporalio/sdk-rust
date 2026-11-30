@@ -12,6 +12,10 @@ use std::sync::Arc;
 use temporalio_common::protos::temporal::api::workflowservice::v1::PollActivityTaskQueueResponse;
 use tokio_util::sync::CancellationToken;
 
+/// Session workers split activity pollers evenly. Unlike workflow tasks, most activity work may
+/// still arrive on the normal queue, so the workflow-tuned ratio would starve it.
+const ACTIVITY_NONSTICKY_TO_STICKY_POLL_RATIO: f32 = 0.5;
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn make_activity_poller(
     config: &WorkerConfig,
@@ -39,7 +43,11 @@ pub(crate) fn make_activity_poller(
         config.task_queue.clone(),
         None,
         if sticky_queue.is_some() {
-            sticky_poller_behavior(effective_behavior, config, false)
+            sticky_poller_behavior(
+                effective_behavior,
+                ACTIVITY_NONSTICKY_TO_STICKY_POLL_RATIO,
+                false,
+            )
         } else {
             effective_behavior
         },
@@ -50,7 +58,7 @@ pub(crate) fn make_activity_poller(
             rate_limiter: rate_limiter.clone(),
             max_tps: config.max_task_queue_activities_per_second,
             poller_shared: poller_shared.clone(),
-            ..Default::default()
+            session_options: config.poll_session_options(),
         },
         heartbeat_state,
         capabilities.clone(),
@@ -61,13 +69,19 @@ pub(crate) fn make_activity_poller(
             client.clone(),
             config.task_queue.clone(),
             Some(sqn.to_owned()),
-            sticky_poller_behavior(effective_behavior, config, true),
+            sticky_poller_behavior(
+                effective_behavior,
+                ACTIVITY_NONSTICKY_TO_STICKY_POLL_RATIO,
+                true,
+            ),
             act_slots.clone().into_sticky(),
             shutdown_token.child_token(),
             Some(move |np| sticky_metrics.record_num_pollers(np)),
             ActivityTaskOptions {
                 rate_limiter,
-                max_tps: config.max_task_queue_activities_per_second,
+                // The server rate-limits each queue separately, so applying the task-queue-wide
+                // limit here would add a second, per-worker limit rather than share the first.
+                max_tps: None,
                 poller_shared,
                 session_options: config.poll_session_options(),
             },
@@ -89,6 +103,7 @@ mod tests {
     };
     use futures_util::FutureExt;
     use std::{future::pending, time::Duration};
+    use temporalio_common::protos::temporal::api::session::v1::worker_session_options;
     use tokio::sync::mpsc::unbounded_channel;
 
     #[tokio::test(start_paused = true)]
@@ -104,6 +119,7 @@ mod tests {
                     options.sticky_queue_name,
                     tokio::time::Instant::now(),
                     options.session_options,
+                    options.max_tasks_per_sec,
                 ))
                 .unwrap();
                 pending().boxed()
@@ -120,6 +136,7 @@ mod tests {
             .workflow_task_poller_behavior(PollerBehavior::SimpleMaximum(2))
             .activity_task_poller_behavior(PollerBehavior::SimpleMaximum(10))
             .max_worker_activities_per_second(2.0)
+            .max_task_queue_activities_per_second(5.0)
             .session_worker_options(crate::SessionWorkerOptions::default())
             .build()
             .unwrap();
@@ -152,10 +169,16 @@ mod tests {
         assert_ne!(first.1, second.1);
         assert!(second.2.duration_since(first.2) >= Duration::from_millis(500));
         assert!(first.1.as_deref() == Some("sticky") || second.1.as_deref() == Some("sticky"));
-        // Only sticky polls advertise session support.
-        for (_, sticky, _, session_options) in [&first, &second] {
-            assert_eq!(sticky.is_some(), session_options.is_some());
+        // Both polls advertise multi-session support; only normal polls carry the
+        // task-queue-wide rate limit.
+        for (_, sticky, _, session_options, max_tps) in [&first, &second] {
+            assert_eq!(session_options, &config.poll_session_options());
+            assert_eq!(max_tps.is_none(), sticky.is_some());
         }
+        assert!(matches!(
+            config.poll_session_options().unwrap().admission,
+            Some(worker_session_options::Admission::MultiSession(_))
+        ));
         assert_eq!(slots.available_permits(), Some(0));
         poller.notify_shutdown();
         assert!(polling.await.unwrap().is_none());
@@ -193,7 +216,7 @@ mod tests {
                 &CancellationToken::new(),
                 &fixed_size_permit_dealer(10),
                 PollerHeartbeatState::default(),
-            PollerHeartbeatState::default(),
+                PollerHeartbeatState::default(),
                 Arc::new(NamespaceCapabilities::default()),
             ));
             let polling = tokio::spawn({

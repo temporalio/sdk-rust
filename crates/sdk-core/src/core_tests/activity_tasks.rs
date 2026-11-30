@@ -2055,3 +2055,80 @@ async fn heartbeat_response_can_be_paused() {
 
     core.drain_pollers_and_shutdown().await;
 }
+
+#[rstest]
+#[case::session_worker(true)]
+#[case::non_session_worker(false)]
+#[tokio::test]
+async fn session_activity_command_requires_session_worker(#[case] session_worker: bool) {
+    use temporalio_common::protos::temporal::api::session::v1::{
+        ActivitySessionOptions, activity_session_options,
+    };
+    let workflow_session = ActivitySessionOptions {
+        placement: Some(activity_session_options::Placement::WorkflowSession(())),
+    };
+    let t = canned_histories::single_activity("1");
+    let mut mh = MockPollCfg::from_resp_batches("fake_wf_id", t, [1], mock_worker_client());
+    let sent = Arc::new(Mutex::new(None));
+    if session_worker {
+        let sent = sent.clone();
+        mh.num_expected_completions = Some(1.into());
+        mh.completion_mock_fn = Some(Box::new(move |c| {
+            let [command] = c.commands.as_slice() else {
+                panic!("Expected only the activity command, got {:?}", c.commands);
+            };
+            let Some(Attributes::ScheduleActivityTaskCommandAttributes(attrs)) =
+                &command.attributes
+            else {
+                panic!("Expected a schedule activity command, got {command:?}");
+            };
+            *sent.lock().unwrap() = Some(attrs.clone());
+            Ok(Default::default())
+        }));
+    } else {
+        // The command never reaches the server; the workflow task fails instead.
+        mh.num_expected_completions = Some(0.into());
+        mh.num_expected_fails = 1;
+        mh.expect_fail_wft_matcher = Box::new(|_, _, failure| {
+            failure
+                .as_ref()
+                .is_some_and(|f| f.message.contains("session_worker_options is not enabled"))
+        });
+    }
+    let mut mock = build_mock_pollers(mh);
+    mock.worker_cfg(|wc| {
+        wc.max_cached_workflows = 1;
+        if session_worker {
+            wc.session_worker_options = Some(crate::SessionWorkerOptions::default());
+        }
+    });
+    let core = mock_worker(mock);
+
+    let activation = core.poll_workflow_activation().await.unwrap();
+    core.complete_workflow_activation(WorkflowActivationCompletion::from_cmds(
+        activation.run_id,
+        vec![
+            ScheduleActivity {
+                seq: 1,
+                activity_id: "1".to_owned(),
+                activity_type: "test_activity".to_owned(),
+                start_to_close_timeout: Some(prost_dur!(from_secs(10))),
+                session_options: Some(workflow_session),
+                ..Default::default()
+            }
+            .into(),
+        ],
+    ))
+    .await
+    .unwrap();
+
+    if session_worker {
+        let attrs = sent.lock().unwrap().take().unwrap();
+        assert_eq!(attrs.session_options, Some(workflow_session));
+        assert_eq!(
+            attrs.task_queue.map(|tq| tq.name),
+            Some(core.get_config().task_queue.clone())
+        );
+    }
+    core.drain_pollers_and_shutdown().await;
+}

@@ -101,7 +101,10 @@ use temporalio_common::{
             deployment,
             enums::v1::{TaskQueueKind, TaskQueueType, WorkerStatus},
             namespace::v1::namespace_info::Capabilities as ApiNamespaceCapabilities,
-            session::v1::WorkerSessionOptions as ApiWorkerSessionOptions,
+            session::v1::{
+                MultiSessionOptions as ApiMultiSessionOptions,
+                WorkerSessionOptions as ApiWorkerSessionOptions, worker_session_options,
+            },
             taskqueue::v1::{StickyExecutionAttributes, TaskQueue},
             worker::v1::{
                 EnvironmentInfo, WorkerHeartbeat, WorkerHostInfo, WorkerPollerInfo, WorkerSlotsInfo,
@@ -130,8 +133,9 @@ use {
 };
 
 /// Experimental options enabling activity polling on the workflow worker's sticky destination.
-/// Currently supported only with fixed-size activity slots and capacity of at least two.
-/// Resource-based and custom activity slot suppliers are not supported in this increment.
+/// Fixed-size activity slot suppliers need at least two slots, one for each queue. Resource-based
+/// suppliers always reserve a first slot for the sticky queue. Custom suppliers are not supported
+/// yet.
 #[derive(Clone, Debug, Default, bon::Builder)]
 #[non_exhaustive]
 pub struct SessionWorkerOptions {}
@@ -179,7 +183,7 @@ pub struct WorkerConfig {
     /// queue will allow 4 max pollers while the nonsticky queue will allow one. The minimum for
     /// either poller is 1, so if the maximum allowed is 1 and sticky queues are enabled, there will
     /// be 2 concurrent polls.
-    /// Session workers apply the same split to normal and sticky activity polling.
+    /// Session workers split activity pollers evenly between the normal and sticky queues instead.
     #[builder(default = 0.2)]
     pub nonsticky_to_sticky_poll_ratio: f32,
     /// Maximum number of concurrent poll activity task requests we will perform at a time on this
@@ -216,6 +220,9 @@ pub struct WorkerConfig {
     /// winning.
     ///
     /// Setting this to a nonzero value will also disable eager activity execution.
+    ///
+    /// Session activities, which are dispatched to a worker's sticky queue, are not counted
+    /// against this limit.
     pub max_task_queue_activities_per_second: Option<f64>,
 
     /// Limits the number of activities per second that this worker will process. The worker will
@@ -304,12 +311,16 @@ pub struct WorkerConfig {
 }
 
 impl WorkerConfig {
-    /// Session options for sticky polls. Their presence tells the server this worker can serve
-    /// sessions.
+    /// Session options sent on all of a session worker's polls and in its heartbeat. Their presence
+    /// tells the server this worker can serve sessions.
     pub(crate) fn poll_session_options(&self) -> Option<ApiWorkerSessionOptions> {
         self.session_worker_options
             .as_ref()
-            .map(|_| ApiWorkerSessionOptions::default())
+            .map(|_| ApiWorkerSessionOptions {
+                admission: Some(worker_session_options::Admission::MultiSession(
+                    ApiMultiSessionOptions {},
+                )),
+            })
     }
 
     /// Returns true if the configuration specifies we should fail a workflow on a certain error
@@ -771,6 +782,14 @@ impl Worker {
         worker_heartbeat_options: Option<WorkerHeartbeatOptions>,
         shared_namespace_worker: bool,
     ) -> Result<Worker, anyhow::Error> {
+        let worker_instance_key = client.worker_instance_key();
+        // The server requires a multi-session worker's sticky queue to be named after its
+        // worker instance key, which it receives on every poll.
+        let sticky_queue_name = if config.session_worker_options.is_some() {
+            Some(worker_instance_key.to_string())
+        } else {
+            sticky_queue_name
+        };
         let (metrics, meter) = if let Some(wt) = worker_telemetry.as_ref() {
             (
                 MetricsContext::top_level_with_meter(
@@ -790,6 +809,7 @@ impl Worker {
             sys_info = tuner_builder.get_sys_info();
             Arc::new(tuner_builder.build())
         });
+        validate_session_activity_slots(&config, tuner.as_ref())?;
 
         metrics.worker_registered();
         let shutdown_token = CancellationToken::new();
@@ -876,7 +896,6 @@ impl Worker {
             info!("Activity polling is disabled for this worker");
         };
 
-        let worker_instance_key = client.worker_instance_key();
         let worker_status = Arc::new(RwLock::new(WorkerStatus::Running));
         let sdk_name_and_ver = client.sdk_name_and_version();
 
@@ -1889,8 +1908,8 @@ pub trait WorkerTuner {
     ) -> Arc<dyn SlotSupplier<SlotKind = WorkflowSlotKind> + Send + Sync>;
 
     /// Return a [SlotSupplier] for activity tasks.
-    /// Experimental session workers currently require a fixed-size activity supplier with
-    /// at least two slots. Resource-based and custom suppliers are not yet supported for sessions.
+    /// Experimental session workers need at least two fixed-size activity slots, or a
+    /// resource-based supplier. Custom suppliers are not yet supported for sessions.
     fn activity_task_slot_supplier(
         &self,
     ) -> Arc<dyn SlotSupplier<SlotKind = ActivitySlotKind> + Send + Sync>;
@@ -2388,6 +2407,8 @@ impl WorkerHeartbeatManager {
                 }),
                 task_queue: config.task_queue.clone(),
                 deployment_version,
+                // Lets the server move workflows off a stopped multi-session worker.
+                session_options: config.poll_session_options(),
 
                 status: (*heartbeat_manager_metrics.status.read()) as i32,
                 start_time: Some(start_time),
@@ -2578,6 +2599,26 @@ pub(crate) enum TaskPollers {
     },
 }
 
+/// Paired session activity polling needs a slot for each queue. Builder validation only sees
+/// `max_outstanding_activities`, so this also covers fixed-size suppliers supplied via a tuner.
+fn validate_session_activity_slots(
+    config: &WorkerConfig,
+    tuner: &(dyn WorkerTuner + Send + Sync),
+) -> Result<(), anyhow::Error> {
+    if config.session_worker_options.is_none() || !config.task_types.enable_remote_activities {
+        return Ok(());
+    }
+    if let Some(slots) = tuner.activity_task_slot_supplier().available_slots()
+        && slots < 2
+    {
+        bail!(
+            "Paired session activity polling requires at least 2 activity slots, but the activity \
+             slot supplier has {slots}"
+        );
+    }
+    Ok(())
+}
+
 fn make_slots_info<SK>(
     dealer: &MeteredPermitDealer<SK>,
     slots_available: Arc<AtomicU64>,
@@ -2619,10 +2660,117 @@ mod tests {
         },
     };
     use futures_util::FutureExt;
+    use std::collections::{HashMap, HashSet};
     use temporalio_common::protos::temporal::api::{
         namespace::v1::namespace_info::Capabilities,
         workflowservice::v1::PollActivityTaskQueueResponse,
     };
+
+    #[tokio::test]
+    async fn session_worker_polls_activities_on_workflow_sticky_queue() {
+        let (tx, mut rx) = unbounded_channel();
+        let mut client = mock_manual_worker_client();
+        let wf_tx = tx.clone();
+        client
+            .expect_poll_workflow_task()
+            .returning(move |_, options| {
+                let _ = wf_tx.send((
+                    "workflow",
+                    options.sticky_queue_name,
+                    options.session_options,
+                ));
+                std::future::pending().boxed()
+            });
+        client
+            .expect_poll_activity_task()
+            .returning(move |_, options| {
+                let _ = tx.send((
+                    "activity",
+                    options.sticky_queue_name,
+                    options.session_options,
+                ));
+                std::future::pending().boxed()
+            });
+        let config = WorkerConfig::builder()
+            .namespace("default")
+            .task_queue("normal")
+            .versioning_strategy(default_versioning_strategy())
+            .task_types(WorkerTaskTypes {
+                enable_nexus: false,
+                ..WorkerTaskTypes::all()
+            })
+            .max_cached_workflows(2_usize)
+            .max_outstanding_activities(2_usize)
+            .workflow_task_poller_behavior(PollerBehavior::SimpleMaximum(2))
+            .activity_task_poller_behavior(PollerBehavior::SimpleMaximum(2))
+            .session_worker_options(SessionWorkerOptions::default())
+            .build()
+            .unwrap();
+        let expected_session_options = config.poll_session_options();
+        let worker = Arc::new(
+            Worker::new(
+                config,
+                Some("ignored-sticky-queue".to_owned()),
+                Arc::new(client),
+                None,
+                Some(Duration::from_secs(3600)),
+                None,
+            )
+            .unwrap(),
+        );
+        let heartbeat = worker
+            .client_worker_registrator
+            .heartbeat_manager
+            .as_ref()
+            .unwrap()
+            .heartbeat_callback
+            .clone();
+        worker.mark_started();
+        assert_eq!(
+            heartbeat().unwrap().session_options,
+            expected_session_options
+        );
+        let polling = tokio::spawn({
+            let worker = worker.clone();
+            async move {
+                tokio::join!(
+                    worker.poll_workflow_activation(),
+                    worker.poll_activity_task()
+                )
+            }
+        });
+        let mut sticky_queues = HashMap::new();
+        let mut normal_polls = HashSet::new();
+        while sticky_queues.len() < 2 || normal_polls.len() < 2 {
+            let (task_type, sticky_queue, session_options) =
+                tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("both task types should poll both queues")
+                    .unwrap();
+            // Multi-session workers advertise sessions on normal and sticky polls alike.
+            assert_eq!(session_options, expected_session_options);
+            match sticky_queue {
+                Some(queue) => {
+                    sticky_queues.insert(task_type, queue);
+                }
+                None => {
+                    normal_polls.insert(task_type);
+                }
+            }
+        }
+        // The server routes session activities to the workflow's sticky queue, so activity polls
+        // must use the same one, and it requires that queue to be named after the instance key.
+        assert_eq!(sticky_queues["workflow"], sticky_queues["activity"]);
+        assert_eq!(
+            sticky_queues["workflow"],
+            worker.worker_instance_key().to_string()
+        );
+        worker.initiate_shutdown();
+        let (workflow, activity) = polling.await.unwrap();
+        assert!(workflow.is_err());
+        assert!(activity.is_err());
+        worker.shutdown().await;
+    }
 
     #[tokio::test]
     async fn activity_timeouts_maintain_permit() {
@@ -2720,6 +2868,51 @@ mod tests {
                 .build();
             assert_eq!(config.is_ok(), valid);
         }
+    }
+
+    #[rstest::rstest]
+    #[case::one_fixed_slot(true, Some(1), false)]
+    #[case::two_fixed_slots(true, Some(2), true)]
+    #[case::unbounded_supplier(true, None, true)]
+    #[case::not_a_session_worker(false, Some(1), true)]
+    fn session_worker_checks_tuner_activity_slots(
+        #[case] session_worker: bool,
+        #[case] fixed_slots: Option<usize>,
+        #[case] valid: bool,
+    ) {
+        let config = WorkerConfig::builder()
+            .namespace("default")
+            .task_queue("queue")
+            .versioning_strategy(default_versioning_strategy())
+            .task_types(WorkerTaskTypes::all())
+            .max_cached_workflows(2_usize)
+            .maybe_session_worker_options(session_worker.then(SessionWorkerOptions::default))
+            .build()
+            .unwrap();
+        let mut tuner = TunerBuilder::default();
+        // Resource-based and custom suppliers report no fixed capacity.
+        match fixed_slots {
+            Some(slots) => {
+                tuner.activity_slot_supplier(Arc::new(FixedSizeSlotSupplier::new(slots)))
+            }
+            None => tuner.activity_slot_supplier(Arc::new(UnboundedActivitySlots)),
+        };
+        let result = validate_session_activity_slots(&config, &tuner.build());
+        assert_eq!(result.is_ok(), valid, "{result:?}");
+    }
+
+    struct UnboundedActivitySlots;
+    #[async_trait::async_trait]
+    impl SlotSupplier for UnboundedActivitySlots {
+        type SlotKind = ActivitySlotKind;
+        async fn reserve_slot(&self, _: &dyn SlotReservationContext) -> SlotSupplierPermit {
+            SlotSupplierPermit::default()
+        }
+        fn try_reserve_slot(&self, _: &dyn SlotReservationContext) -> Option<SlotSupplierPermit> {
+            Some(SlotSupplierPermit::default())
+        }
+        fn mark_slot_used(&self, _: &dyn SlotMarkUsedContext<SlotKind = Self::SlotKind>) {}
+        fn release_slot(&self, _: &dyn SlotReleaseContext<SlotKind = Self::SlotKind>) {}
     }
 
     fn default_versioning_strategy() -> WorkerVersioningStrategy {

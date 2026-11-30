@@ -36,7 +36,24 @@ relevant information.
 
 ## Unreleased
 
+### Added
+* Experimental session workers (`session_worker_options`) can run activities on the worker that
+  runs their workflow: an activity whose session options select `workflow_session` goes to the
+  workflow worker's sticky queue, and activities without a placement keep normal task-queue
+  routing. Session workers serve any number of sessions, name their sticky queue after their worker
+  instance key, poll it for activities as well as workflow tasks, and send their session options on
+  all workflow and activity polls and in worker heartbeats. They split activity pollers evenly
+  between the normal and sticky queues. Fixed-size activity slot suppliers need at least two slots,
+  also when configured through a tuner; resource-based suppliers always reserve a first slot for the
+  sticky activity queue; custom activity suppliers are not supported yet. Session activities are
+  not counted against `max_task_queue_activities_per_second`. A workflow task that schedules a
+  session activity fails on a worker without session options, including during replay, so replay
+  workers need session options to replay such workflows.
+
 ### Fixed
+* Resource-based workflow slot suppliers now account a released slot to the sticky or non-sticky
+  poller it was issued to, including slots released unused after an empty poll, so each poller
+  keeps its guaranteed first slot.
 * Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,
   matching live execution.
 
@@ -117,14 +134,6 @@ relevant information.
   name the run's last completed workflow task, and `failed_tasks`, the started event ids of the
   run's last 100 failed or timed out workflow tasks. Retries that Core runs locally keep the
   value. Core leaves it unset for other activities.
-* Experimental session workers can poll workflow-affine activity queues; individual activities opt
-  into their workflow's session, while normal activity routing remains the default. This increment
-  supports fixed-size activity slots with capacity of at least two; resource-based and custom
-  activity suppliers are not supported yet. Activity session options without a placement use normal
-  task-queue routing. Session workers advertise session support on their sticky polls. A workflow
-  task that schedules a session activity fails on a worker without session support, including
-  during replay, so replay workers must be configured with session options to replay such
-  workflows.
 
 ### Security
 * Ephemeral server downloads now use `zip` 9.0 for ZIP extraction, replacing the 8.x dependency
