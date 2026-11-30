@@ -42,6 +42,11 @@ relevant information.
 ### Fixed
 * Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,
   matching live execution.
+* A cancellation request for an already terminated Child Workflow no longer fails the parent Workflow Task.
+* Canceling an external Workflow Signal whose delivery has already failed no longer fails the
+  sending Workflow Task.
+* A Child Workflow with `WAIT_CANCELLATION_REQUESTED` now resolves as canceled when the server
+  acknowledges the cancellation request. Existing histories retain their recorded replay behavior.
 
 * With `WorkflowErrorType::Nondeterminism` in `workflow_failure_errors`, a workflow that lang fails
   for nondeterminism during replay now fails once, with lang's failure, and the completion has only
@@ -120,6 +125,10 @@ relevant information.
   name the run's last completed workflow task, and `failed_tasks`, the started event ids of the
   run's last 100 failed or timed out workflow tasks. Retries that Core runs locally keep the
   value. Core leaves it unset for other activities.
+
+### Fixed
+* Cancelling a child workflow after it has continued-as-new now requests cancellation of the child's
+  latest run rather than the original run, so the cancellation takes effect.
 
 ### Security
 * Ephemeral server downloads now use `zip` 9.0 for ZIP extraction, replacing the 8.x dependency
