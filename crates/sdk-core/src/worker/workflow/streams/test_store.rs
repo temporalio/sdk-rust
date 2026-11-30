@@ -16,14 +16,11 @@ use temporalio_streams::{
     record::field_len,
 };
 
-/// One entry of a model Stream, which is a Record or an entry that a read passes but that isn't
-/// one.
 #[derive(Clone, Debug)]
 pub(crate) struct Entry {
-    pub(crate) offset: Vec<u8>,
     /// When the entry comes, after the Store starts.
     pub(crate) at: std::time::Duration,
-    pub(crate) record: Option<StreamRecord>,
+    pub(crate) record: StreamRecord,
 }
 
 /// What a model Store does with the next read.
@@ -35,9 +32,8 @@ pub(crate) enum Fault {
     Silent,
 }
 
-/// A Store with one Stream whose reads get pages of any size that the read allows, entries that
-/// aren't Records, and faults at random. A read with no entry to give waits for one, up to its
-/// `wait`, unless the Store ignores the wait.
+/// A Store whose reads can return a short page or fail. It waits for a Record unless configured
+/// to answer immediately.
 pub(crate) struct ModelStore {
     pub(crate) model: Mutex<Model>,
     start: tokio::time::Instant,
@@ -55,15 +51,11 @@ pub(crate) struct Model {
     pub(crate) ignores_wait: bool,
     /// The reads that run now, and the maximum that ran at the same time.
     pub(crate) reading: (usize, usize),
-    /// The offset that an answer with no Records moved to, where the next read must start.
-    pub(crate) moved_to: Option<Vec<u8>>,
     /// The offset of an answer with nothing after it, and the time before which no read from that
     /// offset may come. That's `MIN_ASK_AGAIN` after the ask, or the end of its wait if sooner.
     pub(crate) empty_until: Option<(Vec<u8>, tokio::time::Instant)>,
     /// The answers with nothing that came before the read's wait was up.
     pub(crate) answered_early: usize,
-    /// The `last_offset` of the last answer.
-    pub(crate) last_offset: Vec<u8>,
     pub(crate) violations: Vec<String>,
 }
 
@@ -81,10 +73,8 @@ impl Model {
             fault: Box::new(fault),
             ignores_wait: false,
             reading: (0, 0),
-            moved_to: None,
             empty_until: None,
             answered_early: 0,
-            last_offset: vec![],
             violations: vec![],
         }
     }
@@ -112,9 +102,9 @@ impl ModelStore {
     fn came_after(&self, offset: &[u8], by: Option<tokio::time::Instant>) -> Vec<StreamRecord> {
         let model = self.model.lock();
         (model.entries.iter())
-            .filter(|entry| entry.offset.as_slice() > offset)
+            .filter(|entry| entry.record.offset.as_slice() > offset)
             .filter(|entry| by.is_none_or(|by| self.start + entry.at <= by))
-            .filter_map(|entry| entry.record.clone())
+            .map(|entry| entry.record.clone())
             .collect()
     }
 
@@ -130,17 +120,10 @@ impl ModelStore {
                 rng,
                 fault,
                 ignores_wait,
-                moved_to,
                 empty_until,
                 violations,
                 ..
             } = &mut *model;
-            if moved_to
-                .as_ref()
-                .is_some_and(|to| *to != request.after_offset)
-            {
-                violations.push("A read didn't start where an empty answer moved to".to_string());
-            }
             if (empty_until.as_ref())
                 .is_some_and(|(offset, until)| *offset == request.after_offset && asked < *until)
             {
@@ -165,7 +148,8 @@ impl ModelStore {
             } else {
                 wait
             };
-        let after = |entry: &&Entry| entry.offset.as_slice() > request.after_offset.as_slice();
+        let after =
+            |entry: &&Entry| entry.record.offset.as_slice() > request.after_offset.as_slice();
         // The read waits until an entry after its offset comes, or its wait ends.
         loop {
             let next = (self.model.lock().entries.iter().find(after)).map(|entry| entry.at);
@@ -182,63 +166,40 @@ impl ModelStore {
         let Model {
             rng,
             entries,
-            moved_to,
             empty_until,
             answered_early,
-            last_offset: last_answer,
             ..
         } = &mut *model;
         let now = tokio::time::Instant::now();
         let later: Vec<&Entry> = entries.iter().filter(after).collect();
         let came = (later.iter())
-            .filter(|entry| self.start + entry.at <= now)
-            .count();
-        // A page of any number of the entries that came, with at most `max_records` Records.
+            .take_while(|entry| self.start + entry.at <= now)
+            .count()
+            .min(request.max_records.max(1) as usize);
         let mut take = if came == 0 {
             0
         } else {
             rng.random_range(1..=came)
         };
-        let max_records = request.max_records.max(1) as usize;
-        if let Some((at, _)) = (later.iter().enumerate())
-            .filter(|(_, entry)| entry.record.is_some())
-            .nth(max_records)
-        {
-            take = take.min(at);
-        }
-        // The page has at most `max_bytes` of Records as the runtime counts them, but always its
-        // first Record, so the runtime gives it to the caller as it is.
-        let (mut bytes, mut kept) = (0, 0);
+        let mut bytes = 0;
         for (at, entry) in later[..take].iter().enumerate() {
-            let Some(record) = &entry.record else {
-                continue;
-            };
-            bytes += field_len(record.encoded_len());
-            if kept > 0 && request.max_bytes > 0 && bytes > request.max_bytes as usize {
+            bytes += field_len(entry.record.encoded_len());
+            if at > 0 && request.max_bytes > 0 && bytes > request.max_bytes as usize {
                 take = at;
                 break;
             }
-            kept += 1;
         }
         let page = &later[..take];
-        let records: Vec<StreamRecord> = (page.iter())
-            .filter_map(|entry| entry.record.clone())
-            .collect();
+        let records: Vec<StreamRecord> = (page.iter()).map(|entry| entry.record.clone()).collect();
         let given: usize = (records.iter())
             .map(|record| field_len(record.encoded_len()))
             .sum();
         self.answered.fetch_add(given, Ordering::Relaxed);
-        let last_offset = page
-            .last()
-            .map_or(request.after_offset, |e| e.offset.clone());
-        *moved_to = records.is_empty().then(|| last_offset.clone());
-        *empty_until = (take == 0).then(|| (last_offset.clone(), asked + wait.min(MIN_ASK_AGAIN)));
+        *empty_until = records
+            .is_empty()
+            .then(|| (request.after_offset, asked + wait.min(MIN_ASK_AGAIN)));
         *answered_early += usize::from(empty_until.is_some() && now < asked + wait);
-        last_answer.clone_from(&last_offset);
-        Ok(ReadRecordsResponse {
-            records,
-            last_offset,
-        })
+        Ok(ReadRecordsResponse { records })
     }
 }
 

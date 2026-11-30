@@ -20,7 +20,7 @@ use temporalio_common::protos::{
     coresdk::{
         external_data::{
             StreamAppendMarkerData, StreamAppendResult, StreamFailure, StreamReadMarkerData,
-            StreamReadResult, stream_read_result,
+            StreamReadResult,
         },
         workflow_activation::workflow_activation_job,
         workflow_commands::{AppendToStream, ReadStream},
@@ -304,8 +304,7 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     hold_checks: bool,
     /// The reads whose page waits for the next task.
     held_pages: BTreeSet<u32>,
-    /// For each Stream, the `last_offset` of the last page that Workflow code got if the Store had
-    /// Records after it. A read from there knows that the Stream has more.
+    /// A read from the last delivered Record can skip the wait if the Store had another Record.
     more_after: HashMap<(String, String), Vec<u8>>,
     /// The live calls whose result waits for an activation.
     done: BTreeSet<CallKey>,
@@ -1092,14 +1091,10 @@ impl WorkflowStreamState {
                     activation_index: activation,
                     ..done.entry
                 };
-                let page = match &entry.result {
-                    Some(stream_read_result::Result::Page(page)) => Some(&page.last_offset),
-                    _ => None,
-                };
                 let stream = key(&read.stream);
-                match (done.after, page) {
-                    (After::More, Some(last_offset)) => {
-                        self.more_after.insert(stream, last_offset.clone());
+                match (done.after, done.records.last()) {
+                    (After::More, Some(last)) => {
+                        self.more_after.insert(stream, last.offset.clone());
                     }
                     (After::AsBefore, _) => {}
                     _ => {
@@ -1377,7 +1372,9 @@ mod tests {
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     use std::sync::Arc;
     use temporalio_common::protos::coresdk::{
-        external_data::{StreamAppendOffsets, StreamFailure, stream_append_result},
+        external_data::{
+            StreamAppendOffsets, StreamFailure, stream_append_result, stream_read_result,
+        },
         workflow_activation::{
             ResolveStreamAppend, ResolveStreamRead, resolve_stream_append, resolve_stream_read,
         },
@@ -1479,11 +1476,7 @@ mod tests {
         records: Vec<StreamRecord>,
         more: bool,
     ) -> ReadDone {
-        let last_offset = (records.last()).map_or(after_offset.to_vec(), |r| r.offset.clone());
-        let response = ReadRecordsResponse {
-            records,
-            last_offset,
-        };
+        let response = ReadRecordsResponse { records };
         let answer = Ok(ReadPage { response, more });
         ReadDone::new(&stream(id), seq, after_offset.to_vec(), answer)
     }

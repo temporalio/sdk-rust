@@ -348,7 +348,6 @@ async fn read_page(
                     }
                     _ => tokio::time::sleep_until(next).await,
                 }
-                request.after_offset = page.response.last_offset;
                 waits = retry_waits(&settings);
             }
             Err(error) if !is_outage(&error) => {
@@ -1009,41 +1008,38 @@ pub(super) mod tests {
         violations: Vec<String>,
     }
 
-    /// Returns a Stream of up to 40 entries, of which some aren't Records, that come over time.
+    /// Returns up to 40 Records that arrive over time.
     fn entries(rng: &mut StdRng) -> Vec<Entry> {
         let mut at = Duration::ZERO;
         (0..rng.random_range(0..40u16))
             .map(|index| {
                 at += Duration::from_millis(rng.random_range(0..30));
                 let offset = (index * 2 + 1).to_be_bytes().to_vec();
-                let record = rng.random_bool(0.75).then(|| StreamRecord {
-                    offset: offset.clone(),
+                let record = StreamRecord {
+                    offset,
                     body: Some(Payload {
                         data: vec![0; rng.random_range(0..100)],
                         ..Default::default()
                     }),
                     producer: Some(client()),
-                });
-                Entry { offset, at, record }
+                };
+                Entry { at, record }
             })
             .collect()
     }
 
-    // Workflow code reads a Stream with one read for each page, from the `last_offset` of the page
-    // before. Each read gives one answer of the Store as its page, and a page with no Record comes
-    // once the wait is over, so Workflow code doesn't read in a loop. An early answer with no
-    // Record makes the read ask again from its `last_offset`, no sooner than `MIN_ASK_AGAIN` after
-    // it.
+    // A Store may return before its requested wait. Core polls again from the same offset to
+    // avoid making Workflow code schedule another read while the wait is still open.
     #[tokio::test(start_paused = true)]
     async fn a_read_gives_one_answer_of_the_store_at_once_or_none_once_its_wait_is_over() {
-        let (mut ends, mut outages, mut early, mut loops, mut moved, mut more, mut again) =
-            ([0; 2], 0, 0, 0, 0, 0, 0);
+        let (mut ends, mut outages, mut early, mut loops, mut more, mut again) =
+            ([0; 2], 0, 0, 0, 0, 0);
         for seed in 0..300 {
             let mut rng = StdRng::seed_from_u64(seed);
             let entries = entries(&mut rng);
             let after_offset = match rng.random_range(0..=entries.len()) {
                 0 => vec![],
-                at => entries[at - 1].offset.clone(),
+                at => entries[at - 1].record.offset.clone(),
             };
             let wait = match rng.random_range(0..4) {
                 0 => Duration::ZERO,
@@ -1067,11 +1063,11 @@ pub(super) mod tests {
                     until.saturating_duration_since(Instant::now())
                 });
                 let wait = (request.wait).map_or(Duration::ZERO, |wait| wait.try_into().unwrap());
-                // The runtime asks for one Record more than the page holds. An ask again starts
-                // where the answer before it ended, which is never before the read's start.
+                // The runtime asks for one Record more than the page holds. An empty answer leaves
+                // the lower bound unchanged for every retry.
                 let rules = [
                     request.max_records == reading.max_records + 1,
-                    request.after_offset >= reading.after_offset,
+                    request.after_offset == reading.after_offset,
                     wait <= left,
                 ];
                 if let Some(rule) = rules.iter().position(|kept| !kept) {
@@ -1150,8 +1146,8 @@ pub(super) mod tests {
                     panic!("seed {seed}: a read gives the result of a read");
                 };
                 let answers = reading.lock().answers;
-                let page = match &done.entry.result {
-                    Some(stream_read_result::Result::Page(page)) => page.clone(),
+                match &done.entry.result {
+                    Some(stream_read_result::Result::Page(_)) => {}
                     // Only a Store that can fail the read ends it with a failure.
                     other => {
                         assert!(fails, "seed {seed}: {other:?}");
@@ -1174,21 +1170,14 @@ pub(super) mod tests {
                     bytes <= max_bytes as usize || records.len() == 1,
                     "seed {seed}"
                 );
-                // The page ends where the answer of the Store ended, also with no Record. With
-                // `more` the Stream has a Record after it.
-                let answered = store.model.lock().last_offset.clone();
-                if done.after == After::More {
-                    assert!(
-                        !store.records_after(&page.last_offset).is_empty(),
-                        "seed {seed}"
-                    );
-                    more += 1;
-                } else {
-                    assert_eq!(page.last_offset, answered, "seed {seed}");
+                if let Some(last) = records.last() {
+                    cursor.clone_from(&last.offset);
                 }
-                let moved_on = records.is_empty() && page.last_offset > cursor;
-                moved += usize::from(moved_on);
-                cursor.clone_from(&page.last_offset);
+                if done.after == After::More {
+                    assert!(!records.is_empty(), "seed {seed}");
+                    assert!(!store.records_after(&cursor).is_empty(), "seed {seed}");
+                    more += 1;
+                }
                 let came = !records.is_empty();
                 got.extend(records);
                 let all = store.records_after(&after_offset);
@@ -1197,9 +1186,7 @@ pub(super) mod tests {
                 // answers before it.
                 if !came {
                     assert!(started.elapsed() >= wait, "seed {seed}");
-                    // A Store that waits answers at the end of the wait with no Record unless it
-                    // passed entries that aren't Records.
-                    if !ignores_wait && !moved_on {
+                    if !ignores_wait {
                         let came = store.records_came_after(&after_offset);
                         assert_eq!(got, came, "seed {seed}");
                     }
@@ -1216,9 +1203,9 @@ pub(super) mod tests {
             early += store.model.lock().answered_early;
         }
         // The scripts reach each kind of end, an outage, a Store that answers before the wait, a
-        // Stream that takes several reads, a page with no Record that ends past its start, a page
-        // with more Records after it, and a read that asks again.
-        let reached = [outages, early, loops, moved, more, again];
+        // Stream that takes several reads, a page with more Records after it, and a read that
+        // asks again.
+        let reached = [outages, early, loops, more, again];
         assert!(
             ends.iter().chain(&reached).all(|count| *count > 0),
             "{ends:?} {reached:?}"
