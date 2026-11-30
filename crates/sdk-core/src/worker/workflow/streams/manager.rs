@@ -783,9 +783,7 @@ mod tests {
             .collect()
     }
 
-    // Workflow code reads a Stream with one read for each page, after the last Record of the
-    // previous page. A read waits out its wait, so a Store that answers immediately gets no read in a
-    // loop.
+    // An empty page keeps the same offset. Core waits before polling a Store that answers early.
     #[tokio::test(start_paused = true)]
     async fn a_read_gives_the_next_records_or_none_once_its_wait_is_over() {
         let (mut ends, mut outages, mut early, mut loops) = ([0; 3], 0, 0, 0);

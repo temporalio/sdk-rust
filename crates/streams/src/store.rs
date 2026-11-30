@@ -167,8 +167,7 @@ pub trait StreamStore: Send + Sync + 'static {
     /// - A read with nothing after `after_offset` answers once 1) an entry becomes available, 2) the
     ///   Stream is closed, or 3) its `wait` is up. With no `wait` (or a zero `wait`), it answers
     ///   immediately.
-    /// - A Store takes every offset that a response returned as the `after_offset` of a read. These
-    ///   are 1) the offset of a Record, 2) an offset of an append, and 3) the offset from a describe. It fails
+    /// - A Store accepts the offset of any Record, append or describe as `after_offset`. It fails
     ///   a read with [`ReadReason::OffsetTooHigh`](crate::ReadReason::OffsetTooHigh) only when
     ///   `after_offset` is past the end of the Stream, which a caller sees after the Store lost its
     ///   newest Records, for example in a failover.
