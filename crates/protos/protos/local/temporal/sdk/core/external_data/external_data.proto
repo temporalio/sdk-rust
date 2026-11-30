@@ -45,6 +45,17 @@ message PatchedMarkerData {
 // empty marker keeps a task with an open append apart from the next task when chunking is on.
 message StreamAppendMarkerData {
   repeated StreamAppendResult appends = 1;
+  // Replay must resend outstanding writes with the original Producer, attempt and request id.
+  StreamAppendOrigin pending_origin = 2;
+}
+
+message StreamAppendOrigin {
+  uint32 first_seq = 1;
+  uint32 last_seq = 2;
+  int64 workflow_task_id = 3;
+  int64 started_event_id = 4;
+  int32 attempt = 5;
+  google.protobuf.Timestamp started_time = 6;
 }
 
 message StreamAppendResult {

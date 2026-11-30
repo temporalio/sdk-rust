@@ -111,6 +111,18 @@ fn decode(
         .ok_or_else(|| bad("has no data".to_string()))?;
     let data = StreamAppendMarkerData::from_json_payload(payload)
         .map_err(|error| bad(format!("doesn't decode: {error}")))?;
+    if let Some(origin) = data.pending_origin
+        && (origin.first_seq == 0
+            || origin.first_seq > origin.last_seq
+            || origin.workflow_task_id < 0
+            || origin.started_event_id <= 0
+            || origin.attempt <= 0
+            || origin
+                .started_time
+                .is_some_and(|t| t.seconds < 0 || !(0..1_000_000_000).contains(&t.nanos)))
+    {
+        return Err(bad("has an invalid pending append origin".to_string()));
+    }
     if let Some(append) = data.appends.iter().find(|append| append.result.is_none()) {
         return Err(bad(format!("has no result of append {}", append.seq)));
     }
@@ -178,6 +190,7 @@ mod tests {
             result: Some(result),
         };
         let marker = StreamAppendMarkerData {
+            pending_origin: None,
             appends: vec![entry(3, "orders", appended), entry(4, "audit", failed)],
         };
 
@@ -205,6 +218,7 @@ mod tests {
     #[test]
     fn a_marker_with_more_than_1_mib_of_data_fails_its_task() {
         let marker = |message: usize| StreamAppendMarkerData {
+            pending_origin: None,
             appends: vec![StreamAppendResult {
                 seq: 1,
                 stream_id: "s".to_string(),
@@ -263,6 +277,7 @@ mod tests {
     #[test]
     fn marker_entries_accept_boundary_values_and_reject_invalid_data() {
         let append = StreamAppendMarkerData {
+            pending_origin: None,
             appends: vec![StreamAppendResult {
                 seq: 99,
                 stream_id: "é\n\"".into(),

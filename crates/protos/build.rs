@@ -167,6 +167,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "coresdk.external_data.LocalActivityMarkerData.backoff",
             "#[serde(with = \"sdk_helpers::opt_duration\")]",
         )
+        .field_attribute(
+            "coresdk.external_data.StreamAppendMarkerData.pending_origin",
+            "#[serde(skip_serializing_if = \"Option::is_none\")]",
+        )
+        .field_attribute(
+            "coresdk.external_data.StreamAppendOrigin.started_time",
+            "#[serde(with = \"sdk_helpers::opt_timestamp\")]",
+        )
         // A person reads a Stream marker's JSON in the web UI, so an offset is hex.
         .field_attribute(
             "coresdk.external_data.StreamAppendOffsets.first_offset",

@@ -14,7 +14,7 @@ use std::{
 };
 use temporalio_common::protos::{
     coresdk::{
-        external_data::{StreamAppendMarkerData, StreamAppendResult},
+        external_data::{StreamAppendMarkerData, StreamAppendOrigin, StreamAppendResult},
         workflow_activation::workflow_activation_job,
         workflow_commands::AppendToStream,
     },
@@ -25,7 +25,7 @@ use temporalio_streams::{
     attempt::attempt_key,
     ids::validate_stream_id,
     proto::{
-        AppendRecord, Producer, WorkflowProducer,
+        AppendRecord, Producer, WorkflowProducer, WorkflowTaskAttempt,
         producer::Kind,
         sdk::{AppendRecordsRequest, StreamRef},
     },
@@ -65,14 +65,13 @@ impl fmt::Display for CallKey {
 
 struct Append {
     stream: StreamRef,
+    task: Option<WorkflowTask>,
     state: AppendState,
 }
 
 enum AppendState {
-    /// The append is in its queue. A replayed one gets its attempt at go-live.
     Waiting {
         bodies: Vec<Payload>,
-        task: Option<WorkflowTask>,
     },
     Running(u64),
     /// The result waits for an activation, in the form that the marker records it.
@@ -83,6 +82,7 @@ enum AppendState {
 
 #[derive(Default)]
 struct ReplayResults {
+    pending_origin: Option<StreamAppendOrigin>,
     // A marker can arrive before Workflow code issues its command.
     unmatched: HashMap<u32, StreamAppendResult>,
     ready: BTreeMap<(u64, CallKey), StreamAppendResult>,
@@ -228,7 +228,7 @@ impl WorkflowStreamState {
             Phase::Live => self.task.task(),
             Phase::Replaying | Phase::ReplayOnly | Phase::Stopped => None,
         };
-        let state = AppendState::Waiting { bodies, task };
+        let state = AppendState::Waiting { bodies };
         let queue = key(&stream);
         if self.phase == Phase::Live {
             self.queues
@@ -236,7 +236,14 @@ impl WorkflowStreamState {
                 .or_default()
                 .push_back(CallKey::Append(seq));
         }
-        self.appends.insert(seq, Append { stream, state });
+        self.appends.insert(
+            seq,
+            Append {
+                stream,
+                task,
+                state,
+            },
+        );
         self.match_append(seq)?;
         self.start_head(&queue);
         Ok(())
@@ -303,6 +310,9 @@ impl WorkflowStreamState {
 
     /// Holds the entries of a marker from History, each for its call.
     pub(crate) fn peeked(&mut self, data: StreamAppendMarkerData) -> Result<(), WFMachinesError> {
+        if let Some(origin) = data.pending_origin {
+            self.replay.pending_origin = Some(origin);
+        }
         for append in data.appends {
             let seq = append.seq;
             self.replay.insert(append)?;
@@ -314,11 +324,32 @@ impl WorkflowStreamState {
     /// Handles the event of a marker. Each entry of the markers of its task must already have its
     /// call, and Workflow code must have its result.
     pub(crate) fn marker_recorded(&mut self) -> Result<(), WFMachinesError> {
-        self.replay.validate_consumed()
+        self.replay.validate_consumed()?;
+        if let Some(origin) = self.replay.pending_origin.take() {
+            if origin.last_seq > self.last_append {
+                return Err(WFMachinesError::Nondeterminism(format!(
+                    "History has a pending Stream append {} that Workflow code never issued",
+                    origin.last_seq
+                )));
+            }
+            let task = WorkflowTask {
+                workflow_task_id: origin.workflow_task_id,
+                attempt: WorkflowTaskAttempt {
+                    started_event_id: origin.started_event_id,
+                    attempt: origin.attempt,
+                    started_time: origin.started_time,
+                },
+            };
+            for (seq, append) in &mut self.appends {
+                if (origin.first_seq..=origin.last_seq).contains(seq) {
+                    append.task.get_or_insert(task);
+                }
+            }
+        }
+        Ok(())
     }
 
-    /// Ends the replay. Each waiting call gets the attempt of the current task, and the head of
-    /// each queue starts.
+    /// Starts unmatched calls after replay. Calls from a completed task keep its original stamp.
     pub(crate) fn start_unrecorded_operations(&mut self) -> Result<(), WFMachinesError> {
         if self.phase != Phase::Replaying {
             return Ok(());
@@ -347,9 +378,7 @@ impl WorkflowStreamState {
                 .appends
                 .get_mut(&seq)
                 .expect("The waiting append is present");
-            if let AppendState::Waiting { task: waiting, .. } = &mut append.state {
-                *waiting = task;
-            }
+            append.task = append.task.or(task);
             self.queues
                 .entry(key(&stream))
                 .or_default()
@@ -429,15 +458,41 @@ impl WorkflowStreamState {
         (!self.marker.appends.is_empty()).then(|| std::mem::take(&mut self.marker))
     }
 
-    /// Returns a marker with no entry if the task completes while a call has no result in a marker
-    /// and the task recorded none. A replay with chunking on would otherwise take the task as a
-    /// heartbeat and join it to the next one, whose activation indexes would then not match.
+    fn pending_origin(&self) -> Option<StreamAppendOrigin> {
+        let task = self.task.task()?;
+        let mut pending = self
+            .appends
+            .iter()
+            .filter_map(|(&seq, a)| (a.task == Some(task)).then_some(seq));
+        let first = pending.next()?;
+        let (first_seq, last_seq) = pending.fold((first, first), |(min, max), seq| {
+            (min.min(seq), max.max(seq))
+        });
+        Some(StreamAppendOrigin {
+            first_seq,
+            last_seq,
+            workflow_task_id: task.workflow_task_id,
+            started_event_id: task.attempt.started_event_id,
+            attempt: task.attempt.attempt,
+            started_time: task.attempt.started_time,
+        })
+    }
+
+    /// A completed task can leave a Store write in flight. A new worker needs its original stamp
+    /// to resend the same request even if the Store wrote it before the response was lost.
     pub(crate) fn take_completion_marker(&mut self) -> Option<StreamAppendMarkerData> {
-        if self.phase != Phase::Live || self.marked || !self.needs_next_task() {
+        if self.phase != Phase::Live || !self.needs_next_task() {
+            return None;
+        }
+        let pending_origin = self.pending_origin();
+        if self.marked && pending_origin.is_none() {
             return None;
         }
         self.marked = true;
-        Some(StreamAppendMarkerData::default())
+        Some(StreamAppendMarkerData {
+            pending_origin,
+            appends: vec![],
+        })
     }
 
     pub(crate) fn take_requests(&mut self) -> Vec<Request> {
@@ -532,12 +587,12 @@ impl WorkflowStreamState {
                 let Some(append) = self.appends.get_mut(&seq) else {
                     return;
                 };
-                let AppendState::Waiting {
-                    task: Some(task), ..
-                } = append.state
-                else {
+                let Some(task) = append.task else {
                     return;
                 };
+                if !matches!(append.state, AppendState::Waiting { .. }) {
+                    return;
+                }
                 let call_id = CALL_IDS.fetch_add(1, Ordering::Relaxed);
                 let running = AppendState::Running(call_id);
                 let AppendState::Waiting { bodies, .. } =
@@ -698,9 +753,7 @@ mod tests {
         external_data::{StreamAppendOffsets, StreamFailure, stream_append_result},
         workflow_activation::{ResolveStreamAppend, resolve_stream_append},
     };
-    use temporalio_streams::{
-        AnyError, StreamRuntime, proto::WorkflowTaskAttempt, record::StoreLimits,
-    };
+    use temporalio_streams::{AnyError, StreamRuntime, record::StoreLimits};
     use tokio::{
         runtime::Handle,
         sync::mpsc,
@@ -774,6 +827,7 @@ mod tests {
             result: Some(appended(seq)),
         };
         StreamAppendMarkerData {
+            pending_origin: None,
             appends: vec![entry],
         }
     }
@@ -1433,7 +1487,22 @@ mod tests {
                 };
                 let (key, sent) = (CallKey::Append(*seq), &append.producer);
                 assert!(!recorded.contains(&key), "seed {seed}: {key} ran again");
-                let expected = producer(&run.calls.producer, live);
+                let original = self
+                    .history
+                    .iter()
+                    .flat_map(|task| &task.markers)
+                    .filter_map(|m| m.pending_origin)
+                    .find(|o| (o.first_seq..=o.last_seq).contains(seq));
+                let mut expected = live;
+                if let Some(o) = original {
+                    expected.workflow_task_id = o.workflow_task_id;
+                    expected.attempt = WorkflowTaskAttempt {
+                        started_event_id: o.started_event_id,
+                        attempt: o.attempt,
+                        started_time: o.started_time,
+                    };
+                }
+                let expected = producer(&run.calls.producer, expected);
                 assert_eq!(*sent, Some(expected), "seed {seed}");
                 run.calls.requests.push(request);
             }
