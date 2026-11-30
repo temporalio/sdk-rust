@@ -797,6 +797,7 @@ async fn an_append_writes_as_its_workflow_task_and_replays_from_its_marker() {
     assert_eq!(live[1], [Job::ResolveStreamAppend(appended)]);
     // The marker of the activation with the result goes before the commands of that activation.
     let expected = StreamAppendMarkerData {
+        pending_origin: None,
         appends: vec![self::appended(1, "s", offset, 1)],
     };
     let sent = &run.sent()[0];
@@ -845,7 +846,14 @@ async fn a_nondeterminism_failure_before_a_stream_marker_sends_one_fail_command(
     t.add_workflow_task_completed();
     let completed = t.current_event_id();
     let appends = vec![appended(1, "s", vec![7], 1)];
-    add_stream_marker(&mut t, completed, &StreamAppendMarkerData { appends });
+    add_stream_marker(
+        &mut t,
+        completed,
+        &StreamAppendMarkerData {
+            appends,
+            ..Default::default()
+        },
+    );
     t.add_workflow_task_scheduled_and_started();
     let mut opts = StartOpts::new(&store);
     opts.served = None;
@@ -1391,7 +1399,10 @@ async fn the_last_command_of_a_workflow_drops_each_call_with_no_result(
             let call = &ending.calls[*at];
             let offset = store.records(&call.stream)[0].offset.clone();
             let appends = vec![appended(call.seq, &call.stream, offset, activation)];
-            StreamAppendMarkerData { appends }
+            StreamAppendMarkerData {
+                appends,
+                ..Default::default()
+            }
         })
         .collect();
     let sent = run.sent();
@@ -2153,7 +2164,14 @@ async fn a_cached_run_that_meets_another_workers_task_replays_from_history(
     other.add_workflow_task_completed();
     let appends = vec![appended(1, "s", vec![7], 0)];
     let completed = other.current_event_id();
-    add_stream_marker(&mut other, completed, &StreamAppendMarkerData { appends });
+    add_stream_marker(
+        &mut other,
+        completed,
+        &StreamAppendMarkerData {
+            appends,
+            ..Default::default()
+        },
+    );
     other.add_we_signaled("done", vec![]);
     let next = next_task(&mut other);
     let workflow: Workflow = |activation| match &activation.jobs[0].variant {
@@ -2385,6 +2403,7 @@ async fn an_update_whose_append_has_its_result_in_its_task_replays_as_its_first_
     let sent = run.sent();
     assert_eq!(sent.len(), 2);
     let expected = StreamAppendMarkerData {
+        pending_origin: None,
         appends: vec![self::appended(1, "s", offset, 1)],
     };
     assert_eq!(markers(&sent[1]), [expected]);
@@ -2551,7 +2570,14 @@ async fn replay_calls(
             }
         }
         if !appends.is_empty() {
-            add_stream_marker(&mut t, completed, &StreamAppendMarkerData { appends });
+            add_stream_marker(
+                &mut t,
+                completed,
+                &StreamAppendMarkerData {
+                    appends,
+                    ..Default::default()
+                },
+            );
         }
     }
     t.add_workflow_execution_completed();
