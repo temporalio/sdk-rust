@@ -94,7 +94,7 @@ use temporalio_common_wasm::{
                 StartChildWorkflowExecutionFailedCause as ProtoStartChildCause,
                 child_workflow_result,
             },
-            common::NamespacedWorkflowExecution,
+            common::{LocalActivityOrigin, NamespacedWorkflowExecution},
             workflow_activation::{
                 InitializeWorkflow, WorkflowActivation as CoreWorkflowActivation,
                 resolve_child_workflow_execution_start::Status as ChildWorkflowStartStatus,
@@ -1586,6 +1586,7 @@ impl BaseWorkflowContext {
         arguments: Vec<Payload>,
         headers: HashMap<String, Payload>,
         opts: LocalActivityOptions,
+        origin: Option<LocalActivityOrigin>,
     ) -> impl CancellableFuture<Output = ActivityResolution> {
         let seq = self.inner.seq_nums.borrow_mut().next_activity_seq();
         let (cmd, unblocker) =
@@ -1593,7 +1594,13 @@ impl BaseWorkflowContext {
         self.inner
             .runtime
             .register_unblocker(PendingCommandId::Activity(seq), unblocker);
-        self.push_command_with_metadata(opts.into_command(seq, activity_type, arguments, headers));
+        let mut command = opts.into_command(seq, activity_type, arguments, headers);
+        if let Some(workflow_command::Variant::ScheduleLocalActivity(schedule)) =
+            &mut command.variant
+        {
+            schedule.local_activity_origin = origin;
+        }
+        self.push_command_with_metadata(command);
         cmd
     }
 
@@ -3176,6 +3183,7 @@ struct LATimerBackoffFut {
     base_ctx: BaseWorkflowContext,
     next_attempt: u32,
     next_sched_time: Option<prost_types::Timestamp>,
+    next_origin: Option<LocalActivityOrigin>,
     did_cancel: AtomicBool,
     terminated: bool,
 }
@@ -3193,6 +3201,7 @@ impl LATimerBackoffFut {
             arguments.clone(),
             headers.clone(),
             opts.clone(),
+            None,
         ));
         Self {
             la_opts: opts,
@@ -3205,6 +3214,7 @@ impl LATimerBackoffFut {
             base_ctx,
             next_attempt: 1,
             next_sched_time: None,
+            next_origin: None,
             did_cancel: AtomicBool::new(false),
             terminated: false,
         }
@@ -3232,6 +3242,7 @@ impl Future for LATimerBackoffFut {
                                 self.arguments.clone(),
                                 self.headers.clone(),
                                 opts,
+                                self.next_origin.take(),
                             ));
                         Poll::Pending
                     } else {
@@ -3287,6 +3298,7 @@ impl Future for LATimerBackoffFut {
             });
             self.timer_fut = Some(Box::pin(timer_f));
             self.next_attempt = b.attempt;
+            self.next_origin.clone_from(&b.local_activity_origin);
             self.next_sched_time.clone_from(&b.original_schedule_time);
             return Poll::Pending;
         }

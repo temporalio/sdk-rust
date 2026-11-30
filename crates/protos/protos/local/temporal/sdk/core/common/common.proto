@@ -5,6 +5,12 @@ option ruby_package = "Temporalio::Internal::Bridge::Api::Common";
 
 import "google/protobuf/duration.proto";
 
+// Timer-backed retries keep the original Producer identity even when the execution id changes.
+message LocalActivityOrigin {
+    int64 workflow_task_id = 1;
+    string activity_id = 2;
+}
+
 // Identifying information about a particular workflow execution, including namespace
 message NamespacedWorkflowExecution {
     // Namespace the workflow run is located in

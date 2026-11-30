@@ -191,7 +191,7 @@ mod tests {
         });
         let producers = [
             workflow(0, Some(task)),
-            local_activity(task, 4),
+            local_activity(0, task, 4),
             activity(1_760_000_001, 999_999_999, 3),
             standalone_activity(1_760_000_001, 999_999_999, 3),
             client(),

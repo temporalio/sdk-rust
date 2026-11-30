@@ -329,7 +329,7 @@ impl LocalActRetryTimerBackoff {
                             // We want two local backoffs that are short. Third backoff will use timer
                             backoff_coefficient: 1_000.,
                             maximum_interval: Some(prost_dur!(from_millis(1500))),
-                            maximum_attempts: 4,
+                            maximum_attempts: 5,
                             non_retryable_error_types: vec![],
                         }
                         .into(),
@@ -347,6 +347,7 @@ impl LocalActRetryTimerBackoff {
 async fn local_act_retry_timer_backoff() {
     let wf_name = "local_act_retry_timer_backoff";
     let mut starter = CoreWfStarter::new(wf_name);
+    starter.set_core_cfg_mutator(|config| config.max_cached_workflows = 0);
     starter.sdk_config.register_activities(StdActivities);
     starter
         .sdk_config
@@ -364,6 +365,27 @@ async fn local_act_retry_timer_backoff() {
         .await
         .unwrap();
     worker.run_until_done().await.unwrap();
+    let events = handle
+        .fetch_history(Default::default())
+        .into_events()
+        .await
+        .unwrap();
+    let backoffs: Vec<_> = events
+        .iter()
+        .filter_map(|event| {
+            let Some(MarkerRecordedEventAttributes(marker)) = &event.attributes else {
+                return None;
+            };
+            let data = extract_local_activity_marker_data(&marker.details)?;
+            data.backoff.is_some().then_some(data)
+        })
+        .collect();
+    assert_eq!(backoffs.len(), 2);
+    let first = backoffs[0].local_activity_origin.as_ref().unwrap();
+    assert_eq!(first.workflow_task_id, 0);
+    assert_eq!(first.activity_id, backoffs[0].activity_id);
+    assert_ne!(backoffs[0].activity_id, backoffs[1].activity_id);
+    assert_eq!(backoffs[1].local_activity_origin.as_ref(), Some(first));
     handle.fetch_history_and_replay(&mut worker).await.unwrap();
 }
 
@@ -4568,6 +4590,9 @@ async fn eviction_with_buffered_la_marker_replays_only_completed_la() {
             panic!("Expected LA start, got {task:?}");
         };
         assert!(start.is_local);
+        let origin = start.local_activity_origin.as_ref().unwrap();
+        assert_eq!(origin.workflow_task_id, 0);
+        assert_eq!(origin.activity_id, start.activity_id);
         *execution_counts
             .entry(start.activity_id.clone())
             .or_insert(0) += 1;
@@ -4632,9 +4657,14 @@ async fn eviction_with_buffered_la_marker_replays_only_completed_la() {
         .events
         .iter()
         .filter_map(|event| match &event.attributes {
-            Some(MarkerRecordedEventAttributes(marker)) => Some(
-                extract_local_activity_marker_details(&mut marker.details.clone()),
-            ),
+            Some(MarkerRecordedEventAttributes(marker))
+                if marker.marker_name
+                    == temporalio_common::protos::constants::LOCAL_ACTIVITY_MARKER_NAME =>
+            {
+                Some(extract_local_activity_marker_details(
+                    &mut marker.details.clone(),
+                ))
+            }
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -4672,6 +4702,19 @@ async fn eviction_with_buffered_la_marker_replays_only_completed_la() {
     let Some(act_task::Variant::Start(start)) = &task.variant else {
         panic!("Expected replacement LA start, got {task:?}");
     };
+    let origin = start.local_activity_origin.as_ref().unwrap();
+    assert_eq!(
+        (origin.workflow_task_id, origin.activity_id.as_str()),
+        (0, "2")
+    );
+    assert!(
+        start
+            .workflow_task
+            .as_ref()
+            .unwrap()
+            .previous_started_event_id
+            > 0
+    );
     assert!(start.is_local);
     assert_eq!(start.activity_id, "2");
     *execution_counts
@@ -4702,9 +4745,14 @@ async fn eviction_with_buffered_la_marker_replays_only_completed_la() {
         .events
         .iter()
         .filter_map(|event| match &event.attributes {
-            Some(MarkerRecordedEventAttributes(marker)) => Some(
-                extract_local_activity_marker_details(&mut marker.details.clone()),
-            ),
+            Some(MarkerRecordedEventAttributes(marker))
+                if marker.marker_name
+                    == temporalio_common::protos::constants::LOCAL_ACTIVITY_MARKER_NAME =>
+            {
+                Some(extract_local_activity_marker_details(
+                    &mut marker.details.clone(),
+                ))
+            }
             _ => None,
         })
         .collect::<Vec<_>>();
