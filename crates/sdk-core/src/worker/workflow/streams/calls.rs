@@ -955,6 +955,50 @@ mod tests {
     }
 
     #[test]
+    fn pending_appends_from_two_completed_tasks_resume_with_their_original_requests() {
+        let requests = |calls: &mut WorkflowStreamState| -> BTreeMap<_, _> {
+            calls
+                .take_requests()
+                .into_iter()
+                .map(|request| {
+                    let Request::Run(Call {
+                        seq,
+                        op: Op::Append(append, id),
+                        ..
+                    }) = request
+                    else {
+                        panic!("expected an append")
+                    };
+                    (seq, (append, id))
+                })
+                .collect()
+        };
+        let mut live = calls(Phase::Live, 3);
+        live.append(append(1, "s")).unwrap();
+        let first = live.take_completion_marker().unwrap();
+        next_task(&mut live, 7);
+        live.append(append(2, "t")).unwrap();
+        let second = live.take_completion_marker().unwrap();
+        next_task(&mut live, 11);
+        let heartbeat = live.take_completion_marker().unwrap();
+        let original = requests(&mut live);
+        assert_eq!(original.len(), 2);
+
+        let mut replay = calls(Phase::Replaying, 15);
+        replay.peeked(first).unwrap();
+        replay.append(append(1, "s")).unwrap();
+        replay.marker_recorded().unwrap();
+        replay.peeked(second).unwrap();
+        replay.append(append(2, "t")).unwrap();
+        replay.marker_recorded().unwrap();
+        replay.peeked(heartbeat).unwrap();
+        replay.marker_recorded().unwrap();
+        assert!(requests(&mut replay).is_empty());
+        replay.start_unrecorded_operations().unwrap();
+        assert_eq!(requests(&mut replay), original);
+    }
+
+    #[test]
     fn a_result_waits_with_its_call_until_an_activation_takes_it() {
         let mut live = calls(Phase::Live, 3);
         live.append(append(1, "s")).unwrap();
