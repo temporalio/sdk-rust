@@ -18,16 +18,22 @@ pub(crate) static DEFAULT_TEST_CAPABILITIES: &Capabilities = &Capabilities {
     nexus: false,
     server_scaled_deployments: false,
     server_scaled_provider_cloud_run: false,
+    workflow_commands_and_events: false,
 };
 
 #[cfg(any(feature = "test-utilities", test))]
 /// Create a mock client primed with basic necessary expectations
 pub fn mock_worker_client() -> MockWorkerClient {
+    mock_worker_client_with_capabilities(*DEFAULT_TEST_CAPABILITIES)
+}
+
+#[cfg(any(feature = "test-utilities", test))]
+pub(crate) fn mock_worker_client_with_capabilities(capabilities: Capabilities) -> MockWorkerClient {
     let mut r = MockWorkerClient::new();
     r.expect_payload_error_limits().returning(|| None);
     let workers = Arc::new(ClientWorkerSet::new());
     r.expect_capabilities()
-        .returning(|| Some(*DEFAULT_TEST_CAPABILITIES));
+        .returning(move || Some(capabilities));
     r.expect_workers().returning(move || workers.clone());
     r.expect_is_mock().returning(|| true);
     r.expect_shutdown_worker()

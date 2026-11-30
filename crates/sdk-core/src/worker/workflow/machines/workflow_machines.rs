@@ -62,7 +62,9 @@ use temporalio_common::{
             workflow_activation::{
                 self, NotifyHasPatch, UpdateRandomSeed, WorkflowActivation, workflow_activation_job,
             },
-            workflow_commands::{ContinueAsNewWorkflowExecution, update_response},
+            workflow_commands::{
+                ContinueAsNewWorkflowExecution, ScheduleActivity, update_response,
+            },
         },
         temporal::api::{
             command::v1::{Command as ProtoCommand, command::Attributes as ProtoCmdAttrs},
@@ -538,6 +540,68 @@ impl WorkflowMachines {
             .map(|c| c.command.clone())
     }
 
+    pub(crate) fn local_timer_commands(
+        &self,
+    ) -> Option<Vec<(u32, std::time::Duration, ProtoCommand)>> {
+        self.commands
+            .iter()
+            .filter(|command| !self.machine(command.machine).is_final_state())
+            .map(|command| match self.machine(command.machine) {
+                Machines::TimerMachine(timer) => timer
+                    .local_schedule()
+                    .map(|(seq, duration)| (seq, duration, command.command.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn local_activity_commands(&self) -> Option<Vec<(ScheduleActivity, ProtoCommand)>> {
+        self.commands
+            .iter()
+            .filter(|command| !self.machine(command.machine).is_final_state())
+            .map(|command| match self.machine(command.machine) {
+                Machines::ActivityMachine(activity) => activity
+                    .local_schedule()
+                    .cloned()
+                    .map(|attrs| (attrs, command.command.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn apply_optimistic_event(&mut self, event: HistoryEvent) -> Result<()> {
+        if event.event_id != self.last_processed_event + 1 {
+            return Err(fatal!(
+                "Optimistic history event {} does not follow {}",
+                event.event_id,
+                self.last_processed_event
+            ));
+        }
+        let event_id = event.event_id;
+        let local_result = matches!(
+            event.event_type(),
+            EventType::ActivityTaskCompleted
+                | EventType::ActivityTaskFailed
+                | EventType::ActivityTaskTimedOut
+                | EventType::ActivityTaskCanceled
+                | EventType::TimerFired
+        );
+        let event_time = event.event_time;
+        let _ = self.handle_event(
+            HistEventData {
+                event,
+                replaying: false,
+                current_task_is_last_in_history: true,
+            },
+            None,
+        )?;
+        self.last_processed_event = event_id;
+        if local_result && let Some(time) = event_time {
+            self.set_current_time(time.try_into()?);
+        }
+        Ok(())
+    }
+
     /// Returns the next activation that needs to be performed by the lang sdk. Things like unblock
     /// timer, etc. This does *not* cause any advancement of the state machines, it merely drains
     /// from the outgoing queue of activation jobs.
@@ -897,6 +961,19 @@ impl WorkflowMachines {
             }
 
             if do_handle_event {
+                let local_result_time = if self.last_history_from_server.ordered_format
+                    && matches!(
+                        event.event_type(),
+                        EventType::ActivityTaskCompleted
+                            | EventType::ActivityTaskFailed
+                            | EventType::ActivityTaskTimedOut
+                            | EventType::ActivityTaskCanceled
+                            | EventType::TimerFired
+                    ) {
+                    event.event_time
+                } else {
+                    None
+                };
                 let eho = self.handle_event(
                     HistEventData {
                         event,
@@ -905,6 +982,9 @@ impl WorkflowMachines {
                     },
                     next_event,
                 )?;
+                if let Some(time) = local_result_time {
+                    self.set_current_time(time.try_into()?);
+                }
                 if matches!(
                     eho,
                     EventHandlingOutcome::SkipEvent {

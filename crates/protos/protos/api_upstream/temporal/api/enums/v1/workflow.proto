@@ -9,6 +9,17 @@ option java_outer_classname = "WorkflowProto";
 option ruby_package = "Temporalio::Api::Enums::V1";
 option csharp_namespace = "Temporalio.Api.Enums.V1";
 
+// The history ordering and Workflow Task completion protocol selected by the
+// worker on its first successful Workflow Task completion. The server retains
+// the choice for later tasks in the execution and across ContinueAsNew.
+enum WorkflowHistoryFormat {
+    // Existing histories and completions without this field use LEGACY.
+    WORKFLOW_HISTORY_FORMAT_UNSPECIFIED = 0;
+    WORKFLOW_HISTORY_FORMAT_LEGACY = 1;
+    // Workflow Tasks complete with an ordered commands_and_events stream.
+    WORKFLOW_HISTORY_FORMAT_COMMANDS_AND_EVENTS = 2;
+}
+
 // Defines whether to allow re-using a workflow id from a previously *closed* workflow.
 // If the request is denied, the server returns a `WorkflowExecutionAlreadyStartedFailure` error.
 //

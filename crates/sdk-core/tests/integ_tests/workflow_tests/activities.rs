@@ -53,7 +53,7 @@ use temporalio_common::{
 use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::{
     ActivityExecutionError, ActivityOptions, CancellableFuture, LocalActivityOptions, RetryState,
-    SyncWorkflowContext, TimeoutType, WorkflowContext, WorkflowResult,
+    SyncWorkflowContext, TimeoutType, TimerOptions, WorkflowContext, WorkflowResult,
     activities::{ActivityContext, ActivityError},
     interceptors::{
         ActivityInboundInterceptor, ExecuteActivityInput, ExecuteActivityOutput,
@@ -96,6 +96,627 @@ impl OneActivityWorkflow {
             .await?;
         Ok(r)
     }
+}
+
+#[workflow]
+#[derive(Default)]
+struct TwoPrecommitActivities;
+
+#[workflow_methods]
+impl TwoPrecommitActivities {
+    #[run(name = "two_precommit_activities")]
+    async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
+        let first = ctx
+            .execute_activity(
+                StdActivities::echo,
+                "first".to_owned(),
+                ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5))
+                    .try_execute_locally(true)
+                    .build(),
+            )
+            .await?;
+        let second = ctx
+            .execute_activity(
+                StdActivities::echo,
+                first,
+                ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5))
+                    .try_execute_locally(true)
+                    .build(),
+            )
+            .await?;
+        assert_eq!(second, "first");
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn ordinary_activities_complete_before_one_workflow_task_commit() {
+    let wf_name = "two_precommit_activities";
+    let mut starter = CoreWfStarter::new(wf_name);
+    starter
+        .sdk_config
+        .register_activities(StdActivities)
+        .register_workflow::<TwoPrecommitActivities>()
+        .unwrap();
+    let mut worker = starter.worker().await;
+    starter.start_with_worker(wf_name, &mut worker).await;
+    worker.run_until_done().await.unwrap();
+
+    let history = starter.get_history().await;
+    let event_types: Vec<_> = history
+        .events
+        .iter()
+        .map(|event| event.event_type())
+        .collect();
+    assert_eq!(
+        event_types
+            .iter()
+            .filter(|event| **event == EventType::WorkflowTaskStarted)
+            .count(),
+        1
+    );
+    assert_eq!(
+        event_types
+            .iter()
+            .filter(|event| **event == EventType::ActivityTaskScheduled)
+            .count(),
+        2
+    );
+    assert_eq!(
+        event_types
+            .iter()
+            .filter(|event| **event == EventType::ActivityTaskStarted)
+            .count(),
+        2
+    );
+    assert_eq!(
+        event_types
+            .iter()
+            .filter(|event| **event == EventType::ActivityTaskCompleted)
+            .count(),
+        2
+    );
+}
+
+#[workflow]
+#[derive(Default)]
+struct ActivityTimerActivityWorkflow;
+
+#[workflow_methods]
+impl ActivityTimerActivityWorkflow {
+    #[run(name = "activity_timer_activity")]
+    async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
+        let first = ctx
+            .execute_activity(
+                StdActivities::echo,
+                "first".to_owned(),
+                ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5))
+                    .try_execute_locally(true)
+                    .build(),
+            )
+            .await?;
+        ctx.timer(
+            TimerOptions::builder(Duration::from_millis(25))
+                .try_execute_locally(true)
+                .build(),
+        )
+        .await;
+        let second = ctx
+            .execute_activity(
+                StdActivities::echo,
+                first,
+                ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5))
+                    .try_execute_locally(true)
+                    .build(),
+            )
+            .await?;
+        assert_eq!(second, "first");
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn activity_local_sleep_activity_use_one_workflow_task() {
+    let wf_name = "activity_timer_activity";
+    let mut starter = CoreWfStarter::new(wf_name);
+    starter
+        .sdk_config
+        .register_activities(StdActivities)
+        .register_workflow::<ActivityTimerActivityWorkflow>()
+        .unwrap();
+    let mut worker = starter.worker().await;
+    starter.start_with_worker(wf_name, &mut worker).await;
+    worker.run_until_done().await.unwrap();
+
+    let history = starter.get_history().await;
+    let types: Vec<_> = history
+        .events
+        .iter()
+        .map(|event| event.event_type())
+        .collect();
+    let positions = |event_type| {
+        types
+            .iter()
+            .enumerate()
+            .filter_map(|(index, observed)| (*observed == event_type).then_some(index))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(positions(EventType::WorkflowTaskStarted).len(), 1);
+    let scheduled = positions(EventType::ActivityTaskScheduled);
+    let completed = positions(EventType::ActivityTaskCompleted);
+    let timer_started = positions(EventType::TimerStarted);
+    let timer_fired = positions(EventType::TimerFired);
+    assert_eq!(scheduled.len(), 2);
+    assert_eq!(completed.len(), 2);
+    assert_eq!(timer_started.len(), 1);
+    assert_eq!(timer_fired.len(), 1);
+    assert!(scheduled[0] < completed[0]);
+    assert!(completed[0] < timer_started[0]);
+    assert!(timer_started[0] < timer_fired[0]);
+    assert!(timer_fired[0] < scheduled[1]);
+    assert!(scheduled[1] < completed[1]);
+    assert_eq!(positions(EventType::WorkflowExecutionCompleted).len(), 1);
+}
+
+struct HeldPrecommitActivity {
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+    executions: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[activities]
+impl HeldPrecommitActivity {
+    #[activity]
+    async fn held(self: Arc<Self>, ctx: ActivityContext) -> Result<(), ActivityError> {
+        self.executions.fetch_add(1, Ordering::SeqCst);
+        ctx.record_heartbeat("before handoff").await?;
+        self.started.notify_one();
+        self.release.notified().await;
+        ctx.record_heartbeat("after handoff").await?;
+        Ok(())
+    }
+}
+
+#[workflow]
+#[derive(Default)]
+struct HandoffPrecommitActivity;
+
+#[workflow_methods]
+impl HandoffPrecommitActivity {
+    #[run(name = "handoff_precommit_activity")]
+    async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
+        ctx.execute_activity(
+            HeldPrecommitActivity::held,
+            (),
+            ActivityOptions::with_start_to_close_timeout(Duration::from_secs(10))
+                .try_execute_locally(true)
+                .build(),
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn running_precommit_activity_continues_after_workflow_task_flush() {
+    let wf_name = "handoff_precommit_activity";
+    let mut starter = CoreWfStarter::new(wf_name);
+    starter.workflow_options.task_timeout = Some(Duration::from_secs(3));
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    starter
+        .sdk_config
+        .register_activities(HeldPrecommitActivity {
+            started: started.clone(),
+            release: release.clone(),
+            executions: executions.clone(),
+        })
+        .register_workflow::<HandoffPrecommitActivity>()
+        .unwrap();
+    let mut worker = starter.worker().await;
+    let handle = starter.start_with_worker(wf_name, &mut worker).await;
+    let driver = async {
+        started.notified().await;
+        eventually(
+            || async {
+                let events = handle
+                    .fetch_history(Default::default())
+                    .into_events()
+                    .await?;
+                if events
+                    .iter()
+                    .any(|event| event.event_type() == EventType::WorkflowTaskCompleted)
+                {
+                    Ok(())
+                } else {
+                    Err(anyhow!(
+                        "workflow task has not flushed the running activity"
+                    ))
+                }
+            },
+            Duration::from_secs(15),
+        )
+        .await
+        .unwrap();
+        release.notify_one();
+    };
+    let ((), worker_result) = join!(driver, worker.run_until_done());
+    worker_result.unwrap();
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
+    let history = starter.get_history().await;
+    assert!(
+        history
+            .events
+            .iter()
+            .any(|event| event.event_type() == EventType::WorkflowExecutionCompleted)
+    );
+    assert!(
+        !history
+            .events
+            .iter()
+            .any(|event| event.event_type() == EventType::WorkflowTaskFailed)
+    );
+    assert_eq!(
+        history
+            .events
+            .iter()
+            .filter(|event| event.event_type() == EventType::ActivityTaskScheduled)
+            .count(),
+        1
+    );
+    assert_eq!(
+        history
+            .events
+            .iter()
+            .filter(|event| event.event_type() == EventType::ActivityTaskStarted)
+            .count(),
+        1
+    );
+    assert_eq!(
+        history
+            .events
+            .iter()
+            .filter(|event| event.event_type() == EventType::ActivityTaskCompleted)
+            .count(),
+        1
+    );
+}
+
+struct FailFirstPrecommitActivity {
+    executions: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[activities]
+impl FailFirstPrecommitActivity {
+    #[activity]
+    async fn fail_first(self: Arc<Self>, _ctx: ActivityContext) -> Result<(), ActivityError> {
+        if self.executions.fetch_add(1, Ordering::SeqCst) == 0 {
+            Err(anyhow!("retry locally").into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[workflow]
+#[derive(Default)]
+struct RetryPrecommitActivity;
+
+#[workflow_methods]
+impl RetryPrecommitActivity {
+    #[run(name = "retry_precommit_activity")]
+    async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
+        execute_retry_precommit_activity(ctx, 25).await
+    }
+}
+
+#[workflow]
+#[derive(Default)]
+struct HandoffRetryPrecommitActivity;
+
+#[workflow_methods]
+impl HandoffRetryPrecommitActivity {
+    #[run(name = "handoff_retry_precommit_activity")]
+    async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
+        execute_retry_precommit_activity(ctx, 3000).await
+    }
+}
+
+async fn execute_retry_precommit_activity<W: Send + Sync + 'static>(
+    ctx: &mut WorkflowContext<W>,
+    retry_delay_ms: u64,
+) -> WorkflowResult<()> {
+    ctx.execute_activity(
+        FailFirstPrecommitActivity::fail_first,
+        (),
+        ActivityOptions::with_start_to_close_timeout(Duration::from_secs(10))
+            .retry_policy(RetryPolicy {
+                initial_interval: Some(prost_dur!(from_millis(retry_delay_ms))),
+                maximum_attempts: 2,
+                ..Default::default()
+            })
+            .try_execute_locally(true)
+            .build(),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn run_retry_precommit_activity(retry_delay_ms: u64, task_timeout: Duration) {
+    let wf_name = if retry_delay_ms == 25 {
+        "retry_precommit_activity"
+    } else {
+        "handoff_retry_precommit_activity"
+    };
+    let mut starter = CoreWfStarter::new(wf_name);
+    starter.workflow_options.task_timeout = Some(task_timeout);
+    let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    starter
+        .sdk_config
+        .register_activities(FailFirstPrecommitActivity {
+            executions: executions.clone(),
+        })
+        .register_workflow::<RetryPrecommitActivity>()
+        .unwrap()
+        .register_workflow::<HandoffRetryPrecommitActivity>()
+        .unwrap();
+    let mut worker = starter.worker().await;
+    starter.start_with_worker(wf_name, &mut worker).await;
+    worker.run_until_done().await.unwrap();
+    assert_eq!(executions.load(Ordering::SeqCst), 2);
+    let history = starter.get_history().await;
+    assert!(
+        history
+            .events
+            .iter()
+            .any(|event| event.event_type() == EventType::WorkflowExecutionCompleted)
+    );
+    assert!(
+        !history
+            .events
+            .iter()
+            .any(|event| event.event_type() == EventType::WorkflowTaskFailed)
+    );
+    assert_eq!(
+        history
+            .events
+            .iter()
+            .filter(|event| event.event_type() == EventType::ActivityTaskScheduled)
+            .count(),
+        1
+    );
+    assert_eq!(
+        history
+            .events
+            .iter()
+            .filter(|event| event.event_type() == EventType::ActivityTaskStarted)
+            .count(),
+        1
+    );
+    assert_eq!(
+        history
+            .events
+            .iter()
+            .filter(|event| event.event_type() == EventType::ActivityTaskCompleted)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn precommit_activity_retries_within_one_workflow_task() {
+    run_retry_precommit_activity(25, Duration::from_secs(3)).await;
+}
+
+#[tokio::test]
+async fn precommit_activity_retry_hands_off_to_server() {
+    run_retry_precommit_activity(3000, Duration::from_secs(2)).await;
+}
+
+struct HeldRetryPrecommitActivity {
+    retry_started: Arc<Notify>,
+    release: Arc<Notify>,
+    executions: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[activities]
+impl HeldRetryPrecommitActivity {
+    #[activity]
+    async fn fail_then_hold(self: Arc<Self>, _ctx: ActivityContext) -> Result<(), ActivityError> {
+        if self.executions.fetch_add(1, Ordering::SeqCst) == 0 {
+            Err(anyhow!("retry locally").into())
+        } else {
+            self.retry_started.notify_one();
+            self.release.notified().await;
+            Ok(())
+        }
+    }
+}
+
+#[workflow]
+#[derive(Default)]
+struct RunningRetryPrecommitActivity;
+
+#[workflow_methods]
+impl RunningRetryPrecommitActivity {
+    #[run(name = "running_retry_precommit_activity")]
+    async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
+        ctx.execute_activity(
+            HeldRetryPrecommitActivity::fail_then_hold,
+            (),
+            ActivityOptions::with_start_to_close_timeout(Duration::from_secs(10))
+                .retry_policy(RetryPolicy {
+                    initial_interval: Some(prost_dur!(from_millis(25))),
+                    maximum_attempts: 2,
+                    ..Default::default()
+                })
+                .try_execute_locally(true)
+                .build(),
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn locally_retried_activity_finishes_after_workflow_task_flush() {
+    let wf_name = "running_retry_precommit_activity";
+    let mut starter = CoreWfStarter::new(wf_name);
+    starter.workflow_options.task_timeout = Some(Duration::from_secs(2));
+    let retry_started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    starter
+        .sdk_config
+        .register_activities(HeldRetryPrecommitActivity {
+            retry_started: retry_started.clone(),
+            release: release.clone(),
+            executions: executions.clone(),
+        })
+        .register_workflow::<RunningRetryPrecommitActivity>()
+        .unwrap();
+    let mut worker = starter.worker().await;
+    let handle = starter.start_with_worker(wf_name, &mut worker).await;
+    let driver = async {
+        retry_started.notified().await;
+        eventually(
+            || async {
+                let events = handle
+                    .fetch_history(Default::default())
+                    .into_events()
+                    .await?;
+                if events
+                    .iter()
+                    .any(|event| event.event_type() == EventType::WorkflowTaskCompleted)
+                {
+                    Ok(())
+                } else {
+                    Err(anyhow!("workflow task has not flushed the running retry"))
+                }
+            },
+            Duration::from_secs(15),
+        )
+        .await
+        .unwrap();
+        release.notify_one();
+    };
+    let ((), worker_result) = join!(driver, worker.run_until_done());
+    worker_result.unwrap();
+    assert_eq!(executions.load(Ordering::SeqCst), 2);
+    let history = starter.get_history().await;
+    let types: Vec<_> = history
+        .events
+        .iter()
+        .map(|event| event.event_type())
+        .collect();
+    assert_eq!(
+        types
+            .iter()
+            .filter(|event| **event == EventType::ActivityTaskScheduled)
+            .count(),
+        1
+    );
+    assert_eq!(
+        types
+            .iter()
+            .filter(|event| **event == EventType::ActivityTaskStarted)
+            .count(),
+        1
+    );
+    assert_eq!(
+        types
+            .iter()
+            .filter(|event| **event == EventType::ActivityTaskCompleted)
+            .count(),
+        1
+    );
+    assert_eq!(
+        types
+            .iter()
+            .filter(|event| **event == EventType::WorkflowTaskFailed)
+            .count(),
+        0
+    );
+    let workflow_task_completed = types
+        .iter()
+        .position(|event| *event == EventType::WorkflowTaskCompleted)
+        .unwrap();
+    let activity_completed = types
+        .iter()
+        .position(|event| *event == EventType::ActivityTaskCompleted)
+        .unwrap();
+    assert!(workflow_task_completed < activity_completed);
+    assert!(types.contains(&EventType::WorkflowExecutionCompleted));
+}
+
+struct RejectPrecommitActivity;
+
+#[activities]
+impl RejectPrecommitActivity {
+    #[activity]
+    async fn reject(_ctx: ActivityContext) -> Result<(), ActivityError> {
+        Err(ActivityError::application(
+            ApplicationFailure::non_retryable(anyhow!("rejected")),
+        ))
+    }
+}
+
+#[workflow]
+#[derive(Default)]
+struct TerminalPrecommitActivity;
+
+#[workflow_methods]
+impl TerminalPrecommitActivity {
+    #[run(name = "terminal_precommit_activity")]
+    async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
+        let result = ctx
+            .execute_activity(
+                RejectPrecommitActivity::reject,
+                (),
+                ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5))
+                    .try_execute_locally(true)
+                    .build(),
+            )
+            .await;
+        assert!(result.is_err());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn terminal_precommit_activity_failure_is_in_history() {
+    let wf_name = "terminal_precommit_activity";
+    let mut starter = CoreWfStarter::new(wf_name);
+    starter
+        .sdk_config
+        .register_activities(RejectPrecommitActivity)
+        .register_workflow::<TerminalPrecommitActivity>()
+        .unwrap();
+    let mut worker = starter.worker().await;
+    starter.start_with_worker(wf_name, &mut worker).await;
+    worker.run_until_done().await.unwrap();
+    let history = starter.get_history().await;
+    assert!(
+        history
+            .events
+            .iter()
+            .any(|event| event.event_type() == EventType::WorkflowExecutionCompleted)
+    );
+    assert_eq!(
+        history
+            .events
+            .iter()
+            .filter(|event| event.event_type() == EventType::ActivityTaskFailed)
+            .count(),
+        1
+    );
+    assert!(
+        !history
+            .events
+            .iter()
+            .any(|event| event.event_type() == EventType::WorkflowTaskFailed)
+    );
 }
 
 #[workflow]
@@ -1348,6 +1969,7 @@ async fn activity_cancellation_try_cancel() {
             StartTimer {
                 seq: 1,
                 start_to_fire_timeout: Some(prost_dur!(from_millis(50))),
+                try_execute_locally: false,
             }
             .into(),
         ]
@@ -1405,6 +2027,7 @@ async fn activity_cancellation_plus_complete_doesnt_double_resolve() {
             StartTimer {
                 seq: 1,
                 start_to_fire_timeout: Some(prost_dur!(from_millis(50))),
+                try_execute_locally: false,
             }
             .into(),
         ]
@@ -1450,6 +2073,7 @@ async fn activity_cancellation_plus_complete_doesnt_double_resolve() {
             StartTimer {
                 seq: 2,
                 start_to_fire_timeout: Some(prost_dur!(from_millis(100))),
+                try_execute_locally: false,
             }
             .into(),
         ],
@@ -1549,6 +2173,7 @@ async fn activity_cancellation_wait_cancellation_completed() {
             StartTimer {
                 seq: 1,
                 start_to_fire_timeout: Some(prost_dur!(from_millis(50))),
+                try_execute_locally: false,
             }
             .into(),
         ]
@@ -1611,6 +2236,7 @@ async fn activity_cancellation_abandon() {
             StartTimer {
                 seq: 1,
                 start_to_fire_timeout: Some(prost_dur!(from_millis(50))),
+                try_execute_locally: false,
             }
             .into(),
         ]

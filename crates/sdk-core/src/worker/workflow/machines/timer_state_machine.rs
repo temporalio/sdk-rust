@@ -77,6 +77,20 @@ pub(super) fn new_timer(
 }
 
 impl TimerMachine {
+    pub(super) fn local_schedule(&self) -> Option<(u32, std::time::Duration)> {
+        self.shared_state
+            .attrs
+            .try_execute_locally
+            .then(|| {
+                self.shared_state
+                    .attrs
+                    .start_to_fire_timeout
+                    .and_then(|timeout| timeout.try_into().ok())
+                    .map(|timeout| (self.shared_state.attrs.seq, timeout))
+            })
+            .flatten()
+    }
+
     /// Create a new timer and immediately schedule it
     fn new_scheduled(
         attribs: StartTimer,

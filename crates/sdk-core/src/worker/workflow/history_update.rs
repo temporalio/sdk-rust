@@ -20,7 +20,7 @@ use std::{
     vec,
 };
 use temporalio_common::protos::temporal::api::{
-    enums::v1::EventType,
+    enums::v1::{EventType, WorkflowHistoryFormat},
     history::v1::{
         History, HistoryEvent, WorkflowTaskCompletedEventAttributes, history_event::Attributes,
     },
@@ -50,6 +50,7 @@ pub(crate) struct HistoryUpdate {
     has_last_wft: bool,
     wft_count: usize,
     pub(super) chunking_disabled: bool,
+    pub(crate) ordered_format: bool,
 }
 
 impl Debug for HistoryUpdate {
@@ -73,6 +74,15 @@ impl Debug for HistoryUpdate {
 impl HistoryUpdate {
     pub(crate) fn get_events(&self) -> &[HistoryEvent] {
         self.events.as_slice()
+    }
+
+    pub(crate) fn skip_events_through(&mut self, event_id: i64) {
+        let remaining: Vec<_> = self
+            .events
+            .by_ref()
+            .filter(|event| event.event_id > event_id)
+            .collect();
+        self.events = remaining.into_iter();
     }
 }
 
@@ -99,6 +109,7 @@ pub(crate) struct HistoryPaginator {
     /// during cache misses, where we got a partial task but need to fetch history from the start.
     final_events: Vec<HistoryEvent>,
     chunking_disabled: bool,
+    ordered_format: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -144,6 +155,8 @@ impl HistoryPaginator {
             npt,
             client,
         );
+        paginator.ordered_format =
+            wft.workflow_history_format == WorkflowHistoryFormat::CommandsAndEvents as i32;
         if empty_hist && wft.legacy_query.is_none() && wft.query_requests.is_empty() {
             return Err(EMPTY_TASK_ERR.clone());
         }
@@ -154,6 +167,7 @@ impl HistoryPaginator {
                 wft.started_event_id,
                 true,
                 false,
+                paginator.ordered_format,
             )
             .0
         } else {
@@ -163,6 +177,7 @@ impl HistoryPaginator {
             task_token: wft.task_token,
             attempt: wft.attempt,
             started_time: wft.started_time,
+            workflow_history_format: wft.workflow_history_format,
             execution: wft.workflow_execution,
             workflow_type: wft.workflow_type,
             legacy_query: wft.legacy_query,
@@ -191,6 +206,7 @@ impl HistoryPaginator {
             next_page_token: NextPageToken::FetchFromStart,
             final_events: req.original_wft.work.update.events.collect(),
             chunking_disabled: false,
+            ordered_format: req.original_wft.paginator.ordered_format,
         };
         let first_update = paginator.extract_next_update().await?;
         req.original_wft.work.update = first_update;
@@ -225,6 +241,7 @@ impl HistoryPaginator {
             wft_started_event_id,
             id_of_last_event_in_last_extracted_update: None,
             chunking_disabled: false,
+            ordered_format: false,
         }
     }
 
@@ -271,6 +288,7 @@ impl HistoryPaginator {
                     self.wft_started_event_id,
                     true,
                     self.chunking_disabled,
+                    self.ordered_format,
                 )
                 .0);
             }
@@ -298,6 +316,7 @@ impl HistoryPaginator {
                 self.wft_started_event_id,
                 no_more,
                 self.chunking_disabled,
+                self.ordered_format,
             );
 
             // If there are potentially more events and we haven't extracted two WFTs yet, keep
@@ -453,6 +472,7 @@ impl HistoryUpdate {
             has_last_wft: false,
             wft_count: 0,
             chunking_disabled: false,
+            ordered_format: false,
         }
     }
 
@@ -488,6 +508,7 @@ impl HistoryUpdate {
         wft_started_id: i64,
         has_last_wft: bool,
         mut chunking_disabled: bool,
+        ordered_format: bool,
     ) -> (Self, Vec<HistoryEvent>)
     where
         <I as IntoIterator>::IntoIter: Send + 'static,
@@ -502,6 +523,7 @@ impl HistoryUpdate {
             previous_wft_started_id,
             has_last_wft,
             chunking_disabled,
+            ordered_format,
         );
         if matches!(last_end, NextWFTSeqEndIndex::Incomplete(_)) {
             return if has_last_wft {
@@ -513,6 +535,7 @@ impl HistoryUpdate {
                         has_last_wft,
                         wft_count: 1,
                         chunking_disabled,
+                        ordered_format,
                     },
                     vec![],
                 )
@@ -525,6 +548,7 @@ impl HistoryUpdate {
                         has_last_wft,
                         wft_count: 0,
                         chunking_disabled,
+                        ordered_format,
                     },
                     all_events,
                 )
@@ -541,6 +565,7 @@ impl HistoryUpdate {
                 next_end_eid,
                 has_last_wft,
                 chunking_disabled,
+                ordered_format,
             )
             .add(next_end_ix);
             if matches!(next_end, NextWFTSeqEndIndex::Incomplete(_)) {
@@ -564,6 +589,7 @@ impl HistoryUpdate {
                 has_last_wft,
                 wft_count,
                 chunking_disabled,
+                ordered_format,
             },
             remaining_events,
         )
@@ -581,7 +607,15 @@ impl HistoryUpdate {
     where
         <I as IntoIterator>::IntoIter: Send + 'static,
     {
-        Self::from_events(events, previous_wft_started_id, wft_started_id, true, false).0
+        Self::from_events(
+            events,
+            previous_wft_started_id,
+            wft_started_id,
+            true,
+            false,
+            false,
+        )
+        .0
     }
 
     /// Given a workflow task started id, return all events starting at that number (exclusive) to
@@ -603,6 +637,7 @@ impl HistoryUpdate {
             from_wft_started_id,
             self.has_last_wft || self.ends_at_known_boundary(),
             self.chunking_disabled,
+            self.ordered_format,
         );
         match next_wft_ix {
             NextWFTSeqEndIndex::Incomplete(siz) => {
@@ -647,6 +682,7 @@ impl HistoryUpdate {
             from_wft_started_id,
             self.has_last_wft || self.ends_at_known_boundary(),
             self.chunking_disabled,
+            self.ordered_format,
         )
         .index();
         &relevant_events[0..=ix_end]
@@ -660,6 +696,7 @@ impl HistoryUpdate {
             from_wft_started_id,
             self.has_last_wft || self.ends_at_known_boundary(),
             self.chunking_disabled,
+            self.ordered_format,
         );
         if let NextWFTSeqEndIndex::Incomplete(_) = next_wft_ix
             && !self.has_last_wft
@@ -729,11 +766,14 @@ fn find_end_index_of_next_wft_seq(
     from_event_id: i64,
     has_last_wft: bool,
     chunking_disabled: bool,
+    ordered_format: bool,
 ) -> NextWFTSeqEndIndex {
-    if chunking_disabled {
+    if ordered_format {
+        find_end_index_of_next_wft_seq_chunked(events, from_event_id, has_last_wft, true)
+    } else if chunking_disabled {
         find_end_index_of_next_wft_seq_unchunked(events, from_event_id, has_last_wft)
     } else {
-        find_end_index_of_next_wft_seq_chunked(events, from_event_id, has_last_wft)
+        find_end_index_of_next_wft_seq_chunked(events, from_event_id, has_last_wft, false)
     }
 }
 
@@ -771,6 +811,7 @@ fn find_end_index_of_next_wft_seq_chunked(
     events: &[HistoryEvent],
     from_event_id: i64,
     has_last_wft: bool,
+    ordered_format: bool,
 ) -> NextWFTSeqEndIndex {
     if events.is_empty() {
         return NextWFTSeqEndIndex::Incomplete(0);
@@ -779,6 +820,17 @@ fn find_end_index_of_next_wft_seq_chunked(
     let mut saw_command_or_started = false;
     let mut saw_command = false;
     let mut wft_started_event_id_to_index = vec![];
+    let ordered_completion_index = ordered_format
+        .then(|| {
+            events.iter().position(|event| {
+                matches!(
+                    &event.attributes,
+                    Some(Attributes::WorkflowTaskCompletedEventAttributes(attrs))
+                        if attrs.started_event_id == from_event_id
+                )
+            })
+        })
+        .flatten();
     for (ix, e) in events.iter().enumerate() {
         last_index = ix;
 
@@ -786,6 +838,19 @@ fn find_end_index_of_next_wft_seq_chunked(
         // command on completion), where we may need to skip events we already handled.
         if e.event_id <= from_event_id {
             continue;
+        }
+
+        if ordered_completion_index.is_some_and(|completion_ix| ix < completion_ix)
+            && matches!(
+                e.event_type(),
+                EventType::ActivityTaskCompleted
+                    | EventType::ActivityTaskFailed
+                    | EventType::ActivityTaskTimedOut
+                    | EventType::ActivityTaskCanceled
+                    | EventType::TimerFired
+            )
+        {
+            return NextWFTSeqEndIndex::Complete(ix);
         }
 
         if e.is_command_event() {
@@ -890,6 +955,80 @@ fn disables_chunking(event: &HistoryEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordered_history_exposes_each_local_result_before_later_commands() {
+        let event = |event_id: i64, event_type: EventType| HistoryEvent {
+            event_id,
+            event_type: event_type as i32,
+            ..Default::default()
+        };
+        let mut completed = event(9, EventType::WorkflowTaskCompleted);
+        completed.attributes = Some(Attributes::WorkflowTaskCompletedEventAttributes(
+            WorkflowTaskCompletedEventAttributes {
+                started_event_id: 3,
+                ..Default::default()
+            },
+        ));
+        let (mut update, extra) = HistoryUpdate::from_events(
+            vec![
+                event(1, EventType::WorkflowExecutionStarted),
+                event(2, EventType::WorkflowTaskScheduled),
+                event(3, EventType::WorkflowTaskStarted),
+                event(4, EventType::ActivityTaskScheduled),
+                event(5, EventType::ActivityTaskStarted),
+                event(6, EventType::ActivityTaskCompleted),
+                event(7, EventType::TimerStarted),
+                event(8, EventType::TimerFired),
+                completed,
+                event(10, EventType::ActivityTaskScheduled),
+                event(11, EventType::WorkflowTaskScheduled),
+                event(12, EventType::WorkflowTaskStarted),
+            ],
+            0,
+            12,
+            true,
+            false,
+            true,
+        );
+        assert!(extra.is_empty());
+        assert_eq!(
+            update
+                .take_next_wft_sequence(0)
+                .unwrap_events()
+                .last()
+                .unwrap()
+                .event_id,
+            3
+        );
+        assert_eq!(
+            update
+                .take_next_wft_sequence(3)
+                .unwrap_events()
+                .last()
+                .unwrap()
+                .event_id,
+            6
+        );
+        assert_eq!(
+            update
+                .take_next_wft_sequence(3)
+                .unwrap_events()
+                .last()
+                .unwrap()
+                .event_id,
+            8
+        );
+        assert_eq!(
+            update
+                .take_next_wft_sequence(3)
+                .unwrap_events()
+                .last()
+                .unwrap()
+                .event_id,
+            12
+        );
+    }
     use crate::{
         replay::{HistoryInfo, TestHistoryBuilder, canned_histories},
         test_help::{ResponseType, hist_to_poll_resp},
@@ -1337,6 +1476,7 @@ mod tests {
             t.get_full_history_info()
                 .unwrap()
                 .workflow_task_started_event_id(),
+            false,
             false,
             false,
         );

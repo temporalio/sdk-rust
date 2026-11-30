@@ -288,6 +288,10 @@ pub struct ActivityOptions {
     /// If true, disable eager execution for this activity
     #[builder(default)]
     pub do_not_eagerly_execute: bool,
+    /// Try to execute this ordinary activity in the worker before the Workflow Task is committed.
+    /// The worker may still send it to the server when local execution is unavailable.
+    #[builder(default)]
+    pub try_execute_locally: bool,
     /// Event Groups to attach to the resulting schedule-activity command, in addition to any
     /// groups from the enclosing Event Group scope.
     ///
@@ -362,6 +366,7 @@ impl ActivityOptions {
                 retry_policy: self.retry_policy.map(Into::into),
                 priority: self.priority.map(Into::into),
                 do_not_eagerly_execute: self.do_not_eagerly_execute,
+                try_execute_locally: self.try_execute_locally,
                 ..Default::default()
             }),
             self.summary,
@@ -611,6 +616,10 @@ pub struct TimerOptions {
     pub cancellation_token: Option<WorkflowCancellationToken>,
     /// Summary of the timer
     pub summary: Option<String>,
+    /// Try to fire this timer in the worker before the Workflow Task is committed.
+    /// The worker may still send it to the server when it exceeds the local wait budget.
+    #[builder(default)]
+    pub try_execute_locally: bool,
     /// Event Groups to attach to the resulting start-timer command, in addition to any groups from
     /// the enclosing Event Group scope.
     ///
@@ -649,6 +658,7 @@ impl TimerOptions {
                         .try_into()
                         .expect("workflow timer timeout must fit into protobuf duration"),
                 ),
+                try_execute_locally: self.try_execute_locally,
             }),
             self.summary,
             None,

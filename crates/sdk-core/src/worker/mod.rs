@@ -1404,6 +1404,23 @@ impl Worker {
     pub fn record_activity_heartbeat(&self, details: ActivityHeartbeat) {
         if let Some(at_mgr) = self.task_subsystems.at_task_mgr.as_ref() {
             let tt: TaskToken = details.task_token.clone().into();
+            if tt.is_precommit_activity_task() {
+                at_mgr.record_precommit_heartbeat(&details);
+                if let Some(workflows) = self.task_subsystems.workflows.as_ref()
+                    && let Some((task, payloads)) =
+                        workflows.record_precommit_activity_heartbeat(&tt, details.details)
+                {
+                    let client = self.client.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) =
+                            client.record_activity_heartbeat(task, Some(payloads)).await
+                        {
+                            warn!(?error, "Could not forward precommit activity heartbeat");
+                        }
+                    });
+                }
+                return;
+            }
             if let Err(e) = at_mgr.record_heartbeat(details) {
                 warn!(task_token = %tt, details = ?e, "Activity heartbeat failed.");
             }
@@ -1443,8 +1460,38 @@ impl Worker {
             return Ok(());
         }
 
+        if task_token.is_precommit_activity_task() {
+            let workflows = self
+                .task_subsystems
+                .workflows
+                .as_ref()
+                .ok_or(CompleteActivityError::ActivityNotEnabled)?;
+            let at_mgr = self
+                .task_subsystems
+                .at_task_mgr
+                .as_ref()
+                .ok_or(CompleteActivityError::ActivityNotEnabled)?;
+            match workflows
+                .route_precommit_activity_completion(&task_token, &status)
+                .await
+            {
+                Some(workflow::PrecommitActivityCompletionTarget::Local) => {
+                    at_mgr.complete_precommit(task_token).await;
+                }
+                Some(workflow::PrecommitActivityCompletionTarget::Server(server_token)) => {
+                    at_mgr
+                        .complete(task_token, status, &*self.client, Some(server_token))
+                        .await;
+                }
+                None => {
+                    at_mgr.complete_precommit(task_token).await;
+                }
+            }
+            return Ok(());
+        }
+
         if let Some(atm) = self.task_subsystems.at_task_mgr.as_ref() {
-            atm.complete(task_token, status, &*self.client).await;
+            atm.complete(task_token, status, &*self.client, None).await;
             Ok(())
         } else {
             Err(CompleteActivityError::ActivityNotEnabled)

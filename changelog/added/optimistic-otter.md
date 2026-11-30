@@ -1,0 +1,1 @@
+Activities explicitly configured with `try_execute_locally` can run on the workflow worker before its Workflow Task completes. Core records their normal history events, retries within the Workflow Task budget, and hands unfinished activities to the server.

@@ -3282,6 +3282,7 @@ impl Future for LATimerBackoffFut {
                     .expect("duration converts ok"),
                 cancellation_token: Some(self.cancellation_token.clone()),
                 summary: None,
+                try_execute_locally: false,
                 #[cfg(feature = "experimental")]
                 event_groups: self.la_opts.event_groups.clone(),
             });
@@ -4359,6 +4360,7 @@ mod tests {
                 duration: Duration::from_secs(1),
                 cancellation_token: Some(token.clone()),
                 summary: None,
+                try_execute_locally: false,
                 event_groups: vec![],
             });
 

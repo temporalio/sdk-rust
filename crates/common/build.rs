@@ -736,6 +736,11 @@ const TERMINAL_LEAVES: &[&str] = &[
     "temporal.api.common.v1.Memo",
     "temporal.api.common.v1.Header",
     "temporal.api.common.v1.SearchAttributes",
+    // The server accepts only selected worker-produced event types in
+    // commands_and_events and checks their payloads during history application.
+    // Treat the generic HistoryEvent envelope as one field here: descending into
+    // every history variant would classify events this request cannot send.
+    "temporal.api.history.v1.HistoryEvent",
     // The server size-checks a Failure as a whole proto (e.g. FailWorkflowExecution), so we measure
     // it as one unit rather than decomposing it into its inner payload fields.
     "temporal.api.failure.v1.Failure",
@@ -795,6 +800,8 @@ const MEMO_FIELDS: &[&str] = &[
 
 // Warn-only: the SDK warns but never proactively fails the task (failure responses; query results).
 const BLOB_WARN_FIELDS: &[&str] = &[
+    "temporal.api.workflowservice.v1.PendingActivityHandoff.last_failure",
+    "temporal.api.workflowservice.v1.PendingActivityHandoff.last_heartbeat_details",
     "temporal.api.workflowservice.v1.RespondActivityTaskFailedByIdRequest.failure",
     "temporal.api.workflowservice.v1.RespondActivityTaskFailedByIdRequest.last_heartbeat_details",
     "temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest.failure",
@@ -806,6 +813,7 @@ const BLOB_WARN_FIELDS: &[&str] = &[
 ];
 
 const NOT_VALIDATED_FIELDS: &[&str] = &[
+    "temporal.api.workflowservice.v1.WorkflowTaskCommandOrEvent.event",
     // Headers: server records a HeaderSize metric only.
     "temporal.api.batch.v1.BatchOperationSignal.header",
     "temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes.header",
@@ -1163,6 +1171,7 @@ fn terminal_leaf_kind(type_name: &str, repeated: bool) -> Option<LeafKind> {
         "temporal.api.common.v1.SearchAttributes" => LeafKind::SingleSearchAttributes,
         "temporal.api.failure.v1.Failure" if repeated => LeafKind::RepeatedWholeMessage,
         "temporal.api.failure.v1.Failure" => LeafKind::WholeMessage,
+        "temporal.api.history.v1.HistoryEvent" => LeafKind::WholeMessage,
         "google.protobuf.Any" if repeated => LeafKind::RepeatedWholeMessage,
         "google.protobuf.Any" => LeafKind::WholeMessage,
         _ => return None,

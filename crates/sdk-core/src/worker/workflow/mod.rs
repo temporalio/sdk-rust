@@ -54,7 +54,7 @@ use itertools::Itertools;
 use prost_types::TimestampError;
 use std::{
     cell::RefCell,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fmt::Debug,
     future::Future,
     ops::DerefMut,
@@ -70,6 +70,7 @@ use temporalio_common::{
     protos::{
         TaskToken,
         coresdk::{
+            activity_result::activity_execution_result as aer,
             common::ExternalStorageMetrics,
             workflow_activation::{
                 QueryWorkflow, WorkflowActivation, WorkflowActivationJob,
@@ -87,13 +88,16 @@ use temporalio_common::{
             common::v1::{
                 Memo, MeteringMetadata, RetryPolicy, SearchAttributes, WorkflowExecution,
             },
-            enums::v1::{VersioningBehavior, WorkflowTaskFailedCause},
+            enums::v1::{VersioningBehavior, WorkflowHistoryFormat, WorkflowTaskFailedCause},
             failure::v1::{ApplicationFailureInfo, failure::FailureInfo},
             protocol::v1::Message as ProtocolMessage,
             query::v1::WorkflowQuery,
             sdk::v1::{EventGroupMarker, UserMetadata, WorkflowTaskCompletedMetadata},
             taskqueue::v1::StickyExecutionAttributes,
-            workflowservice::v1::{PollActivityTaskQueueResponse, get_system_info_response},
+            workflowservice::v1::{
+                PendingActivityHandoff, PollActivityTaskQueueResponse, WorkflowTaskCommandOrEvent,
+                get_system_info_response, workflow_task_command_or_event,
+            },
         },
     },
     telemetry::set_trace_subscriber_for_current_thread,
@@ -101,7 +105,7 @@ use temporalio_common::{
 use tokio::{
     sync::{
         mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
-        oneshot,
+        oneshot, watch,
     },
     task::{LocalSet, spawn_blocking},
 };
@@ -126,6 +130,7 @@ type InternalFlagsRef = Rc<RefCell<InternalFlags>>;
 pub(crate) struct Workflows {
     task_queue: String,
     local_tx: UnboundedSender<LocalInput>,
+    precommit_activities: PrecommitActivityRoutes,
     processing_task: TakeCell<thread::JoinHandle<()>>,
     activation_stream: tokio::sync::Mutex<(
         BoxedActivationStream,
@@ -147,6 +152,42 @@ pub(crate) struct Workflows {
     default_versioning_behavior: Option<VersioningBehavior>,
     namespace_capabilities: Arc<NamespaceCapabilities>,
     shutdown_token: CancellationToken,
+}
+
+type PrecommitActivityRoutes = Arc<parking_lot::Mutex<HashMap<TaskToken, PrecommitActivityRoute>>>;
+
+struct PrecommitActivityRoute {
+    run_id: String,
+    activity_id: String,
+    workflow_task_token: TaskToken,
+    scheduled_command_position: i64,
+    optimistic_scheduled_event_id: i64,
+    started_offset: Duration,
+    workflow_task_started: Instant,
+    workflow_task_budget: Duration,
+    task: PollActivityTaskQueueResponse,
+    attempt: i32,
+    last_failure: Option<temporalio_common::protos::temporal::api::failure::v1::Failure>,
+    last_attempt_complete_offset: Option<Duration>,
+    next_attempt_schedule_offset: Option<Duration>,
+    phase: PrecommitActivityPhase,
+    token_binding: watch::Sender<Option<TaskToken>>,
+    last_heartbeat_details:
+        Option<Vec<temporalio_common::protos::temporal::api::common::v1::Payload>>,
+}
+
+enum PrecommitActivityPhase {
+    Running,
+    CompletedQueued,
+    RetryDelay,
+    IdleRetry,
+    Flushing,
+    Bound(TaskToken),
+}
+
+pub(super) enum PrecommitActivityCompletionTarget {
+    Local,
+    Server(TaskToken),
 }
 
 pub(crate) struct WorkflowBasics {
@@ -187,6 +228,7 @@ impl Workflows {
         tracing_sub: Option<Arc<dyn Subscriber + Send + Sync>>,
     ) -> Self {
         let (local_tx, local_rx) = unbounded_channel();
+        let precommit_activities = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let (fetch_tx, fetch_rx) = unbounded_channel();
         let shutdown_tok = basics.shutdown_token.clone();
         let task_queue = basics.worker_config.task_queue.clone();
@@ -216,6 +258,9 @@ impl Workflows {
         };
         let (activation_tx, activation_rx) = unbounded_channel();
         let (start_polling_tx, start_polling_rx) = oneshot::channel();
+        let local_tx_for_stream = local_tx.clone();
+        let precommit_activities_for_stream = precommit_activities.clone();
+        let activity_tasks_handle_for_stream = activity_tasks_handle.clone();
         // We must spawn a task to constantly poll the activation stream, because otherwise
         // activation completions would not cause anything to happen until the next poll.
         let processing_task = thread::Builder::new()
@@ -248,6 +293,9 @@ impl Workflows {
                         basics,
                         extracted_wft_stream,
                         locals_stream,
+                        local_tx_for_stream,
+                        activity_tasks_handle_for_stream,
+                        precommit_activities_for_stream,
                         local_activity_request_sink,
                     );
 
@@ -278,6 +326,7 @@ impl Workflows {
         Self {
             task_queue,
             local_tx,
+            precommit_activities,
             processing_task: TakeCell::new(processing_task),
             activation_stream: tokio::sync::Mutex::new((
                 UnboundedReceiverStream::new(activation_rx).boxed(),
@@ -377,12 +426,16 @@ impl Workflows {
                 action:
                     ActivationAction::WftComplete {
                         mut commands,
+                        mut ordered_journal,
+                        activation_offset,
                         messages,
                         query_responses,
                         force_new_wft,
                         sdk_metadata,
                         mut versioning_behavior,
                         attempt,
+                        workflow_history_format,
+                        task_started_at,
                     },
                 metrics: run_metrics,
             } => {
@@ -403,9 +456,62 @@ impl Workflows {
                         0
                     };
                 let mut maybe_record_terminal_metric = detect_terminal_command(&commands);
+                let ordered =
+                    workflow_history_format == WorkflowHistoryFormat::CommandsAndEvents as i32;
+                let commands_and_events = if ordered {
+                    ordered_journal.extend(std::mem::take(&mut commands).into_iter().map(
+                        |command| WorkflowTaskCommandOrEvent {
+                            value: Some(workflow_task_command_or_event::Value::Command(command)),
+                            elapsed_since_task_delivery:
+                                Some(
+                                    activation_offset.try_into().expect(
+                                        "Workflow Task elapsed time fits protobuf duration",
+                                    ),
+                                ),
+                        },
+                    ));
+                    ordered_journal
+                } else {
+                    vec![]
+                };
+                let pending_activities = if ordered {
+                    self.precommit_activities
+                        .lock()
+                        .values_mut()
+                        .filter(|route| route.run_id == run_id && route.workflow_task_token == task_token)
+                        .map(|route| {
+                            let running_locally = matches!(route.phase, PrecommitActivityPhase::Running | PrecommitActivityPhase::Flushing);
+                            if running_locally {
+                                route.phase = PrecommitActivityPhase::Flushing;
+                            }
+                            PendingActivityHandoff {
+                                scheduled_command_position: route.scheduled_command_position,
+                                attempt: route.attempt,
+                                running_locally,
+                                started_offset: running_locally.then(|| route.started_offset.try_into().expect("Workflow Task elapsed time fits protobuf duration")),
+                                last_failure: route.last_failure.clone(),
+                                last_attempt_complete_offset: route.last_attempt_complete_offset.map(|offset| offset.try_into().expect("Workflow Task elapsed time fits protobuf duration")),
+                                next_attempt_schedule_offset: route.next_attempt_schedule_offset.map(|offset| offset.try_into().expect("Workflow Task elapsed time fits protobuf duration")),
+                                last_heartbeat_details: route.last_heartbeat_details.clone().map(|payloads| temporalio_common::protos::temporal::api::common::v1::Payloads { payloads }),
+                                ..Default::default()
+                            }
+                        })
+                        .collect()
+                } else {
+                    vec![]
+                };
                 let mut completion = WorkflowTaskCompletion {
                     task_token: task_token.clone(),
                     commands,
+                    commands_and_events,
+                    pending_activities,
+                    workflow_history_format,
+                    elapsed_since_task_delivery_at_send: ordered.then(|| {
+                        task_started_at
+                            .elapsed()
+                            .try_into()
+                            .expect("Workflow Task elapsed time fits protobuf duration")
+                    }),
                     messages,
                     query_responses,
                     sticky_attributes: None,
@@ -449,12 +555,42 @@ impl Workflows {
                             if let Some(wft) = response.workflow_task {
                                 *wft_from_complete = Some(validate_wft(wft)?);
                             }
-                            self.handle_eager_activities(
-                                reserved_act_permits,
-                                response.activity_tasks,
-                            );
+                            let mut eager_activities = Vec::new();
+                            let mut adopted_heartbeats = Vec::new();
+                            for activity in response.activity_tasks {
+                                let adopted = self.precommit_activities.lock().values_mut().find(|route| {
+                                    route.run_id == run_id && route.activity_id == activity.activity_id
+                                        && matches!(route.phase, PrecommitActivityPhase::Flushing)
+                                }).map(|route| {
+                                    let server_token = TaskToken::from(activity.task_token.clone());
+                                    route.phase = PrecommitActivityPhase::Bound(server_token.clone());
+                                    route.token_binding.send_replace(Some(server_token));
+                                    if let Some(details) = route.last_heartbeat_details.clone() {
+                                        adopted_heartbeats.push((TaskInfo {
+                                            task_token: TaskToken::from(activity.task_token.clone()),
+                                            resource_id: format!("activity:{}", route.activity_id),
+                                        }, temporalio_common::protos::temporal::api::common::v1::Payloads { payloads: details }));
+                                    }
+                                }).is_some();
+                                if !adopted {
+                                    eager_activities.push(activity);
+                                }
+                            }
+                            for (task, details) in adopted_heartbeats {
+                                if let Err(error) = self.client.record_activity_heartbeat(task, Some(details)).await {
+                                    tracing::warn!(?error, "Could not forward precommit activity heartbeat after handoff");
+                                }
+                            }
+                            self.precommit_activities.lock().retain(|_, route| {
+                                route.run_id != run_id || route.workflow_task_token != task_token
+                                    || !matches!(route.phase, PrecommitActivityPhase::IdleRetry)
+                            });
+                            self.handle_eager_activities(reserved_act_permits, eager_activities);
                         }
                         Err(e) => {
+                            self.precommit_activities.lock().retain(|_, route| {
+                                route.run_id != run_id || route.workflow_task_token != task_token
+                            });
                             let cause_and_failure =
                                 if e.metadata().contains_key(REQUEST_TOO_LARGE_KEY) {
                                     // Completion exceeds the namespace's recombined size limit, so the
@@ -840,6 +976,115 @@ impl Workflows {
         }
     }
 
+    pub(super) async fn route_precommit_activity_completion(
+        &self,
+        task_token: &TaskToken,
+        status: &aer::Status,
+    ) -> Option<PrecommitActivityCompletionTarget> {
+        enum Decision {
+            Local(Box<PrecommitActivityCompletedMsg>),
+            Flush(LocalTimerFlushMsg, watch::Receiver<Option<TaskToken>>),
+            Wait(watch::Receiver<Option<TaskToken>>),
+            Server(TaskToken),
+        }
+        loop {
+            let decision = {
+                let mut routes = self.precommit_activities.lock();
+                let route = routes.get_mut(task_token)?;
+                match &route.phase {
+                    PrecommitActivityPhase::Running
+                        if matches!(status, aer::Status::Completed(_) | aer::Status::Failed(_)) =>
+                    {
+                        route.phase = PrecommitActivityPhase::CompletedQueued;
+                        Decision::Local(Box::new(PrecommitActivityCompletedMsg {
+                            run_id: route.run_id.clone(),
+                            local_task_token: task_token.clone(),
+                            workflow_task_token: route.workflow_task_token.clone(),
+                            scheduled_command_position: route.scheduled_command_position,
+                            optimistic_scheduled_event_id: route.optimistic_scheduled_event_id,
+                            attempt: route.attempt,
+                            started_offset: route.started_offset,
+                            completed_offset: route.workflow_task_started.elapsed(),
+                            status: status.clone(),
+                        }))
+                    }
+                    PrecommitActivityPhase::Running => {
+                        route.phase = PrecommitActivityPhase::Flushing;
+                        Decision::Flush(
+                            LocalTimerFlushMsg {
+                                run_id: route.run_id.clone(),
+                                task_token: route.workflow_task_token.clone(),
+                            },
+                            route.token_binding.subscribe(),
+                        )
+                    }
+                    PrecommitActivityPhase::Flushing => {
+                        Decision::Wait(route.token_binding.subscribe())
+                    }
+                    PrecommitActivityPhase::CompletedQueued
+                    | PrecommitActivityPhase::RetryDelay
+                    | PrecommitActivityPhase::IdleRetry => return None,
+                    PrecommitActivityPhase::Bound(server_token) => {
+                        let server_token = server_token.clone();
+                        routes.remove(task_token);
+                        Decision::Server(server_token)
+                    }
+                }
+            };
+            match decision {
+                Decision::Local(completed) => {
+                    let _ = self.local_tx.send(LocalInput {
+                        input: LocalInputs::PrecommitActivityCompleted(*completed),
+                        span: Span::current(),
+                    });
+                    return Some(PrecommitActivityCompletionTarget::Local);
+                }
+                Decision::Flush(flush, mut watcher) => {
+                    let _ = self.local_tx.send(LocalInput {
+                        input: LocalInputs::LocalTimerFlush(flush),
+                        span: Span::current(),
+                    });
+                    if watcher.changed().await.is_err() {
+                        return None;
+                    }
+                }
+                Decision::Wait(mut watcher) => {
+                    if watcher.changed().await.is_err() {
+                        return None;
+                    }
+                }
+                Decision::Server(server_token) => {
+                    return Some(PrecommitActivityCompletionTarget::Server(server_token));
+                }
+            }
+        }
+    }
+
+    pub(super) fn record_precommit_activity_heartbeat(
+        &self,
+        task_token: &TaskToken,
+        details: Vec<temporalio_common::protos::temporal::api::common::v1::Payload>,
+    ) -> Option<(
+        TaskInfo,
+        temporalio_common::protos::temporal::api::common::v1::Payloads,
+    )> {
+        let mut routes = self.precommit_activities.lock();
+        let route = routes.get_mut(task_token)?;
+        route.last_heartbeat_details = Some(details.clone());
+        match &route.phase {
+            PrecommitActivityPhase::Bound(server_token) => Some((
+                TaskInfo {
+                    task_token: server_token.clone(),
+                    resource_id: format!("activity:{}", route.activity_id),
+                },
+                temporalio_common::protos::temporal::api::common::v1::Payloads {
+                    payloads: details,
+                },
+            )),
+            _ => None,
+        }
+    }
+
     /// Process eagerly returned activities from WFT completion
     fn handle_eager_activities(
         &self,
@@ -1033,6 +1278,7 @@ struct PreparedWFT {
     task_token: TaskToken,
     attempt: u32,
     started_time: Option<SystemTime>,
+    workflow_history_format: i32,
     execution: WorkflowExecution,
     workflow_type: String,
     legacy_query: Option<WorkflowQuery>,
@@ -1110,6 +1356,7 @@ struct WorkflowTaskInfo {
     /// From the poll response.
     started_event_id: i64,
     started_time: Option<SystemTime>,
+    workflow_history_format: i32,
     /// The started event id of the run's last completed task, from the poll response.
     previous_started_event_id: i64,
     /// Exists to allow easy tagging of spans with workflow ids. Is duplicative of info inside the
@@ -1195,16 +1442,21 @@ impl Debug for ServerCommandsWithWorkflowInfo {
 }
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum ActivationAction {
     /// We should respond that the workflow task is complete
     WftComplete {
         commands: Vec<ProtoCommand>,
+        ordered_journal: Vec<WorkflowTaskCommandOrEvent>,
+        activation_offset: Duration,
         messages: Vec<ProtocolMessage>,
         query_responses: Vec<QueryResult>,
         force_new_wft: bool,
         sdk_metadata: WorkflowTaskCompletedMetadata,
         versioning_behavior: VersioningBehavior,
         attempt: u32,
+        workflow_history_format: i32,
+        task_started_at: Instant,
     },
     /// We should respond to a legacy query request
     RespondLegacyQuery { result: Box<QueryResult> },
@@ -1273,6 +1525,31 @@ struct WFActCompleteMsg {
 struct LocalResolutionMsg {
     run_id: String,
     res: LocalResolution,
+}
+#[derive(Debug)]
+struct LocalTimerFiredMsg {
+    run_id: String,
+    task_token: TaskToken,
+    timer_id: String,
+    started_event_id: i64,
+    command_position: i64,
+}
+#[derive(Debug)]
+struct PrecommitActivityCompletedMsg {
+    run_id: String,
+    local_task_token: TaskToken,
+    workflow_task_token: TaskToken,
+    scheduled_command_position: i64,
+    optimistic_scheduled_event_id: i64,
+    attempt: i32,
+    started_offset: Duration,
+    completed_offset: Duration,
+    status: aer::Status,
+}
+#[derive(Debug)]
+struct LocalTimerFlushMsg {
+    run_id: String,
+    task_token: TaskToken,
 }
 #[derive(Debug)]
 struct PostActivationMsg {

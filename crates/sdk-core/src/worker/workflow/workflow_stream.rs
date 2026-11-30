@@ -15,6 +15,7 @@ use temporalio_common::protos::{
     coresdk::workflow_activation::remove_from_cache::EvictionReason,
     temporal::api::{enums::v1::WorkflowTaskFailedCause, failure::v1::Failure as ApiFailure},
 };
+use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 use tracing::{Level, Span};
 
@@ -65,6 +66,9 @@ impl WFStream {
         basics: WorkflowBasics,
         wft_stream: impl Stream<Item = Result<WFTExtractorOutput, tonic::Status>> + Send + 'static,
         local_rx: impl Stream<Item = LocalInput> + Send + 'static,
+        local_tx: UnboundedSender<LocalInput>,
+        activity_tasks_handle: Option<crate::worker::activities::ActivitiesFromWFTsHandle>,
+        precommit_activities: PrecommitActivityRoutes,
         local_activity_request_sink: Option<impl LocalActivityRequestSink>,
     ) -> impl Stream<Item = Result<WFStreamOutput, PollError>> {
         let all_inputs = stream::select_with_strategy(
@@ -77,12 +81,22 @@ impl WFStream {
             // Priority always goes to the local stream
             |_: &mut ()| PollNext::Left,
         );
-        Self::build_internal(all_inputs, basics, local_activity_request_sink)
+        Self::build_internal(
+            all_inputs,
+            basics,
+            local_tx,
+            activity_tasks_handle,
+            precommit_activities,
+            local_activity_request_sink,
+        )
     }
 
     fn build_internal(
         all_inputs: impl Stream<Item = WFStreamInput>,
         basics: WorkflowBasics,
+        local_tx: UnboundedSender<LocalInput>,
+        activity_tasks_handle: Option<crate::worker::activities::ActivitiesFromWFTsHandle>,
+        precommit_activities: PrecommitActivityRoutes,
         local_activity_request_sink: Option<impl LocalActivityRequestSink>,
     ) -> impl Stream<Item = Result<WFStreamOutput, PollError>> {
         let mut state = WFStream {
@@ -91,6 +105,9 @@ impl WFStream {
                 basics.worker_config.clone(),
                 (basics.sdk_name.clone(), basics.sdk_version.clone()),
                 basics.server_capabilities,
+                local_tx,
+                activity_tasks_handle,
+                precommit_activities,
                 local_activity_request_sink,
                 basics.metrics.clone(),
             ),
@@ -135,6 +152,18 @@ impl WFStream {
                                 state.process_post_activation(*report)
                             }
                             LocalInputs::LocalResolution(res) => state.local_resolution(res),
+                            LocalInputs::LocalTimerFired(fired) => state
+                                .runs
+                                .get_mut(&fired.run_id)
+                                .and_then(|run| run.local_timer_fired(fired)),
+                            LocalInputs::PrecommitActivityCompleted(completed) => state
+                                .runs
+                                .get_mut(&completed.run_id)
+                                .and_then(|run| run.precommit_activity_completed(completed)),
+                            LocalInputs::LocalTimerFlush(flush) => state
+                                .runs
+                                .get_mut(&flush.run_id)
+                                .and_then(|run| run.local_timer_flush(flush)),
                             LocalInputs::HeartbeatTimeout(hbt) => {
                                 state.process_heartbeat_timeout(hbt)
                             }
@@ -358,7 +387,11 @@ impl WFStream {
         // one was being delivered) count as not-yet-resolved too: they can schedule further LAs,
         // and the commands they produce are only flushed by the completion that finally answers
         // the WFT. Evicting first would strand those commands in the discarded machines.
-        if has_zero_sized_cache && !rh.waiting_on_local_activities() && !rh.more_pending_work() {
+        if has_zero_sized_cache
+            && !rh.waiting_on_local_activities()
+            && !rh.waiting_on_local_timers()
+            && !rh.more_pending_work()
+        {
             acts.extend(self.request_eviction_of_lru_run().into_run_update_resp())
         }
         acts
@@ -688,6 +721,9 @@ pub(super) enum LocalInputs {
         update: HistoryUpdate,
     },
     LocalResolution(LocalResolutionMsg),
+    LocalTimerFired(LocalTimerFiredMsg),
+    PrecommitActivityCompleted(PrecommitActivityCompletedMsg),
+    LocalTimerFlush(LocalTimerFlushMsg),
     PostActivation(Box<PostActivationMsg>),
     RequestEviction(RequestEvictMsg),
     HeartbeatTimeout(String),
@@ -703,6 +739,9 @@ impl LocalInputs {
             LocalInputs::Completion(c) => c.completion.run_id(),
             LocalInputs::FetchedPageCompletion { paginator, .. } => &paginator.run_id,
             LocalInputs::LocalResolution(lr) => &lr.run_id,
+            LocalInputs::LocalTimerFired(fired) => &fired.run_id,
+            LocalInputs::PrecommitActivityCompleted(completed) => &completed.run_id,
+            LocalInputs::LocalTimerFlush(flush) => &flush.run_id,
             LocalInputs::PostActivation(pa) => &pa.run_id,
             LocalInputs::RequestEviction(re) => &re.run_id,
             LocalInputs::HeartbeatTimeout(run_id)

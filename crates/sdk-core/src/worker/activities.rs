@@ -355,6 +355,7 @@ impl WorkerActivityTasks {
         task_token: TaskToken,
         status: aer::Status,
         client: &dyn WorkerClient,
+        report_token: Option<TaskToken>,
     ) {
         // Counted before taking the task out of the outstanding map so shutdown can never
         // observe the map empty without also seeing this completion in flight. Declared first so
@@ -376,7 +377,7 @@ impl WorkerActivityTasks {
             act_metrics.act_execution_latency(act_info.base.start_time.elapsed());
             let known_not_found = act_info.known_not_found;
             let task_info = TaskInfo {
-                task_token: task_token.clone(),
+                task_token: report_token.unwrap_or_else(|| task_token.clone()),
                 resource_id: act_info.resource_id,
             };
 
@@ -580,6 +581,28 @@ impl WorkerActivityTasks {
                 "Attempted to complete activity task {} but we were not tracking it",
                 &task_token
             );
+        }
+    }
+
+    pub(crate) async fn complete_precommit(&self, task_token: TaskToken) {
+        let _completion_guard =
+            ActiveCounter::<fn(usize)>::new(self.completions_in_flight.clone(), None);
+        let act_info = self.outstanding_activity_tasks.lock().remove(&task_token);
+        if let Some(act_info) = act_info {
+            if let Some(timeout) = act_info.local_timeouts_task {
+                timeout.abort();
+            }
+            self.heartbeat_manager.evict(task_token, false).await;
+        }
+    }
+
+    pub(crate) fn record_precommit_heartbeat(&self, details: &ActivityHeartbeat) {
+        let task_token: TaskToken = details.task_token.clone().into();
+        if let Some(activity) = self.outstanding_activity_tasks.lock().get_mut(&task_token) {
+            activity.last_heartbeat_details = Some(details.details.clone());
+            if let Some(resetter) = &activity.timeout_resetter {
+                resetter.notify_one();
+            }
         }
     }
 
@@ -872,6 +895,7 @@ where
 
 /// Provides facilities for the workflow side of things to interact with the activity manager.
 /// Allows for the handling of activities returned by WFT completions.
+#[derive(Clone)]
 pub(crate) struct ActivitiesFromWFTsHandle {
     sem: Arc<ClosableMeteredPermitDealer<ActivitySlotKind>>,
     tx: UnboundedSender<TrackedPermittedTqResp<PollActivityTaskQueueResponse>>,
@@ -1188,12 +1212,14 @@ mod tests {
             t1.task_token.into(),
             ActivityExecutionResult::ok(vec![1].into()).status.unwrap(),
             mock_client.as_ref(),
+            None,
         )
         .await;
         atm.complete(
             t2.task_token.into(),
             ActivityExecutionResult::ok(vec![1].into()).status.unwrap(),
             mock_client.as_ref(),
+            None,
         )
         .await;
         atm.initiate_shutdown();
@@ -1259,6 +1285,7 @@ mod tests {
                     .status
                     .unwrap(),
                 mock_client.as_ref(),
+                None,
             )
             .await;
         }
@@ -1324,6 +1351,7 @@ mod tests {
                 .status
                 .unwrap(),
             mock_client.as_ref(),
+            None,
         )
         .await;
 
@@ -1392,6 +1420,7 @@ mod tests {
                 .status
                 .unwrap(),
             mock_client.as_ref(),
+            None,
         )
         .await;
 

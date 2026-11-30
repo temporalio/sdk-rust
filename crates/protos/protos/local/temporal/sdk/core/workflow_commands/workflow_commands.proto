@@ -62,6 +62,8 @@ message StartTimer {
     // Lang's incremental sequence number, used as the operation identifier
     uint32 seq = 1;
     google.protobuf.Duration start_to_fire_timeout = 2;
+    // Allow Core to fire this timer before committing its start to the server.
+    bool try_execute_locally = 3;
 }
 
 message CancelTimer {
@@ -106,6 +108,8 @@ message ScheduleActivity {
     coresdk.common.VersioningIntent versioning_intent = 15;
     // The Priority to use for this activity
     temporal.api.common.v1.Priority priority = 16;
+    // Allow Core to run this ordinary activity before committing its schedule to the server.
+    bool try_execute_locally = 17;
 }
 
 message ScheduleLocalActivity {

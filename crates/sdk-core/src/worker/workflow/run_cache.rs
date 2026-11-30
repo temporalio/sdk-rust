@@ -1,3 +1,4 @@
+use super::workflow_stream::LocalInput;
 use crate::{
     MetricsContext, WorkerConfig,
     telemetry::metrics::workflow_type,
@@ -12,6 +13,7 @@ use temporalio_common::protos::{
     coresdk::workflow_activation::remove_from_cache::EvictionReason,
     temporal::api::workflowservice::v1::get_system_info_response,
 };
+use tokio::sync::mpsc::UnboundedSender;
 
 pub(super) struct RunCache {
     worker_config: Arc<WorkerConfig>,
@@ -20,15 +22,22 @@ pub(super) struct RunCache {
     /// Run id -> Data
     runs: LruCache<String, ManagedRun>,
     local_activity_request_sink: Option<Rc<dyn LocalActivityRequestSink>>,
+    local_tx: UnboundedSender<LocalInput>,
+    activity_tasks_handle: Option<crate::worker::activities::ActivitiesFromWFTsHandle>,
+    precommit_activities: super::PrecommitActivityRoutes,
 
     metrics: MetricsContext,
 }
 
 impl RunCache {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         worker_config: Arc<WorkerConfig>,
         sdk_name_and_version: (String, String),
         server_capabilities: get_system_info_response::Capabilities,
+        local_tx: UnboundedSender<LocalInput>,
+        activity_tasks_handle: Option<crate::worker::activities::ActivitiesFromWFTsHandle>,
+        precommit_activities: super::PrecommitActivityRoutes,
         local_activity_request_sink: Option<impl LocalActivityRequestSink>,
         metrics: MetricsContext,
     ) -> Self {
@@ -43,6 +52,9 @@ impl RunCache {
             worker_config,
             sdk_name_and_version,
             server_capabilities,
+            local_tx,
+            activity_tasks_handle,
+            precommit_activities,
             runs: LruCache::new(
                 NonZeroUsize::new(lru_size).expect("LRU size is guaranteed positive"),
             ),
@@ -81,6 +93,9 @@ impl RunCache {
             },
             pwft,
             self.local_activity_request_sink.clone(),
+            self.local_tx.clone(),
+            self.activity_tasks_handle.clone(),
+            self.precommit_activities.clone(),
         );
         if self.runs.push(run_id, mrh).is_some() {
             panic!("Overflowed run cache! Cache owner is expected to avoid this!");

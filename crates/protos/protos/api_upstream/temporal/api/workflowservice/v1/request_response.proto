@@ -229,6 +229,18 @@ message StartWorkflowExecutionRequest {
     // This field is intended for use by the Temporal server, for example when a schedule
     // starts a workflow, and is not intended to be set by external clients.
     temporal.api.common.v1.TimeSkippingStatePropagation time_skipping_state_propagation = 31;
+
+    // Experimental. A dedicated per-worker Nexus task queue for control tasks sent to
+    // the worker processing the eager Workflow Task. Used only when eager execution is accepted.
+    string eager_worker_control_task_queue = 32;
+    // Experimental. SDK capabilities of the worker processing the eager Workflow Task.
+    // Used only when eager execution is accepted.
+    Capabilities eager_worker_capabilities = 33;
+
+    message Capabilities {
+        // Experimental. Whether this worker supports Workflow heartbeat notifications.
+        bool supports_workflow_heartbeat_notification = 1;
+    }
 }
 
 message StartWorkflowExecutionResponse {
@@ -310,6 +322,13 @@ message PollWorkflowTaskQueueRequest {
     // A dedicated per-worker Nexus task queue on which the server sends control
     // tasks (e.g. activity cancellation) to this specific worker instance.
     string worker_control_task_queue = 9;
+    // SDK capabilities of the worker making this poll.
+    Capabilities capabilities = 12;
+
+    message Capabilities {
+        // Experimental. Whether this worker supports Workflow heartbeat notifications.
+        bool supports_workflow_heartbeat_notification = 1;
+    }
 
     // Deprecated. Use deployment_options instead.
     // Each worker process should provide an ID unique to the specific set of code it is running
@@ -402,12 +421,17 @@ message PollWorkflowTaskQueueResponse {
     //   3. If every group has some pending polls, assign the next poll to a group randomly
     //     according to the weights.
     temporal.api.taskqueue.v1.PollerGroupsInfo poller_groups_info = 19;
+    // History format selected by this execution's worker. Unspecified means
+    // no format has been selected yet; an older completed task means LEGACY.
+    // This lets workers using incremental history retain the established mode.
+    temporal.api.enums.v1.WorkflowHistoryFormat workflow_history_format = 20;
 }
 
 message RespondWorkflowTaskCompletedRequest {
     // The task token as received in `PollWorkflowTaskQueueResponse`
     bytes task_token = 1;
-    // A list of commands generated when driving the workflow code in response to the new task
+    // A list of commands generated when driving the workflow code in response to the new task.
+    // Leave this empty when commands_and_events is set.
     repeated temporal.api.command.v1.Command commands = 2;
     // The identity of the worker/client
     string identity = 3;
@@ -472,6 +496,35 @@ message RespondWorkflowTaskCompletedRequest {
     // May only be used when the namespace capability workflow_task_completion_pagination is true.
     bool intermediate_page = 22;
 
+    // Ordered commands and worker-produced events when the worker selects
+    // the COMMANDS_AND_EVENTS history format. Leave commands empty. Several
+    // command/result cycles may occur within one polled Workflow Task. The
+    // server inserts its WorkflowTaskCompleted event after the last local
+    // result and before any trailing commands. Pagination and protocol
+    // messages are not supported on this path.
+    repeated WorkflowTaskCommandOrEvent commands_and_events = 23;
+
+    // Snapshot of unfinished activities scheduled in commands_and_events.
+    // A running attempt started optimistically on the worker before this RPC;
+    // the server adopts it and returns a task token in activity_tasks, without
+    // granting a second eager dispatch for that schedule command. An idle
+    // attempt is dispatched by the server. Intermediate local retries are not
+    // recorded separately in history.
+    repeated PendingActivityHandoff pending_activities = 24;
+
+    // Monotonic elapsed time from worker receipt of the polled Workflow Task
+    // to sending this completion. Required with commands_and_events, including
+    // an empty stream. The server uses it to calculate remaining timer and
+    // retry delays without relying on the worker's wall clock.
+    google.protobuf.Duration elapsed_since_task_delivery_at_send = 25;
+
+    // The worker's choice of history format for this execution. On its first
+    // successful Workflow Task completion, COMMANDS_AND_EVENTS selects the
+    // ordered stream and LEGACY selects commands. Unspecified means LEGACY for
+    // older SDKs. Later completions must use the selected format; upgrading a
+    // worker does not change an existing execution's history ordering.
+    temporal.api.enums.v1.WorkflowHistoryFormat workflow_history_format = 26;
+
     // SDK capability details.
     message Capabilities {
         // True if the SDK can handle speculative workflow task with command events. If true, the
@@ -487,7 +540,10 @@ message RespondWorkflowTaskCompletedRequest {
 message RespondWorkflowTaskCompletedResponse {
     // See `RespondWorkflowTaskCompletedResponse::return_new_workflow_task`
     PollWorkflowTaskQueueResponse workflow_task = 1;
-    // See `ScheduleActivityTaskCommandAttributes::request_eager_execution`
+    // Eagerly dispatched activities and attempt-bound task tokens for
+    // activities still running locally when the Workflow Task completed. The
+    // worker attaches a returned token to an already-running local activity
+    // instead of starting that activity again.
     repeated PollActivityTaskQueueResponse activity_tasks = 2;
     // If non zero, indicates the server has discarded the workflow task that was being responded to.
     // Will be the event ID of the last workflow task started event in the history before the new workflow task.
@@ -1419,6 +1475,10 @@ message GetSystemInfoResponse {
         // provider being enabled via server configuration.
         bool server_scaled_provider_cloud_run = 13;
 
+        // The server supports worker-selected workflow history format and
+        // ordered commands_and_events completions with local timing.
+        bool workflow_commands_and_events = 14;
+
     }
 }
 
@@ -1935,6 +1995,9 @@ message StartBatchOperationRequest {
         temporal.api.batch.v1.BatchOperationCancelActivities cancel_activities_operation = 19;
         temporal.api.batch.v1.BatchOperationTerminateActivities terminate_activities_operation = 20;
         temporal.api.batch.v1.BatchOperationDeleteActivities delete_activities_operation = 21;
+        temporal.api.batch.v1.BatchOperationCancelNexusOperations cancel_nexus_operations_operation = 23;
+        temporal.api.batch.v1.BatchOperationTerminateNexusOperations terminate_nexus_operations_operation = 24;
+        temporal.api.batch.v1.BatchOperationDeleteNexusOperations delete_nexus_operations_operation = 25;
     }
 }
 
@@ -1985,7 +2048,7 @@ message DescribeBatchOperationResponse {
     string reason = 10;
     // Query is the visibility query that defines the group of workflow to apply the batch operation
     string query = 11;
-    // Executions is the list of workflow OR standalone activity executions to apply the batch operation
+    // Executions is the list of workflow, standalone activity, or standalone Nexus operation executions to apply the batch operation
     repeated temporal.api.common.v1.Execution executions = 12;
 }
 
@@ -3754,4 +3817,65 @@ message PollWorkflowExecutionTimeSkippingResponse {
   string failed_reason = 2;
   // The execution's current fast-forward, if any.
   temporal.api.common.v1.TimeSkippingFastForwardInfo fast_forward_info = 3;
+}
+
+// One ordered item produced while executing a Workflow Task. An event's
+// event_id and its references to events in this request use one-based positions
+// in commands_and_events. The server resolves those positions to history event
+// IDs when recording the request. A command position is addressable only when
+// the command creates exactly one history event. In this initial protocol a
+// trusted worker may produce ActivityTaskStarted, ActivityTaskCompleted,
+// ActivityTaskFailed, ActivityTaskTimedOut, ActivityTaskCanceled, and TimerFired
+// events. Activity completion events represent terminal outcomes after local
+// retries; intermediate failures remain in pending_activities at handoff.
+// Multiple command/result cycles still belong to the one
+// polled Workflow Task; the server inserts its completion event once. Proxy
+// outcomes and worker-produced Workflow Task lifecycle events are outside
+// this first slice. The server assigns canonical history IDs and timestamps.
+message WorkflowTaskCommandOrEvent {
+    oneof value {
+        temporal.api.command.v1.Command command = 1;
+        temporal.api.history.v1.HistoryEvent event = 2;
+    }
+    // Monotonic elapsed time since worker receipt of the polled task. Required
+    // on the new completion path. Commands use the fixed logical time of the
+    // activation that produced them; local result events use their observed
+    // elapsed time. The server adds this offset to its WorkflowTaskStarted
+    // event time for the replayable logical timestamp. The offset must not
+    // exceed elapsed_since_task_delivery_at_send on the completion request.
+    // Offsets in the stream must be nonnegative and nondecreasing; zero is a
+    // valid offset and is represented by a present zero Duration.
+    google.protobuf.Duration elapsed_since_task_delivery = 3;
+}
+
+// An unfinished activity scheduled by a command in the same completion.
+// scheduled_command_position is the one-based position in commands_and_events.
+// attempt is the currently running attempt, or the next attempt to dispatch.
+// A locally resolved activity is represented instead by started and terminal
+// completion events in commands_and_events and must not appear here.
+message PendingActivityHandoff {
+    int64 scheduled_command_position = 1;
+    int32 attempt = 2;
+    temporal.api.failure.v1.Failure last_failure = 3;
+    temporal.api.common.v1.Payloads last_heartbeat_details = 5;
+    // A running attempt stays with the local worker until completion or timeout.
+    // The server returns its task token via activity_tasks; Core attaches that
+    // token to the already-running activity without starting it again.
+    // Otherwise the server dispatches the next attempt according to its retry schedule.
+    bool running_locally = 7;
+    reserved 4, 6, 8, 9, 10;
+    reserved "last_attempt_complete_time", "last_heartbeat_update_time", "request_id",
+        "started_time", "next_attempt_schedule_time";
+    // Offsets are measured from worker receipt of the polled Workflow Task.
+    // The server derives logical times from its WorkflowTaskStarted event and
+    // physical activity timeouts and retry delays from receipt time and
+    // elapsed_since_task_delivery_at_send. Observed offsets must not exceed
+    // elapsed_since_task_delivery_at_send; a future retry offset may exceed it.
+    google.protobuf.Duration last_attempt_complete_offset = 11;
+    google.protobuf.Duration last_heartbeat_update_offset = 12;
+    // Required when running_locally.
+    google.protobuf.Duration started_offset = 13;
+    // Required for an idle retry (attempt > 1). May exceed
+    // elapsed_since_task_delivery_at_send when the retry is scheduled later.
+    google.protobuf.Duration next_attempt_schedule_offset = 14;
 }

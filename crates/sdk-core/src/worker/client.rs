@@ -508,6 +508,7 @@ impl WorkerClient for WorkerClientBag {
             poller_pool_info: poll_options
                 .target_pollers
                 .map(|target_pollers| PollerPoolInfo { target_pollers }),
+            capabilities: None,
         }
         .into_request();
         request.extensions_mut().insert(IsWorkerTaskLongPoll);
@@ -628,12 +629,22 @@ impl WorkerClient for WorkerClientBag {
         request: WorkflowTaskCompletion,
         shutdown_token: CancellationToken,
     ) -> Result<RespondWorkflowTaskCompletedResponse> {
-        let pagination_enabled = request.pagination_enabled;
+        if !request.commands_and_events.is_empty() && !request.commands.is_empty() {
+            return Err(tonic::Status::invalid_argument(
+                "commands must be empty when commands_and_events is set",
+            ));
+        }
+        let pagination_enabled =
+            request.pagination_enabled && request.commands_and_events.is_empty();
         let wft_completion_size_limit = request.wft_completion_size_limit;
         #[allow(deprecated)] // want to list all fields explicitly
         let request = RespondWorkflowTaskCompletedRequest {
             task_token: request.task_token.into(),
             commands: request.commands,
+            commands_and_events: request.commands_and_events,
+            pending_activities: request.pending_activities,
+            elapsed_since_task_delivery_at_send: request.elapsed_since_task_delivery_at_send,
+            workflow_history_format: request.workflow_history_format,
             messages: request.messages,
             identity: self.identity(),
             sticky_attributes: request.sticky_attributes,
@@ -1192,6 +1203,15 @@ pub struct WorkflowTaskCompletion {
     pub task_token: TaskToken,
     /// A list of new commands to send to the server, such as starting a timer.
     pub commands: Vec<Command>,
+    /// Ordered commands and locally produced events. The legacy commands list
+    /// must be empty when this is set.
+    pub commands_and_events: Vec<WorkflowTaskCommandOrEvent>,
+    /// Activities started locally that are still unfinished when this task is committed.
+    pub pending_activities: Vec<PendingActivityHandoff>,
+    /// The history format selected by this worker or pinned on the run.
+    pub workflow_history_format: i32,
+    /// Monotonic time since the Workflow Task was delivered to this worker.
+    pub elapsed_since_task_delivery_at_send: Option<prost_types::Duration>,
     /// A list of protocol messages to send to the server.
     pub messages: Vec<ProtocolMessage>,
     /// If set, indicate that next task should be queued on sticky queue with given attributes.
@@ -1719,6 +1739,10 @@ mod tests {
             let completion = WorkflowTaskCompletion {
                 task_token: b"shared-token".to_vec().into(),
                 commands,
+                commands_and_events: vec![],
+                pending_activities: vec![],
+                workflow_history_format: 0,
+                elapsed_since_task_delivery_at_send: None,
                 messages: vec![],
                 sticky_attributes: None,
                 query_responses: vec![],
@@ -1822,6 +1846,10 @@ mod tests {
             let completion = WorkflowTaskCompletion {
                 task_token: b"shared-token".to_vec().into(),
                 commands,
+                commands_and_events: vec![],
+                pending_activities: vec![],
+                workflow_history_format: 0,
+                elapsed_since_task_delivery_at_send: None,
                 messages: vec![],
                 sticky_attributes: None,
                 query_responses: vec![],
@@ -1899,6 +1927,10 @@ mod tests {
             let completion = WorkflowTaskCompletion {
                 task_token: b"shared-token".to_vec().into(),
                 commands,
+                commands_and_events: vec![],
+                pending_activities: vec![],
+                workflow_history_format: 0,
+                elapsed_since_task_delivery_at_send: None,
                 messages: vec![],
                 sticky_attributes: None,
                 query_responses: vec![],
@@ -1986,6 +2018,10 @@ mod tests {
             let completion = WorkflowTaskCompletion {
                 task_token: b"shared-token".to_vec().into(),
                 commands,
+                commands_and_events: vec![],
+                pending_activities: vec![],
+                workflow_history_format: 0,
+                elapsed_since_task_delivery_at_send: None,
                 messages: vec![],
                 sticky_attributes: None,
                 query_responses: vec![],
@@ -2076,6 +2112,10 @@ mod tests {
             let completion = WorkflowTaskCompletion {
                 task_token: b"shared-token".to_vec().into(),
                 commands,
+                commands_and_events: vec![],
+                pending_activities: vec![],
+                workflow_history_format: 0,
+                elapsed_since_task_delivery_at_send: None,
                 messages: vec![],
                 sticky_attributes: None,
                 query_responses: vec![],
@@ -2162,6 +2202,10 @@ mod tests {
             let completion = WorkflowTaskCompletion {
                 task_token: b"shared-token".to_vec().into(),
                 commands,
+                commands_and_events: vec![],
+                pending_activities: vec![],
+                workflow_history_format: 0,
+                elapsed_since_task_delivery_at_send: None,
                 messages: vec![],
                 sticky_attributes: None,
                 query_responses: vec![],

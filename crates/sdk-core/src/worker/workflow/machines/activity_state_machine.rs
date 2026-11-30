@@ -114,6 +114,13 @@ pub(super) struct ActTaskScheduledData {
 }
 
 impl ActivityMachine {
+    pub(super) fn local_schedule(&self) -> Option<&ScheduleActivity> {
+        self.shared_state
+            .attrs
+            .try_execute_locally
+            .then_some(&self.shared_state.attrs)
+    }
+
     /// Create a new activity and immediately schedule it.
     pub(super) fn new_scheduled(
         attrs: ScheduleActivity,

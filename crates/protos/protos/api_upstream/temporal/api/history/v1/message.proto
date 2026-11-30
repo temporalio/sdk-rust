@@ -384,6 +384,11 @@ message WorkflowTaskCompletedEventAttributes {
     // The Worker Deployment Version that completed this task. Must be set if `versioning_behavior`
     // is set. This value updates workflow execution's `versioning_info.deployment_version`.
     temporal.api.deployment.v1.WorkerDeploymentVersion deployment_version = 11;
+    // History format used for this completion. The first successful completion
+    // selects the format for the execution; later completions retain it.
+    // Unspecified on older completions means legacy. Readers of a new-format
+    // task must account for command events before this completion event.
+    temporal.api.enums.v1.WorkflowHistoryFormat workflow_history_format = 12;
 }
 
 message WorkflowTaskTimedOutEventAttributes {

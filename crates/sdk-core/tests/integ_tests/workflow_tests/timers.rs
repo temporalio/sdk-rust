@@ -13,7 +13,7 @@ use temporalio_common::protos::{
     },
 };
 use temporalio_macros::{workflow, workflow_methods};
-use temporalio_sdk::{CancellableFuture, WorkflowContext, WorkflowResult};
+use temporalio_sdk::{CancellableFuture, TimerOptions, WorkflowContext, WorkflowResult};
 use temporalio_sdk_core::{
     prost_dur,
     replay::{DEFAULT_WORKFLOW_TYPE, TestHistoryBuilder, canned_histories},
@@ -64,6 +64,7 @@ async fn timer_workflow_manual() {
             StartTimer {
                 seq: 0,
                 start_to_fire_timeout: Some(prost_dur!(from_secs(1))),
+                try_execute_locally: false,
             }
             .into(),
         ],
@@ -77,6 +78,160 @@ async fn timer_workflow_manual() {
 }
 
 #[tokio::test]
+async fn timer_executes_locally_with_one_workflow_task() {
+    let mut starter =
+        init_core_and_create_wf("timer_executes_locally_with_one_workflow_task").await;
+    let core = starter.get_core_worker().await;
+    let task = core.poll_workflow_activation().await.unwrap();
+    let run_id = task.run_id;
+    core.complete_workflow_activation(WorkflowActivationCompletion::from_cmds(
+        run_id.clone(),
+        vec![
+            StartTimer {
+                seq: 0,
+                start_to_fire_timeout: Some(prost_dur!(from_millis(50))),
+                try_execute_locally: true,
+            }
+            .into(),
+        ],
+    ))
+    .await
+    .unwrap();
+
+    let task = core.poll_workflow_activation().await.unwrap();
+    assert_eq!(task.run_id, run_id);
+    assert!(task.jobs.iter().any(|job| matches!(
+        job.variant,
+        Some(temporalio_common::protos::coresdk::workflow_activation::workflow_activation_job::Variant::FireTimer(_))
+    )));
+    core.complete_execution(&task.run_id).await;
+    core.handle_eviction().await;
+    core.drain_pollers_and_shutdown_ref().await;
+
+    let history = starter.get_history().await;
+    let event_types: Vec<_> = history
+        .events
+        .iter()
+        .map(|event| event.event_type())
+        .collect();
+    let started = event_types
+        .iter()
+        .position(|event| *event == EventType::WorkflowTaskStarted)
+        .unwrap();
+    let timer_started = event_types
+        .iter()
+        .position(|event| *event == EventType::TimerStarted)
+        .unwrap();
+    let timer_fired = event_types
+        .iter()
+        .position(|event| *event == EventType::TimerFired)
+        .unwrap();
+    let task_completed = event_types
+        .iter()
+        .position(|event| *event == EventType::WorkflowTaskCompleted)
+        .unwrap();
+    assert!(started < timer_started && timer_started < timer_fired && timer_fired < task_completed);
+    assert_eq!(
+        event_types
+            .iter()
+            .filter(|event| **event == EventType::WorkflowTaskStarted)
+            .count(),
+        1
+    );
+    let start_time = history.events[timer_started].event_time.unwrap();
+    let fired_time = history.events[timer_fired].event_time.unwrap();
+    assert!(
+        fired_time.seconds > start_time.seconds
+            || (fired_time.seconds == start_time.seconds && fired_time.nanos >= start_time.nanos)
+    );
+}
+
+#[workflow]
+#[derive(Default)]
+struct SequentialLocalTimersWf;
+
+#[workflow_methods]
+impl SequentialLocalTimersWf {
+    #[run(name = "sequential_local_timers")]
+    async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
+        for _ in 0..2 {
+            ctx.timer(
+                TimerOptions::builder(Duration::from_millis(25))
+                    .try_execute_locally(true)
+                    .build(),
+            )
+            .await;
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn sequential_local_timers_use_one_workflow_task() {
+    let wf_name = "sequential_local_timers";
+    let mut starter = CoreWfStarter::new(wf_name);
+    starter
+        .sdk_config
+        .register_workflow::<SequentialLocalTimersWf>()
+        .unwrap();
+    let mut worker = starter.worker().await;
+    starter.start_with_worker(wf_name, &mut worker).await;
+    worker.run_until_done().await.unwrap();
+
+    let history = starter.get_history().await;
+    let event_types: Vec<_> = history
+        .events
+        .iter()
+        .map(|event| event.event_type())
+        .collect();
+    assert_eq!(
+        event_types
+            .iter()
+            .filter(|event| **event == EventType::WorkflowTaskStarted)
+            .count(),
+        1
+    );
+    assert_eq!(
+        event_types
+            .iter()
+            .filter(|event| **event == EventType::TimerStarted)
+            .count(),
+        2
+    );
+    assert_eq!(
+        event_types
+            .iter()
+            .filter(|event| **event == EventType::TimerFired)
+            .count(),
+        2
+    );
+    let first_start = event_types
+        .iter()
+        .position(|event| *event == EventType::TimerStarted)
+        .unwrap();
+    let first_fire = event_types
+        .iter()
+        .position(|event| *event == EventType::TimerFired)
+        .unwrap();
+    let second_start = event_types
+        .iter()
+        .rposition(|event| *event == EventType::TimerStarted)
+        .unwrap();
+    let second_fire = event_types
+        .iter()
+        .rposition(|event| *event == EventType::TimerFired)
+        .unwrap();
+    assert!(first_start < first_fire && first_fire < second_start && second_start < second_fire);
+    let first_start_time = history.events[first_start].event_time.unwrap();
+    let second_start_time = history.events[second_start].event_time.unwrap();
+    assert!(
+        second_start_time.seconds > first_start_time.seconds
+            || (second_start_time.seconds == first_start_time.seconds
+                && second_start_time.nanos > first_start_time.nanos)
+    );
+}
+
+#[tokio::test]
 async fn timer_cancel_workflow() {
     let mut starter = init_core_and_create_wf("timer_cancel_workflow").await;
     let core = starter.get_core_worker().await;
@@ -87,11 +242,13 @@ async fn timer_cancel_workflow() {
             StartTimer {
                 seq: 0,
                 start_to_fire_timeout: Some(prost_dur!(from_millis(50))),
+                try_execute_locally: false,
             }
             .into(),
             StartTimer {
                 seq: 1,
                 start_to_fire_timeout: Some(prost_dur!(from_secs(10))),
+                try_execute_locally: false,
             }
             .into(),
         ],

@@ -12,7 +12,10 @@ use crate::{
         self, PollerBehavior,
         client::{
             MockWorkerClient,
-            mocks::{DEFAULT_TEST_CAPABILITIES, mock_manual_worker_client, mock_worker_client},
+            mocks::{
+                DEFAULT_TEST_CAPABILITIES, mock_manual_worker_client, mock_worker_client,
+                mock_worker_client_with_capabilities,
+            },
         },
     },
 };
@@ -40,7 +43,7 @@ use temporalio_common::{
         },
         temporal::api::{
             common::v1::{ActivityType, WorkflowExecution},
-            enums::v1::{EventType, NexusHandlerErrorRetryBehavior},
+            enums::v1::{EventType, NexusHandlerErrorRetryBehavior, WorkflowHistoryFormat},
             failure::v1::{
                 ApplicationFailureInfo, CanceledFailureInfo, Failure, NexusHandlerFailureInfo,
                 TimeoutFailureInfo, failure::FailureInfo,
@@ -68,6 +71,61 @@ use temporalio_common::{
 };
 use tokio::sync::{Barrier, Notify, watch};
 use uuid::Uuid;
+
+#[tokio::test]
+async fn opted_local_timer_fires_within_one_ordered_workflow_task() {
+    let capabilities = temporalio_common::protos::temporal::api::workflowservice::v1::get_system_info_response::Capabilities {
+        workflow_commands_and_events: true,
+        ..*DEFAULT_TEST_CAPABILITIES
+    };
+    let mock = mock_worker_client_with_capabilities(capabilities);
+    let mut polls =
+        MockPollCfg::from_resp_batches("fakeid", canned_histories::single_timer("1"), [1], mock);
+    polls.completion_asserts_from_expectations(|mut asserts| {
+        asserts.then(|completion| {
+            assert_eq!(completion.workflow_history_format, WorkflowHistoryFormat::CommandsAndEvents as i32);
+            assert!(completion.commands.is_empty());
+            assert_eq!(completion.commands_and_events.len(), 3);
+            use temporalio_common::protos::temporal::api::workflowservice::v1::workflow_task_command_or_event::Value;
+            assert!(matches!(completion.commands_and_events[0].value, Some(Value::Command(_))));
+            assert!(matches!(&completion.commands_and_events[1].value, Some(Value::Event(event)) if event.event_type() == EventType::TimerFired));
+            assert!(matches!(completion.commands_and_events[2].value, Some(Value::Command(_))));
+        });
+    });
+    polls.enforce_correct_number_of_polls = false;
+    polls.make_poll_stream_interminable = true;
+    let core = mock_worker(build_mock_pollers(polls));
+    let activation = core.poll_workflow_activation().await.unwrap();
+    let run_id = activation.run_id;
+    core.complete_workflow_activation(WorkflowActivationCompletion::from_cmd(
+        run_id.clone(),
+        workflow_command::Variant::StartTimer(StartTimer {
+            seq: 1,
+            start_to_fire_timeout: Some(prost_dur!(from_millis(1))),
+            try_execute_locally: true,
+        }),
+    ))
+    .await
+    .unwrap();
+    let fired = tokio::time::timeout(Duration::from_secs(3), core.poll_workflow_activation())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            fired.jobs[0].variant,
+            Some(workflow_activation_job::Variant::FireTimer(_))
+        ),
+        "{fired:?}"
+    );
+    core.complete_workflow_activation(WorkflowActivationCompletion::from_cmd(
+        run_id,
+        workflow_command::Variant::CompleteWorkflowExecution(CompleteWorkflowExecution::default()),
+    ))
+    .await
+    .unwrap();
+    core.drain_pollers_and_shutdown_ref().await;
+}
 
 #[rstest::rstest]
 #[tokio::test]
@@ -246,6 +304,7 @@ async fn after_shutdown_of_worker_get_shutdown_err() {
                 workflow_command::Variant::StartTimer(StartTimer {
                     seq: 1,
                     start_to_fire_timeout: Some(prost_dur!(from_secs(1))),
+                    try_execute_locally: false,
                 }),
             ))
             .await
@@ -568,6 +627,7 @@ async fn worker_shutdown_api(#[case] use_cache: bool, #[case] api_success: bool)
                 workflow_command::Variant::StartTimer(StartTimer {
                     seq: 1,
                     start_to_fire_timeout: Some(prost_dur!(from_secs(1))),
+                    try_execute_locally: false,
                 }),
             ))
             .await
