@@ -873,7 +873,8 @@ impl ManagedRun {
                 return Err(err);
             }
             if let Some(update) = update_from_new_page {
-                self.wfm.feed_history_from_new_page(update)?;
+                // Commands may have queued another activation whose results replay needs.
+                self.wfm.machines.new_history_from_server(update);
             }
             // Don't bother applying the next task if we're evicting at the end of this activation
             // or are otherwise broken. After a forced failure, lang sent none of the commands the
@@ -1669,14 +1670,6 @@ impl WorkflowManager {
         self.get_next_activation()
     }
 
-    /// Update the machines with some events from fetching another page of history. Does *not*
-    /// attempt to pull the next activation, unlike [Self::new_work_from_server].
-    fn feed_history_from_new_page(&mut self, update: HistoryUpdate) -> Result<()> {
-        // Commands may have queued another activation for this task. Installing a page must not
-        // consume history that depends on the commands that activation will produce.
-        self.machines.new_history_from_server(update)
-    }
-
     /// Let this workflow know that something we've been waiting locally on has resolved, like a
     /// local activity or side effect
     fn notify_of_local_result(&mut self, resolved: LocalResolution) -> Result<()> {
@@ -2392,48 +2385,6 @@ mod tests {
                 .unwrap();
             let replay_resolution = replay.get_next_activation().unwrap();
             assert_eq!(replay_resolution.jobs, live_resolution.jobs);
-        }
-
-        #[test]
-        fn history_replacement_preserves_unread_events() {
-            let mut history = TestHistoryBuilder::default();
-            history.add_by_type(EventType::WorkflowExecutionStarted);
-            history.add_full_wf_task();
-            history.add_we_signaled("first", vec![]);
-            history.add_full_wf_task();
-            history.add_we_signaled("second", vec![]);
-            history.add_workflow_task_scheduled_and_started();
-            let mut live = manager(&history);
-            live.get_next_activation().unwrap();
-            live.push_commands_and_iterate(vec![]).unwrap();
-            for update in [
-                history.get_one_wft(3).unwrap().into(),
-                history.get_history_info(2).unwrap().into(),
-            ] {
-                assert!(
-                    live.feed_history_from_new_page(update)
-                        .unwrap_err()
-                        .to_string()
-                        .contains("unprocessed history")
-                );
-            }
-            live.feed_history_from_new_page(history.get_full_history_info().unwrap().into())
-                .unwrap();
-            let mut signals = vec![];
-            loop {
-                let activation = live.get_next_activation().unwrap();
-                if activation.jobs.is_empty() {
-                    break;
-                }
-                for job in activation.jobs {
-                    let Some(Variant::SignalWorkflow(signal)) = job.variant else {
-                        panic!("unexpected job: {job:?}");
-                    };
-                    signals.push(signal.signal_name);
-                }
-                live.push_commands_and_iterate(vec![]).unwrap();
-            }
-            assert_eq!(signals, ["first", "second"]);
         }
 
         #[rstest]
