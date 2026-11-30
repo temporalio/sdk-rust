@@ -1594,30 +1594,32 @@ where
 
     let stream = stream::unfold(
         (Vec::new(), VecDeque::new(), false),
-        move |(next_page_token, mut buffer, exhausted)| {
+        move |(mut next_page_token, mut buffer, mut exhausted)| {
             let client = client.clone();
             let namespace = namespace.clone();
             let query = query.clone();
             let rpc_options = rpc_options.clone();
 
             async move {
-                if let Some(item) = buffer.pop_front() {
-                    return Some((Ok(item), (next_page_token, buffer, exhausted)));
-                } else if exhausted {
-                    return None;
-                }
+                loop {
+                    if let Some(item) = buffer.pop_front() {
+                        return Some((Ok(item), (next_page_token, buffer, exhausted)));
+                    } else if exhausted {
+                        return None;
+                    }
 
-                let response = interceptors::call_list_schedules_page(
-                    client.client_interceptors(),
-                    ListSchedulesPageInput {
-                        maximum_page_size: page_size,
-                        query,
-                        next_page_token: next_page_token.clone(),
-                        rpc_options,
-                    },
-                    Next::new({
-                        let mut rpc_client = client.clone();
-                        move |input: ListSchedulesPageInput| -> BoxFuture<
+                    let response = interceptors::call_list_schedules_page(
+                        client.client_interceptors(),
+                        ListSchedulesPageInput {
+                            maximum_page_size: page_size,
+                            query: query.clone(),
+                            next_page_token: next_page_token.clone(),
+                            rpc_options: rpc_options.clone(),
+                        },
+                        Next::new({
+                            let mut rpc_client = client.clone();
+                            let namespace = namespace.clone();
+                            move |input: ListSchedulesPageInput| -> BoxFuture<
                                 '_,
                                 Result<ListSchedulesPageOutput, ScheduleError>,
                             > {
@@ -1645,44 +1647,41 @@ where
                                     ))
                                 })
                             }
-                    }),
-                )
-                .await;
+                        }),
+                    )
+                    .await;
 
-                match response {
-                    Ok(mut output) => {
-                        let new_exhausted = output.next_page_token.is_empty();
-                        let new_token = output.next_page_token;
+                    match response {
+                        Ok(mut output) => {
+                            next_page_token = output.next_page_token;
+                            exhausted = next_page_token.is_empty();
 
-                        let data_converter = client.data_converter().clone();
-                        for schedule in &mut output.schedules {
-                            if let Some(memo) = schedule.memo.as_mut()
-                                && let Err(err) = decode_payloads(
-                                    memo,
-                                    data_converter.codec(),
-                                    &SerializationContextData::Workflow(
-                                        WorkflowSerializationContext::new(),
-                                    ),
-                                )
-                                .await
-                            {
-                                return Some((
-                                    Err(ScheduleError::from(err)),
-                                    (new_token, buffer, true),
-                                ));
+                            let data_converter = client.data_converter().clone();
+                            for schedule in &mut output.schedules {
+                                if let Some(memo) = schedule.memo.as_mut()
+                                    && let Err(err) = decode_payloads(
+                                        memo,
+                                        data_converter.codec(),
+                                        &SerializationContextData::Workflow(
+                                            WorkflowSerializationContext::new(),
+                                        ),
+                                    )
+                                    .await
+                                {
+                                    return Some((
+                                        Err(ScheduleError::from(err)),
+                                        (next_page_token, buffer, true),
+                                    ));
+                                }
                             }
+                            buffer = output
+                                .schedules
+                                .into_iter()
+                                .map(|raw| ScheduleSummary::new(raw, data_converter.clone()))
+                                .collect();
                         }
-                        buffer = output
-                            .schedules
-                            .into_iter()
-                            .map(|raw| ScheduleSummary::new(raw, data_converter.clone()))
-                            .collect();
-
-                        buffer
-                            .pop_front()
-                            .map(|item| (Ok(item), (new_token, buffer, new_exhausted)))
+                        Err(e) => return Some((Err(e), (next_page_token, buffer, true))),
                     }
-                    Err(e) => Some((Err(e), (next_page_token, buffer, true))),
                 }
             }
         },
@@ -1764,6 +1763,7 @@ mod tests {
     struct MockScheduleClient {
         captured: Arc<CapturedRequests>,
         describe_response: DescribeScheduleResponse,
+        empty_list_page_token: Vec<u8>,
         list_response: ListSchedulesResponse,
         data_converter: DataConverter,
         should_error: bool,
@@ -1775,6 +1775,7 @@ mod tests {
             Self {
                 captured: Arc::new(CapturedRequests::default()),
                 describe_response: describe_response_with_start_workflow(None),
+                empty_list_page_token: Vec::new(),
                 list_response: ListSchedulesResponse::default(),
                 data_converter: DataConverter::default(),
                 should_error: false,
@@ -1923,13 +1924,22 @@ mod tests {
 
         fn list_schedules(
             &mut self,
-            _request: Request<ListSchedulesRequest>,
+            request: Request<ListSchedulesRequest>,
         ) -> futures_util::future::BoxFuture<
             '_,
             Result<Response<ListSchedulesResponse>, tonic::Status>,
         > {
             self.captured.list.fetch_add(1, Ordering::SeqCst);
-            let response = self.list_response.clone();
+            let request_token = request.into_inner().next_page_token;
+            let response = if !self.empty_list_page_token.is_empty() && request_token.is_empty() {
+                ListSchedulesResponse {
+                    schedules: Vec::new(),
+                    next_page_token: self.empty_list_page_token.clone(),
+                }
+            } else {
+                assert_eq!(request_token, self.empty_list_page_token);
+                self.list_response.clone()
+            };
             async move { Ok(Response::new(response)) }.boxed()
         }
     }
@@ -2085,6 +2095,31 @@ mod tests {
             summary.memo().get::<String>("memo-key").unwrap(),
             Some("memo-value".to_owned())
         );
+    }
+
+    #[tokio::test]
+    async fn list_schedules_continues_after_empty_page() {
+        let client = MockScheduleClient {
+            empty_list_page_token: b"next-page".to_vec(),
+            list_response: ListSchedulesResponse {
+                schedules: vec![ScheduleListEntry {
+                    schedule_id: "schedule-2".to_owned(),
+                    ..Default::default()
+                }],
+                next_page_token: Vec::new(),
+            },
+            ..Default::default()
+        };
+        let mut stream = list_schedules_stream(client.clone(), ListSchedulesOptions::default());
+
+        let schedule = stream
+            .next()
+            .await
+            .expect("schedule from the second page")
+            .unwrap();
+        assert_eq!(schedule.schedule_id(), "schedule-2");
+        assert!(stream.next().await.is_none());
+        assert_eq!(client.captured.list.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
