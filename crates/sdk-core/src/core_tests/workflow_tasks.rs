@@ -4015,7 +4015,10 @@ async fn stale_cache_miss_replays_with_paginated_lookahead(
         .await
         .unwrap();
     }
-    let patched = core.poll_workflow_activation().await.unwrap();
+    let patched = time::timeout(Duration::from_secs(5), core.poll_workflow_activation())
+        .await
+        .expect("replay did not reach the patched activation")
+        .unwrap();
     assert!(patched.is_replaying);
     assert_matches!(
         patched.jobs.as_slice(),
