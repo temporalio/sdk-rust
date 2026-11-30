@@ -33,7 +33,7 @@ message WorkflowTaskAttempt {
 message LocalActivityAttempt {
     // Required. The Workflow Task attempt that dispatched the Local Activity.
     WorkflowTaskAttempt task = 1;
-    // Required. The Local Activity's own attempt number within that Workflow Task, starting at 1.
+    // Required. Starts at 1. Orders Local Activity retries within one Workflow Task attempt.
     int32 attempt = 2;
 }
 

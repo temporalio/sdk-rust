@@ -54,7 +54,7 @@ interface stream-service {
   record local-activity-attempt {
     /// @nexus.doc "The Workflow Task attempt that dispatched the Local Activity."
     task: workflow-task-attempt,
-    /// @nexus.doc "The Local Activity's own attempt number in that Workflow Task, from 1."
+    /// @nexus.doc "The Local Activity's retry number, starting at 1."
     attempt: s32,
   }
 
