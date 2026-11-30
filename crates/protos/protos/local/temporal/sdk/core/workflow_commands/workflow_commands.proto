@@ -155,6 +155,8 @@ message ScheduleLocalActivity {
     // `input` key. This is disabled by default to avoid increasing history size unless the lang
     // SDK explicitly chooses to expose it.
     bool include_arguments_in_marker = 14;
+    // A timer-backed retry echoes the origin from DoBackoff. Leave unset on the first schedule.
+    coresdk.common.LocalActivityOrigin local_activity_origin = 15;
 }
 
 enum ActivityCancellationType {

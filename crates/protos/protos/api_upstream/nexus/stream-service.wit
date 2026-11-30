@@ -43,7 +43,7 @@ interface stream-service {
   /// @nexus.proto "temporal.api.stream.v1.WorkflowTaskAttempt"
   record workflow-task-attempt {
     started-event-id: s64,
-    /// @nexus.doc "The attempt number of the task, starting at 1. Every task starts at 1 again."
+    /// @nexus.doc "The attempt number, starting at 1. The server can reset it while retrying a task."
     attempt: s32,
     /// @nexus.doc "When this attempt started. It distinguishes two tasks with one started id."
     started-time: option<timestamp>,
@@ -54,7 +54,7 @@ interface stream-service {
   record local-activity-attempt {
     /// @nexus.doc "The Workflow Task attempt that dispatched the Local Activity."
     task: workflow-task-attempt,
-    /// @nexus.doc "The Local Activity's own attempt number in that Workflow Task, from 1."
+    /// @nexus.doc "The Local Activity's retry number, starting at 1."
     attempt: s32,
   }
 
@@ -86,6 +86,8 @@ interface stream-service {
     namespace: string,
     workflow-id: string,
     run-id: string,
+    /// @nexus.doc "The original scheduling task's id. Retries retain it across Workflow timers."
+    workflow-task-id: s64,
     activity-id: string,
     attempt: local-activity-attempt,
   }
