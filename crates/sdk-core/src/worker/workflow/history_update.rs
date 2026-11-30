@@ -1387,7 +1387,10 @@ mod tests {
             let seq = update.take_next_wft_sequence(last_id);
             match seq {
                 NextWFT::WFT(seq, _) => {
-                    last_id = seq.last().unwrap().event_id;
+                    for event in seq {
+                        assert_eq!(event.event_id, last_id + 1, "page size {chunk_size}");
+                        last_id = event.event_id;
+                    }
                 }
                 NextWFT::NeedFetch => {
                     paginator.prepend_events(update.take_events());

@@ -13,7 +13,6 @@ use crate::{
 use futures_util::{FutureExt, Stream, StreamExt, stream, stream::PollNext};
 use std::{future, sync::Arc};
 use temporalio_common::protos::coresdk::WorkflowSlotInfo;
-use tracing::Span;
 
 /// Transforms incoming validated WFTs and history fetching requests into [PermittedWFT]s ready
 /// for application to workflow state
@@ -27,9 +26,8 @@ pub(super) enum WFTExtractorOutput {
         #[allow(dead_code)] Arc<HistfetchRC>,
     ),
     NextPage {
-        paginator: HistoryPaginator,
+        request: Box<NextPageReq>,
         update: Result<HistoryUpdate, tonic::Status>,
-        span: Span,
         rc: Arc<HistfetchRC>,
     },
     FailedFetch {
@@ -134,9 +132,8 @@ impl WFTExtractor {
                         HistoryFetchReq::NextPage(mut req, rc) => {
                             let update = req.paginator.extract_next_update().await;
                             WFTExtractorOutput::NextPage {
-                                paginator: req.paginator,
+                                request: req,
                                 update,
-                                span: req.span,
                                 rc,
                             }
                         }

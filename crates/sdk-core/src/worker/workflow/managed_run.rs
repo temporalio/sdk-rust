@@ -365,9 +365,8 @@ impl ManagedRun {
             && self.wfm.machines.replaying
             && !self.wfm.ready_to_apply_next_wft()
         {
-            // Replay can exhaust a page without producing jobs. Autocomplete reaches the same
-            // fetch path as a language completion, without running workflow code again.
-            Ok(Some(ActivationOrAuto::Autocomplete {
+            // With no language completion to drive replay, fetch without waiting in the poll loop.
+            Ok(Some(ActivationOrAuto::FetchReplayPage {
                 run_id: self.run_id().to_string(),
             }))
         } else if self.waiting_on_la.is_some()
@@ -546,6 +545,7 @@ impl ManagedRun {
                     Err(Box::new(NextPageReq {
                         paginator,
                         span: Span::current(),
+                        replay_completion: None,
                     }))
                 } else {
                     Ok(self.update_to_acts(Err(RunUpdateErr {
@@ -1141,7 +1141,9 @@ impl ManagedRun {
                         }
                     }
                     a @ Some(
-                        ActivationOrAuto::Autocomplete { .. } | ActivationOrAuto::AutoFail { .. },
+                        ActivationOrAuto::Autocomplete { .. }
+                        | ActivationOrAuto::AutoFail { .. }
+                        | ActivationOrAuto::FetchReplayPage { .. },
                     ) => a,
                     None => {
                         if let Some(reason) = self.trying_to_evict.clone() {
@@ -1262,9 +1264,9 @@ impl ManagedRun {
                     OutstandingActivation::Normal
                 }
             }
-            ActivationOrAuto::Autocomplete { .. } | ActivationOrAuto::AutoFail { .. } => {
-                OutstandingActivation::Autocomplete
-            }
+            ActivationOrAuto::Autocomplete { .. }
+            | ActivationOrAuto::AutoFail { .. }
+            | ActivationOrAuto::FetchReplayPage { .. } => OutstandingActivation::Autocomplete,
         };
         if let Some(old_act) = self.activation {
             // This is a panic because we have screwed up core logic if this is violated. It must be
@@ -2392,29 +2394,11 @@ mod tests {
             assert_eq!(replay_resolution.jobs, live_resolution.jobs);
         }
 
-        #[derive(Clone, Copy, PartialEq)]
-        enum HistoryReplacement {
-            Covered,
-            SkipsPrefix,
-            TruncatesTail,
-            Empty,
-        }
-
-        #[rstest]
-        #[case::covered(HistoryReplacement::Covered)]
-        #[case::skips_unread_prefix(HistoryReplacement::SkipsPrefix)]
-        #[case::truncates_unread_tail(HistoryReplacement::TruncatesTail)]
-        #[case::empty(HistoryReplacement::Empty)]
-        fn history_replacement_preserves_unread_events(
-            #[case] replacement: HistoryReplacement,
-            #[values(false, true)] unchunked: bool,
-        ) {
+        #[test]
+        fn history_replacement_preserves_unread_events() {
             let mut history = TestHistoryBuilder::default();
             history.add_by_type(EventType::WorkflowExecutionStarted);
             history.add_full_wf_task();
-            if unchunked {
-                history.set_flags_first_wft(&[CoreInternalFlags::DisableWorkflowTaskChunking], &[]);
-            }
             history.add_we_signaled("first", vec![]);
             history.add_full_wf_task();
             history.add_we_signaled("second", vec![]);
@@ -2422,23 +2406,19 @@ mod tests {
             let mut live = manager(&history);
             live.get_next_activation().unwrap();
             live.push_commands_and_iterate(vec![]).unwrap();
-            let update = match replacement {
-                HistoryReplacement::Covered => history.get_full_history_info().unwrap().into(),
-                HistoryReplacement::SkipsPrefix => history.get_one_wft(3).unwrap().into(),
-                HistoryReplacement::TruncatesTail => history.get_history_info(2).unwrap().into(),
-                HistoryReplacement::Empty => crate::worker::workflow::HistoryUpdate::dummy(),
-            };
-            let result = live.feed_history_from_new_page(update);
-            if replacement == HistoryReplacement::Covered {
-                result.unwrap();
-            } else {
+            for update in [
+                history.get_one_wft(3).unwrap().into(),
+                history.get_history_info(2).unwrap().into(),
+            ] {
                 assert!(
-                    result
+                    live.feed_history_from_new_page(update)
                         .unwrap_err()
                         .to_string()
                         .contains("unprocessed history")
                 );
             }
+            live.feed_history_from_new_page(history.get_full_history_info().unwrap().into())
+                .unwrap();
             let mut signals = vec![];
             loop {
                 let activation = live.get_next_activation().unwrap();

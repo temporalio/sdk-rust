@@ -181,7 +181,8 @@ async fn workflow_task_chunking_replays_compatible_histories(#[case] unchunked: 
 #[case::unchunked(true)]
 #[tokio::test]
 async fn stale_cache_miss_replays_server_history_newer_than_polled_task(#[case] unchunked: bool) {
-    const PAGE_FILLER_SIGNALS: usize = 1100;
+    const HISTORY_PAGE_SIZE: i32 = 20;
+    const PAGE_FILLER_SIGNALS: usize = 32;
 
     // Keep Cloud setup latency out of the replay deadline.
     let (handle, stale, mut pages, expired) =
@@ -313,7 +314,6 @@ async fn stale_cache_miss_replays_server_history_newer_than_polled_task(#[case] 
             complete(next.task_token, None, None).await;
             // Leave the replacement task unpolled so signals persist and history cannot gain a
             // start-to-close timeout while we fetch its pages.
-            // Overlap Cloud RPC latency while exceeding the default history page size.
             stream::iter(0..PAGE_FILLER_SIGNALS)
                 .for_each_concurrent(8, |_| async { signal("padding").await.unwrap() })
                 .await;
@@ -327,6 +327,7 @@ async fn stale_cache_miss_replays_server_history_newer_than_polled_task(#[case] 
                             namespace: namespace.clone(),
                             execution: Some(execution.clone()),
                             next_page_token: token.clone(),
+                            maximum_page_size: HISTORY_PAGE_SIZE,
                             ..Default::default()
                         }
                         .into_request(),
@@ -341,10 +342,7 @@ async fn stale_cache_miss_replays_server_history_newer_than_polled_task(#[case] 
                 }
                 token = next;
             }
-            assert!(
-                pages.len() > 1,
-                "fresh history must span default-sized server pages"
-            );
+            assert!(pages.len() > 1, "fresh history must span server pages");
             assert!(
                 pages
                     .iter()

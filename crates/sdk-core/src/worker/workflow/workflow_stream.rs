@@ -125,8 +125,15 @@ impl WFStream {
                                 ));
                                 None // completions can return more than one activation
                             }
-                            LocalInputs::FetchedPageCompletion { paginator, update } => {
-                                match update {
+                            LocalInputs::FetchedPageCompletion { request, update } => {
+                                let NextPageReq {
+                                    paginator,
+                                    replay_completion,
+                                    ..
+                                } = *request;
+                                let replay_run_id =
+                                    replay_completion.as_ref().map(|_| paginator.run_id.clone());
+                                let act = match update {
                                     Ok(update) => {
                                         activations.extend(state.process_completion(
                                             NewOrFetchedComplete::Fetched(
@@ -140,7 +147,14 @@ impl WFStream {
                                         .runs
                                         .get_mut(&paginator.run_id)
                                         .and_then(|run| run.failed_page_completion(paginator, err)),
+                                };
+                                if let (Some(run_id), Some(completion)) =
+                                    (replay_run_id, replay_completion)
+                                {
+                                    actions
+                                        .push(Self::replay_completion_action(run_id, completion));
                                 }
+                                act
                             }
                             LocalInputs::PostActivation(report) => {
                                 state.process_post_activation(*report)
@@ -217,11 +231,14 @@ impl WFStream {
 
                 activations.extend(maybe_act);
                 activations.extend(state.reconcile_buffered());
-                actions.extend(
-                    activations
-                        .into_iter()
-                        .map(WorkflowStreamAction::Activation),
-                );
+                for activation in activations {
+                    match activation {
+                        ActivationOrAuto::FetchReplayPage { run_id } => {
+                            state.fetch_replay_page(run_id, &mut actions);
+                        }
+                        activation => actions.push(WorkflowStreamAction::Activation(activation)),
+                    }
+                }
 
                 if state.shutdown_done() {
                     info!("Workflow shutdown is done");
@@ -300,6 +317,43 @@ impl WFStream {
 
         let rur = self.runs.instantiate_or_update(pwft);
         Ok(rur)
+    }
+
+    fn fetch_replay_page(&mut self, run_id: String, actions: &mut Vec<WorkflowStreamAction>) {
+        let run = self.runs.get_mut(&run_id).expect("Replay run must exist");
+        let (tx, rx) = oneshot::channel();
+        match run.successful_completion(
+            vec![],
+            vec![],
+            VersioningBehavior::Unspecified,
+            Some(tx),
+            false,
+        ) {
+            Err(mut request) => {
+                request.replay_completion = Some(rx);
+                self.runs_needing_fetching
+                    .push_back(HistoryFetchReq::NextPage(
+                        request,
+                        self.history_fetch_refcounter.clone(),
+                    ));
+            }
+            Ok(activation) => {
+                actions.push(Self::replay_completion_action(run_id, rx));
+                actions.extend(activation.map(WorkflowStreamAction::Activation));
+            }
+        }
+    }
+
+    fn replay_completion_action(
+        run_id: String,
+        mut completion: oneshot::Receiver<ActivationCompleteResult>,
+    ) -> WorkflowStreamAction {
+        WorkflowStreamAction::ReplayPageFetched {
+            run_id,
+            completion: completion
+                .try_recv()
+                .expect("Replay completion must be ready"),
+        }
     }
 
     fn process_completion(&mut self, complete: NewOrFetchedComplete) -> Vec<ActivationOrAuto> {
@@ -695,7 +749,7 @@ impl From<LocalActivityNotification> for LocalInput {
 pub(super) enum LocalInputs {
     Completion(WFActCompleteMsg),
     FetchedPageCompletion {
-        paginator: HistoryPaginator,
+        request: Box<NextPageReq>,
         update: Result<HistoryUpdate, tonic::Status>,
     },
     LocalResolution(LocalResolutionMsg),
@@ -712,7 +766,7 @@ impl LocalInputs {
     fn run_id(&self) -> Option<&str> {
         Some(match self {
             LocalInputs::Completion(c) => c.completion.run_id(),
-            LocalInputs::FetchedPageCompletion { paginator, .. } => &paginator.run_id,
+            LocalInputs::FetchedPageCompletion { request, .. } => &request.paginator.run_id,
             LocalInputs::LocalResolution(lr) => &lr.run_id,
             LocalInputs::PostActivation(pa) => &pa.run_id,
             LocalInputs::RequestEviction(re) => &re.run_id,
@@ -730,9 +784,8 @@ enum ExternalPollerInputs {
     PollerError(tonic::Status),
     FetchedUpdate(PermittedWFT),
     NextPage {
-        paginator: HistoryPaginator,
+        request: Box<NextPageReq>,
         update: Result<HistoryUpdate, tonic::Status>,
-        span: Span,
     },
     FailedFetch {
         run_id: String,
@@ -756,14 +809,12 @@ impl From<ExternalPollerInputs> for WFStreamInput {
                 err,
                 auto_reply_fail,
             },
-            ExternalPollerInputs::NextPage {
-                paginator,
-                update,
-                span,
-            } => WFStreamInput::Local(Box::new(LocalInput {
-                input: LocalInputs::FetchedPageCompletion { paginator, update },
-                span,
-            })),
+            ExternalPollerInputs::NextPage { request, update } => {
+                WFStreamInput::Local(Box::new(LocalInput {
+                    span: request.span.clone(),
+                    input: LocalInputs::FetchedPageCompletion { request, update },
+                }))
+            }
         }
     }
 }
@@ -775,15 +826,10 @@ impl From<Result<WFTExtractorOutput, tonic::Status>> for ExternalPollerInputs {
                 ExternalPollerInputs::FetchedUpdate(updated_wft)
             }
             Ok(WFTExtractorOutput::NextPage {
-                paginator,
+                request,
                 update,
-                span,
                 rc: _rc,
-            }) => ExternalPollerInputs::NextPage {
-                paginator,
-                update,
-                span,
-            },
+            }) => ExternalPollerInputs::NextPage { request, update },
             Ok(WFTExtractorOutput::FailedFetch {
                 run_id,
                 err,

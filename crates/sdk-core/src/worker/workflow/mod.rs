@@ -335,6 +335,9 @@ impl Workflows {
                             error!(error=?e, "Error while auto-completing workflow task");
                         }
                     }
+                    ActivationOrAuto::FetchReplayPage { .. } => {
+                        unreachable!("Replay fetches are dispatched by the workflow stream")
+                    }
                     ActivationOrAuto::AutoFail {
                         run_id,
                         machines_err,
@@ -358,6 +361,16 @@ impl Workflows {
                 WorkflowStreamAction::FailUnstoredWft { run_id, report } => {
                     self.handle_activation_failed(&run_id, Instant::now(), *report)
                         .await;
+                }
+                WorkflowStreamAction::ReplayPageFetched { run_id, completion } => {
+                    self.finish_activation_completion(
+                        run_id,
+                        completion,
+                        true,
+                        TaskStorageMetrics::default(),
+                        Option::<Box<dyn Fn(PostActivateHookData) + Send>>::None,
+                    )
+                    .await;
                 }
             }
         }
@@ -634,7 +647,7 @@ impl Workflows {
             );
         }
 
-        let mut completion_outcome = if let Ok(c) = rx.await {
+        let completion_outcome = if let Ok(c) = rx.await {
             c
         } else if is_empty_completion {
             // The stream may shut down after accepting the message but before processing
@@ -650,6 +663,25 @@ impl Workflows {
             );
             return Ok(());
         };
+        self.finish_activation_completion(
+            run_id,
+            completion_outcome,
+            is_autocomplete,
+            task_storage_metrics,
+            post_activate_hook,
+        )
+        .await;
+        Ok(())
+    }
+
+    async fn finish_activation_completion(
+        &self,
+        run_id: String,
+        mut completion_outcome: ActivationCompleteResult,
+        is_autocomplete: bool,
+        task_storage_metrics: TaskStorageMetrics,
+        post_activate_hook: Option<impl Fn(PostActivateHookData)>,
+    ) {
         let replaying = completion_outcome.replaying;
         let task_token = completion_outcome.task_token.take();
 
@@ -689,8 +721,6 @@ impl Workflows {
             is_autocomplete,
             task_storage_metrics,
         });
-
-        Ok(())
     }
 
     /// Tell workflow that a local activity has finished with the provided result
@@ -974,6 +1004,7 @@ struct CacheMissFetchReq {
 struct NextPageReq {
     paginator: HistoryPaginator,
     span: Span,
+    replay_completion: Option<oneshot::Receiver<ActivationCompleteResult>>,
 }
 
 #[derive(Debug)]
@@ -985,6 +1016,11 @@ struct WFStreamOutput {
 #[derive(Debug, derive_more::Display)]
 enum WorkflowStreamAction {
     Activation(ActivationOrAuto),
+    #[display("ReplayPageFetched(run_id={run_id})")]
+    ReplayPageFetched {
+        run_id: String,
+        completion: ActivationCompleteResult,
+    },
     /// Fail a WFT that could not be associated with a run and therefore cannot use the normal
     /// activation completion path.
     #[display("FailUnstoredWft(run_id={run_id})")]
@@ -1002,6 +1038,10 @@ enum ActivationOrAuto {
     ReadyForQueries(WorkflowActivation),
     #[display("Autocomplete(run_id={run_id})")]
     Autocomplete {
+        run_id: String,
+    },
+    #[display("FetchReplayPage(run_id={run_id})")]
+    FetchReplayPage {
         run_id: String,
     },
     #[display("AutoFail(run_id={run_id})")]
