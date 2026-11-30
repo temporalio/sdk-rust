@@ -889,7 +889,14 @@ async fn a_stream_marker_with_no_call_fails_the_workflow_with_one_command() {
     t.add_workflow_task_completed();
     let completed = t.current_event_id();
     let appends = vec![appended(1, "s", vec![7], 1)];
-    add_stream_marker(&mut t, completed, &StreamAppendMarkerData { appends });
+    add_stream_marker(
+        &mut t,
+        completed,
+        &StreamAppendMarkerData {
+            appends,
+            ..Default::default()
+        },
+    );
     t.add_workflow_task_scheduled_and_started();
     let mut opts = StartOpts::new(&store);
     opts.served = None;
@@ -1772,7 +1779,13 @@ async fn a_call_in_flight_goes_on_in_a_forced_task(#[case] query: bool) {
     // A marker with no entry keeps the first task apart from the next one in a replay with
     // chunking on. A heartbeat of the forced task can complete it before the result arrives.
     assert!(sent[0].force_create_new_workflow_task);
-    assert_eq!(markers(&sent[0]), [StreamAppendMarkerData::default()]);
+    let [marker]: [StreamAppendMarkerData; 1] = markers(&sent[0]).try_into().unwrap();
+    let origin = marker.pending_origin.unwrap();
+    assert!(marker.appends.is_empty());
+    assert_eq!(
+        (origin.workflow_task_id, origin.first_seq, origin.last_seq),
+        (0, 1, 1)
+    );
     assert_eq!(command_types(&sent[0]), [CommandType::RecordMarker]);
     assert_eq!(sent[0].query_responses.len(), usize::from(query));
     let recorded: Vec<usize> = (sent[1..].iter().flat_map(markers))
@@ -1831,7 +1844,13 @@ async fn a_forced_completion_with_an_open_append_keeps_its_task_apart_on_replay(
     assert_eq!(recorded, [[(1, 0)], [(2, 1)]]);
     assert_eq!(sent.len(), 2);
     assert_eq!(command_types(&sent[0]), [CommandType::RecordMarker]);
-    assert_eq!(markers(&sent[0]), [StreamAppendMarkerData::default()]);
+    let [marker]: [StreamAppendMarkerData; 1] = markers(&sent[0]).try_into().unwrap();
+    let origin = marker.pending_origin.unwrap();
+    assert!(marker.appends.is_empty());
+    assert_eq!(
+        (origin.workflow_task_id, origin.first_seq, origin.last_seq),
+        (0, 1, 2)
+    );
     run.worker.drain_pollers_and_shutdown_ref().await;
     assert_eq!(run.replay(workflow).await, live);
 }
@@ -1881,8 +1900,15 @@ async fn an_eviction_completes_a_task_that_a_call_holds(
     // The completion has the sticky queue of a Worker with a cache, as any completion has.
     assert_eq!(last.sticky_attributes.is_some(), cache > 0);
     // With no result in the task, its marker has no entry.
-    let recorded: Vec<usize> = markers(last).iter().map(|m| m.appends.len()).collect();
-    assert_eq!(recorded, [usize::from(with_a_marker)]);
+    let recorded = markers(last);
+    let results: usize = recorded.iter().map(|m| m.appends.len()).sum();
+    assert_eq!(results, usize::from(with_a_marker));
+    let origin = recorded.last().unwrap().pending_origin.unwrap();
+    let pending_seq = if with_a_marker { 2 } else { 1 };
+    assert_eq!(
+        (origin.first_seq, origin.last_seq),
+        (pending_seq, pending_seq)
+    );
     run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
