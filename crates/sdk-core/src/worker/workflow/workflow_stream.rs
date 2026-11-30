@@ -10,7 +10,12 @@ use crate::{
     },
 };
 use futures_util::{Stream, StreamExt, stream, stream::PollNext};
-use std::{collections::VecDeque, fmt::Debug, future, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    fmt::Debug,
+    future,
+    sync::Arc,
+};
 use temporalio_common::protos::{
     coresdk::workflow_activation::remove_from_cache::EvictionReason,
     temporal::api::{enums::v1::WorkflowTaskFailedCause, failure::v1::Failure as ApiFailure},
@@ -32,6 +37,9 @@ pub(super) struct WFStream {
     /// Is filled with runs that we decided need to have their history fetched during state
     /// manipulation. Must be drained after handling each input.
     runs_needing_fetching: VecDeque<HistoryFetchReq>,
+    /// Results of jobless replay completions waiting on a history page, keyed by run ID. Each is
+    /// ready once the run has handled the fetched page or the failed fetch.
+    replay_page_completions: HashMap<String, oneshot::Receiver<ActivationCompleteResult>>,
 
     history_fetch_refcounter: Arc<HistfetchRC>,
     shutdown_token: CancellationToken,
@@ -101,6 +109,7 @@ impl WFStream {
             shutdown_token: basics.shutdown_token,
             metrics: basics.metrics,
             runs_needing_fetching: Default::default(),
+            replay_page_completions: Default::default(),
             history_fetch_refcounter: Arc::new(HistfetchRC {}),
         };
         all_inputs
@@ -143,9 +152,11 @@ impl WFStream {
                                 None // completions can return more than one activation
                             }
                             LocalInputs::FetchedPageCompletion { paginator, update } => {
+                                let run_id = paginator.run_id.clone();
                                 activations.extend(state.process_completion(
                                     NewOrFetchedComplete::Fetched(update, Box::new(paginator)),
                                 ));
+                                state.finish_replay_page_fetch(&run_id, &mut actions);
                                 None // completions can return more than one activation
                             }
                             LocalInputs::PostActivation(report) => {
@@ -182,7 +193,8 @@ impl WFStream {
                         auto_reply_fail,
                     } => {
                         let message = format!("Fetching history failed: {err:?}");
-                        if auto_reply_fail
+                        let failed_run_id = run_id.clone();
+                        let act = if auto_reply_fail
                             .as_ref()
                             .and_then(|info| info.full_reload_started_event_id)
                             .is_some_and(|id| state.reload_is_superseded(&run_id, id))
@@ -215,7 +227,9 @@ impl WFStream {
                                     auto_reply_fail,
                                 })
                                 .into_run_update_resp()
-                        }
+                        };
+                        state.finish_replay_page_fetch(&failed_run_id, &mut actions);
+                        act
                     }
                     WFStreamInput::PollerDead => {
                         debug!("WFT poller died, beginning shutdown");
@@ -230,11 +244,14 @@ impl WFStream {
                 activations.extend(maybe_act);
                 activations.extend(state.reconcile_buffered());
                 activations.extend(state.evict_idle_runs_on_shutdown());
-                actions.extend(
-                    activations
-                        .into_iter()
-                        .map(WorkflowStreamAction::Activation),
-                );
+                for activation in activations {
+                    match activation {
+                        ActivationOrAuto::FetchReplayPage { run_id } => {
+                            state.fetch_replay_page(run_id, &mut actions);
+                        }
+                        activation => actions.push(WorkflowStreamAction::Activation(activation)),
+                    }
+                }
 
                 if state.shutdown_done() {
                     info!("Workflow shutdown is done");
@@ -324,6 +341,52 @@ impl WFStream {
 
         let rur = self.runs.instantiate_or_update(pwft);
         Ok(rur)
+    }
+
+    fn fetch_replay_page(&mut self, run_id: String, actions: &mut Vec<WorkflowStreamAction>) {
+        let run = self.runs.get_mut(&run_id).expect("Replay run must exist");
+        let (tx, rx) = oneshot::channel();
+        match run.successful_completion(
+            vec![],
+            vec![],
+            VersioningBehavior::Unspecified,
+            Some(tx),
+            false,
+        ) {
+            Err(request) => {
+                self.replay_page_completions.insert(run_id, rx);
+                self.runs_needing_fetching
+                    .push_back(HistoryFetchReq::NextPage(
+                        request,
+                        self.history_fetch_refcounter.clone(),
+                    ));
+            }
+            Ok(activation) => {
+                actions.push(Self::replay_completion_action(run_id, rx));
+                actions.extend(activation.map(WorkflowStreamAction::Activation));
+            }
+        }
+    }
+
+    fn finish_replay_page_fetch(&mut self, run_id: &str, actions: &mut Vec<WorkflowStreamAction>) {
+        if let Some(completion) = self.replay_page_completions.remove(run_id) {
+            actions.push(Self::replay_completion_action(
+                run_id.to_string(),
+                completion,
+            ));
+        }
+    }
+
+    fn replay_completion_action(
+        run_id: String,
+        mut completion: oneshot::Receiver<ActivationCompleteResult>,
+    ) -> WorkflowStreamAction {
+        WorkflowStreamAction::ReplayPageFetched {
+            run_id,
+            completion: completion
+                .try_recv()
+                .expect("Replay completion must be ready"),
+        }
     }
 
     fn process_completion(&mut self, complete: NewOrFetchedComplete) -> Vec<ActivationOrAuto> {
