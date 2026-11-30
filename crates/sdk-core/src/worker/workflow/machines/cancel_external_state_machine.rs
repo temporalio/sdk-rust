@@ -184,20 +184,19 @@ impl WFMachinesAdapter for CancelExternalMachine {
         _event_info: Option<EventInfo>,
     ) -> Result<Vec<MachineResponse>, WFMachinesError> {
         Ok(match my_command {
-            CancelExternalCommand::Requested
-                if let Some(child) = self.shared_state.child_waiting_for_cancel_request =>
-            {
-                vec![MachineResponse::ChildWorkflowCancelRequested(child)]
-            }
             CancelExternalCommand::Requested => {
-                vec![
-                    ResolveRequestCancelExternalWorkflow {
-                        seq: self.shared_state.seq,
-                        failure: None,
-                        cause: CancelExternalWorkflowExecutionFailedCause::Unspecified as i32,
-                    }
-                    .into(),
-                ]
+                if let Some(child) = self.shared_state.child_waiting_for_cancel_request {
+                    vec![MachineResponse::ChildWorkflowCancelRequested(child)]
+                } else {
+                    vec![
+                        ResolveRequestCancelExternalWorkflow {
+                            seq: self.shared_state.seq,
+                            failure: None,
+                            cause: CancelExternalWorkflowExecutionFailedCause::Unspecified as i32,
+                        }
+                        .into(),
+                    ]
+                }
             }
             CancelExternalCommand::Failed(f) => {
                 let reason = match f {
