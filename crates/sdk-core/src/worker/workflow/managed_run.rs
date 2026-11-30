@@ -17,6 +17,7 @@ use crate::{
             WFMachinesError, WFT_HEARTBEAT_TIMEOUT_FRACTION, WFTReportStatus, WftFailureKind,
             WorkflowTaskInfo,
             history_update::HistoryPaginator,
+            local_execution,
             machines::{MachinesWFTResponseContent, WorkflowMachines},
         },
     },
@@ -828,11 +829,12 @@ impl ManagedRun {
         let Some(task) = self.wft.as_ref() else {
             return Ok(false);
         };
-        if task.info.workflow_history_format != WorkflowHistoryFormat::CommandsAndEvents as i32
-            || self.wfm.machines.replaying
-            || self.local_flush_pending
-            || self.wfm.machines.outstanding_local_activity_count() != 0
-        {
+        if !local_execution::local_start_allowed(
+            task.info.workflow_history_format,
+            self.wfm.machines.replaying,
+            self.local_flush_pending,
+            self.wfm.machines.outstanding_local_activity_count(),
+        ) {
             return Ok(false);
         }
         let Some(handle) = self.activity_tasks_handle.as_ref() else {
@@ -843,8 +845,11 @@ impl ManagedRun {
         };
         if commands.is_empty()
             || commands.iter().any(|(attrs, _)| {
-                (!attrs.task_queue.is_empty() && attrs.task_queue != self.config.task_queue)
-                    || attrs.do_not_eagerly_execute
+                !local_execution::local_activity_command_allowed(
+                    &attrs.task_queue,
+                    &self.config.task_queue,
+                    attrs.do_not_eagerly_execute,
+                )
             })
         {
             return Ok(false);
@@ -858,9 +863,11 @@ impl ManagedRun {
             return Ok(false);
         };
         let budget = timeout.mul_f32(WFT_HEARTBEAT_TIMEOUT_FRACTION);
-        if task.start_time.elapsed() >= budget {
+        let Some(budget) =
+            local_execution::local_activity_budget(budget, task.start_time.elapsed())
+        else {
             return Ok(false);
-        }
+        };
         let Some(task_started) = task.info.started_time else {
             return Ok(false);
         };
@@ -1000,11 +1007,12 @@ impl ManagedRun {
         let Some(task) = self.wft.as_ref() else {
             return Ok(false);
         };
-        if task.info.workflow_history_format != WorkflowHistoryFormat::CommandsAndEvents as i32
-            || self.wfm.machines.replaying
-            || self.local_flush_pending
-            || self.wfm.machines.outstanding_local_activity_count() != 0
-            || task.info.started_time.is_none()
+        if !local_execution::local_start_allowed(
+            task.info.workflow_history_format,
+            self.wfm.machines.replaying,
+            self.local_flush_pending,
+            self.wfm.machines.outstanding_local_activity_count(),
+        ) || task.info.started_time.is_none()
         {
             return Ok(false);
         }
@@ -1023,7 +1031,7 @@ impl ManagedRun {
             return Ok(false);
         };
         let budget = timeout.mul_f32(WFT_HEARTBEAT_TIMEOUT_FRACTION);
-        let remaining = budget.saturating_sub(task.start_time.elapsed());
+        let remaining = local_execution::local_timer_remaining(budget, task.start_time.elapsed());
         if commands
             .iter()
             .any(|(_, duration, _)| *duration > remaining)
@@ -1185,14 +1193,18 @@ impl ManagedRun {
         ) else {
             return Ok(false);
         };
+        let plan = local_execution::precommit_retry_plan(
+            delay,
+            completed.completed_offset,
+            route.workflow_task_budget,
+            self.local_flush_pending,
+            self.activity_tasks_handle.is_some(),
+        );
         route.attempt += 1;
         route.last_failure = failure.failure.clone();
         route.last_attempt_complete_offset = Some(completed.completed_offset);
-        let next_offset = completed.completed_offset.saturating_add(delay);
-        route.next_attempt_schedule_offset = Some(next_offset);
-        let continue_locally = !self.local_flush_pending
-            && next_offset < route.workflow_task_budget
-            && self.activity_tasks_handle.is_some();
+        route.next_attempt_schedule_offset = Some(plan.next_offset);
+        let continue_locally = plan.continue_locally;
         route.phase = if continue_locally {
             super::PrecommitActivityPhase::RetryDelay
         } else {
@@ -1207,7 +1219,7 @@ impl ManagedRun {
             let tx = self.local_tx.clone();
             let local_token = completed.local_task_token.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(delay).await;
+                tokio::time::sleep(plan.delay).await;
                 let Some(permit) = handle.reserve_slot() else {
                     if let Some(route) = routes.lock().get_mut(&local_token)
                         && matches!(route.phase, super::PrecommitActivityPhase::RetryDelay)
@@ -1422,19 +1434,11 @@ impl ManagedRun {
         }
         self.local_flush_pending = true;
         let mut routes = self.precommit_activities.lock();
-        let queued_completion = routes.values().any(|route| {
-            route.run_id == flush.run_id
-                && route.workflow_task_token == flush.task_token
-                && matches!(route.phase, super::PrecommitActivityPhase::CompletedQueued)
-        });
+        let mut queued_completion = false;
         for route in routes.values_mut().filter(|route| {
             route.run_id == flush.run_id && route.workflow_task_token == flush.task_token
         }) {
-            if matches!(route.phase, super::PrecommitActivityPhase::Running) {
-                route.phase = super::PrecommitActivityPhase::Flushing;
-            } else if matches!(route.phase, super::PrecommitActivityPhase::RetryDelay) {
-                route.phase = super::PrecommitActivityPhase::IdleRetry;
-            }
+            queued_completion |= local_execution::flush_route_phase(&mut route.phase);
         }
         drop(routes);
         if queued_completion {

@@ -1,0 +1,106 @@
+use super::PrecommitActivityPhase;
+use std::time::Duration;
+use temporalio_common::protos::{TaskToken, temporal::api::enums::v1::WorkflowHistoryFormat};
+
+pub(super) fn local_start_allowed(
+    history_format: i32,
+    replaying: bool,
+    flush_pending: bool,
+    outstanding_local_activities: usize,
+) -> bool {
+    history_format == WorkflowHistoryFormat::CommandsAndEvents as i32
+        && !replaying
+        && !flush_pending
+        && outstanding_local_activities == 0
+}
+
+pub(super) fn local_activity_command_allowed(
+    command_task_queue: &str,
+    worker_task_queue: &str,
+    do_not_eagerly_execute: bool,
+) -> bool {
+    !do_not_eagerly_execute
+        && (command_task_queue.is_empty() || command_task_queue == worker_task_queue)
+}
+
+pub(super) fn local_activity_budget(budget: Duration, elapsed: Duration) -> Option<Duration> {
+    (elapsed < budget).then_some(budget)
+}
+
+pub(super) fn local_timer_remaining(budget: Duration, elapsed: Duration) -> Duration {
+    budget.saturating_sub(elapsed)
+}
+
+pub(super) struct PrecommitRetryPlan {
+    pub(super) delay: Duration,
+    pub(super) next_offset: Duration,
+    pub(super) continue_locally: bool,
+}
+
+pub(super) fn precommit_retry_plan(
+    delay: Duration,
+    completed_offset: Duration,
+    workflow_task_budget: Duration,
+    flush_pending: bool,
+    activity_worker_available: bool,
+) -> PrecommitRetryPlan {
+    let next_offset = completed_offset.saturating_add(delay);
+    PrecommitRetryPlan {
+        delay,
+        next_offset,
+        continue_locally: !flush_pending
+            && next_offset < workflow_task_budget
+            && activity_worker_available,
+    }
+}
+
+pub(super) enum CompletionRouteDecision {
+    Local,
+    Flush,
+    Wait,
+    Ignore,
+    Server(TaskToken),
+}
+
+pub(super) fn route_activity_completion(
+    phase: &mut PrecommitActivityPhase,
+    completed_or_failed: bool,
+) -> CompletionRouteDecision {
+    match phase {
+        PrecommitActivityPhase::Running if completed_or_failed => {
+            *phase = PrecommitActivityPhase::CompletedQueued;
+            CompletionRouteDecision::Local
+        }
+        PrecommitActivityPhase::Running => {
+            *phase = PrecommitActivityPhase::Flushing;
+            CompletionRouteDecision::Flush
+        }
+        PrecommitActivityPhase::Flushing => CompletionRouteDecision::Wait,
+        PrecommitActivityPhase::CompletedQueued
+        | PrecommitActivityPhase::RetryDelay
+        | PrecommitActivityPhase::IdleRetry => CompletionRouteDecision::Ignore,
+        PrecommitActivityPhase::Bound(token) => CompletionRouteDecision::Server(token.clone()),
+    }
+}
+
+pub(super) fn flush_route_phase(phase: &mut PrecommitActivityPhase) -> bool {
+    match phase {
+        PrecommitActivityPhase::CompletedQueued => true,
+        PrecommitActivityPhase::Running => {
+            *phase = PrecommitActivityPhase::Flushing;
+            false
+        }
+        PrecommitActivityPhase::RetryDelay => {
+            *phase = PrecommitActivityPhase::IdleRetry;
+            false
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn heartbeat_server_token(phase: &PrecommitActivityPhase) -> Option<TaskToken> {
+    match phase {
+        PrecommitActivityPhase::Bound(token) => Some(token.clone()),
+        _ => None,
+    }
+}

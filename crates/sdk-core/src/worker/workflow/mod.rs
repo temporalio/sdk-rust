@@ -4,6 +4,7 @@
 
 mod driven_workflow;
 mod history_update;
+mod local_execution;
 mod machines;
 mod managed_run;
 mod run_cache;
@@ -991,11 +992,11 @@ impl Workflows {
             let decision = {
                 let mut routes = self.precommit_activities.lock();
                 let route = routes.get_mut(task_token)?;
-                match &route.phase {
-                    PrecommitActivityPhase::Running
-                        if matches!(status, aer::Status::Completed(_) | aer::Status::Failed(_)) =>
-                    {
-                        route.phase = PrecommitActivityPhase::CompletedQueued;
+                match local_execution::route_activity_completion(
+                    &mut route.phase,
+                    matches!(status, aer::Status::Completed(_) | aer::Status::Failed(_)),
+                ) {
+                    local_execution::CompletionRouteDecision::Local => {
                         Decision::Local(Box::new(PrecommitActivityCompletedMsg {
                             run_id: route.run_id.clone(),
                             local_task_token: task_token.clone(),
@@ -1008,24 +1009,18 @@ impl Workflows {
                             status: status.clone(),
                         }))
                     }
-                    PrecommitActivityPhase::Running => {
-                        route.phase = PrecommitActivityPhase::Flushing;
-                        Decision::Flush(
-                            LocalTimerFlushMsg {
-                                run_id: route.run_id.clone(),
-                                task_token: route.workflow_task_token.clone(),
-                            },
-                            route.token_binding.subscribe(),
-                        )
-                    }
-                    PrecommitActivityPhase::Flushing => {
+                    local_execution::CompletionRouteDecision::Flush => Decision::Flush(
+                        LocalTimerFlushMsg {
+                            run_id: route.run_id.clone(),
+                            task_token: route.workflow_task_token.clone(),
+                        },
+                        route.token_binding.subscribe(),
+                    ),
+                    local_execution::CompletionRouteDecision::Wait => {
                         Decision::Wait(route.token_binding.subscribe())
                     }
-                    PrecommitActivityPhase::CompletedQueued
-                    | PrecommitActivityPhase::RetryDelay
-                    | PrecommitActivityPhase::IdleRetry => return None,
-                    PrecommitActivityPhase::Bound(server_token) => {
-                        let server_token = server_token.clone();
+                    local_execution::CompletionRouteDecision::Ignore => return None,
+                    local_execution::CompletionRouteDecision::Server(server_token) => {
                         routes.remove(task_token);
                         Decision::Server(server_token)
                     }
@@ -1071,18 +1066,14 @@ impl Workflows {
         let mut routes = self.precommit_activities.lock();
         let route = routes.get_mut(task_token)?;
         route.last_heartbeat_details = Some(details.clone());
-        match &route.phase {
-            PrecommitActivityPhase::Bound(server_token) => Some((
-                TaskInfo {
-                    task_token: server_token.clone(),
-                    resource_id: format!("activity:{}", route.activity_id),
-                },
-                temporalio_common::protos::temporal::api::common::v1::Payloads {
-                    payloads: details,
-                },
-            )),
-            _ => None,
-        }
+        let server_token = local_execution::heartbeat_server_token(&route.phase)?;
+        Some((
+            TaskInfo {
+                task_token: server_token,
+                resource_id: format!("activity:{}", route.activity_id),
+            },
+            temporalio_common::protos::temporal::api::common::v1::Payloads { payloads: details },
+        ))
     }
 
     /// Process eagerly returned activities from WFT completion

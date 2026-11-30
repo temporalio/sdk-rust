@@ -77,11 +77,12 @@ impl HistoryUpdate {
     }
 
     pub(crate) fn skip_events_through(&mut self, event_id: i64) {
-        let remaining: Vec<_> = self
-            .events
-            .by_ref()
-            .filter(|event| event.event_id > event_id)
-            .collect();
+        let mut remaining = Vec::new();
+        while let Some(event) = self.events.next() {
+            if event.event_id > event_id {
+                remaining.push(event);
+            }
+        }
         self.events = remaining.into_iter();
     }
 }
