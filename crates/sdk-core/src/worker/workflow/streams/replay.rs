@@ -386,11 +386,10 @@ impl ReplayReader {
             let error = match answer {
                 Ok(Ok(page)) => {
                     waits = retry_waits(&settings);
-                    // An answer with no Records that moves the cursor passed entries that aren't
-                    // Records, so it doesn't mean that Records are missing.
-                    if page.records.is_empty() && (page.done || page.last_offset == cursor) {
+                    let Some(last) = page.records.last() else {
                         return Err(gone(format!("it has only {} of them", records.len())));
-                    }
+                    };
+                    cursor.clone_from(&last.offset);
                     let page_bytes = page
                         .records
                         .iter()
@@ -400,7 +399,6 @@ impl ReplayReader {
                     if page.done && (records.len() as u64) < count {
                         return Err(gone(format!("it has only {} of them", records.len())));
                     }
-                    cursor = page.last_offset;
                     continue;
                 }
                 // These say what this Worker can't do, not what the Store lost, so another Worker

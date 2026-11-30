@@ -94,9 +94,6 @@ message WorkflowTaskStreamCalls {
     // The size of the Records in bytes, as the `max_bytes` of a read measures it. It's set when
     // `digest` is, so a replay knows how much to read.
     int64 record_bytes = 4;
-    // The `last_offset` that Workflow code got with the page. A replay gives the same value,
-    // since another read of the Store can end at another offset.
-    bytes last_offset = 5;
   }
 
   // Why a call failed. The SDK builds the error that Workflow code gets from it.

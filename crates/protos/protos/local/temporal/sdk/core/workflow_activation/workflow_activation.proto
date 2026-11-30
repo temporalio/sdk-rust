@@ -496,7 +496,4 @@ message StreamPage {
     repeated temporal.api.stream.v1.StreamRecord records = 1;
     // True if the Stream is closed and has no Record after this page.
     bool done = 2;
-    // The offset where the page ends, also for a page with no Record. The next read can pass it as
-    // its `after_offset`.
-    bytes last_offset = 3;
 }

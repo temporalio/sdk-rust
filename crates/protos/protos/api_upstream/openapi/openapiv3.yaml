@@ -21885,12 +21885,6 @@ components:
           description: |-
             The size of the Records in bytes, as the `max_bytes` of a read measures it. It's set when
              `digest` is, so a replay knows how much to read.
-        lastOffset:
-          type: string
-          description: |-
-            The `last_offset` that Workflow code got with the page. A replay gives the same value,
-             since another read of the Store can end at another offset.
-          format: bytes
       description: |-
         A page that a read gave Workflow code. It doesn't have the Records. A replay reads them from
          the Store again and checks them against `digest`.

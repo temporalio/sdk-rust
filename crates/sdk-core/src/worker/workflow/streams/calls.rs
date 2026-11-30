@@ -1404,7 +1404,6 @@ mod tests {
         });
         ReadRecordsResponse {
             records: records.collect(),
-            last_offset: [after_offset(seq), vec![0xff]].concat(),
             done: false,
         }
     }

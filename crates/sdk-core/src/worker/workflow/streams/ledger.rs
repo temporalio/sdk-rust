@@ -86,7 +86,6 @@ impl ReadDone {
         let mut entry = ReadPage {
             record_count: page.records.len() as i32,
             done: page.done,
-            last_offset: page.last_offset,
             ..Default::default()
         };
         if !page.records.is_empty() {
@@ -106,10 +105,7 @@ impl ReadDone {
         after_offset: Vec<u8>,
         failure: Option<CallFailure>,
     ) -> Self {
-        let page = ReadRecordsResponse {
-            last_offset: after_offset.clone(),
-            ..Default::default()
-        };
+        let page = ReadRecordsResponse::default();
         Self::new(stream, seq, after_offset, failure.map_or(Ok(page), Err))
     }
 
@@ -178,7 +174,6 @@ pub(crate) fn read_job(
         read_result::Result::Page(page) => resolve_stream_read::Status::Page(StreamPage {
             records,
             done: page.done,
-            last_offset: page.last_offset.clone(),
         }),
         read_result::Result::Failure(failure) => {
             resolve_stream_read::Status::Failed(failure_of(failure))
