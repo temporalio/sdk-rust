@@ -184,10 +184,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "coresdk.external_data.StreamReadPage.digest",
             "#[serde(with = \"sdk_helpers::hex_bytes\")]",
         )
-        .field_attribute(
-            "coresdk.external_data.StreamReadPage.last_offset",
-            "#[serde(with = \"sdk_helpers::hex_bytes\")]",
-        )
         .skip_debug(["temporal.api.common.v1.Payload"]);
 
     for prefix in SERDE_DERIVE_PREFIXES {

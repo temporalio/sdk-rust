@@ -126,18 +126,21 @@ fn drain(activation: &WorkflowActivation) -> Vec<Command> {
     {
         match job {
             Job::InitializeWorkflow(_) => commands.push(read(1, &[])),
-            Job::ResolveStreamRead(result) => match &result.status {
-                Some(resolve_stream_read::Status::Page(page)) if !page.records.is_empty() => {
-                    commands.push(read(result.seq + 1, &page.last_offset));
+            Job::ResolveStreamRead(result) => {
+                if let Some(resolve_stream_read::Status::Page(page)) = &result.status
+                    && let Some(last) = page.records.last()
+                {
+                    commands.push(read(result.seq + 1, &last.offset));
+                } else {
+                    commands.push(
+                        StartTimer {
+                            seq: 1,
+                            start_to_fire_timeout: Some(prost_dur!(from_secs(1))),
+                        }
+                        .into(),
+                    );
                 }
-                _ => commands.push(
-                    StartTimer {
-                        seq: 1,
-                        start_to_fire_timeout: Some(prost_dur!(from_secs(1))),
-                    }
-                    .into(),
-                ),
-            },
+            }
             Job::FireTimer(_) => commands.push(complete()),
             _ => {}
         }
@@ -177,8 +180,8 @@ fn drain_a_page_in_each_task(activation: &WorkflowActivation) -> Vec<Command> {
                     start_to_fire_timeout: Some(prost_dur!(from_secs(wait))),
                 };
                 commands.push(timer.into());
-                if !ends {
-                    commands.push(read(result.seq + 1, &page.last_offset));
+                if !ends && let Some(last) = page.records.last() {
+                    commands.push(read(result.seq + 1, &last.offset));
                 }
             }
             Job::FireTimer(fired) if fired.seq == 1 => commands.push(complete()),

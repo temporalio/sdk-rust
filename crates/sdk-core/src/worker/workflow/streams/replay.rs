@@ -392,11 +392,9 @@ impl ReplayReader {
             let error = match answer {
                 Ok(Ok(page)) => {
                     waits = retry_waits(&settings);
-                    // An answer with no Records that moves the cursor passed entries that aren't
-                    // Records, so it doesn't mean that Records are missing.
-                    if page.records.is_empty() && page.last_offset == cursor {
+                    let Some(last) = page.records.last() else {
                         return Err(gone(format!("it has only {} of them", records.len())));
-                    }
+                    };
                     let page_bytes = page
                         .records
                         .iter()
@@ -413,8 +411,8 @@ impl ReplayReader {
                             "its Records exceed the Workflow read byte limit".to_string(),
                         ));
                     }
+                    cursor.clone_from(&last.offset);
                     records.extend(page.records);
-                    cursor = page.last_offset;
                     continue;
                 }
                 // These say what this Worker can't do, not what the Store lost, so another Worker
@@ -673,12 +671,12 @@ mod tests {
                     true => rng.random_range(0..100),
                     false => rng.random_range(100..4000),
                 };
-                let record = rng.random_bool(0.7).then(|| record(&offset, 0, size));
+                let record = record(&offset, 0, size);
                 let at = Duration::ZERO;
-                Entry { offset, at, record }
+                Entry { at, record }
             })
             .collect();
-        let records = entries.iter().filter_map(|e| e.record.clone()).collect();
+        let records = entries.iter().map(|e| e.record.clone()).collect();
         let stream = StreamRef {
             id: name(rng, "s"),
             store: name(rng, store_name),
@@ -694,14 +692,18 @@ mod tests {
             Store::Fewer => entries.truncate(rng.random_range(0..entries.len())),
             Store::Other => {
                 let at = rng.random_range(0..entries.len());
-                let size = (entries[at].record.as_ref())
-                    .map_or(0, |record| record.body.as_ref().unwrap().data.len());
-                entries[at].record = Some(record(&entries[at].offset, 1, size));
+                entries[at].record.body.as_mut().unwrap().data.fill(1);
             }
             Store::Larger => {
                 let more = rng.random_range(1..2000);
-                for record in entries.iter_mut().filter_map(|entry| entry.record.as_mut()) {
-                    record.body.as_mut().unwrap().data.extend(vec![0; more]);
+                for entry in &mut entries {
+                    entry
+                        .record
+                        .body
+                        .as_mut()
+                        .unwrap()
+                        .data
+                        .extend(vec![0; more]);
                 }
             }
             _ => {}
@@ -990,9 +992,8 @@ mod tests {
         };
         let event = marker_event(1, &data);
         let entry = Entry {
-            offset: vec![1],
             at: Duration::ZERO,
-            record: Some(given.clone()),
+            record: given.clone(),
         };
         let model = ModelStore::new(Model::new(0, vec![entry], fault));
         let runtime = StreamRuntime::new(Arc::new(model), limits);
@@ -1110,9 +1111,8 @@ mod tests {
         };
         let event = marker_event(1, &data);
         let entry = Entry {
-            offset: vec![1],
             at: Duration::ZERO,
-            record: Some(changed),
+            record: changed,
         };
         let model = ModelStore::new(Model::new(0, vec![entry], |_, _| None));
         let runtime = StreamRuntime::new(Arc::new(model), StoreLimits::default());
