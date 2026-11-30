@@ -237,8 +237,7 @@ fn stream_id(stream_ref: Option<sdk::StreamRef>) -> String {
 pub struct ReadPage {
     /// The Store's answer, trimmed to the caps of the read and checked.
     pub response: ReadRecordsResponse,
-    /// True if the Store returned a Record after the page, which the trim removed. So the Stream
-    /// has more Records after `response.last_offset`. False says nothing about the Stream.
+    /// True if the runtime trimmed at least one Record from the end of the page.
     pub more: bool,
 }
 
@@ -271,10 +270,7 @@ fn fit_page(
         keep += 1;
     }
     let more = keep < page.records.len();
-    if more {
-        page.records.truncate(keep);
-        page.last_offset = page.records[keep - 1].offset.clone();
-    }
+    page.records.truncate(keep);
     let mut newest = after_offset;
     for (at, record) in page.records.iter().enumerate() {
         if record.offset.is_empty() {
@@ -318,23 +314,6 @@ fn fit_page(
             ));
         }
         newest = &record.offset;
-    }
-    // The page shows where it ended, so a Store doesn't have to say it.
-    if page.last_offset.is_empty() {
-        page.last_offset = newest.to_vec();
-    }
-    validate_offset(
-        &page.last_offset,
-        "The last offset from the Store",
-        AnyReason::StoreCorrupt,
-    )?;
-    if page.last_offset.as_slice() < newest {
-        return Err(StreamError::store_corrupt(if page.records.is_empty() {
-            "The Store gave an empty page with a last_offset that is lower than the after_offset \
-             of the read"
-        } else {
-            "The Store gave a last_offset that is lower than the offset of the last Record"
-        }));
     }
     Ok(ReadPage {
         response: page,
@@ -399,7 +378,7 @@ mod tests {
         Some(prost_types::Duration { seconds, nanos: 0 })
     }
 
-    fn page(offsets: &[&str], last_offset: &str) -> ReadRecordsResponse {
+    fn page(offsets: &[&str]) -> ReadRecordsResponse {
         let record = |offset: &&str| StreamRecord {
             producer: Some(client()),
             body: Some(Payload::default()),
@@ -407,7 +386,6 @@ mod tests {
         };
         ReadRecordsResponse {
             records: offsets.iter().map(record).collect(),
-            last_offset: last_offset.as_bytes().to_vec(),
         }
     }
 
@@ -608,22 +586,21 @@ mod tests {
     #[tokio::test]
     async fn a_page_keeps_its_first_record_and_ends_at_the_first_cap_it_reaches() {
         let (store, runtime) = runtime();
-        let mut answer = page(&["a", "b", "c"], "z");
+        let mut answer = page(&["a", "b", "c"]);
         answer.records[1].body.as_mut().unwrap().data = vec![0; 128];
         let first_two = ReadRecordsResponse {
             records: answer.records[..2].to_vec(),
-            last_offset: vec![],
         };
         let bytes = first_two.encoded_len() as i64;
         store.answers.lock().page = answer.clone();
-        for (max_records, max_bytes, count, last_offset, more) in [
-            (0, 0, 3, "z", false),
-            (3, 0, 3, "z", false),
-            (0, 1, 1, "a", true),
-            (3, bytes - 1, 1, "a", true),
-            (3, bytes, 2, "b", true),
-            (3, bytes + 1, 2, "b", true),
-            (1, bytes, 1, "a", true),
+        for (max_records, max_bytes, count, more) in [
+            (0, 0, 3, false),
+            (3, 0, 3, false),
+            (0, 1, 1, true),
+            (3, bytes - 1, 1, true),
+            (3, bytes, 2, true),
+            (3, bytes + 1, 2, true),
+            (1, bytes, 1, true),
         ] {
             let read = sdk::ReadRecordsRequest {
                 max_records,
@@ -632,7 +609,6 @@ mod tests {
             };
             let response = ReadRecordsResponse {
                 records: answer.records[..count].to_vec(),
-                last_offset: last_offset.as_bytes().to_vec(),
             };
             assert_eq!(
                 runtime.read_records(read.clone()).await,
@@ -644,12 +620,12 @@ mod tests {
             );
         }
 
-        store.answers.lock().page = page(&[], "z");
+        store.answers.lock().page = page(&[]);
         let empty = runtime.read_records_with_more(valid_read()).await.unwrap();
         assert_eq!(
             empty,
             ReadPage {
-                response: page(&[], "z"),
+                response: page(&[]),
                 more: false
             }
         );
@@ -669,10 +645,10 @@ mod tests {
                 ..Default::default()
             }),
         ] {
-            let mut answer = page(&["a", "b"], "z");
+            let mut answer = page(&["a", "b"]);
             answer.records[1].body = body;
             store.answers.lock().page = answer;
-            let response = page(&["a"], "a");
+            let response = page(&["a"]);
             assert_eq!(
                 runtime.read_records(read.clone()).await,
                 Ok(response.clone())
@@ -699,13 +675,9 @@ mod tests {
                      after_offset of the read";
         let second = "The Store gave Record 1 with an offset that is not higher than the one \
                       before it";
-        let below_record =
-            "The Store gave a last_offset that is lower than the offset of the last Record";
-        let below_after = "The Store gave an empty page with a last_offset that is lower than the \
-                          after_offset of the read";
         let incomplete = "The Store gave Record 1 with no Producer or no body";
         let broken = |change: fn(&mut StreamRecord)| {
-            let mut answer = page(&["a", "b"], "b");
+            let mut answer = page(&["a", "b"]);
             change(&mut answer.records[1]);
             answer
         };
@@ -716,11 +688,10 @@ mod tests {
         };
         let size = stored.encoded_len();
         let reads = [
-            ("", page(&["a", "b"], "b"), None),
-            ("a", page(&["b"], "z"), None),
-            ("m", page(&[], "m"), None),
-            ("m", page(&[], "z"), None),
-            ("", page(&[&longest], &longest), None),
+            ("", page(&["a", "b"]), None),
+            ("a", page(&["b"]), None),
+            ("m", page(&[]), None),
+            ("", page(&[&longest]), None),
             (
                 "",
                 broken(|r| r.producer.as_mut().unwrap().kind = None),
@@ -728,16 +699,13 @@ mod tests {
             ),
             (
                 "",
-                page(&[""], ""),
+                page(&[""]),
                 Some("The Store gave a Record with no offset"),
             ),
-            ("", page(&[&long], &long), Some(long_offset)),
-            ("", page(&["a"], &long), Some(long_last)),
-            ("a", page(&["a"], "a"), Some(first)),
-            ("", page(&["b", "a"], "b"), Some(second)),
-            ("", page(&["a", "a"], "a"), Some(second)),
-            ("", page(&["a", "b"], "a"), Some(below_record)),
-            ("m", page(&[], "a"), Some(below_after)),
+            ("", page(&[&long]), Some(long_offset)),
+            ("a", page(&["a"]), Some(first)),
+            ("", page(&["b", "a"]), Some(second)),
+            ("", page(&["a", "a"]), Some(second)),
             ("", broken(|r| r.producer = None), Some(incomplete)),
             ("", broken(|r| r.body = None), Some(incomplete)),
         ];
@@ -748,17 +716,6 @@ mod tests {
                 ..valid_read()
             };
             expect(runtime.read_records(read).await, answer, corrupt);
-        }
-        // A Store can leave last_offset empty. The page then ends at its last Record, or where its
-        // read started.
-        for (offsets, ends_at) in [(&[][..], "m"), (&["n", "o"][..], "o")] {
-            store.answers.lock().page = page(offsets, "");
-            let read = sdk::ReadRecordsRequest {
-                after_offset: b"m".to_vec(),
-                ..valid_read()
-            };
-            let filled = page(offsets, ends_at);
-            assert_eq!(runtime.read_records(read).await, Ok(filled));
         }
         // The Record size is the limit of the runtime, so a Record over the default is one that
         // this runtime can't take, and a larger limit takes it.
