@@ -1022,8 +1022,7 @@ mod test {
         let responses = machine
             .cancel("cancel reason".to_string(), Default::default())
             .unwrap();
-        let [MachineResponse::NewCoreOriginatedCommand { attrs, .. }] = responses.as_slice()
-        else {
+        let [MachineResponse::NewCoreOriginatedCommand { attrs, .. }] = responses.as_slice() else {
             panic!("Expected a single cancel command");
         };
         let command::Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(attrs) =
