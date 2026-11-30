@@ -40,14 +40,7 @@ impl ReadDone {
         match answer {
             Ok(ReadPage { response, more }) => {
                 let after = if more { After::More } else { After::Unknown };
-                Self::page(
-                    stream,
-                    seq,
-                    after_offset,
-                    response.records,
-                    response.last_offset,
-                    after,
-                )
+                Self::page(stream, seq, after_offset, response.records, after)
             }
             Err(failure) => {
                 let result = stream_read_result::Result::Failure(failure);
@@ -58,15 +51,7 @@ impl ReadDone {
 
     // Keep the cursor unchanged so the next read skips no Records.
     pub(crate) fn cut(stream: &StreamRef, seq: u32, after_offset: Vec<u8>) -> Self {
-        let last_offset = after_offset.clone();
-        let mut done = Self::page(
-            stream,
-            seq,
-            after_offset,
-            vec![],
-            last_offset,
-            After::AsBefore,
-        );
+        let mut done = Self::page(stream, seq, after_offset, vec![], After::AsBefore);
         done.set_wait_cut();
         done
     }
@@ -94,13 +79,11 @@ impl ReadDone {
         seq: u32,
         after_offset: Vec<u8>,
         records: Vec<StreamRecord>,
-        last_offset: Vec<u8>,
         after: After,
     ) -> Self {
         let mut page = StreamReadPage {
             // The runtime cuts a page to the `max_records` of its read, which is an `i32`.
             record_count: records.len() as u32,
-            last_offset,
             ..Default::default()
         };
         if !records.is_empty() {
@@ -148,7 +131,6 @@ pub(crate) fn read_job(entry: &StreamReadResult, records: Vec<StreamRecord>) -> 
     let status = entry.result.as_ref().map(|result| match result {
         stream_read_result::Result::Page(page) => resolve_stream_read::Status::Page(StreamPage {
             records,
-            last_offset: page.last_offset.clone(),
             wait_cut: page.wait_cut,
         }),
         stream_read_result::Result::Failure(failure) => {

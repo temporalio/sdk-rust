@@ -2916,14 +2916,13 @@ fn replayed(
 }
 
 /// Returns a job as `append 3`, `append 3 failed`, `read 2 failed`, `local 2`, `activity 1
-/// cancelled` or the name of its kind. A page has its number of Records and its `last_offset`, as
-/// in `read 2 1 [5]`.
+/// cancelled` or the name of its kind. A page has its number of Records, as in `read 2 1`.
 fn summary(job: &Job) -> String {
     match job {
         Job::ResolveStreamRead(ResolveStreamRead {
             seq,
             status: Some(resolve_stream_read::Status::Page(page)),
-        }) => format!("read {seq} {} {:?}", page.records.len(), page.last_offset),
+        }) => format!("read {seq} {}", page.records.len()),
         Job::ResolveStreamRead(read) => format!("read {} failed", read.seq),
         Job::ResolveStreamAppend(ResolveStreamAppend {
             seq,

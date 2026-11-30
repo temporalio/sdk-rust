@@ -290,7 +290,6 @@ mod tests {
             record_count: 2,
             digest: vec![0xab; 16],
             record_bytes: 40,
-            last_offset: offset(43),
             wait_cut: true,
         });
         let failed = stream_read_result::Result::Failure(StreamFailure {
@@ -312,7 +311,7 @@ mod tests {
             r#"{"reads":[{"seq":5,"stream_id":"orders","store":"redis","activation_index":2,"#,
             r#""after_offset":"0000000000000029","result":{"page":{"record_count":2,"#,
             r#""digest":"abababababababababababababababab","record_bytes":40,"#,
-            r#""last_offset":"000000000000002b","wait_cut":true}}},"#,
+            r#""wait_cut":true}}},"#,
             r#"{"seq":6,"stream_id":"orders","store":"redis","activation_index":2,"#,
             r#""after_offset":"","result":{"failure":{"#,
             r#""reason":"STREAM_ERROR_REASON_EXPIRED","message":"Trimmed"}}}]}"#,
@@ -421,12 +420,9 @@ mod tests {
                 seq: 99,
                 stream_id: "é\n\"".into(),
                 store: "mem".into(),
-                after_offset: vec![],
+                after_offset: vec![0xff; 1024],
                 activation_index: MAX_ACTIVATION,
-                result: Some(stream_read_result::Result::Page(StreamReadPage {
-                    last_offset: vec![0xff; 1024],
-                    ..Default::default()
-                })),
+                result: Some(stream_read_result::Result::Page(StreamReadPage::default())),
             }],
         };
         let cases = [

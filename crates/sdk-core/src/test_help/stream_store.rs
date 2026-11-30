@@ -394,11 +394,7 @@ impl StreamStore for MemoryStore {
                         .take(request.max_records.max(1) as usize)
                         .cloned()
                         .collect();
-                    ReadRecordsResponse {
-                        last_offset: (records.last())
-                            .map_or(request.after_offset.clone(), |r| r.offset.clone()),
-                        records,
-                    }
+                    ReadRecordsResponse { records }
                 };
                 if !page.records.is_empty() {
                     return Ok(page);

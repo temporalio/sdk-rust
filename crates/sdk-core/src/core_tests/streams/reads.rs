@@ -1,7 +1,6 @@
 //! The Stream reads of Workflow code, through a Worker on a mock server. These tests need the real
 //! machinery of a Worker, such as the completion of a task while a read runs, or a replay.
-//! Workflow code reads a Stream with one read for each page, from the `last_offset` of the page
-//! before.
+//! Workflow code starts each page after the last Record it received.
 
 use super::*;
 use crate::worker::{WorkflowErrorType, streams::peeked_read_marker};
@@ -120,8 +119,8 @@ fn page_of(read: &ResolveStreamRead) -> Option<&StreamPage> {
 /// Returns the read that goes on after the page of `read`, with the next seq. Returns `None` if
 /// the read gave no Record, or the last one of its Stream, so Workflow code stops reading.
 fn next_read(read: &ResolveStreamRead, wait: Duration) -> Option<ReadStream> {
-    let page = page_of(read).filter(|page| !page.records.is_empty())?;
-    Some(self::read(read.seq + 1, "s", &page.last_offset, wait))
+    let last = page_of(read)?.records.last()?;
+    Some(self::read(read.seq + 1, "s", &last.offset, wait))
 }
 
 /// Returns true if `activation` has the result of a read after which Workflow code stops reading.
@@ -287,7 +286,7 @@ async fn a_read_with_no_answer_ends_at_its_limit_or_in_the_next_task(#[case] cas
     let sent = run.sent();
     match case {
         NoAnswer::StoreHolds => {
-            assert!(page.records.is_empty() && page.last_offset.is_empty());
+            assert!(page.records.is_empty());
             assert!(page.wait_cut);
             assert_eq!(sent.len(), 1);
             // The Store's wait leaves room for the answer before the read limit at 250 ms.
@@ -2306,7 +2305,7 @@ fn two_pages_then_a_timer(activation: &WorkflowActivation) -> Vec<Command> {
         .filter_map(|result| {
             let page = page_of(result)?;
             Some(match result.seq {
-                1 => one(read(2, "s", &page.last_offset, Duration::ZERO)),
+                1 => one(read(2, "s", &page.records.last()?.offset, Duration::ZERO)),
                 _ => timer(1),
             })
         })
@@ -2529,9 +2528,9 @@ async fn a_drain_that_crosses_the_read_limit_ends_with_no_wait(#[case] wait: Dur
             _ => (results(activation))
                 .filter_map(|result| {
                     let page = page_of(result)?;
-                    Some(match page.records.is_empty() {
-                        true => complete(),
-                        false => read(result.seq + 1, "s", &page.last_offset, wait).into(),
+                    Some(match page.records.last() {
+                        None => complete(),
+                        Some(last) => read(result.seq + 1, "s", &last.offset, wait).into(),
                     })
                 })
                 .collect(),
@@ -2636,10 +2635,12 @@ async fn a_read_outage_after_a_cut_page_fails_the_task_and_forces_no_task() {
             return vec![one(1, &[])];
         }
         (results(activation))
-            .map(|result| match page_of(result) {
-                Some(page) => one(result.seq + 1, &page.last_offset),
-                None => complete(),
-            })
+            .map(
+                |result| match page_of(result).and_then(|page| page.records.last()) {
+                    Some(last) => one(result.seq + 1, &last.offset),
+                    None => complete(),
+                },
+            )
             .collect()
     };
     // About eight read limits of 250 ms.
@@ -2815,10 +2816,8 @@ fn reads_on_with_a_timer(
         _ => (results(activation))
             .filter_map(|result| {
                 let page = page_of(result)?;
-                Some(match result.seq {
-                    1 if !page.records.is_empty() => {
-                        vec![timer(1), read(2, &page.last_offset).into()]
-                    }
+                Some(match (result.seq, page.records.last()) {
+                    (1, Some(last)) => vec![timer(1), read(2, &last.offset).into()],
                     _ => vec![complete()],
                 })
             })
