@@ -1318,7 +1318,7 @@ enum NeverJoined {
 #[case(NeverJoined::ChunkingOff)]
 #[case(NeverJoined::WithACommand)]
 #[tokio::test]
-async fn a_forced_completion_that_a_replay_never_joins_has_no_empty_marker(
+async fn a_forced_completion_records_pending_writes_even_when_replay_keeps_the_task_boundary(
     #[case] case: NeverJoined,
 ) {
     let store = store(&["s"]).await;
@@ -1351,10 +1351,15 @@ async fn a_forced_completion_that_a_replay_never_joins_has_no_empty_marker(
     };
     assert!(last.force_create_new_workflow_task);
     let types = match case {
-        NeverJoined::ChunkingOff => vec![],
-        NeverJoined::WithACommand => vec![CommandType::StartTimer],
+        NeverJoined::ChunkingOff => vec![CommandType::RecordMarker],
+        NeverJoined::WithACommand => vec![CommandType::StartTimer, CommandType::RecordMarker],
     };
     assert_eq!(command_types(last), types);
+    let origin = super::markers(last)[0].pending_origin.unwrap();
+    assert_eq!(
+        (origin.workflow_task_id, origin.first_seq, origin.last_seq),
+        (3, 1, 1)
+    );
     run.worker.drain_pollers_and_shutdown_ref().await;
     store.release();
 }
