@@ -43,9 +43,8 @@ relevant information.
 * [lang-internal] The experimental `temporalio-streams` crate provides the `StreamStore` trait,
   a validating `StreamRuntime` and `StoreLimits` for checking batches before dispatch.
 * [lang-internal] `ReadStream` returns one Store page in a `ResolveStreamRead` job.
-  Resume after the last returned Record or keep the same offset after an empty page.
-  `StreamSettings::read_time` bounds the wait in one Workflow Task. Read markers store the starting
-  offset, Record count and digest. Replay reads those Records again and verifies the digest.
+  `StreamSettings::read_time` bounds the wait in one Workflow Task. Read markers store offsets,
+  the Record count and a digest. Replay reads those Records again and verifies the digest.
 * Stream metrics record Store calls by `stream_store` and failures by
   `failure_reason`. Live append and read counters exclude replay. Replay Store reads have
   separate `stream_replay_read_total`, `stream_replay_read_execution_failed`,
