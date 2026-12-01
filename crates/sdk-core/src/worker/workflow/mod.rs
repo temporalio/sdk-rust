@@ -1539,7 +1539,6 @@ impl ValidatedCompletion {
 }
 
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant)]
 pub(crate) enum LocalResolution {
     LocalActivity(LocalActivityResolution),
     Stream(StreamResolution),

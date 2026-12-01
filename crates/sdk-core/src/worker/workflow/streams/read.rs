@@ -10,11 +10,22 @@ use temporalio_streams::{
     record::field_len,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum After {
+    /// The Store returned Records after the page.
+    More,
+    /// The Store answered, and Core doesn't know if more Records follow.
+    Unknown,
+    /// Core made the result at the read limit, so it says nothing new.
+    AsBefore,
+}
+
 #[derive(Debug)]
 pub(crate) struct ReadDone {
     /// The marker entry, with an activation index of 0 until an activation takes it.
     pub(crate) entry: StreamReadResult,
     pub(crate) records: Vec<StreamRecord>,
+    pub(crate) after: After,
 }
 
 impl ReadDone {
@@ -25,13 +36,27 @@ impl ReadDone {
         answer: Result<ReadPage, StreamFailure>,
     ) -> Self {
         match answer {
-            Ok(ReadPage { response, .. }) => {
-                Self::page(stream, seq, after_offset, response.records)
+            Ok(ReadPage { response, more }) => {
+                let after = if more { After::More } else { After::Unknown };
+                Self::page(stream, seq, after_offset, response.records, after)
             }
             Err(failure) => {
                 let result = stream_read_result::Result::Failure(failure);
-                Self::of(stream, seq, after_offset, result, vec![])
+                Self::of(stream, seq, after_offset, result, vec![], After::Unknown)
             }
+        }
+    }
+
+    // Keep the cursor unchanged so the next read skips no Records.
+    pub(crate) fn cut(stream: &StreamRef, seq: u32, after_offset: Vec<u8>) -> Self {
+        let mut done = Self::page(stream, seq, after_offset, vec![], After::AsBefore);
+        done.set_wait_cut();
+        done
+    }
+
+    pub(crate) fn set_wait_cut(&mut self) {
+        if let Some(stream_read_result::Result::Page(page)) = &mut self.entry.result {
+            page.wait_cut = true;
         }
     }
 
@@ -52,6 +77,7 @@ impl ReadDone {
         seq: u32,
         after_offset: Vec<u8>,
         records: Vec<StreamRecord>,
+        after: After,
     ) -> Self {
         let mut page = StreamReadPage {
             // The runtime cuts a page to the `max_records` of its read, which is an `i32`.
@@ -62,7 +88,7 @@ impl ReadDone {
             page.record_bytes = record_bytes(&records) as u64;
         }
         let result = stream_read_result::Result::Page(page);
-        Self::of(stream, seq, after_offset, result, records)
+        Self::of(stream, seq, after_offset, result, records, after)
     }
 
     fn of(
@@ -71,6 +97,7 @@ impl ReadDone {
         after_offset: Vec<u8>,
         result: stream_read_result::Result,
         records: Vec<StreamRecord>,
+        after: After,
     ) -> Self {
         let entry = StreamReadResult {
             seq,
@@ -80,7 +107,11 @@ impl ReadDone {
             after_offset,
             result: Some(result),
         };
-        Self { entry, records }
+        Self {
+            entry,
+            records,
+            after,
+        }
     }
 }
 

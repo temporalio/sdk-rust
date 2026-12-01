@@ -65,6 +65,8 @@ struct State {
     streams: HashMap<String, Stream>,
     requests: Vec<Request>,
     held: HashSet<Op>,
+    /// The held calls of each kind that may go on, one for each.
+    passes: HashMap<Op, usize>,
     panic_once: HashSet<Op>,
     held_streams: HashSet<String>,
     failures: HashMap<Op, (AnyError, usize)>,
@@ -94,9 +96,19 @@ impl MemoryStore {
         self.state.lock().held.insert(op);
     }
 
+    /// Lets `count` held calls of `op` go on, each that arrives while the hold lasts. A call that
+    /// stops while it waits takes none.
+    pub fn pass(&self, op: Op, count: usize) {
+        *self.state.lock().passes.entry(op).or_default() += count;
+        self.released.send_modify(|count| *count += 1);
+    }
+
     /// Lets each held call go on, and ends the holds.
     pub fn release(&self) {
-        self.state.lock().held.clear();
+        let mut state = self.state.lock();
+        state.held.clear();
+        state.passes.clear();
+        drop(state);
         self.released.send_modify(|count| *count += 1);
     }
 
@@ -177,7 +189,20 @@ impl MemoryStore {
             state.held.contains(&op)
         };
         if held {
-            let _ = released.changed().await;
+            loop {
+                {
+                    let mut state = self.state.lock();
+                    if !state.held.contains(&op) {
+                        break;
+                    }
+                    let passes = state.passes.entry(op).or_default();
+                    if *passes > 0 {
+                        *passes -= 1;
+                        break;
+                    }
+                }
+                let _ = released.changed().await;
+            }
         }
         while self.state.lock().held_streams.contains(&id) {
             let _ = released.changed().await;
