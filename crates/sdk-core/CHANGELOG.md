@@ -41,6 +41,8 @@ relevant information.
   a validating `StreamRuntime` and `StoreLimits` for checking batches before dispatch.
 
 ### Fixed
+* Local Activity retries now stop when the ScheduleToClose deadline expires between in-process attempts.
+
 * Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,
   matching live execution.
 
