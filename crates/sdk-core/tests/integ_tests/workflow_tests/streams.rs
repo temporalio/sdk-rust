@@ -2,7 +2,7 @@
 //! gives out the Workflow Tasks, so these tests check the Producer and attempt rules against the
 //! attempts that a real server counts.
 
-mod reads;
+pub(crate) mod reads;
 
 use crate::common::CoreWfStarter;
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -42,9 +42,9 @@ use temporalio_streams::{
     record::StoreLimits,
 };
 
-const STORE: &str = "mem";
+pub(crate) const STORE: &str = "mem";
 
-fn stream() -> StreamRef {
+pub(crate) fn stream() -> StreamRef {
     StreamRef {
         id: "s".to_string(),
         store: STORE.to_string(),
@@ -52,7 +52,7 @@ fn stream() -> StreamRef {
 }
 
 /// Returns a Store with the empty Stream `s`, and its runtime for a Worker.
-async fn store() -> (Arc<MemoryStore>, StreamRuntimes) {
+pub(crate) async fn store() -> (Arc<MemoryStore>, StreamRuntimes) {
     let store = Arc::new(MemoryStore::default());
     let create = CreateStreamRequest {
         stream_id: "s".to_string(),
