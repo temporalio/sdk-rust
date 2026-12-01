@@ -1,8 +1,38 @@
-use std::{sync::Arc, time::Duration};
-use temporalio_common::protos::{
-    coresdk::{AsJsonPayloadExt, workflow_activation::WorkflowActivation},
-    temporal::api::history::v1::{
-        History, TimerStartedEventAttributes, WorkflowExecutionCompletedEventAttributes,
+use crate::common::{get_integ_client, integ_namespace};
+use futures_util::{StreamExt, stream};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use temporalio_client::{
+    NamespacedClient, UntypedSignal, UntypedWorkflow, WorkflowSignalOptions, WorkflowStartOptions,
+    WorkflowTerminateOptions, grpc::WorkflowService,
+};
+use temporalio_common::{
+    data_converters::RawValue,
+    protos::{
+        coresdk::{
+            AsJsonPayloadExt,
+            workflow_activation::{WorkflowActivation, workflow_activation_job::Variant},
+            workflow_completion::WorkflowActivationCompletion,
+        },
+        temporal::api::{
+            common::v1::WorkflowExecution,
+            enums::v1::EventType,
+            history::v1::{
+                History, TimerStartedEventAttributes, WorkflowExecutionCompletedEventAttributes,
+            },
+            sdk::v1::WorkflowTaskCompletedMetadata,
+            taskqueue::v1::TaskQueue,
+            workflowservice::v1::{
+                GetWorkflowExecutionHistoryRequest, PollWorkflowTaskQueueRequest,
+                RespondWorkflowTaskCompletedRequest,
+            },
+        },
     },
 };
 use temporalio_macros::{activities, workflow, workflow_methods};
@@ -14,8 +44,9 @@ use temporalio_sdk::{
 };
 use temporalio_sdk_core::{
     replay::{DEFAULT_WORKFLOW_TYPE, TestHistoryBuilder},
-    test_help::CoreInternalFlags,
+    test_help::{CoreInternalFlags, MocksHolder, WorkerExt, mock_worker, mock_worker_client},
 };
+use tonic::IntoRequest;
 
 struct HeartbeatActivity;
 
@@ -143,4 +174,230 @@ async fn workflow_task_chunking_replays_compatible_histories(#[case] unchunked: 
         .replay_workflow(heartbeat_history(unchunked).into())
         .await
         .unwrap();
+}
+
+#[rstest::rstest]
+#[case::chunked(false)]
+#[case::unchunked(true)]
+#[tokio::test]
+async fn stale_cache_miss_replays_server_history_newer_than_polled_task(#[case] unchunked: bool) {
+    const HISTORY_PAGE_SIZE: i32 = 20;
+    const PAGE_FILLER_SIGNALS: usize = 32;
+
+    // Keep Cloud setup latency out of the replay deadline.
+    let (handle, stale, mut pages, expired) =
+        tokio::time::timeout(Duration::from_secs(300), async {
+            let client = get_integ_client(integ_namespace(), None).await;
+            let namespace = client.namespace().to_owned();
+            let workflow_id = format!("stale-cache-miss-{}", uuid::Uuid::new_v4());
+            let task_queue = TaskQueue {
+                name: workflow_id.clone(),
+                ..Default::default()
+            };
+            let handle = client
+                .start_workflow(
+                    UntypedWorkflow::new(DEFAULT_WORKFLOW_TYPE),
+                    RawValue::empty(),
+                    WorkflowStartOptions::new(task_queue.name.clone(), workflow_id.clone())
+                        .task_timeout(Duration::from_secs(5))
+                        .build(),
+                )
+                .await
+                .unwrap();
+            let execution = WorkflowExecution {
+                workflow_id,
+                run_id: handle.run_id().unwrap().to_owned(),
+            };
+            let poll = async || {
+                client
+                    .clone()
+                    .poll_workflow_task_queue(
+                        PollWorkflowTaskQueueRequest {
+                            namespace: namespace.clone(),
+                            task_queue: Some(task_queue.clone()),
+                            identity: "stale-cache-miss".to_owned(),
+                            ..Default::default()
+                        }
+                        .into_request(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_inner()
+            };
+            let signal = |name: &str| {
+                handle.signal(
+                    UntypedSignal::new(name.to_owned()),
+                    RawValue::empty(),
+                    WorkflowSignalOptions::default(),
+                )
+            };
+            let complete = async |task_token, sdk_metadata, return_new_workflow_task| {
+                client
+                    .clone()
+                    .respond_workflow_task_completed(
+                        RespondWorkflowTaskCompletedRequest {
+                            namespace: namespace.clone(),
+                            task_token,
+                            identity: "stale-cache-miss".to_owned(),
+                            force_create_new_workflow_task: true,
+                            return_new_workflow_task,
+                            sdk_metadata,
+                            ..Default::default()
+                        }
+                        .into_request(),
+                    )
+                    .await
+                    .map(|response| response.into_inner().workflow_task)
+            };
+            let first = poll().await;
+            signal("polled").await.unwrap();
+            // The inline follow-up contains incremental history, just like a sticky poll.
+            let stale = complete(
+                first.task_token,
+                unchunked.then_some(WorkflowTaskCompletedMetadata {
+                    core_used_flags: vec![CoreInternalFlags::DisableWorkflowTaskChunking as u32],
+                    ..Default::default()
+                }),
+                true,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(stale.previous_started_event_id, first.started_event_id);
+            assert!(stale.history.as_ref().unwrap().events[0].event_id > 1);
+            assert!(stale.next_page_token.is_empty());
+
+            // A buffered signal makes the timeout and retry visible in persisted history.
+            signal("after-timeout").await.unwrap();
+            let retry = poll().await;
+            signal("later").await.unwrap();
+            let next = complete(retry.task_token, None, true)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(next.started_event_id > stale.started_event_id);
+            signal("last").await.unwrap();
+            complete(next.task_token, None, false).await.unwrap();
+            // Leave the replacement task unpolled so signals persist and history cannot gain a
+            // start-to-close timeout while we fetch its pages.
+            stream::iter(0..PAGE_FILLER_SIGNALS)
+                .for_each_concurrent(8, |_| async { signal("padding").await.unwrap() })
+                .await;
+
+            let mut pages = VecDeque::new();
+            let mut token = vec![];
+            loop {
+                let response = client
+                    .clone()
+                    .get_workflow_execution_history(
+                        GetWorkflowExecutionHistoryRequest {
+                            namespace: namespace.clone(),
+                            execution: Some(execution.clone()),
+                            next_page_token: token.clone(),
+                            maximum_page_size: HISTORY_PAGE_SIZE,
+                            ..Default::default()
+                        }
+                        .into_request(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_inner();
+                let next = response.next_page_token.clone();
+                pages.push_back((token, response));
+                if next.is_empty() {
+                    break;
+                }
+                token = next;
+            }
+            assert!(pages.len() > 1, "fresh history must span server pages");
+            let events = || {
+                pages
+                    .iter()
+                    .flat_map(|(_, response)| &response.history.as_ref().unwrap().events)
+            };
+            assert!(events().any(|event| event.event_type() == EventType::WorkflowTaskTimedOut));
+            assert!(
+                events().any(|event| {
+                    event.event_id == next.started_event_id
+                        && event.event_type() == EventType::WorkflowTaskStarted
+                }),
+                "paginated history must include the later workflow task"
+            );
+            let expired = complete(stale.task_token.clone(), None, false)
+                .await
+                .unwrap_err();
+            assert_eq!(expired.code(), tonic::Code::NotFound);
+            (handle, stale, pages, expired)
+        })
+        .await
+        .expect("server history setup timed out");
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let total_pages = pages.len();
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let count = fetches.clone();
+        // Preserve the server's poll IDs and page cuts while controlling when Core sees them.
+        let mut mock = mock_worker_client();
+        mock.expect_get_workflow_execution_history()
+            .returning(move |_, _, token| {
+                let (expected_token, response) =
+                    pages.pop_front().expect("unexpected extra page fetch");
+                assert_eq!(token, expected_token);
+                count.fetch_add(1, Ordering::Relaxed);
+                Ok(response)
+            });
+        let stale_token = stale.task_token.clone();
+        let count = fetches.clone();
+        mock.expect_complete_workflow_task()
+            .times(1)
+            .returning(move |request, _| {
+                assert_eq!(count.load(Ordering::Relaxed), total_pages);
+                assert_eq!(request.task_token.into_inner(), stale_token);
+                Err(expired.clone())
+            });
+        mock.expect_fail_workflow_task()
+            .returning(|_, _, failure| panic!("server history failed replay: {failure:?}"));
+        let mocks =
+            MocksHolder::from_wft_stream(mock, stream::iter([stale]).chain(stream::pending()));
+        let core = mock_worker(mocks);
+        let initial = core.poll_workflow_activation().await.unwrap();
+        assert!(initial.is_replaying);
+        assert!(
+            fetches.load(Ordering::Relaxed) < total_pages,
+            "server history must be adopted before all pages are fetched"
+        );
+        core.complete_workflow_activation(WorkflowActivationCompletion::empty(initial.run_id))
+            .await
+            .unwrap();
+        let mut signals = 0;
+        loop {
+            let activation = core.poll_workflow_activation().await.unwrap();
+            let eviction = activation.eviction_reason().is_some();
+            for job in &activation.jobs {
+                if matches!(job.variant, Some(Variant::SignalWorkflow(_))) {
+                    signals += 1;
+                }
+            }
+            core.complete_workflow_activation(WorkflowActivationCompletion::empty(
+                activation.run_id,
+            ))
+            .await
+            .unwrap();
+            if eviction {
+                break;
+            }
+        }
+        assert_eq!(signals, PAGE_FILLER_SIGNALS + 4);
+        core.drain_pollers_and_shutdown().await;
+        handle
+            .terminate(
+                WorkflowTerminateOptions::builder()
+                    .reason("stale cache miss verification completed".to_owned())
+                    .build(),
+            )
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("history replay timed out");
 }

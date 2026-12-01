@@ -97,8 +97,6 @@ pub(super) struct ManagedRun {
     /// is fixed.
     recorded_span_ids: HashSet<tracing::Id>,
     metrics: MetricsContext,
-    /// We store the paginator used for our own run's history fetching
-    paginator: Option<HistoryPaginator>,
     completion_waiting_on_page_fetch: Option<RunActivationCompletion>,
     config: Arc<WorkerConfig>,
 }
@@ -122,7 +120,6 @@ impl ManagedRun {
             trying_to_evict: None,
             recorded_span_ids: Default::default(),
             metrics,
-            paginator: None,
             completion_waiting_on_page_fetch: None,
             config,
         };
@@ -223,7 +220,7 @@ impl ManagedRun {
             pending_queries.push(lq);
         }
 
-        self.paginator = Some(pwft.paginator);
+        self.wfm.machines.set_history_paginator(pwft.paginator);
         self.wft = Some(OutstandingTask {
             info: wft_info,
             pending_queries,
@@ -361,6 +358,15 @@ impl ManagedRun {
             Ok(Some(ActivationOrAuto::LangActivation(
                 self.wfm.get_next_activation()?,
             )))
+        } else if !self.am_broken
+            && self.wfm.machines.replaying
+            && !self.wfm.ready_to_apply_next_wft()
+        {
+            // Replay can exhaust a page without producing jobs. Autocomplete reaches the same
+            // fetch path as a language completion, without running workflow code again.
+            Ok(Some(ActivationOrAuto::Autocomplete {
+                run_id: self.run_id().to_string(),
+            }))
         } else if self.waiting_on_la.is_some()
             && self.wfm.machines.outstanding_local_activity_count() == 0
         {
@@ -526,8 +532,11 @@ impl ManagedRun {
             // Verify we can actually apply the next workflow task, which will happen as part of
             // applying the completion to machines. If we can't, return early indicating we need
             // to fetch a page.
-            if !is_forced_failure && !self.wfm.ready_to_apply_next_wft() {
-                return if let Some(paginator) = self.paginator.take() {
+            if !activation_was_only_eviction
+                && !is_forced_failure
+                && !self.wfm.ready_to_apply_next_wft()
+            {
+                return if let Some(paginator) = self.wfm.machines.start_history_fetch() {
                     debug!("Need to fetch a history page before next WFT can be applied");
                     self.completion_waiting_on_page_fetch = Some(rac);
                     Err(Box::new(NextPageReq {
@@ -599,9 +608,8 @@ impl ManagedRun {
         update: HistoryUpdate,
         paginator: HistoryPaginator,
     ) -> Result<Option<FulfillableActivationComplete>, RunUpdateErr> {
-        self.paginator = Some(paginator);
         if let Some(d) = self.completion_waiting_on_page_fetch.take() {
-            self._process_completion(d, Some(update))
+            self._process_completion(d, Some((paginator, update)))
         } else {
             dbg_panic!(
                 "Shouldn't be possible to be applying a next-page-fetch update when \
@@ -612,6 +620,27 @@ impl ManagedRun {
                     .to_string(),
             )))
         }
+    }
+
+    pub(super) fn failed_page_completion(
+        &mut self,
+        paginator: HistoryPaginator,
+        err: tonic::Status,
+    ) -> RunUpdateAct {
+        let Some(completion) = self.completion_waiting_on_page_fetch.take() else {
+            dbg_panic!("History page fetch failed without a pending completion");
+            return None;
+        };
+        self.wfm
+            .machines
+            .restore_history_after_fetch(paginator, None);
+        self.failed_completion(
+            WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure,
+            EvictionReason::PaginationOrHistoryFetch,
+            Failure::application_failure(format!("Fetching history failed: {err:?}"), false).into(),
+            true,
+            completion.resp_chan,
+        )
     }
 
     /// Called whenever either core lang cannot complete a workflow activation. EX: Nondeterminism
@@ -769,7 +798,7 @@ impl ManagedRun {
     fn _process_completion(
         &mut self,
         completion: RunActivationCompletion,
-        update_from_new_page: Option<HistoryUpdate>,
+        mut fetched_history: Option<(HistoryPaginator, HistoryUpdate)>,
     ) -> Result<Option<FulfillableActivationComplete>, RunUpdateErr> {
         let completing_heartbeat_autocomplete =
             matches!(self.activation, Some(OutstandingActivation::Autocomplete))
@@ -790,8 +819,8 @@ impl ManagedRun {
 
         self.wfm.machines.add_lang_used_flags(completion.used_flags);
 
-        // Eviction must not advance the machines, but completed normal activations may have
-        // buffered output while waiting on other LAs. Preserve that output before removing the run.
+        // Completed normal activations may have buffered output while waiting on local
+        // activities. Preserve that output before removing the run.
         if completion.activation_was_eviction {
             return Ok(Some(self.prepare_complete_resp(
                 completion.resp_chan,
@@ -801,19 +830,14 @@ impl ManagedRun {
         }
 
         let outcome = (|| {
-            // Send commands from lang into the machines then check if the workflow run needs
-            // another activation and mark it if so
             self.wfm.push_commands_and_iterate(completion.commands)?;
-            if let Some(update) = update_from_new_page {
-                self.wfm.feed_history_from_new_page(update)?;
+            if let Some((paginator, update)) = fetched_history.take() {
+                // Commands may have queued another activation whose results replay needs.
+                self.wfm.machines.install_fetched_history(paginator, update);
             }
-            // Don't bother applying the next task if we're evicting at the end of this activation
-            // or are otherwise broken. After a forced failure, lang sent none of the commands the
-            // next task's history records, so applying it would fail the workflow again.
-            if !completion.activation_was_eviction
-                && !self.am_broken
-                && !completion.is_forced_failure
-            {
+            // After a forced failure, lang sent none of the commands the next task's history
+            // records, so applying it would fail the workflow again.
+            if !self.am_broken && !completion.is_forced_failure {
                 self.wfm.apply_next_task_if_ready()?;
             }
             let mut new_local_acts = self.wfm.drain_queued_local_activities();
@@ -837,6 +861,13 @@ impl ManagedRun {
                 Ok(Some((completion.start_time, wft_timeout)))
             }
         })();
+
+        // If command processing failed before installing the page, recover the unread events.
+        if let Some((paginator, update)) = fetched_history {
+            self.wfm
+                .machines
+                .restore_history_after_fetch(paginator, Some(update));
+        }
 
         match outcome {
             Ok(None) => {
@@ -992,23 +1023,6 @@ impl ManagedRun {
     }
 
     pub(super) fn request_eviction(&mut self, info: RequestEvictMsg) -> EvictionRequestResult {
-        // If we were waiting on a page fetch and we're getting evicted because fetching failed,
-        // then make sure we allow the completion to proceed, otherwise we're stuck waiting forever.
-        if self.completion_waiting_on_page_fetch.is_some()
-            && matches!(info.reason, EvictionReason::PaginationOrHistoryFetch)
-        {
-            // We just checked it is some, unwrap OK.
-            let c = self.completion_waiting_on_page_fetch.take().unwrap();
-            let run_upd = self.failed_completion(
-                WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure,
-                info.reason,
-                Failure::application_failure(info.message, false).into(),
-                true,
-                c.resp_chan,
-            );
-            return EvictionRequestResult::EvictionRequested(run_upd);
-        }
-
         if !self.activation_is_eviction() && self.trying_to_evict.is_none() {
             let outstanding_las = self.wfm.machines.outstanding_local_activity_count();
             if outstanding_las > 0 && self.config.max_cached_workflows == 0 {
@@ -1616,12 +1630,6 @@ impl WorkflowManager {
         self.get_next_activation()
     }
 
-    /// Update the machines with some events from fetching another page of history. Does *not*
-    /// attempt to pull the next activation, unlike [Self::new_work_from_server].
-    fn feed_history_from_new_page(&mut self, update: HistoryUpdate) -> Result<()> {
-        self.machines.new_history_from_server(update)
-    }
-
     /// Let this workflow know that something we've been waiting locally on has resolved, like a
     /// local activity or side effect
     fn notify_of_local_result(&mut self, resolved: LocalResolution) -> Result<()> {
@@ -1666,7 +1674,7 @@ impl WorkflowManager {
         if self.machines.activation_needed() {
             return Ok(());
         }
-        loop {
+        while self.machines.ready_to_apply_next_wft() {
             let consumed_events = self.machines.apply_next_wft_from_history()?;
 
             if consumed_events == 0 || !self.machines.replaying || self.machines.activation_needed()

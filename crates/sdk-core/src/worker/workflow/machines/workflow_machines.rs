@@ -27,7 +27,7 @@ use crate::{
             CommandAnnotations, CommandID, DrivenWorkflow, HistoryUpdate, InternalFlagsRef,
             LocalResolution, OutgoingJob, ProtoCommandExt, RunBasics, WFCommand, WFCommandVariant,
             WFMachinesError, WorkflowStartedInfo, fatal,
-            history_update::NextWFT,
+            history_update::{HistoryPaginator, NextWFT},
             machines::{
                 HistEventData,
                 activity_state_machine::ActivityMachine,
@@ -100,6 +100,8 @@ pub(crate) struct WorkflowMachines {
     /// kept because the lang side polls & completes for every workflow task, but we do not need
     /// to poll the server that often during replay.
     last_history_from_server: HistoryUpdate,
+    /// The request takes the paginator from here when a history fetch starts.
+    history_paginator: Option<HistoryPaginator>,
     /// The started event ids of the run's failed and timed out workflow tasks.
     failed_wft_started_ids: BTreeSet<i64>,
     /// The newest workflow task in history. When its completed event comes, it becomes
@@ -297,6 +299,7 @@ impl WorkflowMachines {
         };
         Self {
             last_history_from_server: basics.history,
+            history_paginator: None,
             failed_wft_started_ids: BTreeSet::new(),
             last_wft: WftAttempt::default(),
             completed_wft: None,
@@ -364,18 +367,17 @@ impl WorkflowMachines {
         self.protocol_msgs = protocol_messages;
         self.preparing_legacy_query = preparing_legacy_query;
         self.update_only_task = false;
-        self.new_history_from_server(update)?;
+        self.new_history_from_server(update);
+        self.apply_next_wft_from_history()?;
         Ok(())
     }
 
-    pub(crate) fn new_history_from_server(&mut self, mut update: HistoryUpdate) -> Result<()> {
+    fn new_history_from_server(&mut self, mut update: HistoryUpdate) {
         self.note_wft_events(update.get_events());
         update.chunking_disabled |= self.last_history_from_server.chunking_disabled;
         self.last_history_from_server = update;
         self.replaying = self.preparing_legacy_query
             || self.last_history_from_server.previous_wft_started_id > 0;
-        self.apply_next_wft_from_history()?;
-        Ok(())
     }
 
     /// Let this workflow know that something we've been waiting locally on has resolved, like a
@@ -713,6 +715,38 @@ impl WorkflowMachines {
             self.metrics.wf_e2e_latency(rt);
         }
         Ok(())
+    }
+
+    pub(crate) fn set_history_paginator(&mut self, paginator: HistoryPaginator) {
+        self.history_paginator = Some(paginator);
+    }
+
+    pub(crate) fn start_history_fetch(&mut self) -> Option<HistoryPaginator> {
+        let mut paginator = self.history_paginator.take()?;
+        paginator.buffer_unread_history(&mut self.last_history_from_server);
+        Some(paginator)
+    }
+
+    pub(crate) fn install_fetched_history(
+        &mut self,
+        mut paginator: HistoryPaginator,
+        update: HistoryUpdate,
+    ) {
+        paginator.finish_history_fetch(&update);
+        self.set_history_paginator(paginator);
+        self.new_history_from_server(update);
+    }
+
+    pub(crate) fn restore_history_after_fetch(
+        &mut self,
+        mut paginator: HistoryPaginator,
+        update: Option<HistoryUpdate>,
+    ) {
+        let keep_paginator = update.is_some();
+        paginator.restore_unread_history(&mut self.last_history_from_server, update);
+        if keep_paginator {
+            self.set_history_paginator(paginator);
+        }
     }
 
     /// Returns true if machines are ready to apply the next WFT sequence, false if events will need
