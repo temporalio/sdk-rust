@@ -68,6 +68,9 @@ message NamespaceInfo {
         bool standalone_activity_operator_commands = 17;
         // True if the namespace supports batch operations on standalone Nexus operations.
         bool standalone_nexus_operation_batch_operations = 18;
+        // True if the namespace supports attaching NexusHandler-variant callbacks
+        // to standalone Nexus operations.
+        bool standalone_nexus_operation_nexus_handler_callbacks = 19;
     }
 
     // Namespace configured limits
