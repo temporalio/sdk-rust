@@ -1,4 +1,4 @@
-use super::manager::failure_of;
+use super::{digest::digest, manager::failure_of};
 use prost::Message;
 use temporalio_common::protos::coresdk::{
     external_data::{StreamFailure, StreamReadPage, StreamReadResult, stream_read_result},
@@ -87,6 +87,7 @@ impl ReadDone {
             ..Default::default()
         };
         if !records.is_empty() {
+            page.digest = digest(&records);
             page.record_bytes = record_bytes(&records) as u64;
         }
         let result = stream_read_result::Result::Page(page);

@@ -2,7 +2,7 @@
 //! answer, to check how Core deals with a slow or broken Store.
 
 use futures_util::future::BoxFuture;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     time::Duration,
@@ -71,6 +71,14 @@ struct State {
     held_streams: HashSet<String>,
     failures: HashMap<Op, (AnyError, usize)>,
     lost_answers: HashMap<Op, usize>,
+    /// Whether each read that arrives waits at the gate.
+    gating: bool,
+    /// The reads that wait at the gate, by their place in `requests`.
+    gated: HashSet<usize>,
+    /// The number of reads that the gate let go.
+    let_go: usize,
+    /// Whether each read keeps its thread until [`MemoryStore::unblock`].
+    blocking: bool,
 }
 
 /// How many of a Producer's last batches the Store remembers for each Stream. The Store writes a
@@ -88,6 +96,7 @@ pub struct MemoryStore {
     released: watch::Sender<u64>,
     /// Counts the writes, so that a read that waits wakes at each one.
     written: watch::Sender<u64>,
+    unblocked: Condvar,
 }
 
 impl MemoryStore {
@@ -149,6 +158,34 @@ impl MemoryStore {
         self.state.lock().lost_answers.insert(op, times);
     }
 
+    /// Makes each read that arrives while `on` is true wait for [`Self::let_go`], so that a test
+    /// decides the order in which reads of one Stream end.
+    pub fn gate_reads(&self, on: bool) {
+        self.state.lock().gating = on;
+    }
+
+    /// Lets the reads at the places `reads` of [`Self::requests`] pass the gate.
+    pub fn let_go(&self, reads: std::ops::Range<usize>) {
+        (self.state.lock().gated).retain(|at| !reads.contains(at));
+        self.released.send_modify(|count| *count += 1);
+    }
+
+    /// Makes each read keep its thread until [`Self::unblock`], as a Store with a client that
+    /// blocks does.
+    pub fn block_reads(&self) {
+        self.state.lock().blocking = true;
+    }
+
+    pub fn unblock(&self) {
+        self.state.lock().blocking = false;
+        self.unblocked.notify_all();
+    }
+
+    /// Returns the number of reads that passed the gate.
+    pub fn reads_let_go(&self) -> usize {
+        self.state.lock().let_go
+    }
+
     /// Returns each call that the Store got, oldest first.
     pub fn requests(&self) -> Vec<Request> {
         self.state.lock().requests.clone()
@@ -182,11 +219,14 @@ impl MemoryStore {
             Request::Read(read) => read.stream_id.clone(),
         };
         let mut released = self.released.subscribe();
-        let held = {
+        let (held, gated) = {
             let mut state = self.state.lock();
             state.requests.push(request);
             assert!(!state.panic_once.remove(&op), "test Store panic");
-            state.held.contains(&op)
+            let at = state.requests.len() - 1;
+            let gated = (state.gating && op == Op::Read).then_some(at);
+            state.gated.extend(gated);
+            (state.held.contains(&op), gated)
         };
         if held {
             loop {
@@ -203,6 +243,12 @@ impl MemoryStore {
                 }
                 let _ = released.changed().await;
             }
+        }
+        if let Some(at) = gated {
+            while self.state.lock().gated.contains(&at) {
+                let _ = released.changed().await;
+            }
+            self.state.lock().let_go += 1;
         }
         while self.state.lock().held_streams.contains(&id) {
             let _ = released.changed().await;
@@ -334,6 +380,12 @@ impl StreamStore for MemoryStore {
         Box::pin(async move {
             self.arrive(Op::Read, Request::Read(request.clone()))
                 .await?;
+            {
+                let mut state = self.state.lock();
+                while state.blocking {
+                    self.unblocked.wait(&mut state);
+                }
+            }
             let wait = (request.wait).map_or(Duration::ZERO, |wait| wait.try_into().unwrap());
             let until = tokio::time::Instant::now() + wait;
             let mut written = self.written.subscribe();

@@ -42,8 +42,8 @@ use crate::{
             },
             nondeterminism,
             streams::{
-                PeekedMarker, Place, READ_WAIT_SHARE, StreamJob, StreamRequest, StreamSettings,
-                TaskState, WorkflowStreamState, peeked_marker,
+                PeekedMarker, Place, READ_WAIT_SHARE, ReplayReads, StreamJob, StreamRequest,
+                StreamSettings, TaskState, WorkflowStreamState, peeked_marker,
             },
         },
     },
@@ -1212,9 +1212,11 @@ impl WorkflowMachines {
                 DelayedAction::ProtocolMessage(pm) => {
                     self.handle_protocol_message(pm)?;
                 }
-                DelayedAction::StreamMarker(id, data) => {
-                    self.streams.peeked(data.clone(), vec![])?;
-                    self.peeked_stream_markers.insert(id, data);
+                DelayedAction::StreamMarker(event_id, data) => {
+                    let update = &mut self.last_history_from_server;
+                    let records = ReplayReads::take_from(update, event_id);
+                    self.streams.peeked(data.clone(), records)?;
+                    self.peeked_stream_markers.insert(event_id, data);
                 }
             }
         }

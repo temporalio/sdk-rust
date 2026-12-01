@@ -5,7 +5,7 @@ use crate::{
     worker::workflow::{
         managed_run::RunUpdateAct,
         run_cache::RunCache,
-        streams::Streams,
+        streams::{ReplayReader, ReplayReads, StreamRecordsReq, Streams},
         wft_extraction::{HistfetchRC, HistoryFetchReq, WFTExtractorOutput},
         *,
     },
@@ -33,9 +33,12 @@ pub(super) struct WFStream {
     /// Is filled with runs that we decided need to have their history fetched during state
     /// manipulation. Must be drained after handling each input.
     runs_needing_fetching: VecDeque<HistoryFetchReq>,
+    /// The reads of Stream Records that replays need. Must be drained after handling each input.
+    stream_records_reads: VecDeque<StreamRecordsReq>,
 
     history_fetch_refcounter: Arc<HistfetchRC>,
     shutdown_token: CancellationToken,
+    worker_config: Arc<WorkerConfig>,
 
     metrics: MetricsContext,
 }
@@ -90,6 +93,7 @@ impl WFStream {
     ) -> impl Stream<Item = Result<WFStreamOutput, PollError>> {
         let mut state = WFStream {
             buffered_polls_need_cache_slot: Default::default(),
+            worker_config: basics.worker_config.clone(),
             runs: RunCache::new(
                 basics.worker_config.clone(),
                 (basics.sdk_name.clone(), basics.sdk_version.clone()),
@@ -101,6 +105,7 @@ impl WFStream {
             shutdown_token: basics.shutdown_token,
             metrics: basics.metrics,
             runs_needing_fetching: Default::default(),
+            stream_records_reads: Default::default(),
             history_fetch_refcounter: Arc::new(HistfetchRC {}),
         };
         all_inputs
@@ -128,6 +133,25 @@ impl WFStream {
                                     NewOrFetchedComplete::New(Box::new(completion)),
                                 ));
                                 None // completions can return more than one activation
+                            }
+                            LocalInputs::FetchedPageCompletion {
+                                mut paginator,
+                                update,
+                            } if ReplayReads::needed_by(&update) => {
+                                // The machines can peek a marker as soon as they receive its page.
+                                ReplayReader::add_to(&mut paginator, &state.worker_config);
+                                let req = NextPageReq {
+                                    paginator,
+                                    span: Span::current(),
+                                };
+                                state.stream_records_reads.push_back(
+                                    StreamRecordsReq::HistoryPage(
+                                        Box::new(req),
+                                        update,
+                                        state.history_fetch_refcounter.clone(),
+                                    ),
+                                );
+                                None
                             }
                             LocalInputs::FetchedPageCompletion { paginator, update } => {
                                 activations.extend(state.process_completion(
@@ -228,6 +252,7 @@ impl WFStream {
                 Ok(WFStreamOutput {
                     actions: actions.into(),
                     fetch_histories: std::mem::take(&mut state.runs_needing_fetching),
+                    read_stream_records: std::mem::take(&mut state.stream_records_reads),
                 })
             })
             .inspect(|o| {
@@ -260,11 +285,13 @@ impl WFStream {
 
     fn _instantiate_or_update(
         &mut self,
-        pwft: PermittedWFT,
+        mut pwft: PermittedWFT,
     ) -> Result<RunUpdateAct, HistoryFetchReq> {
         // If the run already exists, possibly buffer the work and return early if we can't handle
         // it yet.
-        let pwft = if let Some(rh) = self.runs.get_mut(&pwft.work.execution.run_id) {
+        let mut pwft = if let Some(rh) = self.runs.get_mut(&pwft.work.execution.run_id) {
+            // The task read Records for a new run, if no run existed when it came.
+            ReplayReader::forget(&mut pwft.paginator, &mut pwft.work.update);
             if rh.stream_work_is_stale_for(&pwft.work) {
                 return Ok(rh.evict_for_stale_stream_work(pwft));
             }
@@ -296,6 +323,14 @@ impl WFStream {
                 Box::new(CacheMissFetchReq { original_wft: pwft }),
                 self.history_fetch_refcounter.clone(),
             ));
+        }
+        // A run new to the cache replays its History, so it first reads the Records of its read
+        // markers.
+        if !self.runs.has_run(&run_id) && ReplayReads::needed_by(&pwft.work.update) {
+            ReplayReader::add_to(&mut pwft.paginator, &self.worker_config);
+            let rc = self.history_fetch_refcounter.clone();
+            (self.stream_records_reads).push_back(StreamRecordsReq::NewRun(Box::new(pwft), rc));
+            return Ok(None);
         }
 
         let rur = self.runs.instantiate_or_update(pwft);

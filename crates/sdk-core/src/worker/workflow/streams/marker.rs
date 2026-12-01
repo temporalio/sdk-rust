@@ -92,6 +92,10 @@ pub(crate) fn is_stream_marker(event: &HistoryEvent) -> bool {
     marker_of(event).is_some()
 }
 
+pub(crate) fn is_read_marker(event: &HistoryEvent) -> bool {
+    marker_of(event).is_some_and(|marker| marker.marker_name == STREAM_READ_MARKER_NAME)
+}
+
 /// Decodes a Stream marker event. Returns `None` for any other event, and an error for a marker
 /// that doesn't decode or has a result that Core can't deliver.
 pub(crate) fn peeked_marker(event: &HistoryEvent) -> Option<Result<PeekedMarker, WFMachinesError>> {
@@ -100,6 +104,14 @@ pub(crate) fn peeked_marker(event: &HistoryEvent) -> Option<Result<PeekedMarker,
         STREAM_READ_MARKER_NAME => decode_read(marker).map(PeekedMarker::Read),
         _ => decode_append(marker).map(PeekedMarker::Append),
     })
+}
+
+pub(crate) fn peeked_read_marker(
+    event: &HistoryEvent,
+) -> Option<Result<StreamReadMarkerData, WFMachinesError>> {
+    marker_of(event)
+        .filter(|marker| marker.marker_name == STREAM_READ_MARKER_NAME)
+        .map(decode_read)
 }
 
 fn marker_of(event: &HistoryEvent) -> Option<&MarkerRecordedEventAttributes> {
@@ -336,6 +348,10 @@ mod tests {
         let marker = PeekedMarker::Read(marker);
         let event = event(&marker);
         assert_eq!(peeked_marker(&event), Some(Ok(marker.clone())));
+        let PeekedMarker::Read(data) = marker else {
+            unreachable!("The marker is a read marker");
+        };
+        assert_eq!(peeked_read_marker(&event), Some(Ok(data)));
     }
 
     // The server rejects an event over 2 MB, so Core limits the data of a marker of either kind
