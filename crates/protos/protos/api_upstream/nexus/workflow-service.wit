@@ -143,7 +143,7 @@ interface workflow-service {
   ///   python-type="temporalio.workflow.ExternalWorkflowHandle[WorkflowResult]"
   ///   python="temporalio.workflow.get_external_workflow_handle(request.id, run_id=result.run_id)"
   ///   typescript-type="ExternalWorkflowHandle"
-  ///   typescript-type-import="../../../../workflow"
+  ///   typescript-type-import="../../../../workflow-handle"
   ///   typescript="workflow.getExternalWorkflowHandle(request.id, result.runId ?? undefined)"
   ///   typescript-import="@temporalio/workflow"
   ///   dotnet-type="Temporalio.Workflows.ExternalWorkflowHandle"
@@ -152,6 +152,7 @@ interface workflow-service {
   ///   go="func() (WorkflowExecution, error) { return WorkflowExecution{ID: request.ID, RunID: result.GetRunId()}, nil }()"
   /// @nexus.operation name="SignalWithStartWorkflowExecution"
   /// @nexus.serialization-context python="signal_with_start_workflow_serialization_context" typescript="signalWithStartWorkflowSerializationContext" dotnet="WorkflowServiceSerializationContexts.SignalWithStartWorkflow" go="SignalWithStartWorkflowSerializationContext"
+  /// @nexus.storage-target python="signal_with_start_workflow_storage_target" typescript="signalWithStartWorkflowStorageTarget" dotnet="WorkflowServiceStorageTargets.SignalWithStartWorkflow" go="SignalWithStartWorkflowStorageTarget"
   /// @nexus.context-propagation go="request.headers"
   /// @nexus.experimental
   signal-with-start-workflow: func(
