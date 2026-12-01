@@ -64,6 +64,8 @@ relevant information.
 
 * Calling into a worker after its shutdown has been finalized, such as completing or heartbeating an
   activity that finishes late, now returns an error instead of aborting the process.
+* When configured to fail workflows on nondeterminism, report the failure even if replay still
+  needs more history pages.
 
 ## [0.12.0] - 2026-11-23
 

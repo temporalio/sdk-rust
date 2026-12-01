@@ -535,7 +535,10 @@ impl ManagedRun {
             // Verify we can actually apply the next workflow task, which will happen as part of
             // applying the completion to machines. If we can't, return early indicating we need
             // to fetch a page.
-            if !activation_was_only_eviction && !self.wfm.ready_to_apply_next_wft() {
+            if !activation_was_only_eviction
+                && !is_forced_failure
+                && !self.wfm.ready_to_apply_next_wft()
+            {
                 return if let Some(mut paginator) = self.paginator.take() {
                     debug!("Need to fetch a history page before next WFT can be applied");
                     let unread = self.wfm.machines.take_buffered_history();
