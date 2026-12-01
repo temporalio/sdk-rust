@@ -261,6 +261,9 @@ impl WFStream {
         // If the run already exists, possibly buffer the work and return early if we can't handle
         // it yet.
         let pwft = if let Some(rh) = self.runs.get_mut(&pwft.work.execution.run_id) {
+            if rh.stream_work_is_stale_for(&pwft.work) {
+                return Ok(rh.evict_for_stale_stream_work(pwft));
+            }
             if let Some(w) = rh.buffer_wft_if_outstanding_work(pwft) {
                 w
             } else {
