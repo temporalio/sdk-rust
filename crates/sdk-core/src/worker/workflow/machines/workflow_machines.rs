@@ -100,7 +100,7 @@ pub(crate) struct WorkflowMachines {
     /// kept because the lang side polls & completes for every workflow task, but we do not need
     /// to poll the server that often during replay.
     last_history_from_server: HistoryUpdate,
-    /// The fetch request owns the paginator while a page fetch is in flight.
+    /// The request takes the paginator from here when a history fetch starts.
     history_paginator: Option<HistoryPaginator>,
     /// The started event ids of the run's failed and timed out workflow tasks.
     failed_wft_started_ids: BTreeSet<i64>,
