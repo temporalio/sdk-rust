@@ -41,6 +41,8 @@ relevant information.
   a validating `StreamRuntime` and `StoreLimits` for checking batches before dispatch.
 
 ### Fixed
+* Fixed a local activity dispatch race after workflow cache eviction. A queued start or retry from the old workflow instance could supply the result recorded for the rebuilt instance.
+
 * Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,
   matching live execution.
 
