@@ -13,7 +13,7 @@ use crate::worker::{
     workflow::{
         NextPageReq, PermittedWFT, UnstoredWftFailInfo, WftFailureKind,
         history_update::{HistoryPaginator, HistoryUpdate},
-        wft_extraction::{HistfetchRC, WFTExtractorOutput},
+        wft_extraction::{FetchedPage, HistfetchRC, WFTExtractorOutput},
     },
 };
 use futures_util::{
@@ -63,6 +63,7 @@ pub(crate) type MarkerReads = Vec<Option<Result<Vec<StreamRecord>, ReplayError>>
 #[derive(Debug, Default)]
 pub(crate) struct ReplayReads {
     pub(crate) reads: HashMap<i64, MarkerReads>,
+    pub(crate) unread: Option<i64>,
 }
 
 impl ReplayReads {
@@ -75,8 +76,23 @@ impl ReplayReads {
         (update.stream_reads.as_mut()).map_or_else(Vec::new, |reads| reads.take(event_id))
     }
 
+    pub(crate) fn add_to(self, update: &mut HistoryUpdate) {
+        if let Some(reads) = &mut update.stream_reads {
+            reads.extend(self);
+        }
+    }
+
     pub(crate) fn take(&mut self, event_id: i64) -> MarkerReads {
         self.reads.remove(&event_id).unwrap_or_default()
+    }
+
+    pub(crate) fn unread(&self) -> Option<i64> {
+        self.unread
+    }
+
+    pub(crate) fn extend(&mut self, part: ReplayReads) {
+        self.reads.extend(part.reads);
+        self.unread = part.unread;
     }
 }
 
@@ -86,6 +102,8 @@ impl ReplayReads {
 pub(in crate::worker::workflow) enum StreamRecordsReq {
     /// The first part, for the task of a run new to the cache, before the run replays.
     NewRun(Box<PermittedWFT>, Arc<HistfetchRC>),
+    /// The next part, for a completion of the run that waits for it.
+    NextPart(Box<NextPageReq>, Arc<HistfetchRC>),
     HistoryPage(Box<NextPageReq>, HistoryUpdate, Arc<HistfetchRC>),
 }
 
@@ -105,7 +123,9 @@ impl StreamRecordsReq {
                 };
                 (work.execution.run_id.clone(), Some(info), rc.clone())
             }
-            Self::HistoryPage(req, _, rc) => (req.paginator.run_id.clone(), None, rc.clone()),
+            Self::NextPart(req, rc) | Self::HistoryPage(req, _, rc) => {
+                (req.paginator.run_id.clone(), None, rc.clone())
+            }
         }
     }
 
@@ -118,9 +138,13 @@ impl StreamRecordsReq {
                 ReplayReader::read_first_part(paginator, &mut work.update).await;
                 return WFTExtractorOutput::FetchResult(*pwft, rc);
             }
+            Self::NextPart(mut req, rc) => {
+                let reads = ReplayReader::read_next_part(&mut req.paginator).await;
+                (req, FetchedPage::StreamRecords(reads), rc)
+            }
             Self::HistoryPage(mut req, mut update, rc) => {
                 ReplayReader::read_first_part(&mut req.paginator, &mut update).await;
-                (req, update, rc)
+                (req, FetchedPage::History(update), rc)
             }
         };
         WFTExtractorOutput::NextPage {
@@ -151,6 +175,16 @@ struct UnreadMarker {
     len: usize,
     /// The read entries that need Records from the Store.
     entries: Vec<UnreadEntry>,
+}
+
+impl UnreadMarker {
+    /// Returns the bytes of Records that the entries recorded. History sets them, so they can be
+    /// any size.
+    fn recorded_bytes(&self) -> usize {
+        let bytes =
+            (self.entries.iter()).fold(0, |sum: u64, entry| sum.saturating_add(entry.record_bytes));
+        usize::try_from(bytes).unwrap_or(usize::MAX)
+    }
 }
 
 /// What a replay needs of a read entry to read its Records again.
@@ -213,13 +247,29 @@ impl ReplayReader {
         recorded
     }
 
+    pub(crate) fn has_unread(&self) -> bool {
+        !self.unread.is_empty()
+    }
+
+    /// Reads the Records of the next part of the queue. A part is the next markers while their
+    /// recorded bytes stay within `MAX_REPLAY_PART_BYTES`, and at least one marker.
     pub(crate) async fn read_next(&mut self) -> ReplayReads {
+        let max_bytes = self.runtimes.settings.max_replay_part_bytes();
         let mut reads = ReplayReads::default();
-        let mut entries = vec![];
+        // The read takes markers by their recorded bytes before any Store call, so that the
+        // entries of all the markers that it takes can read at the same time.
+        let (mut entries, mut taken_bytes) = (vec![], 0_usize);
         while let Some(marker) = self.unread.pop_front() {
+            let marker_bytes = marker.recorded_bytes();
+            if !reads.reads.is_empty() && taken_bytes.saturating_add(marker_bytes) > max_bytes {
+                self.unread.push_front(marker);
+                break;
+            }
+            taken_bytes = taken_bytes.saturating_add(marker_bytes);
             (reads.reads).insert(marker.event_id, vec![None; marker.len]);
             entries.extend((marker.entries.into_iter()).map(|entry| (marker.event_id, entry)));
         }
+        reads.unread = self.unread.front().map(|marker| marker.event_id);
         // Each Store has its own deadline, so the outage of one Store ends no read of another.
         let deadlines: HashMap<String, Deadline> = (entries.iter())
             .map(|(_, entry)| (entry.stream.store.clone(), Deadline::default()))
@@ -260,6 +310,16 @@ impl ReplayReader {
             }
             update.stream_reads = Some(reader.read_next().await);
         }
+    }
+
+    async fn read_next_part(paginator: &mut HistoryPaginator) -> ReplayReads {
+        let reader = paginator.stream_reader.as_mut();
+        let reader = reader.expect("A paginator with unread Stream Records has their reader");
+        reader.read_next().await
+    }
+
+    pub(crate) fn has_unread_in(paginator: &HistoryPaginator) -> bool {
+        (paginator.stream_reader.as_ref()).is_some_and(ReplayReader::has_unread)
     }
 
     /// Drops the reader of `paginator` and the Records of `update`. A cached run needs neither,
@@ -442,8 +502,9 @@ mod tests {
         },
         *,
     };
-    use rand::rngs::StdRng;
-    use std::sync::Arc;
+    use parking_lot::Mutex;
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+    use std::sync::{Arc, atomic::Ordering};
     use temporalio_common::protos::{
         constants::STREAM_READ_MARKER_NAME,
         coresdk::external_data::StreamReadMarkerData,
@@ -453,8 +514,30 @@ mod tests {
         },
     };
     use temporalio_streams::{
-        StreamError, StreamRuntime, proto::ReadRecordsRequest as StoreRead, record::StoreLimits,
+        ReadError, ReadReason, StreamError, StreamRuntime, proto::ReadRecordsRequest as StoreRead,
+        record::StoreLimits,
     };
+
+    /// How the Store of a replay differs from the Store of the first run.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Store {
+        Same,
+        /// The Stream lost its last entries.
+        Fewer,
+        /// A Record has another body of the same size.
+        Other,
+        /// Each Record has a larger body.
+        Larger,
+        /// The Stream is gone.
+        Gone,
+        /// Reads fail with `StoreUnavailable`, or get no answer, at random.
+        Outage,
+        /// The Store refuses reads for what this Worker can't do, such as a newer format or a call
+        /// that the Store doesn't support.
+        Refuses,
+        /// The Worker has no runtime for the Store.
+        NoRuntime,
+    }
 
     fn marker_event(event_id: i64, data: &StreamReadMarkerData) -> HistoryEvent {
         let marker = MarkerRecordedEventAttributes {
@@ -506,6 +589,365 @@ mod tests {
             result: Some(stream_read_result::Result::Page(page)),
             ..Default::default()
         }
+    }
+
+    fn page(entry: &StreamReadResult) -> &StreamReadPage {
+        match &entry.result {
+            Some(stream_read_result::Result::Page(page)) => page,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Returns a text of at most `bytes` bytes, and of fewer than 4 less, with characters of one
+    /// to four bytes.
+    fn text(rng: &mut StdRng, bytes: usize) -> String {
+        let mut text = String::new();
+        loop {
+            let char = ['x', 'é', '€', '𝄞'][rng.random_range(0..4)];
+            if text.len() + char.len_utf8() > bytes {
+                return text;
+            }
+            text.push(char);
+        }
+    }
+
+    fn name(rng: &mut StdRng, short: &str) -> String {
+        if rng.random_bool(0.8) {
+            return short.to_string();
+        }
+        let bytes = rng.random_range(4000..=4096);
+        text(rng, bytes)
+    }
+
+    /// Checks that `message` fits the bound of a failure message, and returns true if it was cut.
+    fn fits(message: &str, seed: u64) -> bool {
+        assert!(
+            message.len() <= 4096,
+            "seed {seed}: {} bytes",
+            message.len()
+        );
+        message.ends_with("...")
+    }
+
+    /// When each try of a Store came, and when it failed if it got `StoreUnavailable` or no answer.
+    type Tries = Arc<Mutex<Vec<(Instant, Option<Instant>)>>>;
+
+    /// A Store of a replay, with the Stream that the first run read from it.
+    struct Replayed {
+        kind: Store,
+        stream: StreamRef,
+        /// The Records that the first run read.
+        records: Vec<StreamRecord>,
+        model: Arc<ModelStore>,
+        tries: Tries,
+    }
+
+    /// Makes a Stream, and the Store `store_name` of a random kind that has it now.
+    fn replayed(
+        rng: &mut StdRng,
+        seed: u64,
+        store_name: &str,
+        settings: StreamSettings,
+    ) -> Replayed {
+        let kind = [
+            Store::Same,
+            Store::Fewer,
+            Store::Other,
+            Store::Larger,
+            Store::Gone,
+            Store::Outage,
+            Store::Refuses,
+            Store::NoRuntime,
+        ][rng.random_range(0..8)];
+        // A long Stream gives entries with more Records than one read can ask for.
+        let len = if rng.random_bool(0.05) {
+            rng.random_range(1000..1500u16)
+        } else {
+            rng.random_range(1..60u16)
+        };
+        let mut entries: Vec<Entry> = (0..len)
+            .map(|index| {
+                let offset = (index * 2 + 1).to_be_bytes().to_vec();
+                let size = match rng.random_bool(0.9) {
+                    true => rng.random_range(0..100),
+                    false => rng.random_range(100..4000),
+                };
+                let record = record(&offset, 0, size);
+                let at = Duration::ZERO;
+                Entry { at, record }
+            })
+            .collect();
+        let records = entries.iter().map(|e| e.record.clone()).collect();
+        let stream = StreamRef {
+            id: name(rng, "s"),
+            store: name(rng, store_name),
+        };
+        let refusal = [
+            AnyReason::FormatTooNew,
+            AnyReason::InvalidArgument,
+            AnyReason::Unsupported,
+        ][rng.random_range(0..3)];
+        let bytes = rng.random_range(0..6000);
+        let message = text(rng, bytes);
+        match kind {
+            Store::Fewer => entries.truncate(rng.random_range(0..entries.len())),
+            Store::Other => {
+                let at = rng.random_range(0..entries.len());
+                entries[at].record.body.as_mut().unwrap().data.fill(1);
+            }
+            Store::Larger => {
+                let more = rng.random_range(1..2000);
+                for entry in &mut entries {
+                    entry
+                        .record
+                        .body
+                        .as_mut()
+                        .unwrap()
+                        .data
+                        .extend(vec![0; more]);
+                }
+            }
+            _ => {}
+        }
+        let tries = Tries::default();
+        let kept = tries.clone();
+        let fault = move |rng: &mut StdRng, _: &StoreRead| {
+            let now = Instant::now();
+            let fails = |error| Some(Fault::Fails(error));
+            let (fault, failed) = match kind {
+                Store::Gone => {
+                    let gone = ReadError::operation(ReadReason::NotFound, &message);
+                    (fails(gone), None)
+                }
+                Store::Outage if rng.random_bool(0.3) => {
+                    (fails(StreamError::store_unavailable(&message)), Some(now))
+                }
+                Store::Outage if rng.random_bool(0.2) => {
+                    (Some(Fault::Silent), Some(now + settings.try_deadline))
+                }
+                Store::Refuses => (fails(StreamError::new(refusal, &message)), None),
+                _ => (None, None),
+            };
+            kept.lock().push((now, failed));
+            fault
+        };
+        let model = Model::new(seed, entries, fault);
+        Replayed {
+            kind,
+            stream,
+            records,
+            model: Arc::new(ModelStore::new(model)),
+            tries,
+        }
+    }
+
+    // Only a Store that gives no answer, or one that this Worker can't read or has no runtime for,
+    // leaves the Records unknown. Fewer Records or other ones are gone. An entry gets the result
+    // of its own Store, whatever the other Store does.
+    #[tokio::test(start_paused = true)]
+    async fn a_replay_read_gives_the_records_or_its_cause() {
+        let (mut together, mut stopped, mut cut_off, mut timed_out) = (0, 0, 0, 0);
+        let (mut markers_together, mut many_together, mut beside_an_outage) = (0, 0, 0);
+        for seed in 0..300 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let settings = StreamSettings {
+                retry_initial_interval: Duration::from_millis(rng.random_range(1..20)),
+                retry_max_interval: Duration::from_millis(rng.random_range(20..50)),
+                try_deadline: Duration::from_millis(rng.random_range(1..50)),
+                replay_retry_bound: Duration::from_millis(rng.random_range(0..100)),
+                replay_concurrency: rng.random_range(1..=4),
+                ..Default::default()
+            };
+            let stores = ["mem", "disk"].map(|name| replayed(&mut rng, seed, name, settings));
+            // The markers of the first run, each with read entries over the two Streams. An entry
+            // of few Records lets a part take several markers.
+            let (mut events, mut datas) = (vec![], vec![]);
+            let mut expected = vec![];
+            let markers = rng.random_range(1..=4);
+            for event_id in 1..=markers {
+                let mut marker = StreamReadMarkerData::default();
+                for seq in 1..=rng.random_range(1..=4) {
+                    let of = rng.random_range(0..2);
+                    let records = &stores[of].records;
+                    let from = rng.random_range(0..=records.len());
+                    let count = match rng.random_bool(0.5) {
+                        true => rng.random_range(0..=(records.len() - from).min(3)),
+                        false => rng.random_range(0..=records.len() - from),
+                    };
+                    let after_offset = match from {
+                        0 => vec![],
+                        at => records[at - 1].offset.clone(),
+                    };
+                    let given = records[from..from + count].to_vec();
+                    let entry = page_entry(seq, &after_offset, &given);
+                    marker.reads.push(with_stream(entry, &stores[of].stream));
+                    let read = (count > 0).then_some(given);
+                    expected.push((event_id, seq as usize - 1, of, after_offset, read));
+                }
+                events.push(marker_event(event_id, &marker));
+                datas.push(marker);
+            }
+            let served = (stores.iter())
+                .filter(|store| store.kind != Store::NoRuntime)
+                .map(|store| {
+                    let runtime = StreamRuntime::new(store.model.clone(), StoreLimits::default());
+                    (store.stream.store.clone(), Arc::new(runtime))
+                });
+            let mut runtimes = StreamRuntimes::new(served);
+            runtimes.settings = settings;
+            // The markers with an entry that needs Records, each with its recorded bytes.
+            let needing: Vec<(i64, usize)> = (1..=markers)
+                .zip(&datas)
+                .filter(|(_, data)| data.reads.iter().any(needs_records))
+                .map(|(event_id, data)| {
+                    let bytes = data.reads.iter().map(|read| page(read).record_bytes);
+                    (event_id, bytes.sum::<u64>() as usize)
+                })
+                .collect();
+            let recorded: usize = needing.iter().map(|(_, bytes)| bytes).sum();
+            runtimes.settings.max_task_record_bytes = rng.random_range(1..=2 * recorded + 1);
+            let max_bytes = runtimes.settings.max_task_record_bytes;
+            let mut reader = ReplayReader::new(runtimes);
+            reader.queue(events.iter());
+            // The reader gives each marker in one part, in the order of History.
+            let mut results = HashMap::<i64, MarkerReads>::new();
+            let mut next = 0;
+            while reader.has_unread() {
+                let seen = stores.each_ref().map(|store| store.tries.lock().len());
+                let mut part = reader.read_next().await;
+                // On each Store, the deadline stops each try, and no try starts after it.
+                let end = Instant::now();
+                let bound = settings.replay_retry_bound;
+                let mut deadlines = vec![];
+                for (store, seen) in stores.iter().zip(seen) {
+                    let tries = store.tries.lock()[seen..].to_vec();
+                    let Some(first) = tries.iter().filter_map(|(_, failed)| *failed).min() else {
+                        continue;
+                    };
+                    let deadline = first + bound;
+                    let early =
+                        |at: &Instant| *at < deadline || (bound.is_zero() && *at == deadline);
+                    assert!(tries.iter().all(|(at, _)| early(at)), "seed {seed}");
+                    deadlines.push(deadline);
+                }
+                if let Some(last) = deadlines.iter().max() {
+                    assert!(end <= *last, "seed {seed}: {:?} late", end - *last);
+                }
+                // A part takes at least one marker, and those that it takes fit the bound unless
+                // it takes only one. The next one would pass the bound.
+                let taken: Vec<&(i64, usize)> = (needing[next..].iter())
+                    .take_while(|(event_id, _)| {
+                        let marker = part.take(*event_id);
+                        let read = !marker.is_empty();
+                        results.insert(*event_id, marker);
+                        read
+                    })
+                    .collect();
+                let taken_bytes: usize = taken.iter().map(|(_, bytes)| bytes).sum();
+                assert!(!taken.is_empty(), "seed {seed}");
+                assert!(taken.len() == 1 || taken_bytes <= max_bytes, "seed {seed}");
+                next += taken.len();
+                let unread = needing.get(next);
+                assert_eq!(
+                    part.unread(),
+                    unread.map(|(event_id, _)| *event_id),
+                    "seed {seed}"
+                );
+                let passes = |(_, bytes): &(i64, usize)| taken_bytes + bytes > max_bytes;
+                assert!(unread.is_none_or(passes), "seed {seed}");
+                for event_id in 1..=markers {
+                    assert!(part.take(event_id).is_empty(), "seed {seed}: {event_id}");
+                }
+                stopped += usize::from(unread.is_some());
+                markers_together += usize::from(taken.len() > 1);
+                // Markers of more than 10 small Records each fit the bound together.
+                let many = |(event_id, _): &&(i64, usize)| {
+                    let entries = datas[*event_id as usize - 1].reads.iter();
+                    entries.map(|entry| page(entry).record_count).sum::<u32>() > 10
+                };
+                many_together += usize::from(taken.len() > 1 && taken.iter().all(many));
+            }
+            assert_eq!(next, needing.len(), "seed {seed}");
+            // A marker holds no more than its recorded bytes.
+            for (event_id, max) in &needing {
+                let records = (results[event_id].iter().flatten()).filter_map(|r| r.as_ref().ok());
+                let held: usize = records.flatten().map(|r| field_len(r.encoded_len())).sum();
+                assert!(held <= *max, "seed {seed}: {held} of {max}");
+            }
+            for store in &stores {
+                let read: Vec<&StreamReadPage> = (datas.iter())
+                    .flat_map(|data| &data.reads)
+                    .filter(|entry| {
+                        entry.stream_id == store.stream.id && entry.store == store.stream.store
+                    })
+                    .filter_map(unread_page)
+                    .collect();
+                let largest = (store.model.records_after(&[]).iter())
+                    .map(|record| field_len(record.encoded_len()))
+                    .max()
+                    .unwrap_or(0);
+                // A try gets at most the Records that its entry has left and one more, which the
+                // runtime asks for.
+                let answered = store.model.answered.load(Ordering::Relaxed);
+                let most = read.iter().map(|page| page.record_count).max().unwrap_or(0) as usize;
+                let tries = store.tries.lock().len();
+                let bound = tries * (most + 1) * largest;
+                assert!(answered <= bound, "seed {seed}: {answered} of {bound}");
+                let (_, peak) = store.model.model.lock().reading;
+                assert!(peak <= settings.replay_concurrency, "seed {seed}: {peak}");
+                together += usize::from(peak > 1);
+            }
+            for (event_id, index, of, after_offset, given) in expected {
+                let store = &stores[of];
+                let kind = store.kind;
+                let result = (results.get_mut(&event_id))
+                    .and_then(|marker| marker.get_mut(index))
+                    .and_then(Option::take);
+                // The Records that the Store of the replay has where the entry read.
+                let unchanged = given.as_ref().is_some_and(|given| {
+                    let now = store.model.records_after(&after_offset);
+                    now.len() >= given.len() && now[..given.len()] == given[..]
+                }) && kind != Store::Gone;
+                match (given, result) {
+                    // An entry with no Records reads no Store.
+                    (None, None) => {}
+                    (Some(given), Some(Ok(records))) => {
+                        assert!(
+                            unchanged && kind != Store::NoRuntime,
+                            "seed {seed}: {kind:?}"
+                        );
+                        assert_eq!(records, given, "seed {seed}");
+                        let other = stores[1 - of].kind;
+                        beside_an_outage += usize::from(other == Store::Outage);
+                    }
+                    (Some(_), Some(Err(ReplayError::Gone(message)))) => {
+                        assert!(!unchanged, "seed {seed}: {kind:?}");
+                        cut_off += usize::from(fits(&message, seed));
+                    }
+                    (Some(_), Some(Err(ReplayError::Unavailable(message)))) => {
+                        let unknown = matches!(kind, Store::Outage | Store::Refuses);
+                        assert!(unknown, "seed {seed}: {kind:?}");
+                        cut_off += usize::from(fits(&message, seed));
+                        timed_out += usize::from(kind == Store::Outage);
+                    }
+                    (Some(_), Some(Err(ReplayError::NoRuntime(message)))) => {
+                        assert_eq!(kind, Store::NoRuntime, "seed {seed}");
+                        cut_off += usize::from(fits(&message, seed));
+                    }
+                    other => panic!("seed {seed}: {kind:?}: {other:?}"),
+                }
+            }
+        }
+        let reached = [
+            together,
+            stopped,
+            cut_off,
+            timed_out,
+            markers_together,
+            many_together,
+            beside_an_outage,
+        ];
+        assert!(reached.iter().all(|count| *count > 0), "{reached:?}");
     }
 
     /// Replays a marker with one read entry, of one Record with `size` bytes of data that the

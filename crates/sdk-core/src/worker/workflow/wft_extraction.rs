@@ -1,4 +1,4 @@
-use super::streams::StreamRecordsReq;
+use super::streams::{ReplayReads, StreamRecordsReq};
 use crate::{
     abstractions::OwnedMeteredSemPermit,
     protosext::ValidPollWFTQResponse,
@@ -31,7 +31,7 @@ pub(super) enum WFTExtractorOutput {
     ),
     NextPage {
         paginator: HistoryPaginator,
-        update: HistoryUpdate,
+        update: FetchedPage,
         span: Span,
         rc: Arc<HistfetchRC>,
     },
@@ -54,6 +54,14 @@ pub(crate) type WFTStreamIn = Result<
 pub(super) enum HistoryFetchReq {
     Full(Box<CacheMissFetchReq>, Arc<HistfetchRC>),
     NextPage(Box<NextPageReq>, Arc<HistfetchRC>),
+}
+/// The result of a fetch that a completion waits for.
+#[derive(derive_more::Debug)]
+pub(super) enum FetchedPage {
+    History(HistoryUpdate),
+    /// The Records of the next read markers of the History that the run has.
+    #[debug("StreamRecords")]
+    StreamRecords(ReplayReads),
 }
 /// Used inside of `Arc`s to ensure we don't shutdown while there are outstanding fetches.
 #[derive(Debug)]
@@ -144,7 +152,7 @@ impl WFTExtractor {
                             match req.paginator.extract_next_update().await {
                                 Ok(update) => WFTExtractorOutput::NextPage {
                                     paginator: req.paginator,
-                                    update,
+                                    update: FetchedPage::History(update),
                                     span: req.span,
                                     rc,
                                 },
