@@ -49,7 +49,10 @@ impl PaymentHandlers {
         _client: TemporalNexusClient,
         input: ChargeInput,
     ) -> Result<TemporalOperationResult<ChargeOutput>, TemporalOperationError> {
-        assert!(!ctx.info().request_id.is_empty());
+        let info = ctx.info();
+        assert!(!info.request_id.is_empty());
+        assert_eq!(info.namespace, integ_namespace());
+        assert_eq!(info.task_queue, self.task_queue);
         Ok(TemporalOperationResult::Sync(ChargeOutput {
             receipt: format!("quote-{}", input.amount),
         }))
