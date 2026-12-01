@@ -279,8 +279,7 @@ impl ManagedRun {
             }
             r
         };
-        self.streams
-            .dispatch(self.wfm.machines.drain_stream_requests());
+        self.dispatch_stream_calls();
 
         if activation.jobs.is_empty() {
             if self.wfm.machines.outstanding_local_work() > 0 {
@@ -819,6 +818,9 @@ impl ManagedRun {
             )));
         }
 
+        // A heartbeat, and a query answer while work is open, force the next task, so they stop no
+        // read.
+        let forces_next_task = completing_la_heartbeat || !data.query_responses.is_empty();
         let outcome = (|| {
             // Send commands from lang into the machines then check if the workflow run needs
             // another activation and mark it if so
@@ -838,17 +840,23 @@ impl ManagedRun {
             let mut new_local_acts = self.wfm.drain_queued_local_activities();
             self.stamp_dispatching_task(&mut new_local_acts);
             self.sink_la_requests(new_local_acts)?;
-            self.streams
-                .dispatch(self.wfm.machines.drain_stream_requests());
 
+            if !forces_next_task {
+                self.wfm.machines.prepare_stream_read_checks()?;
+            }
+            // A read of a task that completes now starts only if the completion lets it go on.
             if self.wfm.machines.outstanding_local_work() == 0 {
                 Ok(None)
             } else {
+                self.dispatch_stream_calls();
                 // Completing the task at its heartbeat would force a new task, which only adds
                 // events to History while a call waits out a Store outage. So fail the task, and
                 // let the server retry it.
-                if heartbeat_timeout_pending && let Some(outage) = self.streams.outage() {
-                    return Err(WFMachinesError::Stream(outage));
+                if heartbeat_timeout_pending {
+                    if let Some(outage) = self.streams.outage() {
+                        return Err(WFMachinesError::Stream(outage));
+                    }
+                    self.wfm.machines.check_stream_read_outage()?;
                 }
                 let wft_timeout: Duration = self
                     .wfm
@@ -952,13 +960,22 @@ impl ManagedRun {
             return self._check_more_activations();
         }
         self.wfm.notify_of_local_result(res)?;
-        self.streams
-            .dispatch(self.wfm.machines.drain_stream_requests());
+        self.dispatch_stream_calls();
         if self.activation.is_none() {
             self._check_more_activations()
         } else {
             Ok(None)
         }
+    }
+
+    fn stop_streams(&mut self) {
+        self.wfm.machines.stop_streams();
+        self.streams.cancel();
+    }
+
+    fn dispatch_stream_calls(&mut self) {
+        self.streams
+            .dispatch(self.wfm.machines.drain_stream_requests());
     }
 
     pub(super) fn heartbeat_timeout(&mut self) -> RunUpdateAct {
@@ -976,6 +993,7 @@ impl ManagedRun {
         if let Some(ref mut wait_dat) = self.waiting_on_la {
             wait_dat.hb_timeout_handle.abort();
             wait_dat.heartbeat_timeout_pending = true;
+            self.complete_stream_task();
             return self.activation.is_none();
         }
         false
@@ -1022,9 +1040,9 @@ impl ManagedRun {
         self.task_buffer.has_tasks()
     }
 
-    /// Returns true if `work` doesn't continue the History that the run has, and has a Stream
-    /// marker. That marker came from another attempt or Worker, and a cached run can't take its
-    /// results, so the run must replay from History. The docs of `streams::calls` say why.
+    /// Returns true if `work` doesn't continue the History that the run has, and the run has an open
+    /// Stream call or `work` has a Stream marker. The run must then replay from History. The docs
+    /// of `streams::calls` say why.
     pub(super) fn stream_work_is_stale_for(&self, work: &PreparedWFT) -> bool {
         let machines = &self.wfm.machines;
         let update = &work.update;
@@ -1046,12 +1064,8 @@ impl ManagedRun {
         // Another Worker completed a task if the events of `work` start after the run's last one.
         let after_other_tasks = update.is_real() && update.previous_wft_started_id > held;
         (replaces_held_task || after_other_tasks)
-            && update.get_events().iter().any(is_stream_marker)
-    }
-
-    fn stop_streams(&mut self) {
-        self.wfm.machines.stop_streams();
-        self.streams.cancel();
+            && (machines.streams_need_next_task()
+                || update.get_events().iter().any(is_stream_marker))
     }
 
     /// Stops the run's Stream calls and evicts it. The replacement run processes `work` and replays
@@ -1387,7 +1401,7 @@ impl ManagedRun {
                 dbg_panic!("Attempted to report a successful completion for a broken evicted run");
                 (vec![], vec![])
             } else {
-                machines_wft_response.end_stream_calls_of_task();
+                machines_wft_response.end_stream_calls_of_task(force_new_wft);
                 let mut commands: Vec<_> = machines_wft_response.commands().collect();
                 // The server already has the replayed task that lang's queued commands came from,
                 // so sending them again would repeat or contradict its history. Core pushes the
@@ -1445,6 +1459,15 @@ impl ManagedRun {
                 task_token: self.wft.as_ref().map(|t| t.info.task_token.clone()),
             },
             resp_chan,
+        }
+    }
+
+    /// Closes the task to the Stream calls, so that it can complete while results still arrive.
+    /// Until the next task, no call starts and Workflow code gets no live result.
+    fn complete_stream_task(&mut self) {
+        if let Some(wft) = self.wft.as_ref() {
+            let task = TaskState::Completing((&wft.info).into());
+            self.wfm.machines.set_stream_task(task);
         }
     }
 
@@ -2408,11 +2431,17 @@ mod tests {
                 }),
                 bodies: vec![Payload::default()],
             };
+            let read = temporalio_common::protos::coresdk::workflow_commands::ReadStream {
+                seq: 1,
+                stream: append.stream.clone(),
+                ..Default::default()
+            };
             let local = FanoutWorkflow::default().schedule(Activity::Work(1));
             replay
                 .push_commands_and_iterate(vec![
                     local,
                     WFCommand::new(WFCommandVariant::AppendToStream(append)),
+                    WFCommand::new(WFCommandVariant::ReadStream(read)),
                 ])
                 .unwrap();
             assert!(replay.drain_queued_local_activities().is_empty());
