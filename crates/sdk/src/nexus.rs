@@ -871,7 +871,6 @@ impl NexusHalf {
     }
 }
 
-#[cfg_attr(test, derive(Default))]
 struct NexusTaskContext<'a> {
     endpoint: String,
     namespace: &'a str,
@@ -1236,6 +1235,16 @@ mod tests {
         .unwrap()
     }
 
+    fn task_context() -> NexusTaskContext<'static> {
+        NexusTaskContext {
+            endpoint: "payments".to_owned(),
+            namespace: "test",
+            task_queue: "payments-queue",
+            deadline: None,
+            cancellation: CancellationToken::new(),
+        }
+    }
+
     struct HeaderInterceptor;
 
     #[async_trait::async_trait]
@@ -1313,7 +1322,7 @@ mod tests {
                 namespace: "payments-namespace",
                 task_queue: "payments-queue",
                 deadline: Some(SystemTime::UNIX_EPOCH),
-                ..Default::default()
+                cancellation: CancellationToken::new(),
             },
         )
         .await
@@ -1381,7 +1390,7 @@ mod tests {
                         )),
                         ..Default::default()
                     }),
-                    NexusTaskContext::default(),
+                    task_context(),
                 )
                 .await
                 .unwrap();
@@ -1617,7 +1626,7 @@ mod tests {
                     )),
                     ..Default::default()
                 }),
-                NexusTaskContext::default(),
+                task_context(),
             )
             .await
             .unwrap();
@@ -1672,7 +1681,7 @@ mod tests {
                     )),
                     ..Default::default()
                 }),
-                NexusTaskContext::default(),
+                task_context(),
             )
             .await
             .unwrap();
@@ -1737,7 +1746,7 @@ mod tests {
                 )),
                 ..Default::default()
             }),
-            NexusTaskContext::default(),
+            task_context(),
         );
         let status = execute_request(execute, &CancellationToken::new(), &converter, "test").await;
         let nexus_task_completion::Status::Completed(proto::Response {
@@ -2163,7 +2172,7 @@ mod tests {
                     )),
                     ..Default::default()
                 }),
-                NexusTaskContext::default(),
+                task_context(),
             );
             let nexus_task_completion::Status::Failure(failure) =
                 execute_request(execute, &CancellationToken::new(), &converter, "test").await
@@ -2358,7 +2367,7 @@ mod tests {
                 )),
                 ..Default::default()
             }),
-            NexusTaskContext::default(),
+            task_context(),
         );
         let nexus_task_completion::Status::Failure(failure) =
             execute_request(execute, &CancellationToken::new(), &converter, "test").await
@@ -2402,7 +2411,7 @@ mod tests {
                 )),
                 ..Default::default()
             }),
-            NexusTaskContext::default(),
+            task_context(),
         );
         let nexus_task_completion::Status::Failure(failure) =
             execute_request(execute, &CancellationToken::new(), &converter, "test").await
