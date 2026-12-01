@@ -51,6 +51,8 @@ relevant information.
 * Fix replay failures on paginated cache-miss reloads when history has advanced beyond the polled
   Workflow Task. Replay preserves patch markers, continues through tasks with no activation jobs,
   and delivers activity cancellation activations before advancing past their task.
+* Fetch additional history after replaying a Workflow Task with no activation jobs without delaying
+  delivery of ready activations for other runs on the worker.
 
 ## [0.12.0] - 2026-11-23
 

@@ -3912,7 +3912,7 @@ async fn _do_post_terminal_commands_test(
 }
 
 #[tokio::test]
-async fn jobless_replay_fetch_preserves_patch_lookahead() {
+async fn jobless_replay_fetch_does_not_block_other_activations() {
     let patch_id = "late-patch";
     let mut history = TestHistoryBuilder::default();
     history.add_by_type(EventType::WorkflowExecutionStarted);
@@ -3920,7 +3920,8 @@ async fn jobless_replay_fetch_preserves_patch_lookahead() {
     // A recorded command keeps initialization separate from the jobless task.
     history.add_timer_started("1".to_owned());
     history.add_workflow_task_scheduled_and_started();
-    let stale = hist_to_poll_resp(&history, "wfid", ResponseType::OneTask(2)).resp;
+    let stale = hist_to_poll_resp(&history, "run-a", ResponseType::OneTask(2)).resp;
+    let run_a = stale.workflow_execution.as_ref().unwrap().run_id.clone();
     history.add_workflow_task_timed_out();
     history.add_full_wf_task();
     history.add_we_signaled("after-page", vec![]);
@@ -3940,36 +3941,64 @@ async fn jobless_replay_fetch_preserves_patch_lookahead() {
         .events
         .split_off(page_end.try_into().unwrap());
 
-    let mut client = mock_worker_client();
+    let mut other_history = TestHistoryBuilder::default();
+    other_history.add_by_type(EventType::WorkflowExecutionStarted);
+    other_history.add_workflow_task_scheduled_and_started();
+    let other = hist_to_poll_resp(&other_history, "run-b", ResponseType::AllHistory).resp;
+    let run_b = other.workflow_execution.as_ref().unwrap().run_id.clone();
+
+    let (fetch_started, fetch_started_rx) = tokio::sync::oneshot::channel();
+    let (release_fetch, release_fetch_rx) = tokio::sync::oneshot::channel();
+    let mut client = mock_manual_worker_client();
     client
         .expect_get_workflow_execution_history()
         .times(1)
         .return_once(move |_, _, token| {
             assert!(token.is_empty());
-            Ok(first_page)
+            async move { Ok(first_page) }.boxed()
         });
     client
         .expect_get_workflow_execution_history()
         .times(1)
         .return_once(move |_, _, token| {
             assert_eq!(token, [1]);
-            Ok(GetWorkflowExecutionHistoryResponse {
-                history: Some(History {
-                    events: second_events,
-                }),
-                ..Default::default()
-            })
+            async move {
+                fetch_started.send(()).unwrap();
+                release_fetch_rx.await.unwrap();
+                Ok(GetWorkflowExecutionHistoryResponse {
+                    history: Some(History {
+                        events: second_events,
+                    }),
+                    ..Default::default()
+                })
+            }
+            .boxed()
         });
     client
         .expect_complete_workflow_task()
-        .times(1)
-        .returning(|_, _| Err(tonic::Status::not_found("stale task expired")));
-    let core = mock_worker(MocksHolder::from_wft_stream(
-        client,
-        stream::iter([stale]).chain(stream::pending()),
-    ));
+        .times(2)
+        .returning(|task, _| {
+            async move {
+                if task.resource_id == "workflow:run-a" {
+                    Err(tonic::Status::not_found("stale task expired"))
+                } else {
+                    Ok(Default::default())
+                }
+            }
+            .boxed()
+        });
+    let wfts = stream::iter([stale])
+        .chain(stream::once(async move {
+            fetch_started_rx.await.unwrap();
+            other
+        }))
+        .chain(stream::pending());
+    let mut mocks = MocksHolder::from_wft_stream(client, wfts);
+    mocks.worker_cfg(|config| config.max_cached_workflows = 2);
+    let core = mock_worker(mocks);
 
     let initial = core.poll_workflow_activation().await.unwrap();
+    assert_eq!(initial.run_id, run_a);
     core.complete_workflow_activation(WorkflowActivationCompletion::from_cmd(
         initial.run_id,
         start_timer_cmd(1, Duration::from_secs(1)),
@@ -3977,10 +4006,18 @@ async fn jobless_replay_fetch_preserves_patch_lookahead() {
     .await
     .unwrap();
 
+    let other = time::timeout(Duration::from_secs(5), core.poll_workflow_activation())
+        .await
+        .expect("run B must receive its activation while run A is fetching")
+        .unwrap();
+    assert_eq!(other.run_id, run_b);
+    release_fetch.send(()).unwrap();
+
     let resumed = time::timeout(Duration::from_secs(5), core.poll_workflow_activation())
         .await
         .expect("run A must resume replay after its fetch")
         .unwrap();
+    assert_eq!(resumed.run_id, run_a);
     assert!(resumed.is_replaying);
     assert_matches!(
         resumed.jobs.as_slice(),
@@ -4006,7 +4043,9 @@ async fn jobless_replay_fetch_preserves_patch_lookahead() {
     ))
     .await
     .unwrap();
-    core.handle_eviction().await;
+    core.complete_workflow_activation(WorkflowActivationCompletion::empty(other.run_id))
+        .await
+        .unwrap();
     core.drain_pollers_and_shutdown().await;
 }
 
