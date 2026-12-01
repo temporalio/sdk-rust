@@ -36,7 +36,17 @@ relevant information.
 
 ## Unreleased
 
+### Added
+* [lang-internal] The experimental `temporalio-streams` crate provides the `StreamStore` trait,
+  a validating `StreamRuntime` and `StoreLimits` for checking batches before dispatch.
+
 ### Fixed
+* When a legacy query runs workflow code on history no workflow task has committed yet, Core now
+  evicts (reason `UNSPECIFIED`) and rebuilds the run before the next workflow task, so it no
+  longer commits history that fails replay with errors like `[TMPRL1100] Update machine does not
+  handle this event: WorkflowPropertiesModified`. A local activity whose result was held for that
+  task may run again. Histories already recorded that way still fail to replay.
+
 * Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,
   matching live execution.
 
@@ -62,11 +72,6 @@ relevant information.
   [Disabling chunking](../../arch_docs/workflow_task_chunking.md#disabling-chunking).
 
 ### Fixed
-* When a legacy query runs workflow code on history no workflow task has committed yet, Core now
-  evicts (reason `UNSPECIFIED`) and rebuilds the run before the next workflow task, so it no
-  longer commits history that fails replay with errors like `[TMPRL1100] Update machine does not
-  handle this event: WorkflowPropertiesModified`. A local activity whose result was held for that
-  task may run again. Histories already recorded that way still fail to replay.
 * Nexus operations cancelled or timed out before starting retain their cancellation or timeout
   failure type even when the corresponding history event omits its failure.
 * A Nexus operation cancelled with the `ABANDON` cancellation type that later completes, fails, or
