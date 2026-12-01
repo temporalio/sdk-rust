@@ -1,3 +1,4 @@
+use super::streams::{ReplayReader, ReplayReads};
 use crate::{
     internal_flags::CoreInternalFlags,
     protosext::ValidPollWFTQResponse,
@@ -50,6 +51,9 @@ pub(crate) struct HistoryUpdate {
     has_last_wft: bool,
     wft_count: usize,
     pub(super) chunking_disabled: bool,
+    /// The Records that a run new to the cache read for the read markers of these events, and
+    /// that the machines haven't peeked yet. It's `None` for a cached run, which reads none.
+    pub(super) stream_reads: Option<ReplayReads>,
 }
 
 impl Debug for HistoryUpdate {
@@ -99,6 +103,9 @@ pub(crate) struct HistoryPaginator {
     /// during cache misses, where we got a partial task but need to fetch history from the start.
     final_events: Vec<HistoryEvent>,
     chunking_disabled: bool,
+    /// Set for a run new to the cache, which reads the Records of the read markers of its
+    /// History a part at a time.
+    pub(super) stream_reader: Option<ReplayReader>,
 }
 
 #[derive(Clone, Debug)]
@@ -191,6 +198,7 @@ impl HistoryPaginator {
             next_page_token: NextPageToken::FetchFromStart,
             final_events: req.original_wft.work.update.events.collect(),
             chunking_disabled: false,
+            stream_reader: None,
         };
         let first_update = paginator.extract_next_update().await?;
         req.original_wft.work.update = first_update;
@@ -225,6 +233,7 @@ impl HistoryPaginator {
             wft_started_event_id,
             id_of_last_event_in_last_extracted_update: None,
             chunking_disabled: false,
+            stream_reader: None,
         }
     }
 
@@ -453,6 +462,7 @@ impl HistoryUpdate {
             has_last_wft: false,
             wft_count: 0,
             chunking_disabled: false,
+            stream_reads: None,
         }
     }
 
@@ -513,6 +523,7 @@ impl HistoryUpdate {
                         has_last_wft,
                         wft_count: 1,
                         chunking_disabled,
+                        stream_reads: None,
                     },
                     vec![],
                 )
@@ -525,6 +536,7 @@ impl HistoryUpdate {
                         has_last_wft,
                         wft_count: 0,
                         chunking_disabled,
+                        stream_reads: None,
                     },
                     all_events,
                 )
@@ -564,6 +576,7 @@ impl HistoryUpdate {
                 has_last_wft,
                 wft_count,
                 chunking_disabled,
+                stream_reads: None,
             },
             remaining_events,
         )

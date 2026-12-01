@@ -2,6 +2,7 @@
 //! Task is open, as a Local Activity does, and its result comes back to the run as a local input.
 
 mod calls;
+mod digest;
 pub(super) mod manager;
 pub(super) mod marker;
 mod read;
@@ -10,10 +11,12 @@ mod replay;
 mod test_store;
 
 pub(in crate::worker::workflow) use calls::WorkflowStreamState;
+pub(crate) use calls::{is_stream_replay_failure, set_replay_failure_type};
 pub(in crate::worker::workflow) use manager::Request as StreamRequest;
 pub(crate) use manager::{StreamManager, StreamResolution};
 pub(crate) use marker::{PeekedMarker, is_stream_marker, marker_details, peeked_marker};
-pub(crate) use replay::MarkerReads;
+pub(super) use replay::StreamRecordsReq;
+pub(crate) use replay::{MarkerReads, ReplayReader, ReplayReads};
 
 use crate::{
     WorkerConfig,
@@ -56,6 +59,18 @@ const READ_CHECK_DEADLINE: Duration = Duration::from_secs(1);
 /// still gives its result. A read that the budget keeps back starts when the next task opens, and
 /// Core asks for that task immediately.
 const MAX_TASK_READ_RESULTS: usize = 256;
+
+/// How long a replay goes on trying a Store after its first try of that Store fails, each time it
+/// reads a part of the Records of History. No try or wait goes past that time. The first try can
+/// take `try_deadline` to fail, so the two together must stay under the Workflow Task timeout.
+const REPLAY_RETRY_BOUND: Duration = Duration::from_secs(3);
+
+/// The maximum number of read entries whose Records a replay reads at the same time.
+const REPLAY_CONCURRENCY: usize = 8;
+
+/// Limit simultaneous replay reads across runs. Each part uses recorded byte counts. A legacy
+/// marker may exceed the part size and must be read on its own.
+const REPLAY_READ_RUNS: usize = 4;
 
 /// The share of the time to a deadline that a read uses. The rest leaves room for the answer of a
 /// Store that answers at the end of its wait, before the deadline.
@@ -145,11 +160,13 @@ impl StreamRuntimes {
     }
 }
 
-/// The retry settings of a Worker's Stream calls. A call tries again when the Store reports
-/// [`AnyReason::StoreUnavailable`](temporalio_streams::AnyReason::StoreUnavailable), or gives no
-/// answer within `try_deadline`. If the call still waits to try again at the heartbeat of its
-/// Workflow Task, the task fails. SDKs keep the defaults, and only tests change them. A Worker
-/// with a setting that isn't valid fails to start.
+/// The settings of a Worker's Stream calls. A call tries again after
+/// [`AnyReason::StoreUnavailable`](temporalio_streams::AnyReason::StoreUnavailable) or a try with
+/// no answer within `try_deadline`. If an append still waits to try again at the heartbeat of its
+/// Workflow Task, the task fails. So does a read that waits to try again at the read limit, at the
+/// completion or at the heartbeat of its task, and a check that fails. A replay read tries again
+/// for at most 3 s after its first failed try. SDKs keep the retry defaults, and only tests change
+/// them. A Worker with a setting out of its bounds fails to start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamSettings {
     /// The wait after the first failed try, 100 ms by default. Each later wait doubles, and the
@@ -158,7 +175,10 @@ pub struct StreamSettings {
     pub(crate) retry_initial_interval: Duration,
     /// The maximum wait between two tries before its random part, 2 s by default.
     pub(crate) retry_max_interval: Duration,
-    /// How long one try waits for the Store, 5 s by default. It must be more than 0.
+    /// How long one try waits for the Store, 5 s by default. A read's try also waits as long as the
+    /// read asks the Store to wait. It must be more than 0. A replay tries a Store again for 3 s
+    /// after its first failed try, so that and `try_deadline` together must stay under the
+    /// Workflow Task timeout.
     pub(crate) try_deadline: Duration,
     /// How long the reads of a Workflow Task can wait, from the start of the task or the end of its
     /// replay. With `None` it's half the Workflow Task timeout. The read limit is always before the
@@ -175,6 +195,15 @@ pub struct StreamSettings {
     /// The bound that a test sets in place of [`MAX_TASK_READ_RESULTS`].
     #[cfg(test)]
     pub(crate) max_task_read_results: usize,
+    /// The bound that a test sets in place of [`REPLAY_RETRY_BOUND`]. Zero is one try.
+    #[cfg(test)]
+    pub(crate) replay_retry_bound: Duration,
+    /// The bound that a test sets in place of [`REPLAY_CONCURRENCY`].
+    #[cfg(test)]
+    pub(crate) replay_concurrency: usize,
+    /// The bound that a test sets in place of [`REPLAY_READ_RUNS`].
+    #[cfg(test)]
+    pub(crate) replay_read_runs: usize,
 }
 
 impl Default for StreamSettings {
@@ -190,6 +219,12 @@ impl Default for StreamSettings {
             read_check_deadline: READ_CHECK_DEADLINE,
             #[cfg(test)]
             max_task_read_results: MAX_TASK_READ_RESULTS,
+            #[cfg(test)]
+            replay_retry_bound: REPLAY_RETRY_BOUND,
+            #[cfg(test)]
+            replay_concurrency: REPLAY_CONCURRENCY,
+            #[cfg(test)]
+            replay_read_runs: REPLAY_READ_RUNS,
         }
     }
 }
@@ -242,6 +277,30 @@ impl StreamSettings {
         let max = self.max_task_read_results;
         #[cfg(not(test))]
         let max = MAX_TASK_READ_RESULTS;
+        max
+    }
+
+    pub(crate) fn replay_retry_bound(&self) -> Duration {
+        #[cfg(test)]
+        let bound = self.replay_retry_bound;
+        #[cfg(not(test))]
+        let bound = REPLAY_RETRY_BOUND;
+        bound
+    }
+
+    pub(crate) fn replay_concurrency(&self) -> usize {
+        #[cfg(test)]
+        let max = self.replay_concurrency;
+        #[cfg(not(test))]
+        let max = REPLAY_CONCURRENCY;
+        max
+    }
+
+    pub(crate) fn replay_read_runs(&self) -> usize {
+        #[cfg(test)]
+        let max = self.replay_read_runs;
+        #[cfg(not(test))]
+        let max = REPLAY_READ_RUNS;
         max
     }
 }
@@ -460,10 +519,39 @@ impl From<&WorkflowTaskInfo> for WorkflowTask {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::test_help::stream_store::MemoryStore;
+    use super::{
+        test_store::{Fault, Model, ModelStore},
+        *,
+    };
+    use crate::{
+        abstractions::tests::fixed_size_permit_dealer,
+        replay::TestHistoryBuilder,
+        test_help::{ResponseType, hist_to_poll_resp, stream_store::MemoryStore},
+        worker::{
+            client::mocks::mock_worker_client,
+            workflow::{
+                PermittedWFT,
+                history_update::HistoryPaginator,
+                wft_extraction::{HistfetchRC, WFTExtractor, WFTExtractorOutput},
+            },
+        },
+    };
+    use futures_util::{FutureExt, StreamExt, stream};
+    use temporalio_common::protos::{
+        constants::STREAM_READ_MARKER_NAME,
+        coresdk::{
+            WorkflowSlotInfo,
+            external_data::{
+                StreamReadMarkerData, StreamReadPage, StreamReadResult, stream_read_result,
+            },
+        },
+        temporal::api::history::v1::MarkerRecordedEventAttributes,
+    };
     use temporalio_streams::record::StoreLimits;
-    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+    use tokio::sync::{
+        Notify,
+        mpsc::{UnboundedReceiver, unbounded_channel},
+    };
 
     fn timer_run() -> (RunStreams, UnboundedReceiver<LocalInput>) {
         let (local_tx, local_rx) = unbounded_channel();
@@ -530,6 +618,100 @@ mod tests {
             panic!("Expected the replacement read limit");
         };
         assert!(limit.expires(generation));
+    }
+
+    #[rstest::rstest]
+    #[case::drop_extractor(false)]
+    #[case::store_panic(true)]
+    #[tokio::test(start_paused = true)]
+    async fn outstanding_replay_read_at_shutdown(#[case] store_panics: bool) {
+        let started = Arc::new(Notify::new());
+        let notify = started.clone();
+        let store = Arc::new(ModelStore::new(Model::new(0, vec![], move |_, _| {
+            notify.notify_one();
+            assert!(!store_panics, "test Store panic");
+            Some(Fault::Silent)
+        })));
+        let runtime = Arc::new(StreamRuntime::new(store.clone(), StoreLimits::default()));
+        let reader = ReplayReader::new(StreamRuntimes::new([("mem".to_string(), runtime)]));
+        let data = StreamReadMarkerData {
+            reads: vec![StreamReadResult {
+                stream_id: "stream".to_string(),
+                store: "mem".to_string(),
+                result: Some(stream_read_result::Result::Page(StreamReadPage {
+                    record_count: 1,
+                    digest: vec![1; 16],
+                    record_bytes: 32,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }],
+        };
+        let mut history = TestHistoryBuilder::default();
+        history.add_wfe_started_with_wft_timeout(Duration::from_secs(10));
+        history.add_full_wf_task();
+        history.add(MarkerRecordedEventAttributes {
+            marker_name: STREAM_READ_MARKER_NAME.to_string(),
+            details: marker_details(&data).unwrap(),
+            ..Default::default()
+        });
+        history.add_workflow_task_scheduled_and_started();
+        let poll = hist_to_poll_resp(&history, "workflow", ResponseType::AllHistory).resp;
+        let client = Arc::new(mock_worker_client());
+        let (mut paginator, work) =
+            HistoryPaginator::from_poll(poll.try_into().unwrap(), client.clone())
+                .await
+                .unwrap();
+        paginator.stream_reader = Some(reader);
+        let token = work.task_token.clone();
+        let permit =
+            fixed_size_permit_dealer(1)
+                .acquire_owned()
+                .await
+                .into_used(WorkflowSlotInfo {
+                    workflow_type: work.workflow_type.clone(),
+                    is_sticky: false,
+                });
+        let rc = Arc::new(HistfetchRC {});
+        let request = StreamRecordsReq::NewRun(
+            Box::new(PermittedWFT {
+                paginator,
+                work,
+                permit,
+            }),
+            rc.clone(),
+        );
+        let mut extractor = Box::pin(WFTExtractor::build(
+            client,
+            1,
+            stream::pending(),
+            stream::pending(),
+            stream::iter([request]),
+            1,
+        ));
+        assert!(extractor.next().now_or_never().is_none());
+        started.notified().await;
+        if store_panics {
+            // Shutdown can run before the extractor delivers the Store panic.
+            assert!(
+                Arc::strong_count(&rc) > 1,
+                "Shutdown lost the pending fetch"
+            );
+            let Some(Ok(WFTExtractorOutput::FailedFetch {
+                auto_reply_fail: Some(info),
+                ..
+            })) = extractor.next().await
+            else {
+                panic!("Expected a failure of the replaying task");
+            };
+            assert_eq!(info.task_token, token);
+            assert_eq!(Arc::strong_count(&rc), 1);
+        } else {
+            assert_eq!(store.model.lock().reading.0, 1);
+            drop(extractor);
+            tokio::task::yield_now().await;
+            assert_eq!(store.model.lock().reading.0, 0);
+        }
     }
 
     #[test]

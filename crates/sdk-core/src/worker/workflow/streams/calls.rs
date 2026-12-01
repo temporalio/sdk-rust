@@ -21,13 +21,17 @@ use std::{
     fmt, mem,
     time::Duration,
 };
-use temporalio_common::protos::coresdk::{
-    external_data::{
-        StreamAppendMarkerData, StreamAppendOrigin, StreamAppendResult, StreamFailure,
-        StreamReadMarkerData, StreamReadResult,
+use temporalio_common::protos::{
+    coresdk::{
+        external_data::{
+            StreamAppendMarkerData, StreamAppendOrigin, StreamAppendResult, StreamFailure,
+            StreamReadMarkerData, StreamReadResult,
+        },
+        workflow_activation::workflow_activation_job,
+        workflow_commands::{AppendToStream, ReadStream},
+        workflow_completion,
     },
-    workflow_activation::workflow_activation_job,
-    workflow_commands::{AppendToStream, ReadStream},
+    temporal::api::failure::v1::failure::FailureInfo,
 };
 use temporalio_streams::{
     AnyError, AnyReason, ReadError,
@@ -41,9 +45,30 @@ use temporalio_streams::{
 impl From<ReplayError> for WFMachinesError {
     fn from(error: ReplayError) -> Self {
         match error {
-            ReplayError::Unavailable(message) => WFMachinesError::Stream(message),
+            ReplayError::Gone(message) => WFMachinesError::StreamReplay(message),
+            ReplayError::Unavailable(message) | ReplayError::NoRuntime(message) => {
+                WFMachinesError::Stream(message)
+            }
         }
     }
+}
+
+/// The type of the failure of a [`WFMachinesError::StreamReplay`], which can fail the Workflow.
+/// It's a fact of the format of that failure, which History keeps.
+const STREAM_REPLAY_ERROR_TYPE: &str = "StreamReplayError";
+
+pub(crate) fn set_replay_failure_type(failure: &mut workflow_completion::Failure) {
+    if let Some(FailureInfo::ApplicationFailureInfo(info)) =
+        (failure.failure.as_mut()).and_then(|failure| failure.failure_info.as_mut())
+    {
+        info.r#type = STREAM_REPLAY_ERROR_TYPE.to_string();
+    }
+}
+
+pub(crate) fn is_stream_replay_failure(failure: &workflow_completion::Failure) -> bool {
+    let info = (failure.failure.as_ref()).and_then(|failure| failure.failure_info.as_ref());
+    matches!(info, Some(FailureInfo::ApplicationFailureInfo(info))
+        if info.r#type == STREAM_REPLAY_ERROR_TYPE)
 }
 
 /// The kind and seq of a call. Core gives the results of one activation in this order.

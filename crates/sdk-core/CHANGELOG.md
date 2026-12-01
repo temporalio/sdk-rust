@@ -43,6 +43,8 @@ relevant information.
 * [lang-internal] The experimental `temporalio-streams` crate provides the `StreamStore` trait,
   a validating `StreamRuntime` and `StoreLimits` for checking batches before dispatch.
 * [lang-internal] `ReadStream` returns one Store page in a `ResolveStreamRead` job.
+  `StreamSettings::read_time` bounds the wait in one Workflow Task. Read markers store offsets,
+  the Record count and a digest. Replay reads those Records again and verifies the digest.
 * [lang-internal] Activity task `Start.scheduled_event_id` identifies the Workflow's
   `ActivityTaskScheduled` event. Local and standalone Activities report zero, as does a
   Workflow Activity whose task token has no valid event ID.
@@ -57,6 +59,9 @@ relevant information.
 * A failed History fetch for an uncached legacy query no longer sends its token to the Workflow
   Task failure RPC, which the server rejects.
 * A Workflow Stream read returns an unsupported-read error for a single Record over 16 MiB.
+  New read markers preserve the Producer's optional timestamps and signed values during replay.
+  Workers can still replay the original marker format, including previously delivered oversized
+  Records. Older Workers cannot interpret the new digest format.
 * Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,
   matching live execution.
 
