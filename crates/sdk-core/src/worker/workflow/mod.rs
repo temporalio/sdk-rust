@@ -2,6 +2,7 @@
 //! lion's share of the complexity in Core). See the `ARCHITECTURE.md` file in the repo root for
 //! a diagram of the internals.
 
+mod activation_order;
 mod driven_workflow;
 mod history_update;
 mod machines;
@@ -1912,7 +1913,7 @@ impl LocalActivityRequestSink for LAReqSink {
 /// 3. random-seed-updates
 /// 4. signals/updates
 /// 5. all others
-/// 6. local activity resolutions
+/// 6. Stream and Local Activity results, in recorded activation order
 /// 7. queries
 /// 8. evictions
 ///
