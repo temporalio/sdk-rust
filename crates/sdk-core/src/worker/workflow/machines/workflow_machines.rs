@@ -8,7 +8,8 @@ use super::{
     continue_as_new_workflow_state_machine::continue_as_new,
     fail_workflow_state_machine::fail_workflow, local_activity_state_machine::new_local_activity,
     patch_state_machine::has_change, signal_external_state_machine::new_external_signal,
-    timer_state_machine::new_timer, upsert_search_attributes_state_machine::upsert_search_attrs,
+    stream_marker_state_machine::stream_marker, timer_state_machine::new_timer,
+    upsert_search_attributes_state_machine::upsert_search_attrs,
     workflow_machines::local_acts::LocalActivityData,
     workflow_task_state_machine::WorkflowTaskMachine,
 };
@@ -38,6 +39,7 @@ use crate::{
                 upsert_search_attributes_state_machine::upsert_search_attrs_internal,
             },
             nondeterminism,
+            streams::{Phase, StreamRequest, TaskState, WorkflowStreamState},
         },
     },
 };
@@ -191,6 +193,7 @@ pub(crate) struct WorkflowMachines {
 
     /// Contains extra local-activity related data
     local_activity_data: LocalActivityData,
+    streams: WorkflowStreamState,
 
     /// The workflow that is being driven by this instance of the machines
     drive_me: DrivenWorkflow,
@@ -298,6 +301,18 @@ impl WorkflowMachines {
         if let Some(attrs) = basics.history.peek_next_wft_completed(0) {
             observed_internal_flags.add_from_complete(attrs);
         };
+        let config = &basics.worker_config;
+        let streams = WorkflowStreamState::new(
+            &config.namespace,
+            &basics.workflow_id,
+            &basics.run_id,
+            config.stream_runtimes.clone(),
+            if config.replays_only {
+                Phase::ReplayOnly
+            } else {
+                Phase::Replaying
+            },
+        );
         Self {
             last_history_from_server: basics.history,
             failed_wft_started_ids: BTreeSet::new(),
@@ -337,6 +352,7 @@ impl WorkflowMachines {
             message_outbox: Default::default(),
             encountered_patch_markers: Default::default(),
             local_activity_data: LocalActivityData::default(),
+            streams,
             have_seen_terminal_event: false,
             worker_config: basics.worker_config,
         }
@@ -423,6 +439,7 @@ impl WorkflowMachines {
                 }
                 self.local_activity_data.done_executing(seq);
             }
+            LocalResolution::Stream(resolution) => self.streams.resolve(resolution),
         }
         Ok(result_important)
     }
@@ -436,6 +453,32 @@ impl WorkflowMachines {
     /// Returns the number of local activities we know we need to execute but have not yet finished
     pub(crate) fn outstanding_local_activity_count(&self) -> usize {
         self.local_activity_data.outstanding_la_count()
+    }
+
+    /// Returns the number of Local Activities and live Stream calls, which hold the Workflow Task
+    /// open.
+    pub(crate) fn outstanding_local_work(&self) -> usize {
+        self.local_activity_data.outstanding_la_count() + self.streams.outstanding()
+    }
+
+    pub(in crate::worker::workflow) fn set_stream_task(&mut self, task: TaskState) {
+        self.streams.set_task(task);
+    }
+
+    pub(in crate::worker::workflow) fn drain_stream_requests(&mut self) -> Vec<StreamRequest> {
+        self.streams.take_requests()
+    }
+
+    pub(in crate::worker::workflow) fn stop_streams(&mut self) {
+        self.streams.stop();
+    }
+
+    pub(in crate::worker::workflow) fn outstanding_stream_operations(&self) -> usize {
+        self.streams.outstanding()
+    }
+
+    pub(in crate::worker::workflow) fn streams_need_next_task(&self) -> bool {
+        self.streams.needs_next_task()
     }
 
     /// Returns start info for the workflow if it has started
@@ -548,9 +591,21 @@ impl WorkflowMachines {
     ///
     /// The job list may be empty, in which case it is expected the caller handles what to do in a
     /// "no work" situation. Possibly, it may know about some work the machines don't, like queries.
-    pub(crate) fn get_wf_activation(&mut self) -> WorkflowActivation {
+    /// It fails if the Stream marker of the activation is over its size bound.
+    pub(crate) fn get_wf_activation(&mut self) -> Result<WorkflowActivation> {
         let jobs = if self.activation_needed() {
-            self.drive_me.drain_jobs()
+            let jobs = self.drive_me.drain_jobs();
+            let group = self.local_activity_data.current_activation_index();
+            let results = self.streams.take_jobs(group);
+            let jobs: Vec<OutgoingJob> = (results.into_iter())
+                .map(|(_, job)| job.into())
+                .chain(jobs)
+                .collect();
+            if let Some(data) = self.streams.take_marker() {
+                let marker = stream_marker(&data)?;
+                self.add_cmd_to_wf_task(marker, Default::default(), CommandIdKind::CoreInternal);
+            }
+            jobs
         } else {
             vec![]
         };
@@ -588,7 +643,7 @@ impl WorkflowMachines {
             self.current_wft_deployment_info = self.worker_config.computed_deployment_version();
             self.current_wft_deployment_info.clone()
         };
-        WorkflowActivation {
+        Ok(WorkflowActivation {
             timestamp: self.current_wf_time.map(Into::into),
             is_replaying,
             run_id: self.run_id.clone(),
@@ -606,7 +661,7 @@ impl WorkflowMachines {
                 .to_owned(),
             suggest_continue_as_new_reasons: self.suggest_continue_as_new_reasons.clone(),
             target_worker_deployment_version_changed: self.target_worker_deployment_version_changed,
-        }
+        })
     }
 
     pub(crate) fn activation_needed(&self) -> bool {
@@ -619,7 +674,7 @@ impl WorkflowMachines {
                     job.variant,
                     workflow_activation_job::Variant::NotifyHasPatch(_)
                 )
-        })
+        }) || self.streams.has_jobs()
     }
 
     fn has_non_update_jobs(jobs: &[OutgoingJob]) -> bool {
@@ -695,6 +750,8 @@ impl WorkflowMachines {
             });
             if accepts_update {
                 self.update_only_task = false;
+                // Unmatched operations wait for acceptance when replay ends on an Update-only task.
+                self.streams.start_unrecorded_operations()?;
             } else if results.iter().any(|cmd| {
                 !matches!(
                     &cmd.variant,
@@ -1026,6 +1083,7 @@ impl WorkflowMachines {
         // Wait until marker lookahead is applied before starting LAs without recorded results.
         // This also covers a live task whose started event was already consumed by a legacy query.
         if !self.replaying && !self.update_only_task {
+            self.streams.start_unrecorded_operations()?;
             let mut resps = vec![];
             for (k, mach) in self.all_machines.iter_mut() {
                 if let Machines::LocalActivityMachine(lam) = mach {
@@ -1801,6 +1859,7 @@ impl WorkflowMachines {
                         annotations
                     );
                 }
+                WFCommandVariant::AppendToStream(attrs) => self.streams.append(attrs)?,
             }
         }
         Ok(())
@@ -1841,6 +1900,7 @@ impl WorkflowMachines {
         // Wipe out any pending / executing local activity data since we're about to terminate
         // and there's nothing to be done with them.
         self.local_activity_data.indicate_terminating();
+        self.streams.stop_for_terminal();
     }
 
     /// Add a new command/machines for that command to the current workflow task

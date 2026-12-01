@@ -297,6 +297,10 @@ pub struct WorkerConfig {
     #[builder(default)]
     pub stream_runtimes: StreamRuntimes,
 
+    /// True on a replay Worker, which doesn't make live Stream calls.
+    #[builder(skip)]
+    pub(crate) replays_only: bool,
+
     /// If set, the worker won't enforce server payload/memo error limits on outbound completions —
     /// oversized payloads are still warned about, and the server still rejects them. When unset, an
     /// oversized completion is proactively failed as a WFT/activity rather than sent.
