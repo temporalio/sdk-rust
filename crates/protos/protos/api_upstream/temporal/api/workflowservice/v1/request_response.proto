@@ -499,6 +499,10 @@ message RespondWorkflowTaskCompletedRequest {
     // May only be used when the namespace capability workflow_task_completion_pagination is true.
     bool intermediate_page = 22;
 
+    // True if this Workflow Task completion is a heartbeat triggered by a
+    // Workflow Heartbeat Notification, rather than the SDK's normal heartbeat timer.
+    bool notification_triggered_heartbeat = 23;
+
     // SDK capability details.
     message Capabilities {
         // True if the SDK can handle speculative workflow task with command events. If true, the

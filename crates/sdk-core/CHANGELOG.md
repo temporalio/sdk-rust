@@ -39,6 +39,10 @@ relevant information.
 ### Added
 * [lang-internal] The experimental `temporalio-streams` crate provides the `StreamStore` trait,
   a validating `StreamRuntime` and `StoreLimits` for checking batches before dispatch.
+* Support best-effort Workflow Heartbeat Notifications on the worker control queue, allowing early
+  Workflow Task heartbeats at safe yield points while Local Activity work remains pending. Ready
+  notifications take priority over queued Local Activity completions. Heartbeat completions identify
+  notifications as their trigger only when the regular heartbeat timer has not fired before reporting.
 
 ### Changed
 * The error logged when worker shutdown times out waiting for slots to be released now names the
