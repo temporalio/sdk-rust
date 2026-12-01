@@ -3,13 +3,15 @@
 
 use super::manager::failure_of;
 use crate::worker::workflow::WFMachinesError;
-use serde::Serialize;
+use serde::{Serialize, de::DeserializeOwned};
 use std::collections::HashMap;
 use temporalio_common::protos::{
     constants::STREAM_APPEND_MARKER_NAME,
     coresdk::{
         AsJsonPayloadExt, FromJsonPayloadExt,
-        external_data::{StreamAppendMarkerData, StreamAppendResult, stream_append_result},
+        external_data::{
+            StreamAppendMarkerData, StreamAppendResult, StreamFailure, stream_append_result,
+        },
         workflow_activation::{ResolveStreamAppend, StreamAppended, resolve_stream_append},
     },
     temporal::api::{
@@ -59,7 +61,7 @@ fn json(value: &impl Serialize) -> Payload {
 /// Returns the marker command details that record `data`. Data over [`MAX_MARKER_DATA_BYTES`] fails
 /// the Workflow Task, because the server would reject the event.
 pub(crate) fn marker_details(
-    data: &StreamAppendMarkerData,
+    data: &impl Serialize,
 ) -> Result<HashMap<String, Payloads>, WFMachinesError> {
     let payload = json(data);
     let size = payload.data.len();
@@ -98,17 +100,32 @@ fn marker_of(event: &HistoryEvent) -> Option<&MarkerRecordedEventAttributes> {
     }
 }
 
-fn decode(
-    marker: &MarkerRecordedEventAttributes,
-) -> Result<StreamAppendMarkerData, WFMachinesError> {
-    let bad = |why: String| WFMachinesError::Fatal(format!("The Stream marker {why}"));
+fn bad(why: String) -> WFMachinesError {
+    WFMachinesError::Fatal(format!("The Stream marker {why}"))
+}
+
+fn data<T: DeserializeOwned>(marker: &MarkerRecordedEventAttributes) -> Result<T, WFMachinesError> {
     let payload = marker
         .details
         .get(MARKER_DATA_KEY)
         .and_then(|payloads| payloads.payloads.first())
         .ok_or_else(|| bad("has no data".to_string()))?;
-    let data = StreamAppendMarkerData::from_json_payload(payload)
-        .map_err(|error| bad(format!("doesn't decode: {error}")))?;
+    T::from_json_payload(payload).map_err(|error| bad(format!("doesn't decode: {error}")))
+}
+
+/// One entry of a marker, as the checks of a decode see it.
+struct Entry<'a> {
+    kind: &'static str,
+    seq: u32,
+    has_result: bool,
+    failure: Option<&'a StreamFailure>,
+    activation: u64,
+}
+
+fn decode(
+    marker: &MarkerRecordedEventAttributes,
+) -> Result<StreamAppendMarkerData, WFMachinesError> {
+    let data: StreamAppendMarkerData = data(marker)?;
     if let Some(origin) = data.pending_origin
         && (origin.workflow_task_id < 0
             || origin.started_event_id <= 0
@@ -119,15 +136,30 @@ fn decode(
     {
         return Err(bad("has an invalid pending append origin".to_string()));
     }
-    if let Some(append) = data.appends.iter().find(|append| append.result.is_none()) {
-        return Err(bad(format!("has no result of append {}", append.seq)));
+
+    check(data.appends.iter().map(|append| Entry {
+        kind: "append",
+        seq: append.seq,
+        has_result: append.result.is_some(),
+        failure: match &append.result {
+            Some(stream_append_result::Result::Failure(failure)) => Some(failure),
+            _ => None,
+        },
+        activation: append.activation_index,
+    }))?;
+    Ok(data)
+}
+
+fn check<'a>(entries: impl Iterator<Item = Entry<'a>> + Clone) -> Result<(), WFMachinesError> {
+    if let Some(entry) = entries.clone().find(|entry| !entry.has_result) {
+        return Err(bad(format!(
+            "has no result of {} {}",
+            entry.kind, entry.seq
+        )));
     }
     // Core builds the failure of a call from its reason, and a later version can have a reason
     // that this one doesn't know.
-    let mut failures = (data.appends.iter()).filter_map(|append| match &append.result {
-        Some(stream_append_result::Result::Failure(failure)) => Some(failure),
-        _ => None,
-    });
+    let mut failures = entries.clone().filter_map(|entry| entry.failure);
     if let Some(failure) =
         failures.find(|failure| StreamErrorReason::from_str_name(&failure.reason).is_none())
     {
@@ -138,13 +170,13 @@ fn decode(
     }
     // Replay starts its activation index at an entry's activation and adds one for each later
     // activation of the task.
-    let mut activations = data.appends.iter().map(|append| append.activation_index);
+    let mut activations = entries.map(|entry| entry.activation);
     if let Some(activation) = activations.find(|at| *at > MAX_ACTIVATION) {
         return Err(bad(format!(
             "has an entry at activation {activation}, above the maximum of {MAX_ACTIVATION}"
         )));
     }
-    Ok(data)
+    Ok(())
 }
 
 #[cfg(test)]
