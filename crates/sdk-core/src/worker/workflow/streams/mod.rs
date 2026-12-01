@@ -8,7 +8,7 @@ mod marker;
 pub(in crate::worker::workflow) use calls::{Phase, WorkflowStreamState};
 pub(in crate::worker::workflow) use manager::Request as StreamRequest;
 pub(crate) use manager::{StreamManager, StreamResolution};
-pub(crate) use marker::{is_stream_marker, marker_details};
+pub(crate) use marker::{is_stream_marker, marker_details, peeked_marker};
 
 use crate::{
     WorkerConfig,

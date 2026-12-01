@@ -433,6 +433,9 @@ message RequestCancelNexusOperation {
 // An empty Store name selects the runtime under the empty name, or the only runtime if there
 // is no such entry. Invalid seq or Stream references, missing runtimes and a Store outage at
 // the task heartbeat fail the Workflow Task. Invalid batches return a failed job.
+//
+// Lang must accept results for appends it no longer awaits. The terminal Workflow command drops
+// unresolved appends. Replay matches seq and Stream and uses the result in History.
 message AppendToStream {
     // Lang's incremental sequence number for appends, starting at 1.
     uint32 seq = 1;

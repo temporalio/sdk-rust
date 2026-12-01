@@ -1,3 +1,7 @@
+//! The machine of a `core_stream_append` marker, which an activation records when Workflow code
+//! gets the result of an append, or a completion records with no entry when it leaves an append
+//! open. A cached run matches the marker event to its command, as it does for any other command.
+
 use super::{
     EventInfo, HistEventData, NewMachineWithCommand, StateMachine, TransitionResult,
     WFMachinesAdapter, WFMachinesError, fsm, workflow_machines::MachineResponse,
