@@ -819,10 +819,17 @@ impl ManagedRun {
 
         self.wfm.machines.add_lang_used_flags(completion.used_flags);
 
+        // Completed normal activations may have buffered output while waiting on local
+        // activities. Preserve that output before removing the run.
+        if completion.activation_was_eviction {
+            return Ok(Some(self.prepare_complete_resp(
+                completion.resp_chan,
+                data,
+                false,
+            )));
+        }
+
         let outcome = (|| {
-            if completion.activation_was_eviction {
-                return Ok(None);
-            }
             self.wfm.push_commands_and_iterate(completion.commands)?;
             if let Some((paginator, update)) = fetched_history.take() {
                 // Commands may have queued another activation whose results replay needs.
@@ -855,6 +862,7 @@ impl ManagedRun {
             }
         })();
 
+        // If command processing failed before installing the page, recover the unread events.
         if let Some((paginator, update)) = fetched_history {
             self.wfm
                 .machines
@@ -862,13 +870,6 @@ impl ManagedRun {
         }
 
         match outcome {
-            // Completed normal activations may have buffered output while waiting on local
-            // activities. Preserve that output before removing the run.
-            Ok(None) if completion.activation_was_eviction => Ok(Some(self.prepare_complete_resp(
-                completion.resp_chan,
-                data,
-                false,
-            ))),
             Ok(None) => {
                 if let Some(waiting) = self.waiting_on_la.take() {
                     waiting.hb_timeout_handle.abort();
