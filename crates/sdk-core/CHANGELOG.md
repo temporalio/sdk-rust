@@ -67,6 +67,7 @@ relevant information.
   New read markers preserve the Producer's optional timestamps and signed values during replay.
   Workers can still replay the original marker format, including previously delivered oversized
   Records. Older Workers cannot interpret the new digest format.
+* Workflow queries retain task results when replay needs another History page.
 * Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,
   matching live execution.
 * A cancellation request for an already terminated Child Workflow no longer fails the parent Workflow Task.
