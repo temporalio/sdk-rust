@@ -57,6 +57,9 @@ relevant information.
   commands of the replayed task, such as its `CompleteWorkflowExecution`, next to Core's fail
   command.
 
+* Calling into a worker after its shutdown has been finalized, such as completing or heartbeating an
+  activity that finishes late, now returns an error instead of aborting the process.
+
 ## [0.12.0] - 2026-11-23
 
 ### Added
