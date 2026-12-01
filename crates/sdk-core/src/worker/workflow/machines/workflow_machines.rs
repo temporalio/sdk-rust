@@ -100,6 +100,7 @@ pub(crate) struct WorkflowMachines {
     /// kept because the lang side polls & completes for every workflow task, but we do not need
     /// to poll the server that often during replay.
     last_history_from_server: HistoryUpdate,
+    /// The fetch request owns the paginator while a page fetch is in flight.
     history_paginator: Option<HistoryPaginator>,
     /// The started event ids of the run's failed and timed out workflow tasks.
     failed_wft_started_ids: BTreeSet<i64>,
@@ -716,20 +717,17 @@ impl WorkflowMachines {
         Ok(())
     }
 
-    pub(in crate::worker::workflow) fn set_history_paginator(
-        &mut self,
-        paginator: HistoryPaginator,
-    ) {
+    pub(crate) fn set_history_paginator(&mut self, paginator: HistoryPaginator) {
         self.history_paginator = Some(paginator);
     }
 
-    pub(in crate::worker::workflow) fn start_history_fetch(&mut self) -> Option<HistoryPaginator> {
+    pub(crate) fn start_history_fetch(&mut self) -> Option<HistoryPaginator> {
         let mut paginator = self.history_paginator.take()?;
         paginator.buffer_unread_history(&mut self.last_history_from_server);
         Some(paginator)
     }
 
-    pub(in crate::worker::workflow) fn install_fetched_history(
+    pub(crate) fn install_fetched_history(
         &mut self,
         mut paginator: HistoryPaginator,
         update: HistoryUpdate,
@@ -739,7 +737,7 @@ impl WorkflowMachines {
         self.new_history_from_server(update);
     }
 
-    pub(in crate::worker::workflow) fn restore_history_after_fetch(
+    pub(crate) fn restore_history_after_fetch(
         &mut self,
         mut paginator: HistoryPaginator,
         update: Option<HistoryUpdate>,
