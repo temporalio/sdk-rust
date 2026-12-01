@@ -1,8 +1,9 @@
 //! Runs the Stream calls of a Worker's runs, one task for each call.
 
-use super::StreamRuntimes;
+use super::{StreamRuntimes, StreamSettings};
+use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
 use parking_lot::Mutex;
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, fmt, future::Future, sync::Arc, time::Duration};
 use temporalio_common::protos::{
     coresdk::external_data::{StreamAppendOffsets, StreamFailure, stream_append_result},
     temporal::api::{
@@ -11,7 +12,7 @@ use temporalio_common::protos::{
     },
 };
 use temporalio_streams::{
-    StreamError, StreamRuntime,
+    AnyReason, StreamError, StreamRuntime,
     proto::{StreamErrorReason, sdk::AppendRecordsRequest},
 };
 use tokio::{runtime::Handle, task::AbortHandle};
@@ -19,6 +20,10 @@ use tokio::{runtime::Handle, task::AbortHandle};
 /// The maximum length of a failure message that Workflow code gets and a marker records, in bytes.
 /// A Store can return error text of any size, so the message needs a bound.
 const MAX_FAILURE_MESSAGE_BYTES: usize = 4096;
+
+/// The maximum random change of the wait before the next try, as a fraction of that wait. A retry
+/// of a client call has the same value.
+const RETRY_RANDOMIZATION: f64 = 0.2;
 
 /// A request to start or stop a call of a run.
 #[derive(Debug)]
@@ -64,6 +69,8 @@ type Tasks = Arc<Mutex<HashMap<String, HashMap<u64, Task>>>>;
 
 struct Task {
     abort: AbortHandle,
+    /// The failure of the last try, while the call waits to try again.
+    outage: Option<String>,
 }
 
 /// The runner of a Worker's Stream calls. It runs them on the Worker's runtime, so Store work
@@ -101,7 +108,13 @@ impl StreamManager {
                     let call_id = call.call_id;
                     let abort = self.spawn(run_id, call);
                     let run = tasks.entry(run_id.to_string()).or_default();
-                    run.insert(call_id, Task { abort });
+                    run.insert(
+                        call_id,
+                        Task {
+                            abort,
+                            outage: None,
+                        },
+                    );
                 }
                 Request::Stop(call_id) => {
                     if let Some(run) = tasks.get_mut(run_id)
@@ -126,6 +139,22 @@ impl StreamManager {
         }
     }
 
+    /// Returns the failure of the run's call that waits to try again after an outage. If several
+    /// do, it's the one with the lowest call id.
+    pub(crate) fn outage(&self, run_id: &str) -> Option<String> {
+        let tasks = self.tasks.lock();
+        let run = tasks.get(run_id)?;
+        // A finished task still in the map never delivered a result or received a cancellation.
+        run.iter()
+            .filter(|(_, task)| task.outage.is_some() || task.abort.is_finished())
+            .min_by_key(|(call_id, _)| *call_id)
+            .map(|(_, task)| {
+                task.outage.clone().unwrap_or_else(|| {
+                    "StreamStoreUnavailable: A Stream Store task ended without a result".to_string()
+                })
+            })
+    }
+
     fn spawn(&self, run_id: &str, call: Call) -> AbortHandle {
         let Call {
             call_id,
@@ -133,16 +162,20 @@ impl StreamManager {
             store,
             op,
         } = call;
+        let Op::Append(request, _) = &op;
+        let stream_id = request.r#ref.as_ref().map_or("", |stream| &stream.id);
         let runtime = (self.runtimes.get(&store).cloned())
             .expect("The run starts no call on a Store with no runtime");
+        let settings = self.runtimes.settings;
         let note = Note {
             tasks: self.tasks.clone(),
             run_id: run_id.to_string(),
             call_id,
+            what: format!("append of Stream \"{stream_id}\" on Store \"{store}\""),
         };
         let sink = self.sink.clone();
         let task = self.handle.spawn(async move {
-            let outcome = run(&runtime, op).await;
+            let outcome = run(&runtime, op, settings, &note).await;
             if note.end() {
                 sink(
                     note.run_id,
@@ -168,10 +201,11 @@ impl Drop for StreamManager {
     }
 }
 
-async fn run(runtime: &StreamRuntime, op: Op) -> Outcome {
+async fn run(runtime: &StreamRuntime, op: Op, settings: StreamSettings, note: &Note) -> Outcome {
     match op {
         Op::Append(request, request_id) => {
-            let answer = runtime.append_records(request, request_id).await;
+            let send = || runtime.append_records(request.clone(), request_id.clone());
+            let answer = tries(settings, note, send).await;
             Outcome::Append(match answer {
                 Ok(appended) => stream_append_result::Result::Appended(StreamAppendOffsets {
                     first_offset: appended.first_offset,
@@ -183,14 +217,82 @@ async fn run(runtime: &StreamRuntime, op: Op) -> Outcome {
     }
 }
 
+/// Sends the request again while the Store is in an outage. The loop has no time limit of its own,
+/// because the run fails its Workflow Task if, at the task's heartbeat, a call has had no answer
+/// since a try that failed. A resend is safe, because a Store doesn't write a batch whose request
+/// id it still remembers.
+async fn tries<T, R, F>(
+    settings: StreamSettings,
+    note: &Note,
+    mut send: impl FnMut() -> F,
+) -> Result<T, StreamError<R>>
+where
+    R: Copy + From<AnyReason> + Into<StreamErrorReason>,
+    F: Future<Output = Result<T, StreamError<R>>>,
+{
+    let mut waits = retry_waits(&settings);
+    loop {
+        let error = match tokio::time::timeout(settings.try_deadline, send()).await {
+            Ok(Err(error)) if is_outage(&error) => error,
+            Ok(answer) => {
+                note.set(None);
+                return answer;
+            }
+            Err(_) => StreamError::store_unavailable(format!(
+                "The Store gave no answer in {:?}",
+                settings.try_deadline
+            )),
+        };
+        note.set(Some(&error));
+        tokio::time::sleep(next_wait(&mut waits)).await;
+    }
+}
+
+/// Returns the waits between the tries of a call, which double from `retry_initial_interval` up to
+/// `retry_max_interval`.
+fn retry_waits(settings: &StreamSettings) -> ExponentialBackoff {
+    ExponentialBuilder::new()
+        .with_min_delay(settings.retry_initial_interval)
+        .with_factor(2.0)
+        .with_max_delay(settings.retry_max_interval)
+        .without_max_times()
+        .build()
+}
+
+/// Returns the next wait of `waits`, made longer or shorter at random by up to
+/// [`RETRY_RANDOMIZATION`] of its length, so that the calls of many runs don't all try again at
+/// the same moment.
+fn next_wait(waits: &mut ExponentialBackoff) -> Duration {
+    let wait = waits.next().unwrap_or_default();
+    let jitter = 1.0 + RETRY_RANDOMIZATION * (2.0 * rand::random::<f64>() - 1.0);
+    Duration::try_from_secs_f64(wait.as_secs_f64() * jitter).unwrap_or(wait)
+}
+
 /// A call's handle to its own entry in the manager.
 struct Note {
     tasks: Tasks,
     run_id: String,
     call_id: u64,
+    what: String,
 }
 
 impl Note {
+    fn set(&self, error: Option<&dyn fmt::Display>) {
+        let mut tasks = self.tasks.lock();
+        let task = tasks
+            .get_mut(&self.run_id)
+            .and_then(|run| run.get_mut(&self.call_id));
+        if let Some(task) = task {
+            task.outage = error.map(|error| {
+                format!(
+                    "StreamStoreUnavailable: {}: {}",
+                    self.what,
+                    cut(error.to_string())
+                )
+            });
+        }
+    }
+
     /// Removes the task. Returns false for a call that was stopped, which gives no result.
     fn end(&self) -> bool {
         let mut tasks = self.tasks.lock();
@@ -273,9 +375,127 @@ fn cut(text: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_help::stream_store::{MemoryStore, Op as StoreOp};
     use prost::Message;
+    use prost_types::Timestamp;
     use rand::{RngExt, SeedableRng, rngs::StdRng};
-    use temporalio_streams::proto::StreamErrorDetails;
+    use temporalio_streams::{
+        AnyError, StreamStore,
+        proto::{
+            AppendRecord, CreateStreamRequest, Producer, StreamErrorDetails, WorkflowProducer,
+            WorkflowTaskAttempt, producer::Kind, sdk::StreamRef,
+        },
+        record::StoreLimits,
+    };
+    use tokio::sync::mpsc;
+
+    type Results = mpsc::UnboundedReceiver<(String, StreamResolution)>;
+
+    /// Returns a manager of a Store that has the Stream `s`.
+    async fn manager() -> (Arc<MemoryStore>, StreamManager, Results) {
+        let store = Arc::new(MemoryStore::default());
+        let create = CreateStreamRequest {
+            stream_id: "s".to_string(),
+            ..Default::default()
+        };
+        store.create_stream(create, "c".to_string()).await.unwrap();
+        let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
+        let runtimes = StreamRuntimes::new([("mem".to_string(), Arc::new(runtime))]);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let sink = move |run_id, resolution| tx.send((run_id, resolution)).unwrap();
+        let manager = StreamManager::new(runtimes, Handle::current(), sink);
+        (store, manager, rx)
+    }
+
+    fn stream() -> StreamRef {
+        StreamRef {
+            id: "s".to_string(),
+            store: "mem".to_string(),
+        }
+    }
+
+    fn producer() -> Option<Producer> {
+        Some(Producer {
+            kind: Some(Kind::Workflow(WorkflowProducer {
+                namespace: "n".to_string(),
+                workflow_id: "w".to_string(),
+                run_id: "r".to_string(),
+                workflow_task_id: 0,
+                attempt: Some(WorkflowTaskAttempt {
+                    started_event_id: 3,
+                    attempt: 1,
+                    started_time: Some(Timestamp::default()),
+                }),
+            })),
+        })
+    }
+
+    fn append(call_id: u64) -> Request {
+        Request::Run(Call {
+            call_id,
+            seq: 1,
+            store: "mem".to_string(),
+            op: Op::Append(
+                AppendRecordsRequest {
+                    r#ref: Some(stream()),
+                    producer: producer(),
+                    records: vec![AppendRecord {
+                        body: Some(Payload::default()),
+                    }],
+                },
+                "a".to_string(),
+            ),
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_try_with_no_answer_is_an_outage() {
+        let (store, manager, mut results) = manager().await;
+        store.hold(StoreOp::Append);
+        manager.dispatch("r", vec![append(1)]);
+        tokio::time::sleep(Duration::from_millis(5010)).await;
+        let outage = "StreamStoreUnavailable: append of Stream \"s\" on Store \"mem\": \
+                      stream_store_unavailable: The Store gave no answer in 5s";
+        assert_eq!(manager.outage("r").as_deref(), Some(outage));
+        store.release();
+        let (run_id, resolution) = results.recv().await.unwrap();
+        assert_eq!(run_id, "r");
+        assert!(matches!(
+            resolution.outcome,
+            Outcome::Append(stream_append_result::Result::Appended(_))
+        ));
+        assert_eq!(manager.outage("r"), None);
+        let tries = store.requests();
+        assert!(tries.len() >= 2, "{tries:?}");
+        assert!(tries.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_stops_the_calls_of_a_run_and_their_outage() {
+        let (store, manager, mut results) = manager().await;
+        let down = || AnyError::store_unavailable("The Store is down");
+        store.fail(StoreOp::Append, down(), usize::MAX);
+        manager.dispatch("a", vec![append(1), append(2), append(3)]);
+        manager.dispatch("b", vec![append(4)]);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(manager.outage("a").is_some());
+        manager.dispatch("a", vec![Request::Stop(3)]);
+        manager.cancel_run("a");
+        assert_eq!(manager.outage("a"), None);
+        assert!(manager.outage("b").is_some());
+        store.fail(StoreOp::Append, down(), 0);
+        let (run_id, resolution) = results.recv().await.unwrap();
+        assert_eq!((run_id.as_str(), resolution.call_id), ("b", 4));
+        assert!(matches!(
+            resolution.outcome,
+            Outcome::Append(stream_append_result::Result::Appended(_))
+        ));
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(results.try_recv().is_err());
+        let after = store.requests().len();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(store.requests().len(), after);
+    }
 
     /// Returns a failure message of at least `bytes` bytes. Its characters have 1 to 4 bytes, so
     /// a cut can fall inside one.
