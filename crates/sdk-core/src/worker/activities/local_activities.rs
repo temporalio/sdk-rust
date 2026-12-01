@@ -2083,8 +2083,8 @@ mod tests {
         assert_eq!(lam.num_outstanding(), 0);
     }
 
-    /// Queued requests are told apart from their replacements by token alone, so crossing what used
-    /// to be the 32-bit limit must neither repeat an earlier token nor change how tokens encode.
+    /// Queued requests are told apart from their replacements by token alone, so tokens must stay
+    /// unique and keep their encoding past `u32::MAX`, where a 32-bit counter would wrap.
     #[tokio::test]
     async fn local_activity_tokens_stay_unique_past_u32_max() {
         let lam = LocalActivityManager::test(1);
@@ -2129,8 +2129,8 @@ mod tests {
     }
 
     /// A retry can sit in its backoff while the rest of the worker keeps allocating tokens. Even
-    /// once allocation passes the old 32-bit limit, the queued retry of an evicted run must not be
-    /// taken for the rebuilt run's request.
+    /// once allocation passes `u32::MAX`, the queued retry of an evicted run must not be taken for
+    /// the rebuilt run's request.
     #[tokio::test(start_paused = true)]
     async fn queued_retry_of_evicted_run_is_not_dispatched_after_tokens_pass_u32_max() {
         let lam = LocalActivityManager::test(1);
@@ -2144,7 +2144,9 @@ mod tests {
             LACompleteAction::WillBeRetried(None)
         );
         let retry_token = registered_token(&lam, "run_id");
-        // Stands in for the allocations of every other activity that ran during the backoff
+        // Stands in for the allocations of every other activity that ran during the backoff. The
+        // retry holds token 2, so after the three starts below the rebuilt run is issued 2^32 + 2,
+        // which a 32-bit counter would wrap back to `retry_token`.
         lam.dat.lock().next_tt_num = (u32::MAX - 1).into();
         for other in ["other_run_1", "other_run_2"] {
             lam.enqueue([la_in_wft(other, 3).into()]);
