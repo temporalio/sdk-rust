@@ -3,10 +3,13 @@
 
 use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    time::Duration,
+};
 use temporalio_streams::{
     AnyError, AnyReason, AppendError, AppendReason, CreateError, DescribeError, ReadError,
-    StreamError, StreamStore,
+    ReadReason, StreamError, StreamStore,
     attempt::{ATTEMPT_KEY_LEN, attempt_key, producer_key},
     proto::{
         AppendRecordsRequest, AppendRecordsResponse, CreateStreamRequest, CreateStreamResponse,
@@ -16,17 +19,19 @@ use temporalio_streams::{
 };
 use tokio::sync::watch;
 
-/// A kind of write that a test can set a fault on.
+/// A kind of Store call that a test can set a fault on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Op {
     Append,
+    Read,
 }
 
-/// A write that the Store got, in the order that it arrived.
+/// A call that the Store got, in the order that it arrived.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     /// An append, with the request id of its call.
     Append(AppendRecordsRequest, String),
+    Read(ReadRecordsRequest),
 }
 
 /// A batch that the Store remembers, with the key of its attempt.
@@ -66,11 +71,14 @@ struct State {
 const WINDOW: usize = 4;
 
 /// A Store in memory. It fences an earlier attempt of a Producer, and writes nothing for a resend
-/// of one of the last `WINDOW` batches of a Producer of a Stream.
+/// of one of the last `WINDOW` batches of a Producer of a Stream. A read with no Record to give
+/// waits for one up to its `wait`.
 #[derive(Default)]
 pub struct MemoryStore {
     state: Mutex<State>,
     released: watch::Sender<u64>,
+    /// Counts the writes, so that a read that waits wakes at each one.
+    written: watch::Sender<u64>,
 }
 
 impl MemoryStore {
@@ -85,12 +93,12 @@ impl MemoryStore {
         self.released.send_modify(|count| *count += 1);
     }
 
-    /// Makes each write to the Stream `id` wait for [`Self::release_stream`].
+    /// Makes each call of the Stream `id` wait for [`Self::release_stream`].
     pub fn hold_stream(&self, id: &str) {
         self.state.lock().held_streams.insert(id.to_string());
     }
 
-    /// Lets each held write to the Stream `id` go on.
+    /// Lets each held call of the Stream `id` go on.
     pub fn release_stream(&self, id: &str) {
         self.state.lock().held_streams.remove(id);
         self.released.send_modify(|count| *count += 1);
@@ -134,10 +142,22 @@ impl MemoryStore {
             .unwrap_or_default()
     }
 
+    /// Returns the reads that the Store got.
+    pub fn reads(&self) -> Vec<ReadRecordsRequest> {
+        (self.requests().into_iter())
+            .filter_map(|request| match request {
+                Request::Read(read) => Some(read),
+                Request::Append(..) => None,
+            })
+            .collect()
+    }
+
     /// Takes the request, and then holds or fails it as the faults say.
     async fn arrive(&self, op: Op, request: Request) -> Result<(), AnyError> {
-        let Request::Append(append, _) = &request;
-        let id = append.stream_id.clone();
+        let id = match &request {
+            Request::Append(append, _) => append.stream_id.clone(),
+            Request::Read(read) => read.stream_id.clone(),
+        };
         let mut released = self.released.subscribe();
         let held = {
             let mut state = self.state.lock();
@@ -266,15 +286,43 @@ impl StreamStore for MemoryStore {
             let arrived = Request::Append(request.clone(), request_id.clone());
             self.arrive(Op::Append, arrived).await?;
             let appended = self.state.lock().append(request, request_id);
+            self.written.send_modify(|count| *count += 1);
             self.answer(Op::Append, appended)
         })
     }
 
     fn read_records(
         &self,
-        _: ReadRecordsRequest,
+        request: ReadRecordsRequest,
     ) -> BoxFuture<'_, Result<ReadRecordsResponse, ReadError>> {
-        unimplemented!("No test reads this Store")
+        Box::pin(async move {
+            self.arrive(Op::Read, Request::Read(request.clone()))
+                .await?;
+            let wait = (request.wait).map_or(Duration::ZERO, |wait| wait.try_into().unwrap());
+            let until = tokio::time::Instant::now() + wait;
+            let mut written = self.written.subscribe();
+            loop {
+                let page = {
+                    let state = self.state.lock();
+                    let stream = state.streams.get(&request.stream_id);
+                    let reason = ReadReason::NotFound;
+                    let stream = stream.ok_or_else(|| ReadError::operation(reason, NOT_CREATED))?;
+                    let records: Vec<StreamRecord> = (stream.records.iter())
+                        .filter(|record| record.offset > request.after_offset)
+                        .take(request.max_records.max(1) as usize)
+                        .cloned()
+                        .collect();
+                    ReadRecordsResponse { records }
+                };
+                if !page.records.is_empty() {
+                    return Ok(page);
+                }
+                let changed = tokio::time::timeout_at(until, written.changed()).await;
+                if changed.is_err() {
+                    return Ok(page);
+                }
+            }
+        })
     }
 
     fn describe_stream(

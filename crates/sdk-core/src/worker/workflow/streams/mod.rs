@@ -4,11 +4,14 @@
 mod calls;
 pub(super) mod manager;
 pub(super) mod marker;
+mod read;
+mod replay;
 
 pub(in crate::worker::workflow) use calls::WorkflowStreamState;
 pub(in crate::worker::workflow) use manager::Request as StreamRequest;
 pub(crate) use manager::{StreamManager, StreamResolution};
 pub(crate) use marker::{PeekedMarker, is_stream_marker, marker_details, peeked_marker};
+pub(crate) use replay::MarkerReads;
 
 use crate::{
     WorkerConfig,
@@ -27,6 +30,14 @@ use temporalio_common::protos::temporal::api::stream::v1::WorkflowTaskAttempt;
 use temporalio_streams::{StreamRuntime, proto::sdk::StreamRef};
 use tokio::{runtime::Handle, sync::mpsc::UnboundedSender};
 use tracing::Span;
+
+/// The maximum number of Records in the page of a read whose command has no `max_records`.
+const DEFAULT_PAGE_RECORDS: i32 = 256;
+
+/// The maximum size of the Records in the page of a read whose command has no `max_bytes`.
+const DEFAULT_PAGE_BYTES: i64 = 4 * 1024 * 1024;
+
+const READ_CHECK_DEADLINE: Duration = Duration::from_secs(1);
 
 /// A marker records the Store name of each call, so a longer name fails the Workflow Task, and a
 /// runtime with a longer name fails the start of its Worker.
@@ -124,6 +135,9 @@ pub struct StreamSettings {
     pub(crate) retry_max_interval: Duration,
     /// How long one try waits for the Store, 5 s by default. It must be more than 0.
     pub(crate) try_deadline: Duration,
+    /// The bound that a test sets in place of [`READ_CHECK_DEADLINE`].
+    #[cfg(test)]
+    pub(crate) read_check_deadline: Duration,
 }
 
 impl Default for StreamSettings {
@@ -132,6 +146,8 @@ impl Default for StreamSettings {
             retry_initial_interval: Duration::from_millis(100),
             retry_max_interval: Duration::from_secs(2),
             try_deadline: Duration::from_secs(5),
+            #[cfg(test)]
+            read_check_deadline: READ_CHECK_DEADLINE,
         }
     }
 }
@@ -152,6 +168,14 @@ impl StreamSettings {
             return Err("The Stream setting `try_deadline` must be more than 0".to_string());
         }
         Ok(())
+    }
+
+    pub(crate) fn read_check_deadline(&self) -> Duration {
+        #[cfg(test)]
+        let deadline = self.read_check_deadline;
+        #[cfg(not(test))]
+        let deadline = READ_CHECK_DEADLINE;
+        deadline
     }
 }
 
@@ -186,6 +210,9 @@ pub(crate) enum TaskState {
     NoTask,
     /// Calls start, and each new call writes with this task's attempt.
     Open(WorkflowTask),
+    /// The run completes the task as soon as it can. Until the next task, no call starts and
+    /// Workflow code gets no live result.
+    Completing(WorkflowTask),
 }
 
 impl TaskState {
@@ -195,7 +222,7 @@ impl TaskState {
 
     fn task(&self) -> Option<WorkflowTask> {
         match self {
-            TaskState::Open(task) => Some(*task),
+            TaskState::Open(task) | TaskState::Completing(task) => Some(*task),
             TaskState::NoTask => None,
         }
     }
