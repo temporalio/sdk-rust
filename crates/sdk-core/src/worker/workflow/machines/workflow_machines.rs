@@ -484,6 +484,10 @@ impl WorkflowMachines {
         self.streams.needs_next_task()
     }
 
+    pub(in crate::worker::workflow) fn has_unrecorded_stream_work(&self) -> bool {
+        self.streams_need_next_task() || self.streams.has_marker()
+    }
+
     /// Adds the marker of a completion that leaves a live Stream call open with no marker in its
     /// task. The task's last `prepare_commands` already ran, so the command goes in directly.
     fn mark_open_stream_calls(&mut self) {
