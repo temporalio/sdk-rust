@@ -201,6 +201,20 @@ pub(super) fn new_local_activity(
 }
 
 impl LocalActivityMachine {
+    pub(super) fn seq(&self) -> u32 {
+        self.shared_state.attrs.seq
+    }
+
+    pub(super) fn restore_origin(&mut self, workflow_task_id: i64) {
+        let attrs = &mut self.shared_state.attrs;
+        attrs
+            .local_activity_origin
+            .get_or_insert_with(|| LocalActivityOrigin {
+                workflow_task_id,
+                activity_id: attrs.activity_id.clone(),
+            });
+    }
+
     /// Is called to check if, while handling the LA marker event, we should avoid doing normal
     /// command-event processing - instead simply applying the event to this machine and then
     /// skipping over the rest. If this machine is in the `ResultNotified` state, that means

@@ -4,7 +4,7 @@ use crate::{
     worker::{ExecutingLAId, LocalActRequest, NewLocalAct},
 };
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{BTreeSet, HashSet, VecDeque},
     time::SystemTime,
 };
 use temporalio_common::protos::temporal::api::common::v1::WorkflowExecution;
@@ -18,6 +18,7 @@ struct Preresolution {
 
 #[derive(Default)]
 pub(super) struct LocalActivityData {
+    pub(super) pending_origins: BTreeSet<u32>,
     /// Queued local activity requests which need to be executed
     new_requests: Vec<ValidScheduleLA>,
     /// Queued cancels that need to be dispatched
