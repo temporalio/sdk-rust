@@ -799,11 +799,10 @@ impl ManagedRun {
         let completing_heartbeat_autocomplete =
             matches!(self.activation, Some(OutstandingActivation::Autocomplete))
                 && self.waiting_on_la.is_some();
-        let completing_la_heartbeat = completing_heartbeat_autocomplete
-            || self
-                .waiting_on_la
-                .as_ref()
-                .is_some_and(|waiting| waiting.heartbeat_timeout_pending);
+        let heartbeat_timeout_pending =
+            (self.waiting_on_la.as_ref()).is_some_and(|waiting| waiting.heartbeat_timeout_pending);
+        let completing_la_heartbeat =
+            completing_heartbeat_autocomplete || heartbeat_timeout_pending;
         let data = CompletionDataForWFT {
             task_token: completion.task_token,
             query_responses: completion.query_responses,
@@ -850,6 +849,11 @@ impl ManagedRun {
             if self.wfm.machines.outstanding_local_work() == 0 {
                 Ok(None)
             } else {
+                // A forced task for a call that waits on a Store in an outage would only add
+                // events. So the task fails at its heartbeat, and the server retries it.
+                if heartbeat_timeout_pending && let Some(outage) = self.streams.outage() {
+                    return Err(WFMachinesError::Stream(outage));
+                }
                 let wft_timeout: Duration = self
                     .wfm
                     .machines

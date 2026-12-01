@@ -429,6 +429,10 @@ message RequestCancelNexusOperation {
 // Appends Records as the Workflow Producer and returns ResolveStreamAppend. A retry of a task
 // whose append has no result in History can write the batch again. Core sends appends to each
 // Stream in command order.
+//
+// An empty Store name selects the runtime under the empty name, or the only runtime if there
+// is no such entry. Invalid seq or Stream references, missing runtimes and a Store outage at
+// the task heartbeat fail the Workflow Task. Invalid batches return a failed job.
 message AppendToStream {
     // Lang's incremental sequence number for appends, starting at 1.
     uint32 seq = 1;
