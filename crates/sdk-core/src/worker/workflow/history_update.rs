@@ -102,6 +102,8 @@ pub(crate) struct HistoryPaginator {
 
     client: Arc<dyn WorkerClient>,
     event_queue: VecDeque<HistoryEvent>,
+    // The original unread events precede any new events and must be recoverable until install.
+    unread_prefix_len: usize,
     next_page_token: NextPageToken,
     /// These are events that should be returned once pagination has finished. This only happens
     /// during cache misses, where we got a partial task but need to fetch history from the start.
@@ -196,6 +198,7 @@ impl HistoryPaginator {
                 .id_of_last_event_in_last_extracted_update,
             client,
             event_queue: Default::default(),
+            unread_prefix_len: 0,
             next_page_token: NextPageToken::FetchFromStart,
             final_events: req.original_wft.work.update.events.collect(),
             chunking_disabled: false,
@@ -225,6 +228,7 @@ impl HistoryPaginator {
         Self {
             client,
             event_queue,
+            unread_prefix_len: 0,
             wf_id,
             run_id,
             next_page_token,
@@ -236,17 +240,40 @@ impl HistoryPaginator {
         }
     }
 
-    pub(super) fn prepend_events(&mut self, events: vec::IntoIter<HistoryEvent>) {
+    fn prepend_events(&mut self, events: vec::IntoIter<HistoryEvent>) {
         for event in events.rev() {
             self.event_queue.push_front(event);
         }
     }
 
-    pub(super) fn drain_event_prefix(
+    pub(super) fn buffer_unread_history(&mut self, history: &mut HistoryUpdate) {
+        let unread = history.take_events();
+        self.unread_prefix_len = unread.len();
+        self.prepend_events(unread);
+    }
+
+    pub(super) fn restore_unread_history(
         &mut self,
-        len: usize,
-    ) -> impl Iterator<Item = HistoryEvent> + '_ {
-        self.event_queue.drain(..len)
+        history: &mut HistoryUpdate,
+        fetched: Option<HistoryUpdate>,
+    ) {
+        let len = mem::take(&mut self.unread_prefix_len);
+        // Whether extraction succeeded or failed determines where the original prefix lives.
+        let unread = match fetched {
+            Some(mut update) => update.take_events().take(len).collect(),
+            None => self.event_queue.drain(..len).collect(),
+        };
+        history.restore_events(unread);
+    }
+
+    pub(super) fn finish_history_fetch(&mut self, update: &HistoryUpdate) {
+        let len = mem::take(&mut self.unread_prefix_len);
+        let update_len = update.get_events().len();
+        if update_len < len {
+            crate::abstractions::dbg_panic!(
+                "Fetched history update has {update_len} events, expected at least {len} unread events"
+            );
+        }
     }
 
     /// Return at least the next two WFT sequences (as determined by the passed-in ID) as a

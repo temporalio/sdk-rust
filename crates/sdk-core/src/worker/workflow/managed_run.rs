@@ -97,8 +97,6 @@ pub(super) struct ManagedRun {
     /// is fixed.
     recorded_span_ids: HashSet<tracing::Id>,
     metrics: MetricsContext,
-    /// We store the paginator used for our own run's history fetching
-    paginator: Option<HistoryPaginator>,
     completion_waiting_on_page_fetch: Option<RunActivationCompletion>,
     config: Arc<WorkerConfig>,
 }
@@ -122,7 +120,6 @@ impl ManagedRun {
             trying_to_evict: None,
             recorded_span_ids: Default::default(),
             metrics,
-            paginator: None,
             completion_waiting_on_page_fetch: None,
             config,
         };
@@ -223,7 +220,7 @@ impl ManagedRun {
             pending_queries.push(lq);
         }
 
-        self.paginator = Some(pwft.paginator);
+        self.wfm.machines.set_history_paginator(pwft.paginator);
         self.wft = Some(OutstandingTask {
             info: wft_info,
             pending_queries,
@@ -519,7 +516,7 @@ impl ManagedRun {
         } else {
             let (commands, query_responses) = self.preprocess_command_sequence(commands);
 
-            let mut rac = RunActivationCompletion {
+            let rac = RunActivationCompletion {
                 task_token,
                 start_time,
                 commands,
@@ -530,7 +527,6 @@ impl ManagedRun {
                 resp_chan,
                 is_forced_failure,
                 versioning_behavior,
-                unread_history_len: 0,
             };
 
             // Verify we can actually apply the next workflow task, which will happen as part of
@@ -540,11 +536,8 @@ impl ManagedRun {
                 && !is_forced_failure
                 && !self.wfm.ready_to_apply_next_wft()
             {
-                return if let Some(mut paginator) = self.paginator.take() {
+                return if let Some(paginator) = self.wfm.machines.start_history_fetch() {
                     debug!("Need to fetch a history page before next WFT can be applied");
-                    let unread = self.wfm.machines.take_buffered_history();
-                    rac.unread_history_len = unread.len();
-                    paginator.prepend_events(unread);
                     self.completion_waiting_on_page_fetch = Some(rac);
                     Err(Box::new(NextPageReq {
                         paginator,
@@ -616,15 +609,7 @@ impl ManagedRun {
         paginator: HistoryPaginator,
     ) -> Result<Option<FulfillableActivationComplete>, RunUpdateErr> {
         if let Some(d) = self.completion_waiting_on_page_fetch.take() {
-            let update_len = update.get_events().len();
-            if update_len < d.unread_history_len {
-                dbg_panic!(
-                    "Fetched history update has {update_len} events, expected at least {} unread events",
-                    d.unread_history_len,
-                );
-            }
-            self.paginator = Some(paginator);
-            self._process_completion(d, Some(update))
+            self._process_completion(d, Some((paginator, update)))
         } else {
             dbg_panic!(
                 "Shouldn't be possible to be applying a next-page-fetch update when \
@@ -639,18 +624,16 @@ impl ManagedRun {
 
     pub(super) fn failed_page_completion(
         &mut self,
-        mut paginator: HistoryPaginator,
+        paginator: HistoryPaginator,
         err: tonic::Status,
     ) -> RunUpdateAct {
         let Some(completion) = self.completion_waiting_on_page_fetch.take() else {
             dbg_panic!("History page fetch failed without a pending completion");
             return None;
         };
-        // Pages fetched before the failure can have appended events after the original prefix.
-        let unread = paginator
-            .drain_event_prefix(completion.unread_history_len)
-            .collect();
-        self.wfm.machines.restore_buffered_history(unread);
+        self.wfm
+            .machines
+            .restore_history_after_fetch(paginator, None);
         self.failed_completion(
             WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure,
             EvictionReason::PaginationOrHistoryFetch,
@@ -815,7 +798,7 @@ impl ManagedRun {
     fn _process_completion(
         &mut self,
         completion: RunActivationCompletion,
-        mut update_from_new_page: Option<HistoryUpdate>,
+        mut fetched_history: Option<(HistoryPaginator, HistoryUpdate)>,
     ) -> Result<Option<FulfillableActivationComplete>, RunUpdateErr> {
         let completing_heartbeat_autocomplete =
             matches!(self.activation, Some(OutstandingActivation::Autocomplete))
@@ -841,9 +824,9 @@ impl ManagedRun {
                 return Ok(None);
             }
             self.wfm.push_commands_and_iterate(completion.commands)?;
-            if let Some(update) = update_from_new_page.take() {
+            if let Some((paginator, update)) = fetched_history.take() {
                 // Commands may have queued another activation whose results replay needs.
-                self.wfm.machines.new_history_from_server(update);
+                self.wfm.machines.install_fetched_history(paginator, update);
             }
             // After a forced failure, lang sent none of the commands the next task's history
             // records, so applying it would fail the workflow again.
@@ -872,14 +855,10 @@ impl ManagedRun {
             }
         })();
 
-        // If the page was never installed, recover the unread events moved into the paginator.
-        if let Some(mut update) = update_from_new_page {
-            self.wfm.machines.restore_buffered_history(
-                update
-                    .take_events()
-                    .take(completion.unread_history_len)
-                    .collect(),
-            );
+        if let Some((paginator, update)) = fetched_history {
+            self.wfm
+                .machines
+                .restore_history_after_fetch(paginator, Some(update));
         }
 
         match outcome {
@@ -1778,7 +1757,6 @@ struct RunActivationCompletion {
     /// unblock. Must always be `Some` when initialized.
     resp_chan: Option<oneshot::Sender<ActivationCompleteResult>>,
     versioning_behavior: VersioningBehavior,
-    unread_history_len: usize,
 }
 #[derive(Debug, derive_more::From)]
 enum ActOrFulfill {
