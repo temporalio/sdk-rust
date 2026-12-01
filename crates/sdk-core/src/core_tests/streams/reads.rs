@@ -1592,6 +1592,79 @@ async fn a_replay_reads_the_records_of_a_marker_in_a_later_page_of_history() {
     }
 }
 
+// The server reads query state and History separately, so History can contain newer tasks.
+#[rstest::rstest]
+#[case::one_part(usize::MAX)]
+#[case::bounded_parts(1)]
+#[tokio::test]
+async fn a_query_reads_markers_from_history_newer_than_its_snapshot(#[case] bound: usize) {
+    let store = store(&["s"]).await;
+    fill(&store, "s", 6).await;
+    let (live, t, whole) = first_run_with_a_timer_at_each_page(&store, 1).await;
+    let mut query = query_before(&whole, t.current_event_id() - 3);
+    let events = query.history.as_ref().unwrap().events.clone();
+    let markers = recorded_markers(&events).len();
+    let completions: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| event.event_type() == EventType::WorkflowTaskCompleted)
+        .map(|(at, _)| at)
+        .collect();
+    let (first, second) = (completions[1], completions[3]);
+    query.previous_started_event_id = 3;
+    query.history = Some(History {
+        events: events[..first].to_vec(),
+    });
+    query.next_page_token = vec![1];
+    let mut opts = StartOpts::new(&store);
+    opts.responses = vec![ResponseType::Raw(query)];
+    opts.queries = 1;
+    opts.served = None;
+    opts.configure = Box::new(move |wc| wc.stream_runtimes.settings.max_task_record_bytes = bound);
+    opts.pages = vec![
+        GetWorkflowExecutionHistoryResponse {
+            next_page_token: vec![1],
+            ..page(&events[first..second])
+        },
+        page(&events[second..]),
+    ];
+    let before = store.reads().len();
+    let replay = start(t, opts);
+    let mut jobs = vec![];
+    let drive = async {
+        loop {
+            let activation = replay.worker.poll_workflow_activation().await.unwrap();
+            if evicted(&replay.worker, &activation).await {
+                break;
+            }
+            let is_query = matches!(activation.jobs[0].variant, Some(Job::QueryWorkflow(_)));
+            if !is_query {
+                if jobs.is_empty() {
+                    assert!(store.reads().len() - before < markers);
+                }
+                jobs.push(jobs_of(&activation));
+            }
+            respond(
+                &replay.worker,
+                &activation,
+                read_with_a_timer_at_each_page(1),
+            )
+            .await;
+            if is_query {
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), drive)
+        .await
+        .expect("The query did not finish");
+    replay.worker.drain_pollers_and_shutdown_ref().await;
+    let answers = replay.answers.lock().clone();
+    assert!(matches!(answers.as_slice(), [(_, None)]), "{answers:?}");
+    assert_eq!(job_names(&jobs), job_names(&live));
+    assert_eq!(store.reads().len() - before, markers);
+}
+
 /// What the task after the first page has.
 #[derive(Clone, Copy, Debug)]
 enum NoJob {

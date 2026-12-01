@@ -706,8 +706,10 @@ impl HistoryUpdate {
             self.has_last_wft || self.ends_at_known_boundary(),
             self.chunking_disabled,
         );
-        if let NextWFTSeqEndIndex::Incomplete(_) = next_wft_ix
-            && !self.has_last_wft
+        // Results for the last started task can be in the next physical History page.
+        if !self.has_last_wft
+            && (matches!(next_wft_ix, NextWFTSeqEndIndex::Incomplete(_))
+                || next_wft_ix.index() + 1 == self.get_events().len())
         {
             return false;
         }
