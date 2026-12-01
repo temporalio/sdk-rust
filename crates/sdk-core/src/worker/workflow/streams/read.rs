@@ -25,6 +25,8 @@ pub(crate) struct ReadDone {
     /// The marker entry, with an activation index of 0 until an activation takes it.
     pub(crate) entry: StreamReadResult,
     pub(crate) records: Vec<StreamRecord>,
+    /// The size of `records`, as the page of a read measures it.
+    pub(crate) bytes: usize,
     pub(crate) after: After,
 }
 
@@ -109,6 +111,7 @@ impl ReadDone {
         };
         Self {
             entry,
+            bytes: record_bytes(&records),
             records,
             after,
         }

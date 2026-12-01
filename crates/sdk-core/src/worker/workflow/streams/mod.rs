@@ -42,6 +42,10 @@ use temporalio_streams::{StreamRuntime, proto::sdk::StreamRef};
 use tokio::{runtime::Handle, sync::mpsc::UnboundedSender};
 use tracing::Span;
 
+/// The maximum size of the Records that one Workflow Task gives Workflow code from all of its
+/// reads.
+const MAX_TASK_RECORD_BYTES: usize = 16 * 1024 * 1024;
+
 /// The maximum number of Records in the page of a read whose command has no `max_records`.
 const DEFAULT_PAGE_RECORDS: i32 = 256;
 
@@ -52,6 +56,11 @@ const DEFAULT_PAGE_BYTES: i64 = 4 * 1024 * 1024;
 /// gets before a completion stops it, and each read after the read limit. It holds the task, so it
 /// is short.
 const READ_CHECK_DEADLINE: Duration = Duration::from_secs(1);
+
+/// The number of read results after which a Workflow Task starts no new read. A read that runs
+/// still gives its result. A read that the budget keeps back starts when the next task opens, and
+/// Core asks for that task immediately.
+const MAX_TASK_READ_RESULTS: usize = 256;
 
 /// The share of the time to a deadline that a read uses. The rest leaves room for the answer of a
 /// Store that answers at the end of its wait, before the deadline.
@@ -168,9 +177,15 @@ pub struct StreamSettings {
     /// read with a wait gives a page with no Record, and a read with no wait goes on, but holds the
     /// task no longer.
     pub read_time: Option<Duration>,
+    /// The bound that a test sets in place of [`MAX_TASK_RECORD_BYTES`].
+    #[cfg(test)]
+    pub(crate) max_task_record_bytes: usize,
     /// The bound that a test sets in place of [`READ_CHECK_DEADLINE`].
     #[cfg(test)]
     pub(crate) read_check_deadline: Duration,
+    /// The bound that a test sets in place of [`MAX_TASK_READ_RESULTS`].
+    #[cfg(test)]
+    pub(crate) max_task_read_results: usize,
 }
 
 impl Default for StreamSettings {
@@ -181,7 +196,11 @@ impl Default for StreamSettings {
             try_deadline: Duration::from_secs(5),
             read_time: None,
             #[cfg(test)]
+            max_task_record_bytes: MAX_TASK_RECORD_BYTES,
+            #[cfg(test)]
             read_check_deadline: READ_CHECK_DEADLINE,
+            #[cfg(test)]
+            max_task_read_results: MAX_TASK_READ_RESULTS,
         }
     }
 }
@@ -213,12 +232,28 @@ impl StreamSettings {
         Ok(())
     }
 
+    pub(crate) fn max_task_record_bytes(&self) -> usize {
+        #[cfg(test)]
+        let max = self.max_task_record_bytes;
+        #[cfg(not(test))]
+        let max = MAX_TASK_RECORD_BYTES;
+        max
+    }
+
     pub(crate) fn read_check_deadline(&self) -> Duration {
         #[cfg(test)]
         let deadline = self.read_check_deadline;
         #[cfg(not(test))]
         let deadline = READ_CHECK_DEADLINE;
         deadline
+    }
+
+    pub(crate) fn max_task_read_results(&self) -> usize {
+        #[cfg(test)]
+        let max = self.max_task_read_results;
+        #[cfg(not(test))]
+        let max = MAX_TASK_READ_RESULTS;
+        max
     }
 }
 
