@@ -7,8 +7,8 @@ use crate::{
     internal_flags::CoreInternalFlags,
     replay::{HistoryForReplay, ReplayWorkerInput, TestHistoryBuilder, default_act_sched},
     test_help::{
-        MockPollCfg, NAMESPACE, PollWFTRespExt, ResponseType, WorkerExt, build_mock_pollers,
-        hist_to_poll_resp, mock_worker,
+        MockPollCfg, MocksHolder, NAMESPACE, PollWFTRespExt, ResponseType, WorkerExt,
+        build_mock_pollers, hist_to_poll_resp, mock_worker,
         stream_store::{MemoryStore, Op, Request},
         test_worker_cfg,
     },
@@ -17,7 +17,7 @@ use crate::{
         streams::marker_details,
     },
 };
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 use parking_lot::Mutex;
 use prost::Message;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -79,7 +79,12 @@ use temporalio_streams::{
     },
     record::StoreLimits,
 };
-use tokio::sync::Notify;
+use tokio::sync::{
+    Notify,
+    mpsc::{UnboundedReceiver, UnboundedSender},
+    oneshot::{self, error::TryRecvError},
+};
+use tokio_stream::wrappers::UnboundedReceiverStream;
 
 const STORE: &str = "mem";
 
@@ -150,6 +155,12 @@ type Eager = Box<
 struct StartOpts {
     /// The tasks of the History that the poller gives.
     responses: Vec<ResponseType>,
+    /// When set, the poller gives the tasks that the test sends here instead of `responses`, as
+    /// soon as they arrive. Core can then get a task while an activation is outstanding.
+    tasks: Option<UnboundedReceiver<PollWorkflowTaskQueueResponse>>,
+    /// While the mock server answers completion `number`, it sends the task that this returns to
+    /// `tasks` and closes it. It answers once Core took the task.
+    during_report: Option<(UnboundedSender<PollWorkflowTaskQueueResponse>, NextTask)>,
     store: Arc<MemoryStore>,
     cache: usize,
     /// The mock server answers a forced completion with the next task, inline.
@@ -170,6 +181,8 @@ impl StartOpts {
     fn new(store: &Arc<MemoryStore>) -> Self {
         Self {
             responses: vec![ResponseType::AllHistory],
+            tasks: None,
+            during_report: None,
             store: store.clone(),
             cache: 1,
             served: Some(Box::new(|_, t| Some(next_task(t)))),
@@ -190,11 +203,16 @@ struct Run {
     failed: Arc<Mutex<Vec<(WorkflowTaskFailedCause, String)>>>,
     /// The History that the completions wrote.
     history: Arc<Mutex<TestHistoryBuilder>>,
+    /// Resolves once Core has taken each task of `StartOpts::tasks`, after the test dropped its
+    /// sender.
+    all_taken: Option<oneshot::Receiver<()>>,
 }
 
 fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
     let StartOpts {
         responses,
+        tasks,
+        during_report,
         store,
         cache,
         mut served,
@@ -220,8 +238,15 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
             sent,
             failed,
             history,
+            all_taken: None,
         };
     }
+    // Resolves once Core polled past the last task of `tasks`.
+    let (taken, all_taken) = oneshot::channel();
+    let (mut during_report, all_taken) = match during_report {
+        Some((sender, next_task)) => (Some((Some(sender), next_task, all_taken)), None),
+        None => (None, Some(all_taken)),
+    };
     let (kept, written) = (sent.clone(), history.clone());
     let complete = move |completion: &WorkflowTaskCompletion| {
         kept.lock().push(completion.clone());
@@ -239,6 +264,19 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
                 .filter(|_| forced && completion.return_new_workflow_task)
                 .and_then(|next_task| next_task(number, &mut history)),
         };
+        if let Some((sender, next_task, taken)) = during_report.as_mut()
+            && let Some(task) = next_task(number, &mut history)
+        {
+            let sender = sender.take().expect("One task comes during a report");
+            sender.send(task).unwrap();
+            drop(sender);
+            // Core takes the task on its own thread while this one waits.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while matches!(taken.try_recv(), Err(TryRecvError::Empty)) {
+                assert!(Instant::now() < deadline, "Core never took the task");
+                std::thread::yield_now();
+            }
+        }
         Ok(RespondWorkflowTaskCompletedResponse {
             workflow_task,
             ..Default::default()
@@ -251,19 +289,45 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
         failed.push((*cause, message.unwrap_or_default()));
         assert!(failed.len() <= fails, "A task failed: {failed:?}");
     };
-    let mut cfg = MockPollCfg::from_resps(t, responses);
-    cfg.make_poll_stream_interminable = true;
-    cfg.num_expected_completions = Some((0..).into());
-    cfg.num_expected_fails = fails;
-    cfg.completion_mock_fn = Some(Box::new(complete));
-    cfg.expect_fail_wft_matcher = Box::new(move |_, cause, failure| {
-        fail(cause, failure);
-        true
-    });
-    let mut mock = build_mock_pollers(cfg);
+    let from_channel = tasks.is_some();
+    let mut mock = match tasks {
+        None => {
+            let mut cfg = MockPollCfg::from_resps(t, responses);
+            cfg.make_poll_stream_interminable = true;
+            cfg.num_expected_completions = Some((0..).into());
+            cfg.num_expected_fails = fails;
+            cfg.completion_mock_fn = Some(Box::new(complete));
+            cfg.expect_fail_wft_matcher = Box::new(move |_, cause, failure| {
+                fail(cause, failure);
+                true
+            });
+            build_mock_pollers(cfg)
+        }
+        Some(tasks) => {
+            let input = UnboundedReceiverStream::new(tasks).chain(stream::once(async move {
+                let _ = taken.send(());
+                std::future::pending().await
+            }));
+            let mut client = mock_worker_client();
+            let mut complete = complete;
+            (client.expect_complete_workflow_task())
+                .returning(move |completion, _| complete(&completion));
+            (client.expect_fail_workflow_task()).times(fails).returning(
+                move |_, cause, failure| {
+                    fail(&cause, &failure);
+                    Ok(Default::default())
+                },
+            );
+            MocksHolder::from_wft_stream(client, input)
+        }
+    };
     mock.worker_cfg(|wc| {
         wc.max_cached_workflows = cache;
         wc.stream_runtimes = runtimes(&store);
+        if from_channel {
+            // With one extractor, Core polls past a task of the channel once it processed it.
+            wc.fetching_concurrency = 1;
+        }
         configure(wc);
     });
     Run {
@@ -272,6 +336,7 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
         sent,
         failed,
         history,
+        all_taken: all_taken.filter(|_| from_channel),
     }
 }
 
@@ -1782,6 +1847,19 @@ async fn a_run_on_a_new_attempt_or_worker_writes_above_each_earlier_attempt(
     run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
+/// How a cached run gets a task after another attempt or Worker took over its task.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum OtherTask {
+    /// Task 1 completed with an append in flight, and another Worker completed task 2.
+    WithNoActivationOut,
+    /// Task 1 timed out while its first activation was outstanding, and another Worker completed
+    /// the retry.
+    WithAnActivationOut,
+    /// Another Worker completed a later attempt of task 1, which has the same started event id,
+    /// while the first activation of attempt 2 was outstanding.
+    AtTheSameStartedEventId,
+}
+
 /// Waits until `done` returns true, for at most 30 seconds, so that a test fails rather than hangs.
 async fn wait_until(mut done: impl FnMut() -> bool) {
     let wait = async {
@@ -1790,6 +1868,152 @@ async fn wait_until(mut done: impl FnMut() -> bool) {
         }
     };
     (tokio::time::timeout(Duration::from_secs(30), wait).await).expect("The wait timed out");
+}
+
+async fn respond(worker: &Worker, activation: &WorkflowActivation, workflow: Workflow) {
+    let commands = workflow(activation);
+    let completion = WorkflowActivationCompletion::from_cmds(activation.run_id.clone(), commands);
+    worker
+        .complete_workflow_activation(completion)
+        .await
+        .unwrap();
+}
+
+#[rstest::rstest]
+#[case(OtherTask::WithNoActivationOut)]
+#[case(OtherTask::WithAnActivationOut)]
+#[case(OtherTask::AtTheSameStartedEventId)]
+#[tokio::test]
+async fn a_cached_run_that_meets_another_workers_task_replays_from_history(
+    #[case] other_task: OtherTask,
+) {
+    let store = store(&["s"]).await;
+    store.hold(Op::Append);
+    let t = history(Duration::from_secs(60));
+    let mut first = hist_to_poll_resp(&t, "fake_wf_id", ResponseType::AllHistory).resp;
+    first.attempt = if other_task == OtherTask::AtTheSameStartedEventId {
+        2
+    } else {
+        1
+    };
+    // The other attempt or Worker completed its task, with the result of append 1 in its marker.
+    let mut other = t.clone();
+    match other_task {
+        OtherTask::WithNoActivationOut => other.add_workflow_task_completed(),
+        OtherTask::WithAnActivationOut => other.add_workflow_task_timed_out(),
+        _ => {}
+    }
+    if other_task != OtherTask::AtTheSameStartedEventId {
+        other.add_workflow_task_scheduled_and_started();
+    }
+    other.add_workflow_task_completed();
+    let appends = vec![appended(1, "s", vec![7], 0)];
+    let completed = other.current_event_id();
+    add_stream_marker(
+        &mut other,
+        completed,
+        &StreamAppendMarkerData {
+            appends,
+            ..Default::default()
+        },
+    );
+    other.add_we_signaled("done", vec![]);
+    let next = next_task(&mut other);
+    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![append(1, "s")],
+        Some(Job::QueryWorkflow(_)) => answer(activation).into_iter().collect(),
+        Some(Job::SignalWorkflow(_)) => vec![complete()],
+        _ => vec![],
+    };
+    let mut opts = StartOpts::new(&store);
+    // An append that waits at the hold must not count as a try with no answer.
+    opts.configure = |wc| wc.stream_runtimes.settings.try_deadline = Duration::from_secs(600);
+    opts.served = None;
+    let run = if other_task == OtherTask::WithNoActivationOut {
+        // The answer of a query completes task 1 while the append runs.
+        let question = WorkflowQuery {
+            query_type: "q".to_string(),
+            ..Default::default()
+        };
+        first.queries.insert("q1".to_string(), question);
+        opts.responses = vec![ResponseType::Raw(first), ResponseType::Raw(next)];
+        let run = start(t, opts);
+        let init = run.worker.poll_workflow_activation().await.unwrap();
+        respond(&run.worker, &init, workflow).await;
+        // The task of the other Worker stops an append that hasn't reached the Store yet.
+        wait_until(|| store.requests().len() == 1).await;
+        assert_eq!(run.drive(workflow).await.len(), 1);
+        run
+    } else {
+        let (tasks, receiver) = tokio::sync::mpsc::unbounded_channel();
+        opts.tasks = Some(receiver);
+        let mut run = start(t, opts);
+        tasks.send(first).unwrap();
+        let init = run.worker.poll_workflow_activation().await.unwrap();
+        tasks.send(next).unwrap();
+        drop(tasks);
+        run.all_taken.take().unwrap().await.unwrap();
+        respond(&run.worker, &init, workflow).await;
+        assert_eq!(run.drive(workflow).await.len(), 0);
+        // Workflow code sent the append after the run stopped its calls, so it holds no task.
+        let stale = run.sent()[0].clone();
+        assert!(stale.commands.is_empty() && !stale.force_create_new_workflow_task);
+        run
+    };
+    let replayed = run.drive(workflow).await;
+    let appended = ResolveStreamAppend {
+        seq: 1,
+        status: Some(resolve_stream_append::Status::Appended(StreamAppended {
+            first_offset: vec![7],
+            last_offset: vec![7],
+        })),
+    };
+    assert_eq!(replayed[1], [Job::ResolveStreamAppend(appended)]);
+    assert!(matches!(replayed[2][..], [Job::SignalWorkflow(_)]));
+    // The append of the cached run was in flight, or never started.
+    let in_flight = other_task == OtherTask::WithNoActivationOut;
+    assert_eq!(store.requests().len(), usize::from(in_flight));
+    store.release();
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    assert_eq!(store.records("s"), []);
+}
+
+#[tokio::test]
+async fn a_task_that_comes_while_core_reports_a_completion_keeps_the_run() {
+    let store = store(&["s"]).await;
+    let t = history(Duration::from_secs(60));
+    let (tasks, receiver) = tokio::sync::mpsc::unbounded_channel();
+    tasks.send(task_of(&t)).unwrap();
+    let mut opts = StartOpts::new(&store);
+    opts.tasks = Some(receiver);
+    opts.served = None;
+    // Core takes task 2, which has a Signal, before the server answers the completion of task 1.
+    opts.during_report = Some((
+        tasks,
+        Box::new(|number, t| {
+            (number == 1).then(|| {
+                t.add_we_signaled("go", vec![]);
+                next_task(t)
+            })
+        }),
+    ));
+    let run = start(t, opts);
+    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![append(1, "s")],
+        Some(Job::SignalWorkflow(_)) => vec![complete()],
+        _ => vec![],
+    };
+    let jobs = run.drive(workflow).await;
+    // The cached run takes task 2 once the report is done, with no eviction and no replay.
+    assert_eq!(jobs.len(), 3, "{jobs:?}");
+    assert!(
+        matches!(jobs[1][..], [Job::ResolveStreamAppend(_)]),
+        "{jobs:?}"
+    );
+    assert!(matches!(jobs[2][..], [Job::SignalWorkflow(_)]), "{jobs:?}");
+    assert_eq!(run.sent().len(), 2);
+    assert_eq!(store.requests().len(), 1);
+    run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
 #[derive(Clone, Copy, Debug)]
