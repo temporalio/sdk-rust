@@ -2220,7 +2220,11 @@ async fn a_cached_run_that_meets_another_workers_task_replays_from_history(
         first.queries.insert("q1".to_string(), question);
         opts.responses = vec![ResponseType::Raw(first), ResponseType::Raw(next)];
         let run = start(t, opts);
-        assert_eq!(run.drive(workflow).await.len(), 2);
+        let init = run.worker.poll_workflow_activation().await.unwrap();
+        respond(&run.worker, &init, workflow).await;
+        // The task of the other Worker stops an append that hasn't reached the Store yet.
+        wait_until(|| store.requests().len() == 1).await;
+        assert_eq!(run.drive(workflow).await.len(), 1);
         run
     } else {
         let (tasks, receiver) = tokio::sync::mpsc::unbounded_channel();
