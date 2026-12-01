@@ -30,7 +30,7 @@ use std::{
 };
 use temporalio_common::{
     protos::{
-        constants::STREAM_APPEND_MARKER_NAME,
+        constants::{STREAM_APPEND_MARKER_NAME, STREAM_READ_MARKER_NAME},
         coresdk::{
             ActivityTaskCompletion, FromJsonPayloadExt,
             activity_result::ActivityExecutionResult,
@@ -1226,6 +1226,21 @@ async fn a_terminal_command_drops_a_panicked_read() {
     assert!(run.failed.lock().is_empty());
     assert!(command_types(&run.sent()[0]).contains(&CommandType::CompleteWorkflowExecution));
     run.worker.drain_pollers_and_shutdown_ref().await;
+}
+
+/// Returns the bytes of the data of each Stream marker of `completion`, of either kind.
+fn marker_sizes(completion: &WorkflowTaskCompletion) -> Vec<usize> {
+    let names = [STREAM_APPEND_MARKER_NAME, STREAM_READ_MARKER_NAME];
+    (completion.commands.iter())
+        .filter_map(|command| match command.attributes.as_ref() {
+            Some(Attributes::RecordMarkerCommandAttributes(marker))
+                if names.contains(&marker.marker_name.as_str()) =>
+            {
+                Some(marker.details["data"].payloads[0].data.len())
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 #[tokio::test]

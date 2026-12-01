@@ -56,6 +56,7 @@ relevant information.
   Workflow Task. It reports the last completed Workflow Task as the started one.
 * A failed History fetch for an uncached legacy query no longer sends its token to the Workflow
   Task failure RPC, which the server rejects.
+* A Workflow Stream read returns an unsupported-read error for a single Record over 16 MiB.
 * Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,
   matching live execution.
 

@@ -547,6 +547,8 @@ impl WorkflowMachines {
     }
 
     pub(in crate::worker::workflow) fn prepare_stream_read_checks(&mut self) -> Result<()> {
+        let hold = self.has_work_for_server();
+        self.streams.hold_check_pages(hold);
         if self.outstanding_local_work() == 0 {
             self.streams.check_open_reads()?;
         }
@@ -585,12 +587,16 @@ impl WorkflowMachines {
         has_command || !self.message_outbox.is_empty()
     }
 
-    /// Adds the marker of a completion that leaves a live Stream call open and has no marker
-    /// in its task. `prepare_commands` already ran for the task, so the command is added
-    /// directly.
+    /// Readies the Stream calls of a completion, which asks for a new task if `forced`. With no new
+    /// task coming, an idle read stops until the next task. The completion records a marker with
+    /// no entry if it leaves a live call open with no marker in its task. The task's last
+    /// `prepare_commands` already ran, so the command goes in directly.
     fn end_stream_calls_of_task(&mut self, forced: bool) {
         if !self.can_execute_local_work() {
             return;
+        }
+        if !forced {
+            self.streams.stop_idle_reads();
         }
         let has_command_event = (self.commands.iter()).any(|c| {
             c.owner

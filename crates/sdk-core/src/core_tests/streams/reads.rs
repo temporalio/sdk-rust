@@ -6,6 +6,8 @@ use super::*;
 use temporalio_common::protos::{
     constants::STREAM_READ_MARKER_NAME,
     coresdk::{
+        ActivityTaskCompletion,
+        activity_result::ActivityExecutionResult,
         external_data::{StreamReadMarkerData, StreamReadResult, stream_read_result},
         workflow_activation::{ResolveStreamRead, StreamPage, resolve_stream_read},
         workflow_commands::{self, UpsertWorkflowSearchAttributes},
@@ -99,6 +101,74 @@ enum Outage {
     /// The Store holds each read, and the check before the completion of a timer gets no answer
     /// by its deadline.
     AtACheck,
+}
+
+// A read marker has the same 1 MiB bound as an append marker. Each failed read has a Store message
+// of 4 KiB, so about 247 results fill one marker. The read result budget of the task is raised
+// above the reads of the case over the bound, which has enough for several markers.
+#[rstest::rstest]
+#[case::under_the_bound(240, false)]
+#[case::over_the_bound(1200, true)]
+#[tokio::test]
+async fn a_read_marker_over_1_mib_fails_its_task(#[case] reads: u32, #[case] over: bool) {
+    const BOUND: usize = 1024 * 1024;
+    let store = store(&[]).await;
+    let refused = StreamError::invalid_argument("x".repeat(4096));
+    store.fail(Op::Read, refused, usize::MAX);
+    let mut opts = StartOpts::new(&store);
+    opts.fails = usize::from(over);
+    opts.configure = Box::new(|wc| wc.stream_runtimes.settings.max_task_read_results = 2000);
+    let run = start(history(Duration::from_secs(60)), opts);
+    let mut results = 0;
+    let workflow = |activation: &WorkflowActivation| {
+        let mut commands: Vec<Command> = vec![];
+        for job in &activation.jobs {
+            match &job.variant {
+                Some(Job::InitializeWorkflow(_)) => {
+                    let read = |seq: u32| ReadStream {
+                        seq,
+                        stream: Some(stream(&format!("s{seq}"))),
+                        ..Default::default()
+                    };
+                    commands.extend((1..=reads).map(|seq| read(seq).into()));
+                }
+                Some(Job::ResolveStreamRead(_)) => results += 1,
+                _ => {}
+            }
+        }
+        if results == reads {
+            commands.push(complete());
+        }
+        commands
+    };
+    let driven = tokio::time::timeout(Duration::from_secs(30), run.drive(workflow)).await;
+    driven.expect("The run never ended");
+    let failed = run.failed.lock().clone();
+    let sizes: Vec<usize> = run.sent().iter().flat_map(marker_sizes).collect();
+    if over {
+        let [(cause, message)] = &failed[..] else {
+            panic!("One task fails: {failed:?}");
+        };
+        assert_eq!(
+            *cause,
+            WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure
+        );
+        let size = (message.strip_prefix("StreamMarkerTooLarge: The data of a Stream marker has "))
+            .and_then(|rest| rest.strip_suffix(&format!(" bytes, more than {BOUND}")))
+            .and_then(|size| size.parse::<usize>().ok());
+        assert!(size.is_some_and(|size| size > BOUND), "{message}");
+        // The task that the marker failed sent no completion.
+        assert_eq!(sizes, Vec::<usize>::new());
+    } else {
+        assert_eq!(failed, []);
+        assert_eq!(results, reads);
+        let entries: usize = (run.sent().iter().flat_map(read_markers))
+            .map(|marker| marker.reads.len())
+            .sum();
+        assert_eq!(entries, reads as usize);
+        assert!(sizes.iter().all(|size| *size <= BOUND), "{sizes:?}");
+    }
+    run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
 // A read outage fails the task as an append outage does, at the read limit and at a check. So
@@ -607,6 +677,111 @@ async fn a_read_outage_during_a_wait_fails_the_task() {
          {outage}. {sequence}"
     );
     run.worker.drain_pollers_and_shutdown_ref().await;
+}
+
+// A Local Activity holds the task, and Workflow code reads an empty Stream in a loop with no wait.
+// Each read gets a page with no Record at once, so a budget bounds the read results of the task,
+// as the Record budget bounds its bytes. The read that the budget keeps back makes the completion
+// with the timer ask for the next task, and starts when that task opens.
+#[tokio::test]
+async fn the_read_results_of_one_task_have_a_bound() {
+    const BOUND: usize = 2;
+    let store = store(&["s"]).await;
+    let mut opts = StartOpts::new(&store);
+    opts.configure = Box::new(|wc| wc.stream_runtimes.settings.max_task_read_results = BOUND);
+    let run = start(history(Duration::from_secs(60)), opts);
+    let budget_reached = tokio::sync::Notify::new();
+    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
+        if results(activation).any(|result| result.seq == BOUND as u32) {
+            budget_reached.notify_one();
+        }
+        let resolved = (activation.jobs.iter())
+            .any(|job| matches!(job.variant, Some(Job::ResolveActivity(_))));
+        match &activation.jobs[0].variant {
+            Some(Job::InitializeWorkflow(_)) => {
+                vec![local_activity(1), read(1, "s", &[], Duration::ZERO).into()]
+            }
+            _ if resolved => vec![timer(1)],
+            _ if results(activation).any(|result| result.seq > BOUND as u32) => vec![complete()],
+            _ => (results(activation))
+                .map(|result| read(result.seq + 1, "s", &[], Duration::ZERO).into())
+                .collect(),
+        }
+    };
+    let local_activity_ends = async {
+        let task = run.worker.poll_activity_task().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), budget_reached.notified())
+            .await
+            .expect("The reads did not reach the result budget");
+        let completion = ActivityTaskCompletion {
+            task_token: task.task_token,
+            result: Some(ActivityExecutionResult::ok(Payload::default())),
+        };
+        run.worker.complete_activity_task(completion).await.unwrap();
+    };
+    let ((left, sequence), ()) = tokio::join!(
+        drive_for(&run, Duration::from_secs(10), workflow),
+        local_activity_ends
+    );
+    let sent = run.sent();
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    assert!(left, "The Workflow didn't complete: {sequence}");
+    let seqs = |completion: &WorkflowTaskCompletion| -> Vec<u32> {
+        (read_markers(completion).iter())
+            .flat_map(|marker| marker.reads.iter().map(|entry| entry.seq))
+            .collect()
+    };
+    let first: Vec<u32> = (1..=BOUND as u32).collect();
+    assert_eq!(seqs(&sent[0]), first, "{sequence}");
+    assert!(command_types(&sent[0]).contains(&CommandType::StartTimer));
+    assert!(sent[0].force_create_new_workflow_task, "{sequence}");
+    assert_eq!(seqs(&sent[1]), [BOUND as u32 + 1], "{sequence}");
+    assert_eq!(sent.len(), 2, "{sequence}");
+}
+
+// A Workflow reads an empty Stream in a loop with no wait, and has no other work. After the read
+// results of its first task, only the read that the budget keeps back is open. It still gets the
+// next task with no other event, and a replay gives the same jobs.
+#[tokio::test]
+async fn a_read_that_the_result_budget_holds_back_forces_the_next_task() {
+    const BOUND: u32 = 2;
+    let store = store(&["s"]).await;
+    let mut opts = StartOpts::new(&store);
+    opts.configure =
+        Box::new(|wc| wc.stream_runtimes.settings.max_task_read_results = BOUND as usize);
+    let run = start(history(Duration::from_secs(60)), opts);
+    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
+        match &activation.jobs[0].variant {
+            Some(Job::InitializeWorkflow(_)) => vec![read(1, "s", &[], Duration::ZERO).into()],
+            _ if results(activation).any(|result| result.seq > BOUND) => vec![complete()],
+            _ => (results(activation))
+                .map(|result| read(result.seq + 1, "s", &[], Duration::ZERO).into())
+                .collect(),
+        }
+    };
+    let live = tokio::time::timeout(Duration::from_secs(10), run.drive(workflow)).await;
+    let sent = run.sent();
+    let completions: Vec<String> = (sent.iter())
+        .map(|sent| {
+            let forced = sent.force_create_new_workflow_task;
+            format!("{:?} forced {forced}", command_types(sent))
+        })
+        .collect();
+    let live = live.unwrap_or_else(|_| panic!("The Workflow didn't complete: {completions:?}"));
+    let seqs = |completion: &WorkflowTaskCompletion| -> Vec<u32> {
+        (read_markers(completion).iter())
+            .flat_map(|marker| marker.reads.iter().map(|entry| entry.seq))
+            .collect()
+    };
+    let [first, second] = &sent[..] else {
+        panic!("{completions:?}");
+    };
+    assert_eq!(seqs(first), (1..=BOUND).collect::<Vec<u32>>());
+    assert!(first.force_create_new_workflow_task, "{completions:?}");
+    assert_eq!(seqs(second), [BOUND + 1]);
+    assert!(!second.force_create_new_workflow_task, "{completions:?}");
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    assert_eq!(run.replay(workflow).await, live);
 }
 
 /// Returns Workflow code that reads Stream `s` with `read` in its first task. At a page with
