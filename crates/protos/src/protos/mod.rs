@@ -2631,6 +2631,16 @@ pub mod temporal {
                 tonic::include_proto!("temporal.api.session.v1");
             }
         }
+        pub mod stream {
+            pub mod v1 {
+                tonic::include_proto!("temporal.api.stream.v1");
+            }
+        }
+        pub mod streamservice {
+            pub mod v1 {
+                tonic::include_proto!("temporal.api.streamservice.v1");
+            }
+        }
         pub mod taskqueue {
             pub mod v1 {
                 tonic::include_proto!("temporal.api.taskqueue.v1");
