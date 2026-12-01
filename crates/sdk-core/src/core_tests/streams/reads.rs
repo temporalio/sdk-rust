@@ -6,7 +6,7 @@ use super::*;
 use temporalio_common::protos::{
     constants::STREAM_READ_MARKER_NAME,
     coresdk::{
-        external_data::StreamReadMarkerData,
+        external_data::{StreamReadMarkerData, StreamReadResult, stream_read_result},
         workflow_activation::{ResolveStreamRead, StreamPage, resolve_stream_read},
         workflow_commands::{self, UpsertWorkflowSearchAttributes},
     },
@@ -70,6 +70,12 @@ fn read_markers(completion: &WorkflowTaskCompletion) -> Vec<StreamReadMarkerData
         .collect()
 }
 
+fn jobs_of(activation: &WorkflowActivation) -> Vec<Job> {
+    (activation.jobs.iter())
+        .map(|job| job.variant.clone().unwrap())
+        .collect()
+}
+
 /// Returns the results of reads in `activation`.
 fn results(activation: &WorkflowActivation) -> impl Iterator<Item = &ResolveStreamRead> {
     (activation.jobs.iter()).filter_map(|job| match &job.variant {
@@ -85,6 +91,73 @@ fn page_of(read: &ResolveStreamRead) -> Option<&StreamPage> {
     }
 }
 
+/// Where a read meets a Store in an outage.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Outage {
+    /// Each try fails with `StoreUnavailable`, and the read limit comes.
+    AtTheReadLimit,
+    /// The Store holds each read, and the check before the completion of a timer gets no answer
+    /// by its deadline.
+    AtACheck,
+}
+
+// A read outage fails the task as an append outage does, at the read limit and at a check. So
+// Workflow code gets no `StoreUnavailable`, History keeps no failure of the read, and the task
+// asks for no new task.
+#[rstest::rstest]
+#[case(Outage::AtTheReadLimit)]
+#[case(Outage::AtACheck)]
+#[tokio::test]
+async fn a_read_outage_at_a_decision_point_fails_the_task(#[case] case: Outage) {
+    let store = store(&["s"]).await;
+    fill(&store, "s", 1).await;
+    match case {
+        Outage::AtTheReadLimit => {
+            let down = StreamError::store_unavailable("The Store is down");
+            store.fail(Op::Read, down, usize::MAX);
+        }
+        Outage::AtACheck => store.hold(Op::Read),
+    }
+    let mut opts = StartOpts::new(&store);
+    opts.fails = 1;
+    opts.configure = Box::new(|wc| {
+        wc.stream_runtimes.settings.read_check_deadline = Duration::from_millis(200);
+    });
+    let run = start(history(Duration::from_secs(60)), opts);
+    let workflow = move |activation: &WorkflowActivation| -> Vec<Command> {
+        match &activation.jobs[0].variant {
+            Some(Job::InitializeWorkflow(_)) => {
+                let mut commands = vec![read(1, "s", &[], Duration::from_secs(60)).into()];
+                if case == Outage::AtACheck {
+                    commands.push(timer(1));
+                }
+                commands
+            }
+            _ => vec![complete()],
+        }
+    };
+    let (_, sequence) = drive_for(&run, Duration::from_secs(5), workflow).await;
+    let failed = run.failed.lock().clone();
+    let [(cause, message)] = &failed[..] else {
+        panic!("{sequence}");
+    };
+    assert_eq!(
+        *cause,
+        WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure
+    );
+    let error = match case {
+        Outage::AtTheReadLimit => "The Store is down",
+        Outage::AtACheck => "The Store gave no answer in 200ms",
+    };
+    let expected = format!(
+        "StreamStoreUnavailable: read of Stream \"s\" on Store \"{STORE}\": \
+         stream_store_unavailable: {error}"
+    );
+    assert_eq!(*message, expected, "{sequence}");
+    assert!(run.sent().is_empty(), "{sequence}");
+    run.worker.drain_pollers_and_shutdown_ref().await;
+}
+
 /// Fires the timer that the History of `t` started last.
 fn fire_last_timer(t: &mut TestHistoryBuilder) {
     let events = t.get_full_history_info().unwrap().into_events();
@@ -96,6 +169,16 @@ fn fire_last_timer(t: &mut TestHistoryBuilder) {
     });
     let (started, id) = started.unwrap();
     t.add_timer_fired(started, id);
+}
+
+/// Completes `activation` if it only evicts its run, and returns true if it did.
+async fn evicted(worker: &Worker, activation: &WorkflowActivation) -> bool {
+    let evicts = activation.is_only_eviction();
+    if evicts {
+        let empty = WorkflowActivationCompletion::empty(activation.run_id.clone());
+        let _ = worker.complete_workflow_activation(empty).await;
+    }
+    evicts
 }
 
 /// Turns workflow task chunking on or off for the replay of `t`, by the flags of its first
@@ -334,6 +417,246 @@ async fn a_read_of_an_update_handler_gets_its_page() {
     assert!(left, "The Update handler got no page: {sequence}");
 }
 
+// Workflow code drains a Stream. Its last page comes before the read limit of the task, and lang
+// answers after the limit with the next read, which is a check. With no wait the check's empty
+// page ends the drain in the same task. With a wait an empty page would make Workflow code read
+// again at once, so the check parks the read until the next task, and the completion asks for no
+// new task.
+#[rstest::rstest]
+#[case::with_no_wait(Duration::ZERO)]
+#[case::with_a_wait(Duration::from_secs(60))]
+#[tokio::test]
+async fn a_drain_that_crosses_the_read_limit_ends_with_no_wait(#[case] wait: Duration) {
+    let store = store(&["s"]).await;
+    fill(&store, "s", 2).await;
+    let run = start(history(Duration::from_secs(60)), StartOpts::new(&store));
+    let workflow = move |activation: &WorkflowActivation| -> Vec<Command> {
+        match &activation.jobs[0].variant {
+            Some(Job::InitializeWorkflow(_)) => vec![read(1, "s", &[], wait).into()],
+            _ => (results(activation))
+                .filter_map(|result| {
+                    let page = page_of(result)?;
+                    Some(match page.records.last() {
+                        None => complete(),
+                        Some(last) => read(result.seq + 1, "s", &last.offset, wait).into(),
+                    })
+                })
+                .collect(),
+        }
+    };
+    let mut seen: Vec<Vec<String>> = vec![];
+    let mut ended = false;
+    for _ in 0..4 {
+        let poll = run.worker.poll_workflow_activation();
+        let Ok(Ok(activation)) = tokio::time::timeout(Duration::from_secs(3), poll).await else {
+            break;
+        };
+        if evicted(&run.worker, &activation).await {
+            ended = true;
+            break;
+        }
+        let jobs: Vec<String> = (activation.jobs.iter())
+            .filter_map(|job| job.variant.as_ref().map(summary))
+            .collect();
+        // The harness sets a read time of 250 ms, so lang answers the page after the limit.
+        if records_in(&activation).is_some_and(|count| count > 0) {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+        seen.push(jobs);
+        respond(&run.worker, &activation, workflow).await;
+    }
+    let sent = run.sent();
+    let completions: Vec<String> = (sent.iter())
+        .map(|sent| {
+            let forced = sent.force_create_new_workflow_task;
+            format!("{:?} forced {forced}", command_types(sent))
+        })
+        .collect();
+    let waits: Vec<bool> = (store.reads().iter())
+        .map(|read| read.wait.is_some())
+        .collect();
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    let first_page = seen
+        .get(1)
+        .is_some_and(|jobs| jobs.iter().any(|job| job.starts_with("read 1 2 ")));
+    assert!(
+        first_page,
+        "The first page didn't come in the first task: {seen:?}"
+    );
+    let outcome = format!(
+        "activations {seen:?}, completions {completions:?}, waits of the reads of the Store \
+         {waits:?}"
+    );
+    // The read after the limit asks the Store not to wait.
+    assert_eq!(waits, [!wait.is_zero(), false], "{outcome}");
+    if wait.is_zero() {
+        assert!(ended, "The drain got no last page: {outcome}");
+    } else {
+        assert!(!ended, "{outcome}");
+        let [completion] = &sent[..] else {
+            panic!("{outcome}");
+        };
+        assert!(!completion.force_create_new_workflow_task, "{outcome}");
+        let entries: Vec<usize> = (read_markers(completion).iter())
+            .map(|marker| marker.reads.len())
+            .collect();
+        assert_eq!(entries, [1], "{outcome}");
+    }
+}
+
+/// Returns the read entries of the read markers of `completion`, and whether one of them has a
+/// failure.
+fn read_entries(completion: &WorkflowTaskCompletion) -> (usize, bool) {
+    let entries: Vec<StreamReadResult> = (read_markers(completion).into_iter())
+        .flat_map(|marker| marker.reads)
+        .collect();
+    let failed = (entries.iter())
+        .any(|entry| matches!(entry.result, Some(stream_read_result::Result::Failure(_))));
+    (entries.len(), failed)
+}
+
+// Workflow code drains a Stream one Record at a time. The runtime cut the first page while the
+// Store had more, and then the Store gives no answer. A read outage fails the task as an append
+// outage does, so Core must not make a new task with an empty marker at each read limit while the
+// read tries again.
+#[tokio::test]
+async fn a_read_outage_after_a_cut_page_fails_the_task_and_forces_no_task() {
+    let store = store(&["s"]).await;
+    fill(&store, "s", 4).await;
+    // The Store answers the first read only.
+    store.hold(Op::Read);
+    store.pass(Op::Read, 1);
+    let mut opts = StartOpts::new(&store);
+    opts.fails = 1;
+    opts.configure =
+        Box::new(|wc| wc.stream_runtimes.settings.try_deadline = Duration::from_secs(1));
+    let run = start(history(Duration::from_secs(60)), opts);
+    let one = |seq, after_offset: &[u8]| -> Command {
+        ReadStream {
+            max_records: 1,
+            ..read(seq, "s", after_offset, Duration::ZERO)
+        }
+        .into()
+    };
+    let workflow = move |activation: &WorkflowActivation| -> Vec<Command> {
+        if let Some(Job::InitializeWorkflow(_)) = &activation.jobs[0].variant {
+            return vec![one(1, &[])];
+        }
+        (results(activation))
+            .map(
+                |result| match page_of(result).and_then(|page| page.records.last()) {
+                    Some(last) => one(result.seq + 1, &last.offset),
+                    None => complete(),
+                },
+            )
+            .collect()
+    };
+    // About eight read limits of 250 ms.
+    let (_, sequence) = drive_for(&run, Duration::from_millis(2500), workflow).await;
+    let sent = run.sent();
+    let forced_empty = (sent.iter())
+        .filter(|completion| {
+            completion.force_create_new_workflow_task
+                && command_types(completion) == [CommandType::RecordMarker]
+                && read_entries(completion).0 == 0
+        })
+        .count();
+    let recorded_failure = sent.iter().any(|completion| read_entries(completion).1);
+    let failed = run.failed.lock().len();
+    let outcome = format!(
+        "{forced_empty} forced completions with an empty read marker, a read marker with a \
+         failure: {recorded_failure}, {failed} failed tasks. {sequence}"
+    );
+    assert!(
+        forced_empty == 0 && !recorded_failure && failed == 1,
+        "{outcome}"
+    );
+    run.worker.drain_pollers_and_shutdown_ref().await;
+}
+
+// A read with a wait is open when the Store goes down. A read outage fails the task as an append
+// outage does, so Workflow code must get no `StoreUnavailable`, and History must keep no failure
+// of the read.
+#[tokio::test]
+async fn a_read_outage_during_a_wait_fails_the_task() {
+    let store = store(&["s"]).await;
+    let down = StreamError::store_unavailable("The Store is down");
+    store.fail(Op::Read, down, usize::MAX);
+    let mut opts = StartOpts::new(&store);
+    opts.fails = 1;
+    let run = start(history(Duration::from_secs(60)), opts);
+    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
+        match &activation.jobs[0].variant {
+            Some(Job::InitializeWorkflow(_)) => {
+                vec![read(1, "s", &[], Duration::from_secs(60)).into()]
+            }
+            _ if results(activation).next().is_some() => vec![complete()],
+            _ => vec![],
+        }
+    };
+    let (_, sequence) = drive_for(&run, Duration::from_secs(2), workflow).await;
+    let sent = run.sent();
+    let recorded_failure = sent.iter().any(|completion| read_entries(completion).1);
+    let failed = run.failed.lock().clone();
+    let outage = failed
+        .iter()
+        .any(|(_, message)| message.starts_with("StreamStoreUnavailable:"));
+    assert!(
+        !recorded_failure && outage,
+        "a read marker with a failure: {recorded_failure}, a task failed for the outage: \
+         {outage}. {sequence}"
+    );
+    run.worker.drain_pollers_and_shutdown_ref().await;
+}
+
+/// Returns Workflow code that reads Stream `s` with `read` in its first task. At a page with
+/// Records it starts timer 1 and reads on with `read`, and it completes at the next page.
+fn reads_on_with_a_timer(
+    read: impl Fn(u32, &[u8]) -> ReadStream + Copy,
+) -> impl Fn(&WorkflowActivation) -> Vec<Command> + Copy {
+    move |activation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![read(1, &[]).into()],
+        _ => (results(activation))
+            .filter_map(|result| {
+                let page = page_of(result)?;
+                Some(match (result.seq, page.records.last()) {
+                    (1, Some(last)) => vec![timer(1), read(2, &last.offset).into()],
+                    _ => vec![complete()],
+                })
+            })
+            .flatten()
+            .collect(),
+    }
+}
+
+// A page at its `max_records` with no Record after it tells Core that the Stream has no more. So
+// a read from its end with a wait gets a check with no Record, and the completion with the timer
+// asks for no new task.
+#[tokio::test]
+async fn a_full_page_with_nothing_after_it_forces_no_task() {
+    let store = store(&["s"]).await;
+    fill(&store, "s", 2).await;
+    let mut opts = StartOpts::new(&store);
+    opts.served = None;
+    let run = start(history(Duration::from_secs(60)), opts);
+    let workflow = reads_on_with_a_timer(|seq, after_offset| ReadStream {
+        max_records: 2,
+        ..read(seq, "s", after_offset, Duration::from_secs(60))
+    });
+    let (_, sequence) = drive_for(&run, Duration::from_secs(2), workflow).await;
+    let sent = run.sent();
+    let [completion] = &sent[..] else {
+        panic!("{sequence}");
+    };
+    assert!(!completion.force_create_new_workflow_task, "{sequence}");
+    // The runtime asked for one Record more than the page, and the Store had none.
+    let asked: Vec<(i32, bool)> = (store.reads().iter())
+        .map(|read| (read.max_records, read.wait.is_some()))
+        .collect();
+    assert_eq!(asked, [(3, true), (3, false)], "{sequence}");
+    run.worker.drain_pollers_and_shutdown_ref().await;
+}
+
 // A read with a wait on a Stream that gets no Record never makes a new task. At each completion
 // with a timer its check gets no Record, so the read starts again in the task that the timer
 // makes.
@@ -423,6 +746,53 @@ async fn a_forced_completion_with_an_open_read_and_no_result_has_one_empty_marke
         read_markers(completion),
         [StreamReadMarkerData::default()],
         "{sequence}"
+    );
+    run.worker.drain_pollers_and_shutdown_ref().await;
+}
+
+// A replay reads nothing in the read time of its task, so the read limit counts from the end of the
+// replay. Here Workflow code takes longer than the read time of 250 ms to replay the first task,
+// and the read of the live task still waits for the Store.
+#[tokio::test]
+async fn the_read_limit_counts_from_the_end_of_the_replay() {
+    let store = store(&["s"]).await;
+    let mut t = history(Duration::from_secs(60));
+    t.add_workflow_task_completed();
+    let started = t.add_timer_started("1".to_string());
+    t.add_timer_fired(started, "1".to_string());
+    t.add_workflow_task_scheduled_and_started();
+    let mut opts = StartOpts::new(&store);
+    opts.served = None;
+    let run = start(t, opts);
+    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
+        match &activation.jobs[0].variant {
+            Some(Job::InitializeWorkflow(_)) => vec![timer(1)],
+            Some(Job::FireTimer(_)) => vec![read(1, "s", &[], Duration::from_secs(60)).into()],
+            _ => vec![complete()],
+        }
+    };
+    let replayed = run.worker.poll_workflow_activation().await.unwrap();
+    assert!(replayed.is_replaying);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    respond(&run.worker, &replayed, workflow).await;
+    let live = run.worker.poll_workflow_activation().await.unwrap();
+    assert!(!live.is_replaying);
+    respond(&run.worker, &live, workflow).await;
+    let cut = run.worker.poll_workflow_activation().await.unwrap();
+    let [Job::ResolveStreamRead(result)] = &jobs_of(&cut)[..] else {
+        panic!("{cut:?}");
+    };
+    assert!(page_of(result).unwrap().wait_cut);
+    respond(&run.worker, &cut, workflow).await;
+    let waits: Vec<Option<Duration>> = (store.reads().iter())
+        .map(|read| read.wait.map(|wait| wait.try_into().unwrap()))
+        .collect();
+    let [Some(wait)] = waits[..] else {
+        panic!("{waits:?}");
+    };
+    assert!(
+        wait > Duration::from_millis(150) && wait < Duration::from_millis(250),
+        "{wait:?}"
     );
     run.worker.drain_pollers_and_shutdown_ref().await;
 }

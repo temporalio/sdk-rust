@@ -329,6 +329,8 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
     mock.worker_cfg(|wc| {
         wc.max_cached_workflows = 1;
         wc.stream_runtimes = runtimes(&store);
+        // A read with no answer ends at its read limit, so a short one keeps the tests fast.
+        wc.stream_runtimes.settings.read_time = Some(Duration::from_millis(250));
         if from_channel {
             // With one History fetch at a time, Core polls for the next Workflow Task of the
             // channel only after it processed the last one.
@@ -1152,6 +1154,77 @@ async fn a_call_in_an_outage_fails_its_task_at_the_heartbeat(#[case] outage: Out
         Outage::Panics => assert_eq!(store.requests().len(), 1),
         _ => assert!(store.requests().len() > 1, "{:?}", store.requests()),
     }
+    run.worker.drain_pollers_and_shutdown_ref().await;
+}
+
+#[tokio::test]
+async fn a_panicked_waiting_read_fails_its_task_at_the_read_limit() {
+    let store = store(&["s"]).await;
+    store.panic_once(Op::Read);
+    let mut opts = StartOpts::new(&store);
+    opts.fails = 1;
+    opts.configure = Box::new(|wc| {
+        wc.stream_runtimes.settings.read_time = Some(Duration::from_millis(200));
+    });
+    // The heartbeat comes well after the read cutoff.
+    let run = start(history(Duration::from_secs(60)), opts);
+    let drive = run.drive(|activation| {
+        assert!(matches!(
+            activation.jobs[0].variant,
+            Some(Job::InitializeWorkflow(_))
+        ));
+        vec![
+            ReadStream {
+                seq: 1,
+                stream: Some(stream("s")),
+                wait: Some(Duration::from_secs(30).try_into().unwrap()),
+                ..Default::default()
+            }
+            .into(),
+        ]
+    });
+    tokio::time::timeout(Duration::from_secs(10), drive)
+        .await
+        .expect("The read cutoff did not fail the task");
+    assert_eq!(
+        run.failed.lock()[0],
+        (
+            WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure,
+            "StreamStoreUnavailable: A Stream Store task ended without a result".to_string(),
+        )
+    );
+    assert!(run.sent().is_empty());
+    run.worker.drain_pollers_and_shutdown_ref().await;
+}
+
+#[tokio::test]
+async fn a_terminal_command_drops_a_panicked_read() {
+    let store = store(&["s"]).await;
+    store.panic_once(Op::Read);
+    store.hold(Op::Append);
+    let run = start(history(Duration::from_secs(60)), StartOpts::new(&store));
+    let drive = run.drive(|activation| match activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![
+            ReadStream {
+                seq: 1,
+                stream: Some(stream("s")),
+                wait: Some(Duration::from_secs(30).try_into().unwrap()),
+                ..Default::default()
+            }
+            .into(),
+            append(1, "s"),
+        ],
+        Some(Job::ResolveStreamAppend(_)) => vec![complete()],
+        ref job => panic!("Unexpected activation {job:?}"),
+    });
+    let release = async {
+        wait_until(|| !store.reads().is_empty()).await;
+        store.release();
+    };
+    let (jobs, ()) = tokio::join!(drive, release);
+    assert_eq!(jobs.len(), 2);
+    assert!(run.failed.lock().is_empty());
+    assert!(command_types(&run.sent()[0]).contains(&CommandType::CompleteWorkflowExecution));
     run.worker.drain_pollers_and_shutdown_ref().await;
 }
 

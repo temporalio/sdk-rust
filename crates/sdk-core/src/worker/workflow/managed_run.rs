@@ -15,7 +15,7 @@ use crate::{
             WFTReportStatus, WftFailureKind, WorkflowTaskInfo,
             history_update::HistoryPaginator,
             machines::{MachinesWFTResponseContent, WorkflowMachines},
-            streams::{RunStreams, Streams, TaskState, is_stream_marker},
+            streams::{ReadLimit, RunStreams, Streams, TaskState, is_stream_marker},
         },
     },
 };
@@ -74,6 +74,8 @@ pub(super) struct ManagedRun {
     /// This field is `None` when `WorkerTaskTypes.enable_local_activities` is false.
     local_activity_request_sink: Option<Rc<dyn LocalActivityRequestSink>>,
     streams: RunStreams,
+    /// The read limit of the task in hand.
+    read_limit: ReadLimit,
     /// Set if the run is currently waiting on the execution of some local activities.
     waiting_on_la: Option<WaitingOnLAs>,
     /// Is set to true if the machines encounter an error and the only subsequent thing we should
@@ -123,6 +125,7 @@ impl ManagedRun {
             wfm,
             local_activity_request_sink,
             streams,
+            read_limit: ReadLimit::default(),
             waiting_on_la: None,
             am_broken: false,
             wft: None,
@@ -237,6 +240,7 @@ impl ManagedRun {
         if !was_legacy_query {
             let task = TaskState::Open((&wft_info).into());
             self.wfm.machines.set_stream_task(task);
+            self.read_limit.reset();
         }
         self.wft = Some(OutstandingTask {
             info: wft_info,
@@ -841,6 +845,7 @@ impl ManagedRun {
             self.stamp_dispatching_task(&mut new_local_acts);
             self.sink_la_requests(new_local_acts)?;
 
+            self.check_read_tasks()?;
             if !forces_next_task {
                 self.wfm.machines.prepare_stream_read_checks()?;
             }
@@ -972,9 +977,55 @@ impl ManagedRun {
         self.streams.cancel();
     }
 
+    fn check_read_tasks(&self) -> Result<()> {
+        if self.wfm.machines.has_running_stream_read() {
+            self.streams.check_read_tasks()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn read_limit_reached(&mut self, generation: u64) -> RunUpdateAct {
+        if !self.read_limit.expires(generation) {
+            return None;
+        }
+        if let Err(error) = self
+            .check_read_tasks()
+            .and_then(|()| self.wfm.machines.end_stream_read_wait())
+        {
+            return self.update_to_acts(Err(error.into()));
+        }
+        self.dispatch_stream_calls();
+        let res = if self.activation.is_none() {
+            self._check_more_activations()
+        } else {
+            Ok(None)
+        };
+        self.update_to_acts(res.map(Into::into))
+    }
+
+    fn sync_read_limit(&mut self) {
+        if self.wft.is_none() || self.am_broken || !self.wfm.machines.has_running_stream_read() {
+            return;
+        }
+        self.set_read_limit();
+        self.streams.read_limit_at(&mut self.read_limit);
+    }
+
+    fn set_read_limit(&mut self) {
+        if let Some(settings) = self.wfm.machines.live_stream_settings()
+            && let Some(wft) = self.wft.as_ref()
+            && let Some(timeout) =
+                (self.wfm.machines.get_started_info()).and_then(|attrs| attrs.workflow_task_timeout)
+        {
+            self.read_limit.set(settings, wft.start_time, timeout);
+        }
+    }
+
     fn dispatch_stream_calls(&mut self) {
+        self.set_read_limit();
+        let time_left = self.read_limit.left();
         self.streams
-            .dispatch(self.wfm.machines.drain_stream_requests());
+            .dispatch(self.wfm.machines.drain_stream_requests(time_left));
     }
 
     pub(super) fn heartbeat_timeout(&mut self) -> RunUpdateAct {
@@ -1253,7 +1304,7 @@ impl ManagedRun {
                     f.fulfill();
                 }
 
-                match r {
+                let act = match r {
                     // After each run update, check if it's ready to handle any buffered task
                     None | Some(ActivationOrAuto::Autocomplete { .. })
                         if !self.has_any_pending_work(true) =>
@@ -1269,7 +1320,9 @@ impl ManagedRun {
                         Some(r)
                     }
                     None => None,
-                }
+                };
+                self.sync_read_limit();
+                act
             }
             Err(fail) => {
                 self.am_broken = true;
@@ -2443,7 +2496,12 @@ mod tests {
                 ])
                 .unwrap();
             assert!(replay.drain_queued_local_activities().is_empty());
-            assert!(replay.machines.drain_stream_requests().is_empty());
+            assert!(
+                replay
+                    .machines
+                    .drain_stream_requests(Duration::from_secs(10))
+                    .is_empty()
+            );
         }
 
         #[test]
