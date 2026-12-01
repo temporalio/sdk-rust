@@ -364,18 +364,17 @@ impl WorkflowMachines {
         self.protocol_msgs = protocol_messages;
         self.preparing_legacy_query = preparing_legacy_query;
         self.update_only_task = false;
-        self.new_history_from_server(update)?;
+        self.new_history_from_server(update);
+        self.apply_next_wft_from_history()?;
         Ok(())
     }
 
-    pub(crate) fn new_history_from_server(&mut self, mut update: HistoryUpdate) -> Result<()> {
+    pub(crate) fn new_history_from_server(&mut self, mut update: HistoryUpdate) {
         self.note_wft_events(update.get_events());
         update.chunking_disabled |= self.last_history_from_server.chunking_disabled;
         self.last_history_from_server = update;
         self.replaying = self.preparing_legacy_query
             || self.last_history_from_server.previous_wft_started_id > 0;
-        self.apply_next_wft_from_history()?;
-        Ok(())
     }
 
     /// Let this workflow know that something we've been waiting locally on has resolved, like a
@@ -713,6 +712,14 @@ impl WorkflowMachines {
             self.metrics.wf_e2e_latency(rt);
         }
         Ok(())
+    }
+
+    pub(crate) fn take_buffered_history(&mut self) -> std::vec::IntoIter<HistoryEvent> {
+        self.last_history_from_server.take_events()
+    }
+
+    pub(crate) fn restore_buffered_history(&mut self, events: Vec<HistoryEvent>) {
+        self.last_history_from_server.restore_events(events);
     }
 
     /// Returns true if machines are ready to apply the next WFT sequence, false if events will need

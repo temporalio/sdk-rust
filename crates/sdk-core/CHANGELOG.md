@@ -56,6 +56,11 @@ relevant information.
   the workflow. A nondeterminism error that Core finds during replay no longer sends lang's
   commands of the replayed task, such as its `CompleteWorkflowExecution`, next to Core's fail
   command.
+* Fix replay failures on paginated cache-miss reloads when history has advanced beyond the polled
+  Workflow Task. Replay preserves patch markers, continues through tasks with no activation jobs,
+  and delivers activity cancellation activations before advancing past their task.
+* Fetch additional history after replaying a Workflow Task with no activation jobs without delaying
+  delivery of ready activations for other runs on the worker.
 
 * Calling into a worker after its shutdown has been finalized, such as completing or heartbeating an
   activity that finishes late, now returns an error instead of aborting the process.
