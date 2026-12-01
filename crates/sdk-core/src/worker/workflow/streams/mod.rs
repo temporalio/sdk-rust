@@ -252,6 +252,11 @@ impl RunStreams {
         self.streams.manager.cancel_run(&self.run_id);
     }
 
+    /// Returns the failure of the run's call that waits to try again after an outage.
+    pub(super) fn outage(&self) -> Option<String> {
+        self.streams.manager.outage(&self.run_id)
+    }
+
     /// Sends a heartbeat timeout for the run at `deadline`. A Worker uses this when it has no Local
     /// Activity manager to run the timer. It must be called on the thread of the runs.
     pub(super) fn heartbeat_at(&self, deadline: Instant, abort: AbortRegistration) {
