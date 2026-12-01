@@ -9,13 +9,13 @@ use crate::{
             ActivationAction, ActivationCompleteOutcome, ActivationCompleteResult,
             ActivationOrAuto, BufferedTasks, EvictionRequestResult, FailedActivationWFTReport,
             HeartbeatTimeoutMsg, HistoryUpdate, LocalActivityRequestSink, LocalResolution,
-            NextPageReq, OutstandingActivation, OutstandingTask, PermittedWFT, RequestEvictMsg,
-            RunBasics, ServerCommandsWithWorkflowInfo, TaskStorageMetrics, WFCommand,
-            WFCommandVariant, WFMachinesError, WFT_HEARTBEAT_TIMEOUT_FRACTION, WFTReportStatus,
-            WftFailureKind, WorkflowTaskInfo,
+            NextPageReq, OutstandingActivation, OutstandingTask, PermittedWFT, PreparedWFT,
+            RequestEvictMsg, RunBasics, ServerCommandsWithWorkflowInfo, TaskStorageMetrics,
+            WFCommand, WFCommandVariant, WFMachinesError, WFT_HEARTBEAT_TIMEOUT_FRACTION,
+            WFTReportStatus, WftFailureKind, WorkflowTaskInfo,
             history_update::HistoryPaginator,
             machines::{MachinesWFTResponseContent, WorkflowMachines},
-            streams::{RunStreams, Streams, TaskState},
+            streams::{RunStreams, Streams, TaskState, is_stream_marker},
         },
     },
 };
@@ -1017,9 +1017,66 @@ impl ManagedRun {
         self.task_buffer.has_tasks()
     }
 
+    /// Returns true if the run must replay from History before it can process the task `work`.
+    /// That's the case when both of these hold.
+    ///
+    /// - `work` isn't the next task of the run's History. It replaces the task that the run holds,
+    ///   or its `previous_started_event_id` is above the last started event id that the run knows,
+    ///   so another Worker completed a task.
+    /// - The run has Stream work, which is a call with no result in a marker, a marker that History
+    ///   doesn't have yet, or a Stream marker in the events of `work`.
+    pub(super) fn stream_work_is_stale_for(&self, work: &PreparedWFT) -> bool {
+        let machines = &self.wfm.machines;
+        let update = &work.update;
+        // The server hands out a task only after the previous one is over. So a task that arrives
+        // while the run still holds an unreported one replaces it, whatever its started event id.
+        // `awaiting_next_wft` is already set while lang answers attached queries. A replacing task
+        // then waits, and the held task's completion gets `NotFound`, which also replays the run.
+        let replaces_held_task = self.wft.is_some()
+            && !self.wfm.awaiting_next_wft
+            && !self.pending_work_is_legacy_query()
+            && work.legacy_query.is_none();
+        // A run that still replays has applied fewer events than its task has.
+        let held = (self.wft.iter())
+            .flat_map(|wft| {
+                [
+                    wft.info.started_event_id,
+                    wft.info.previous_started_event_id,
+                ]
+            })
+            .fold(machines.get_last_wft_started_id(), i64::max);
+        let after_other_tasks = update.is_real() && update.previous_wft_started_id > held;
+        (replaces_held_task || after_other_tasks)
+            && (machines.has_unrecorded_stream_work()
+                || update.get_events().iter().any(is_stream_marker))
+    }
+
     fn stop_streams(&mut self) {
         self.wfm.machines.stop_streams();
         self.streams.cancel();
+    }
+
+    /// Stops the Stream calls of the run, and evicts it. The run that replaces it processes `work`,
+    /// and replays from History what the other attempt or Worker recorded.
+    pub(super) fn evict_for_stale_stream_work(&mut self, work: PermittedWFT) -> RunUpdateAct {
+        // A broken run doesn't give lang a query, and a run with a legacy query must still answer
+        // it before it's evicted.
+        if !self.pending_work_is_legacy_query() {
+            self.stop_streams();
+            // A replay that went on with no Stream result would end in a false nondeterminism
+            // error.
+            self.am_broken = true;
+        }
+        self.task_buffer.buffer(work);
+        self.request_eviction(RequestEvictMsg {
+            run_id: self.run_id().to_string(),
+            message: "The server gave out a newer Workflow Task than the last one that the cached \
+                      run saw, so the run replays from History"
+                .to_string(),
+            reason: EvictionReason::CacheMiss,
+            auto_reply_fail: None,
+        })
+        .into_run_update_resp()
     }
 
     pub(super) fn request_eviction(&mut self, info: RequestEvictMsg) -> EvictionRequestResult {

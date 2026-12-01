@@ -419,6 +419,12 @@ impl WorkflowStreamState {
         !self.appends.is_empty()
     }
 
+    /// Returns true if the current task gave a live result, so it has a marker that History doesn't
+    /// have yet.
+    pub(crate) fn has_marker(&self) -> bool {
+        self.marked
+    }
+
     /// Returns the number of live calls that hold the task open, as a Local Activity does.
     pub(crate) fn outstanding(&self) -> usize {
         if self.phase != Phase::Live {
