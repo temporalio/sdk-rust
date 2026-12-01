@@ -19,6 +19,7 @@ use crate::{
                 ReadLimit, RunStreams, Streams, TaskState, is_stream_marker,
                 is_stream_replay_failure,
             },
+            wft_extraction::FetchedPage,
         },
     },
 };
@@ -572,7 +573,7 @@ impl ManagedRun {
                 };
             }
 
-            Ok(self.process_completion(rac))
+            self.process_completion(rac)
         }
     }
 
@@ -614,15 +615,15 @@ impl ManagedRun {
     /// attached with another fetch request if needed.
     pub(super) fn fetched_page_completion(
         &mut self,
-        update: HistoryUpdate,
+        update: FetchedPage,
         paginator: HistoryPaginator,
-    ) -> RunUpdateAct {
+    ) -> Result<RunUpdateAct, Box<NextPageReq>> {
         let res = self._fetched_page_completion(update, paginator);
-        self.update_to_acts(res.map(Into::into))
+        self.finish_completion(res)
     }
     fn _fetched_page_completion(
         &mut self,
-        update: HistoryUpdate,
+        update: FetchedPage,
         paginator: HistoryPaginator,
     ) -> Result<Option<FulfillableActivationComplete>, RunUpdateErr> {
         self.paginator = Some(paginator);
@@ -801,15 +802,42 @@ impl ManagedRun {
         self.update_to_acts(res.map(Into::into))
     }
 
-    fn process_completion(&mut self, completion: RunActivationCompletion) -> RunUpdateAct {
+    fn process_completion(
+        &mut self,
+        completion: RunActivationCompletion,
+    ) -> Result<RunUpdateAct, Box<NextPageReq>> {
         let res = self._process_completion(completion, None);
-        self.update_to_acts(res.map(Into::into))
+        self.finish_completion(res)
+    }
+
+    /// Returns the request for the page that a completion stopped for, if it did. Otherwise turns
+    /// `res`, the result of the completion, into the next actions of the run.
+    fn finish_completion(
+        &mut self,
+        res: Result<Option<FulfillableActivationComplete>, RunUpdateErr>,
+    ) -> Result<RunUpdateAct, Box<NextPageReq>> {
+        if self.completion_waiting_on_page_fetch.is_some() {
+            let Some(paginator) = self.paginator.take() else {
+                let waiting = self.completion_waiting_on_page_fetch.take();
+                return Ok(self.update_to_acts(Err(RunUpdateErr {
+                    source: WFMachinesError::Fatal(
+                        "Run's paginator was absent when attempting to fetch next history \
+                            page. This is a Core SDK bug."
+                            .to_string(),
+                    ),
+                    complete_resp_chan: waiting.and_then(|completion| completion.resp_chan),
+                })));
+            };
+            let span = Span::current();
+            return Err(Box::new(NextPageReq { paginator, span }));
+        }
+        Ok(self.update_to_acts(res.map(Into::into)))
     }
 
     fn _process_completion(
         &mut self,
         completion: RunActivationCompletion,
-        update_from_new_page: Option<HistoryUpdate>,
+        update_from_new_page: Option<FetchedPage>,
     ) -> Result<Option<FulfillableActivationComplete>, RunUpdateErr> {
         let completing_heartbeat_autocomplete =
             matches!(self.activation, Some(OutstandingActivation::Autocomplete))
@@ -839,6 +867,7 @@ impl ManagedRun {
             )));
         }
 
+        let mut waits_for_page = false;
         // A heartbeat, and a query answer while work is open, force the next task, so they stop no
         // read.
         let forces_next_task = completing_la_heartbeat || !data.query_responses.is_empty();
@@ -846,8 +875,12 @@ impl ManagedRun {
             // Send commands from lang into the machines then check if the workflow run needs
             // another activation and mark it if so
             self.wfm.push_commands_and_iterate(completion.commands)?;
-            if let Some(update) = update_from_new_page {
-                self.wfm.feed_history_from_new_page(update)?;
+            match update_from_new_page {
+                Some(FetchedPage::History(update)) => self.wfm.machines.add_history_page(update),
+                Some(FetchedPage::StreamRecords(reads)) => {
+                    self.wfm.machines.add_stream_reads(reads)
+                }
+                None => {}
             }
             // Don't bother applying the next task if we're evicting at the end of this activation
             // or are otherwise broken. After a forced failure, lang sent none of the commands the
@@ -857,6 +890,11 @@ impl ManagedRun {
                 && !completion.is_forced_failure
             {
                 self.wfm.apply_next_task_if_ready()?;
+                waits_for_page =
+                    !self.wfm.machines.activation_needed() && !self.wfm.ready_to_apply_next_wft();
+                if waits_for_page {
+                    return Ok(None);
+                }
             }
             let mut new_local_acts = self.wfm.drain_queued_local_activities();
             self.stamp_dispatching_task(&mut new_local_acts);
@@ -894,6 +932,22 @@ impl ManagedRun {
                 Ok(Some((completion.start_time, wft_timeout)))
             }
         })();
+
+        if waits_for_page {
+            self.completion_waiting_on_page_fetch = Some(RunActivationCompletion {
+                task_token: data.task_token,
+                start_time: completion.start_time,
+                commands: vec![],
+                activation_was_eviction: false,
+                has_pending_query: data.has_pending_query,
+                query_responses: data.query_responses,
+                used_flags: vec![],
+                is_forced_failure: data.is_forced_failure,
+                resp_chan: completion.resp_chan,
+                versioning_behavior: data.versioning_behavior,
+            });
+            return Ok(None);
+        }
 
         match outcome {
             Ok(None) => {
@@ -1164,6 +1218,9 @@ impl ManagedRun {
         // then make sure we allow the completion to proceed, otherwise we're stuck waiting forever.
         if self.completion_waiting_on_page_fetch.is_some()
             && matches!(info.reason, EvictionReason::PaginationOrHistoryFetch)
+            // An eviction request with a task to fail is for the failed fetch of another task of
+            // the run, so the completion still waits for its own page.
+            && info.auto_reply_fail.is_none()
         {
             // We just checked it is some, unwrap OK.
             let c = self.completion_waiting_on_page_fetch.take().unwrap();
@@ -1820,12 +1877,6 @@ impl WorkflowManager {
         self.get_next_activation()
     }
 
-    /// Update the machines with some events from fetching another page of history. Does *not*
-    /// attempt to pull the next activation, unlike [Self::new_work_from_server].
-    fn feed_history_from_new_page(&mut self, update: HistoryUpdate) -> Result<()> {
-        self.machines.new_history_from_server(update)
-    }
-
     /// Let this workflow know that something we've been waiting locally on has resolved, like a
     /// local activity or side effect
     fn notify_of_local_result(&mut self, resolved: LocalResolution) -> Result<()> {
@@ -1867,16 +1918,9 @@ impl WorkflowManager {
     /// If no activation is needed, apply the next workflow task and check again.
     /// Importantly, does not *drain* jobs.
     fn apply_next_task_if_ready(&mut self) -> Result<()> {
-        if self.machines.activation_needed() {
-            return Ok(());
-        }
-        loop {
+        while !self.machines.activation_needed() && self.machines.ready_to_apply_next_wft() {
             let consumed_events = self.machines.apply_next_wft_from_history()?;
-
-            if consumed_events == 0 || !self.machines.replaying || self.machines.activation_needed()
-            {
-                // Keep applying tasks while there are events, we are still replaying, and no
-                // activation is needed
+            if consumed_events == 0 || !self.machines.replaying {
                 break;
             }
         }

@@ -17,6 +17,8 @@ pub(in crate::worker::workflow) use calls::{Place, StreamJob, WorkflowStreamStat
 pub(crate) use calls::{is_stream_replay_failure, set_replay_failure_type};
 pub(in crate::worker::workflow) use manager::Request as StreamRequest;
 pub(crate) use manager::{StreamManager, StreamResolution};
+#[cfg(test)]
+pub(crate) use marker::peeked_read_marker;
 pub(crate) use marker::{PeekedMarker, is_stream_marker, marker_details, peeked_marker};
 pub(super) use replay::StreamRecordsReq;
 pub(crate) use replay::{MarkerReads, ReplayReader, ReplayReads};
@@ -48,6 +50,14 @@ use tracing::Span;
 /// The maximum size of the Records that one Workflow Task gives Workflow code from all of its
 /// reads.
 const MAX_TASK_RECORD_BYTES: usize = 16 * 1024 * 1024;
+
+/// The maximum size of a part of the Records that a replay reads again, by the bytes that History
+/// recorded. One marker over it still makes a separate part.
+const MAX_REPLAY_PART_BYTES: usize = MAX_TASK_RECORD_BYTES;
+
+// The first task of a replay peeks each marker of a completion, so a part smaller than the
+// Records of one task can leave a peeked marker with no Records.
+const _: () = assert!(MAX_REPLAY_PART_BYTES >= MAX_TASK_RECORD_BYTES);
 
 /// The maximum number of Records in the page of a read whose command has no `max_records`.
 const DEFAULT_PAGE_RECORDS: i32 = 256;
@@ -272,6 +282,14 @@ impl StreamSettings {
         let max = self.max_task_record_bytes;
         #[cfg(not(test))]
         let max = MAX_TASK_RECORD_BYTES;
+        max
+    }
+
+    pub(crate) fn max_replay_part_bytes(&self) -> usize {
+        #[cfg(test)]
+        let max = self.max_task_record_bytes;
+        #[cfg(not(test))]
+        let max = MAX_REPLAY_PART_BYTES;
         max
     }
 

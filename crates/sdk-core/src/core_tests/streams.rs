@@ -15,7 +15,9 @@ use crate::{
         test_worker_cfg,
     },
     worker::{
-        client::{WorkflowTaskCompletion, mocks::mock_worker_client},
+        client::{
+            LegacyQueryResult, MockWorkerClient, WorkflowTaskCompletion, mocks::mock_worker_client,
+        },
         streams::marker_details,
     },
 };
@@ -25,11 +27,13 @@ use prost::Message;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use std::{
     collections::{HashMap, HashSet},
+    iter,
     sync::Arc,
     time::{Duration, Instant},
 };
 use temporalio_common::{
     protos::{
+        TaskToken,
         constants::{STREAM_APPEND_MARKER_NAME, STREAM_READ_MARKER_NAME},
         coresdk::{
             ActivityTaskCompletion, FromJsonPayloadExt,
@@ -58,7 +62,7 @@ use temporalio_common::{
             enums::v1::{CommandType, EventType, WorkflowTaskFailedCause},
             failure::v1::Failure,
             history::v1::{
-                HistoryEvent, MarkerRecordedEventAttributes, TimerCanceledEventAttributes,
+                History, HistoryEvent, MarkerRecordedEventAttributes, TimerCanceledEventAttributes,
                 UpsertWorkflowSearchAttributesEventAttributes,
                 WorkflowExecutionUpdateAcceptedEventAttributes,
                 WorkflowExecutionUpdateCompletedEventAttributes, history_event,
@@ -66,7 +70,8 @@ use temporalio_common::{
             query::v1::WorkflowQuery,
             update::v1::{Acceptance, Response as UpdateOutcome},
             workflowservice::v1::{
-                PollWorkflowTaskQueueResponse, RespondWorkflowTaskCompletedResponse,
+                GetWorkflowExecutionHistoryResponse, PollWorkflowTaskQueueResponse,
+                RespondWorkflowTaskCompletedResponse,
             },
         },
     },
@@ -179,7 +184,15 @@ struct StartOpts {
     chunking_off: bool,
     /// The number of Workflow Task failures that the test expects.
     fails: usize,
+    /// The query tasks that the server gets an answer for.
+    queries: usize,
+    /// The pages of History that the client fetches, in order.
+    pages: Vec<GetWorkflowExecutionHistoryResponse>,
+    /// The fetches of a page of History that fail, after `pages`.
+    failed_fetches: usize,
     configure: Box<dyn FnOnce(&mut WorkerConfig)>,
+    /// The generated input that the run comes from, for the message of a failed task.
+    label: String,
 }
 
 impl StartOpts {
@@ -195,10 +208,17 @@ impl StartOpts {
             replay: false,
             chunking_off: false,
             fails: 0,
+            queries: 0,
+            pages: vec![],
+            failed_fetches: 0,
             configure: Box::new(|_| {}),
+            label: String::new(),
         }
     }
 }
+
+/// The task token of a query task that got an answer, with the message of a failed answer.
+type Answer = (Vec<u8>, Option<String>);
 
 struct Run {
     worker: Worker,
@@ -206,6 +226,7 @@ struct Run {
     sent: Arc<Mutex<Vec<WorkflowTaskCompletion>>>,
     /// The cause and the message of each failed Workflow Task.
     failed: Arc<Mutex<Vec<(WorkflowTaskFailedCause, String)>>>,
+    answers: Arc<Mutex<Vec<Answer>>>,
     /// The History that the completions wrote.
     history: Arc<Mutex<TestHistoryBuilder>>,
     /// Resolves once Core has taken each Workflow Task of `StartOpts::tasks`, after the test
@@ -225,10 +246,15 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
         replay,
         mut chunking_off,
         fails,
+        queries,
+        pages,
+        failed_fetches,
         configure,
+        label,
     } = opts;
     let sent = Arc::new(Mutex::new(vec![]));
     let failed = Arc::new(Mutex::new(vec![]));
+    let answers = Arc::new(Mutex::new(vec![]));
     let history = Arc::new(Mutex::new(t.clone()));
     if replay {
         let mut config = test_worker_cfg().build().unwrap();
@@ -242,6 +268,7 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
             store,
             sent,
             failed,
+            answers,
             history,
             all_taken: None,
         };
@@ -296,7 +323,17 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
         let message = failure.as_ref().map(|f| f.message.clone());
         let mut failed = kept.lock();
         failed.push((*cause, message.unwrap_or_default()));
-        assert!(failed.len() <= fails, "A task failed: {failed:?}");
+        assert!(failed.len() <= fails, "A task failed: {failed:?} {label}");
+    };
+    let kept = answers.clone();
+    let answer = move |token: &TaskToken, result: &LegacyQueryResult| {
+        let failure = match result {
+            LegacyQueryResult::Succeeded(_) => None,
+            LegacyQueryResult::Failed(failed) => {
+                Some((failed.failure.as_ref()).map_or_else(String::new, |f| f.message.clone()))
+            }
+        };
+        kept.lock().push((token.clone().into_inner(), failure));
     };
     let from_channel = tasks.is_some();
     let mut mock = match tasks {
@@ -305,6 +342,12 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
             cfg.make_poll_stream_interminable = true;
             cfg.num_expected_completions = Some((0..).into());
             cfg.num_expected_fails = fails;
+            cfg.num_expected_legacy_query_resps = queries;
+            cfg.expect_legacy_query_matcher = Box::new(move |token, result| {
+                answer(token, result);
+                true
+            });
+            expect_pages(&mut cfg.mock_client, pages, failed_fetches);
             cfg.completion_mock_fn = Some(Box::new(complete));
             cfg.expect_fail_wft_matcher = Box::new(move |_, cause, failure| {
                 fail(cause, failure);
@@ -327,6 +370,13 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
                     Ok(Default::default())
                 },
             );
+            (client.expect_respond_legacy_query())
+                .times(queries)
+                .returning(move |token, result| {
+                    answer(&token, &result);
+                    Ok(Default::default())
+                });
+            expect_pages(&mut client, pages, failed_fetches);
             MocksHolder::from_wft_stream(client, input)
         }
     };
@@ -347,9 +397,35 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
         store,
         sent,
         failed,
+        answers,
         history,
         all_taken: all_taken.filter(|_| from_channel),
     }
+}
+
+/// Returns the one page of a History with `events`.
+fn page(events: &[HistoryEvent]) -> GetWorkflowExecutionHistoryResponse {
+    GetWorkflowExecutionHistoryResponse {
+        history: Some(History {
+            events: events.to_vec(),
+        }),
+        ..Default::default()
+    }
+}
+
+fn expect_pages(
+    client: &mut MockWorkerClient,
+    pages: Vec<GetWorkflowExecutionHistoryResponse>,
+    failed_fetches: usize,
+) {
+    for page in pages {
+        (client.expect_get_workflow_execution_history())
+            .times(1)
+            .returning(move |_, _, _| Ok(page.clone()));
+    }
+    (client.expect_get_workflow_execution_history())
+        .times(failed_fetches)
+        .returning(|_, _, _| Err(tonic::Status::not_found("The Workflow is gone")));
 }
 
 /// Adds the next Workflow Task to `t`, and returns it with the whole History.
@@ -363,6 +439,29 @@ fn task_of(t: &TestHistoryBuilder) -> PollWorkflowTaskQueueResponse {
     let mut task = hist_to_poll_resp(t, "fake_wf_id", ResponseType::AllHistory).resp;
     task.attempt = 1;
     task
+}
+
+/// Returns the query task that the server gave out directly before it scheduled `task`, when the
+/// last event of History was `last_event_id`.
+fn query_before(
+    task: &PollWorkflowTaskQueueResponse,
+    last_event_id: i64,
+) -> PollWorkflowTaskQueueResponse {
+    let mut query = task.clone();
+    query.task_token = rand::random::<[u8; 16]>().to_vec();
+    query.started_event_id = 0;
+    let history = query.history.as_mut().expect("The task has its History");
+    history
+        .events
+        .retain(|event| event.event_id <= last_event_id);
+    let started = (history.events.iter().rev())
+        .find(|event| event.event_type() == EventType::WorkflowTaskStarted);
+    query.previous_started_event_id = started.map_or(0, |event| event.event_id);
+    query.query = Some(WorkflowQuery {
+        query_type: "q".to_string(),
+        ..Default::default()
+    });
+    query
 }
 
 /// Answers the query of `activation`, if that's its first job.

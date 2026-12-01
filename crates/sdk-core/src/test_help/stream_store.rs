@@ -201,6 +201,11 @@ impl MemoryStore {
             .unwrap_or_default()
     }
 
+    /// Removes the Stream `id`, as its Retention does, so that a replay finds its Records gone.
+    pub fn forget(&self, id: &str) {
+        self.state.lock().streams.remove(id);
+    }
+
     /// Returns the reads that the Store got.
     pub fn reads(&self) -> Vec<ReadRecordsRequest> {
         (self.requests().into_iter())

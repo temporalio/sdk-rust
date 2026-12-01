@@ -6,7 +6,7 @@ use crate::{
         managed_run::RunUpdateAct,
         run_cache::RunCache,
         streams::{ReplayReader, ReplayReads, StreamRecordsReq, Streams},
-        wft_extraction::{HistfetchRC, HistoryFetchReq, WFTExtractorOutput},
+        wft_extraction::{FetchedPage, HistfetchRC, HistoryFetchReq, WFTExtractorOutput},
         *,
     },
 };
@@ -136,7 +136,7 @@ impl WFStream {
                             }
                             LocalInputs::FetchedPageCompletion {
                                 mut paginator,
-                                update,
+                                update: FetchedPage::History(update),
                             } if ReplayReads::needed_by(&update) => {
                                 // The machines can peek a marker as soon as they receive its page.
                                 ReplayReader::add_to(&mut paginator, &state.worker_config);
@@ -345,6 +345,16 @@ impl WFStream {
             dbg_panic!("Run missing during completion {:?}", complete);
             return vec![];
         };
+        let mut fetch_page = |npr: Box<NextPageReq>| {
+            let rc = self.history_fetch_refcounter.clone();
+            // A replay first reads the Records that its next task needs, and then more History.
+            if ReplayReader::has_unread_in(&npr.paginator) {
+                (self.stream_records_reads).push_back(StreamRecordsReq::NextPart(npr, rc));
+            } else {
+                (self.runs_needing_fetching).push_back(HistoryFetchReq::NextPage(npr, rc));
+            }
+            None
+        };
         let mut acts: Vec<_> = match complete {
             NewOrFetchedComplete::New(complete) => match complete.completion {
                 ValidatedCompletion::Success {
@@ -352,23 +362,15 @@ impl WFStream {
                     used_flags,
                     versioning_behavior,
                     ..
-                } => match rh.successful_completion(
-                    commands,
-                    used_flags,
-                    versioning_behavior,
-                    complete.response_tx,
-                    false,
-                ) {
-                    Ok(acts) => acts,
-                    Err(npr) => {
-                        self.runs_needing_fetching
-                            .push_back(HistoryFetchReq::NextPage(
-                                npr,
-                                self.history_fetch_refcounter.clone(),
-                            ));
-                        None
-                    }
-                },
+                } => rh
+                    .successful_completion(
+                        commands,
+                        used_flags,
+                        versioning_behavior,
+                        complete.response_tx,
+                        false,
+                    )
+                    .unwrap_or_else(&mut fetch_page),
                 ValidatedCompletion::Fail {
                     failure,
                     is_autocomplete,
@@ -392,9 +394,9 @@ impl WFStream {
                     )
                 }
             },
-            NewOrFetchedComplete::Fetched(update, paginator) => {
-                rh.fetched_page_completion(update, *paginator)
-            }
+            NewOrFetchedComplete::Fetched(update, paginator) => rh
+                .fetched_page_completion(update, *paginator)
+                .unwrap_or_else(&mut fetch_page),
         }
         .into_iter()
         .collect();
@@ -731,7 +733,7 @@ pub(super) enum LocalInputs {
     Completion(WFActCompleteMsg),
     FetchedPageCompletion {
         paginator: HistoryPaginator,
-        update: HistoryUpdate,
+        update: FetchedPage,
     },
     LocalResolution(LocalResolutionMsg),
     PostActivation(Box<PostActivationMsg>),
@@ -768,7 +770,7 @@ enum ExternalPollerInputs {
     FetchedUpdate(PermittedWFT),
     NextPage {
         paginator: HistoryPaginator,
-        update: HistoryUpdate,
+        update: FetchedPage,
         span: Span,
     },
     FailedFetch {
@@ -838,7 +840,7 @@ impl From<Result<WFTExtractorOutput, tonic::Status>> for ExternalPollerInputs {
 #[derive(Debug)]
 enum NewOrFetchedComplete {
     New(Box<WFActCompleteMsg>),
-    Fetched(HistoryUpdate, Box<HistoryPaginator>),
+    Fetched(FetchedPage, Box<HistoryPaginator>),
 }
 impl NewOrFetchedComplete {
     fn run_id(&self) -> &str {
