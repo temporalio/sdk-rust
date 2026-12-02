@@ -128,6 +128,11 @@ use {
     },
 };
 
+/// Experimental options enabling activity polling on the workflow worker's sticky queue.
+#[derive(Clone, Debug, Default, bon::Builder)]
+#[non_exhaustive]
+pub struct WorkerSessionOptions {}
+
 /// Defines per-worker configuration options
 #[derive(Clone, bon::Builder)]
 #[builder(on(String, into), state_mod(vis = "pub"), finish_fn(vis = "", name = build_internal))]
@@ -149,6 +154,9 @@ pub struct WorkerConfig {
     /// or failures.
     #[builder(default = 0)]
     pub max_cached_workflows: usize,
+    /// Experimental: enables sticky activity polling. Requires workflows, remote activities,
+    /// and a nonzero workflow cache. Activities still opt into session routing individually.
+    pub session_worker_options: Option<WorkerSessionOptions>,
     /// Set a [crate::WorkerTuner] for this worker. Either this or at least one of the
     /// `max_outstanding_*` fields must be set.
     pub tuner: Option<Arc<dyn WorkerTuner + Send + Sync>>,
@@ -354,6 +362,13 @@ impl<S: worker_config_builder::IsComplete> WorkerConfigBuilder<S> {
             return Err(
                 "`task_types` cannot enable local activities without workflows".to_string(),
             );
+        }
+        if config.session_worker_options.is_some()
+            && (!task_types.enable_workflows
+                || !task_types.enable_remote_activities
+                || config.max_cached_workflows == 0)
+        {
+            return Err("`session_worker_options` requires workflows, remote activities, and a nonzero workflow cache".to_string());
         }
 
         if let Some(b) = config.workflow_task_poller_behavior {
@@ -2672,6 +2687,33 @@ mod tests {
                 .build()
                 .is_err()
         );
+    }
+
+    #[rstest::rstest]
+    #[case::valid(true, true, 2, true)]
+    #[case::no_workflows(false, true, 2, false)]
+    #[case::no_remote_activities(true, false, 2, false)]
+    #[case::no_workflow_cache(true, true, 0, false)]
+    fn session_worker_requires_workflows_activities_and_cache(
+        #[case] enable_workflows: bool,
+        #[case] enable_remote_activities: bool,
+        #[case] max_cached_workflows: usize,
+        #[case] valid: bool,
+    ) {
+        let result = WorkerConfig::builder()
+            .namespace("default")
+            .task_queue("queue")
+            .versioning_strategy(default_versioning_strategy())
+            .task_types(WorkerTaskTypes {
+                enable_workflows,
+                enable_remote_activities,
+                enable_local_activities: false,
+                enable_nexus: false,
+            })
+            .max_cached_workflows(max_cached_workflows)
+            .session_worker_options(WorkerSessionOptions::default())
+            .build();
+        assert_eq!(result.is_ok(), valid, "{:?}", result.err());
     }
 
     fn default_versioning_strategy() -> WorkerVersioningStrategy {

@@ -47,8 +47,8 @@ pub use worker::{
     SlotInfo, SlotInfoTrait, SlotKind, SlotKindType, SlotMarkUsedContext, SlotReleaseContext,
     SlotReservationContext, SlotSupplier, SlotSupplierOptions, SlotSupplierPermit, TunerBuilder,
     TunerHolder, TunerHolderOptions, TunerHolderOptionsBuilder, Worker, WorkerConfig,
-    WorkerConfigBuilder, WorkerTuner, WorkerValidationError, WorkerVersioningStrategy,
-    WorkflowErrorType, WorkflowSlotKind,
+    WorkerConfigBuilder, WorkerSessionOptions, WorkerSessionOptionsBuilder, WorkerTuner,
+    WorkerValidationError, WorkerVersioningStrategy, WorkflowErrorType, WorkflowSlotKind,
     streams::{StreamRuntimes, StreamRuntimesError, StreamSettings},
 };
 
