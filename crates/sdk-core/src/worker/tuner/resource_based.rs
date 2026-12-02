@@ -1,6 +1,6 @@
 use crate::worker::{
-    ActivitySlotKind, LocalActivitySlotKind, NexusSlotKind, SlotInfo, SlotInfoTrait, SlotKind,
-    SlotKindType, SlotMarkUsedContext, SlotReleaseContext, SlotReservationContext, SlotSupplier,
+    ActivitySlotKind, LocalActivitySlotKind, NexusSlotKind, SlotKind, SlotKindType,
+    SlotMarkUsedContext, SlotReleaseContext, SlotReservationContext, SlotSupplier,
     SlotSupplierPermit, WorkerTuner, WorkflowSlotKind,
 };
 use crossbeam_utils::atomic::AtomicCell;
@@ -180,7 +180,21 @@ struct StickySlotAccounting {
     issued_sticky: AtomicUsize,
 }
 
+/// Stored on permits issued by suppliers that track sticky slots, so a release is accounted to
+/// the same poller kind as its issue, whether or not the slot was used.
+struct IssuedToStickyPoller(bool);
+
 impl StickySlotAccounting {
+    /// Workflow pollers need both queues served to make progress. Activity pollers only reserve a
+    /// sticky slot (session workers), so normal activity polling keeps resource backpressure.
+    fn guarantees_first_slot(kind: SlotKindType, is_sticky: bool) -> bool {
+        match kind {
+            SlotKindType::Workflow => true,
+            SlotKindType::Activity => is_sticky,
+            _ => false,
+        }
+    }
+
     // Always be willing to hand out at least 1 slot for sticky and 1 for non-sticky to
     // avoid getting stuck.
     fn needs_first_slot(&self, is_sticky: bool) -> bool {
@@ -357,9 +371,8 @@ where
     fn mark_slot_used(&self, _ctx: &dyn SlotMarkUsedContext<SlotKind = Self::SlotKind>) {}
 
     fn release_slot(&self, ctx: &dyn SlotReleaseContext<SlotKind = Self::SlotKind>) {
-        // Really could use specialization here
-        if let Some(SlotInfo::Workflow(info)) = ctx.info().map(|i| i.downcast()) {
-            self.sticky_slots.record_release(info.is_sticky);
+        if let Some(IssuedToStickyPoller(is_sticky)) = ctx.permit().user_data() {
+            self.sticky_slots.record_release(*is_sticky);
         }
     }
 
@@ -392,7 +405,7 @@ where
         if ctx.num_issued_slots() < self.opts.min_slots {
             return Some(self.issue_slot(ctx));
         }
-        if SK::kind() == SlotKindType::Workflow
+        if StickySlotAccounting::guarantees_first_slot(SK::kind(), ctx.is_sticky())
             && self.sticky_slots.needs_first_slot(ctx.is_sticky())
         {
             return Some(self.issue_slot(ctx));
@@ -402,13 +415,15 @@ where
     }
 
     fn issue_slot(&self, ctx: &dyn SlotReservationContext) -> SlotSupplierPermit {
+        let _ = self.last_slot_issued_tx.send(Instant::now());
         // Always be willing to hand out at least 1 slot for sticky and 1 for non-sticky to avoid
         // getting stuck.
-        if SK::kind() == SlotKindType::Workflow {
+        if StickySlotAccounting::guarantees_first_slot(SK::kind(), ctx.is_sticky()) {
             self.sticky_slots.record_issue(ctx.is_sticky());
+            SlotSupplierPermit::with_user_data(IssuedToStickyPoller(ctx.is_sticky()))
+        } else {
+            SlotSupplierPermit::default()
         }
-        let _ = self.last_slot_issued_tx.send(Instant::now());
-        SlotSupplierPermit::default()
     }
 
     fn time_since_last_issued(&self) -> Duration {
@@ -1133,6 +1148,46 @@ mod tests {
             CpuQuota::Unlimited
         ));
         fs::remove_dir_all(base_path).unwrap();
+    }
+
+    fn assert_paired_pollers_get_first_slots<SK: SlotKind + Clone + Send + Sync + 'static>(
+        normal_guaranteed: bool,
+    ) {
+        let (fmis, used) = FakeMIS::new();
+        let rbs = Arc::new(ResourceController::new_with_sysinfo(test_options(), fmis))
+            .as_kind::<SK>(ResourceSlotOptions {
+                min_slots: 0,
+                max_slots: 100,
+                ramp_throttle: Duration::from_millis(0),
+            });
+        let normal = MeteredPermitDealer::new(
+            rbs,
+            MetricsContext::no_op(),
+            None,
+            Arc::new(Default::default()),
+            None,
+        );
+        let sticky = normal.clone().into_sticky();
+        // Usage is too high for any slot beyond the guaranteed first ones.
+        used.store(90_000, Ordering::Release);
+        let normal_permit = normal.try_acquire_owned();
+        assert_eq!(normal_permit.is_ok(), normal_guaranteed);
+        let sticky_permit = sticky.try_acquire_owned().unwrap();
+        assert!(normal.try_acquire_owned().is_err());
+        assert!(sticky.try_acquire_owned().is_err());
+        // Releasing an unused permit (e.g. after an empty poll) frees the guaranteed slot again.
+        drop(sticky_permit);
+        assert!(sticky.try_acquire_owned().is_ok());
+    }
+
+    #[test]
+    fn workflow_pollers_each_get_a_first_slot() {
+        assert_paired_pollers_get_first_slots::<WorkflowSlotKind>(true);
+    }
+
+    #[test]
+    fn activity_sticky_poller_gets_a_first_slot() {
+        assert_paired_pollers_get_first_slots::<ActivitySlotKind>(false);
     }
 
     #[derive(Clone)]

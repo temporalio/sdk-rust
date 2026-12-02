@@ -48,6 +48,11 @@ relevant information.
   only one activity slot and no heartbeats. They cannot enable Nexus or default to auto-upgrade
   versioning.
 
+### Fixed
+* Resource-based workflow slot suppliers no longer lose a poller's guaranteed first slot after the
+  poller releases a slot unused, such as after an empty poll. They also reserve a first slot for
+  session workers' sticky activity poller.
+
 ## [0.13.0] - 2026-12-07
 
 ### Added
