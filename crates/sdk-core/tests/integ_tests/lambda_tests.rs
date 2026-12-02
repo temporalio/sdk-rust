@@ -1,4 +1,4 @@
-use crate::common::{get_integ_server_options, integ_namespace};
+use crate::common::{eventually, get_integ_server_options, integ_namespace};
 use lambda_runtime::{Context, LambdaEvent};
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::{SpanExporter, WithExportConfig, WithTonicConfig};
@@ -690,19 +690,25 @@ async fn lambda_drains_cancelled_activities_before_hooks(
         })
         .build()
         .unwrap();
-    worker.handle(event("register-version")).await.unwrap();
+    let start_options =
+        WorkflowStartOptions::new(queue, format!("lambda-cancel-{}", Uuid::new_v4()))
+            .versioning_override(VersioningOverride::Pinned(version))
+            .build();
+    // The server cancels an unfinished version registration when its poll ends. A Pinned start
+    // fails until the version is in the task queue, so register again until the start succeeds.
+    let _handle = eventually(
+        async || {
+            worker.handle(event("register-version")).await.unwrap();
+            client
+                .start_workflow(LambdaCancellationWorkflow::run, (), start_options.clone())
+                .await
+        },
+        Duration::from_secs(50),
+    )
+    .await
+    .unwrap();
     hook_called.store(false, Ordering::Relaxed);
     release.store(release_during_cleanup, Ordering::Relaxed);
-    let _handle = client
-        .start_workflow(
-            LambdaCancellationWorkflow::run,
-            (),
-            WorkflowStartOptions::new(queue, format!("lambda-cancel-{}", Uuid::new_v4()))
-                .versioning_override(VersioningOverride::Pinned(version))
-                .build(),
-        )
-        .await
-        .unwrap();
     let result = worker.handle(event("cancel-activity")).await;
     assert!(hook_called.load(Ordering::Relaxed));
     if block_completion {

@@ -18,7 +18,7 @@ use crate::{
         client::mocks::{mock_manual_worker_client, mock_worker_client},
     },
 };
-use futures_util::{FutureExt, stream};
+use futures_util::{FutureExt, StreamExt, stream};
 use mockall::TimesRange;
 use parking_lot::Mutex;
 use rstest::{fixture, rstest};
@@ -1660,6 +1660,89 @@ async fn a_nondeterminism_failure_in_a_later_activation_of_a_replayed_task_sends
         fails_with_langs_error(),
         "Expected exactly one completion, containing only a FailWorkflowExecution with lang's error"
     );
+}
+
+#[rstest]
+#[case::core(false)]
+#[case::language(true)]
+#[tokio::test]
+async fn paginated_replay_forced_failure_does_not_request_history(#[case] language_failure: bool) {
+    let mut history = TestHistoryBuilder::default();
+    history.add_by_type(EventType::WorkflowExecutionStarted);
+    history.add_full_wf_task();
+    history.add_timer_started("1".to_owned());
+    history.add_workflow_task_scheduled_and_started();
+    let mut stale = hist_to_poll_resp(&history, "wfid", ResponseType::OneTask(2)).resp;
+    stale.attempt = 1;
+    history.add_workflow_task_timed_out();
+    history.add_we_signaled("middle", vec![]);
+    history.add_full_wf_task();
+    history.add_we_signaled("later", vec![]);
+    history.add_full_wf_task();
+    let page_end = history.add_timer_started("3".to_owned());
+    history.add_workflow_task_scheduled_and_started();
+    let mut first_page: GetWorkflowExecutionHistoryResponse =
+        history.get_full_history_info().unwrap().into();
+    first_page
+        .history
+        .as_mut()
+        .unwrap()
+        .events
+        .truncate(page_end.try_into().unwrap());
+    first_page.next_page_token = vec![1];
+    let mut client = mock_worker_client();
+    client
+        .expect_get_workflow_execution_history()
+        .times(1)
+        .return_once(move |_, _, _| Ok(first_page));
+    client.expect_complete_workflow_task().times(1).returning(|request, _| {
+        assert_matches!(request.commands.as_slice(), [command] if command.command_type() == CommandType::FailWorkflowExecution);
+        Err(tonic::Status::not_found("stale task expired"))
+    });
+    let mut mocks =
+        MocksHolder::from_wft_stream(client, stream::iter([stale]).chain(stream::pending()));
+    mocks.worker_cfg(|config| {
+        config
+            .workflow_failure_errors
+            .insert(WorkflowErrorType::Nondeterminism);
+    });
+    let core = mock_worker(mocks);
+    let initial = core.poll_workflow_activation().await.unwrap();
+    let completion = if language_failure {
+        core.complete_workflow_activation(WorkflowActivationCompletion::from_cmd(
+            initial.run_id,
+            start_timer_cmd(1, Duration::from_secs(1)),
+        ))
+        .await
+        .unwrap();
+        let middle = core.poll_workflow_activation().await.unwrap();
+        WorkflowActivationCompletion::fail(
+            middle.run_id,
+            Failure {
+                message: "language nondeterminism".to_owned(),
+                ..Default::default()
+            },
+            Some(WorkflowTaskFailedCause::NonDeterministicError),
+        )
+    } else {
+        WorkflowActivationCompletion::from_cmd(
+            initial.run_id,
+            ScheduleActivity {
+                activity_id: "wrong-command".to_owned(),
+                ..default_act_sched()
+            }
+            .into(),
+        )
+    };
+    time::timeout(
+        Duration::from_secs(5),
+        core.complete_workflow_activation(completion),
+    )
+    .await
+    .expect("forced failure completion must not wait for history")
+    .unwrap();
+    core.handle_eviction().await;
+    core.drain_pollers_and_shutdown().await;
 }
 
 // History has no event for the commands of a live task, so the server must get them with the
@@ -4525,6 +4608,36 @@ async fn payloads_too_large_doesnt_spam_task_fails() {
         ),
         5
     );
+}
+
+#[tokio::test]
+async fn uncached_legacy_query_fetch_failure_drops_query() {
+    let history = canned_histories::single_timer("1");
+    let mut poll = hist_to_poll_resp(&history, "wfid", 1.into()).resp;
+    poll.previous_started_event_id = poll.started_event_id;
+    poll.started_event_id = 0;
+    poll.query = Some(Default::default());
+    poll.history.as_mut().unwrap().events.truncate(1);
+    poll.next_page_token = vec![1];
+
+    let mut mock = mock_worker_client();
+    mock.expect_get_workflow_execution_history()
+        .once()
+        .returning(|_, _, _| Err(tonic::Status::unavailable("history page unavailable")));
+    let failures = Arc::new(AtomicUsize::new(0));
+    let reported = failures.clone();
+    mock.expect_fail_workflow_task().returning(move |_, _, _| {
+        reported.fetch_add(1, Ordering::Relaxed);
+        Ok(Default::default())
+    });
+
+    let core = mock_worker(MocksHolder::from_wft_stream(mock, stream::iter([poll])));
+    assert_matches!(
+        core.poll_workflow_activation().await,
+        Err(PollError::ShutDown)
+    );
+    core.drain_pollers_and_shutdown().await;
+    assert_eq!(failures.load(Ordering::Relaxed), 0);
 }
 
 /// A history fetch failure for a run that was never cached is reported through a path that has no

@@ -1915,6 +1915,8 @@ pub mod temporal {
                                 request_eager_execution: !s.do_not_eagerly_execute,
                                 use_workflow_build_id,
                                 priority: s.priority,
+                                // Lang cannot request session placement yet.
+                                session_options: None,
                             },
                         )
                     }
@@ -2622,6 +2624,21 @@ pub mod temporal {
         pub mod sdk {
             pub mod v1 {
                 include_proto_with_serde!("temporal.api.sdk.v1");
+            }
+        }
+        pub mod session {
+            pub mod v1 {
+                tonic::include_proto!("temporal.api.session.v1");
+            }
+        }
+        pub mod stream {
+            pub mod v1 {
+                tonic::include_proto!("temporal.api.stream.v1");
+            }
+        }
+        pub mod streamservice {
+            pub mod v1 {
+                tonic::include_proto!("temporal.api.streamservice.v1");
             }
         }
         pub mod taskqueue {

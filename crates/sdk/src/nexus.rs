@@ -203,6 +203,10 @@ pub struct NexusInfo {
     pub headers: HashMap<String, String>,
     /// Endpoint addressed by the caller.
     pub endpoint: String,
+    /// Namespace of the worker serving the request, not the caller's namespace.
+    pub namespace: String,
+    /// Task queue polled by the worker serving the request.
+    pub task_queue: String,
     /// Nexus service wire name.
     pub service: String,
     /// Nexus operation wire name.
@@ -826,20 +830,28 @@ impl NexusHalf {
                             cancellations.insert(token.clone(), cancellation.clone());
                             let services = self.services.clone();
                             let worker = common.worker.clone();
-                            let namespace = worker.get_config().namespace.clone();
                             let converter = common.data_converter.clone();
                             let client = worker.get_client_connection()
                                 .map(|connection| Client::new(connection, common.client_options.clone()));
                             let deadline = task.request_deadline.and_then(|d| SystemTime::try_from(d).ok());
                             tasks.spawn(async move {
+                                let config = worker.get_config();
                                 let execute = async {
                                     let client = client.ok_or_else(|| TemporalOperationError::handler(
                                         "INTERNAL", "Worker has no client connection", true,
                                     ))?.map_err(|e| TemporalOperationError::handler("INTERNAL", e, true))?;
-                                    dispatch(services, client, converter.clone(), task_request.request,
-                                        task.endpoint, deadline, cancellation.clone()).await
+                                    dispatch(
+                                        services, client, converter.clone(), task_request.request,
+                                        NexusTaskContext {
+                                            endpoint: task.endpoint,
+                                            namespace: &config.namespace,
+                                            task_queue: &config.task_queue,
+                                            deadline,
+                                            cancellation: cancellation.clone(),
+                                        },
+                                    ).await
                                 };
-                                let status = execute_request(execute, &cancellation, &converter, &namespace).await;
+                                let status = execute_request(execute, &cancellation, &converter, &config.namespace).await;
                                 let result = worker.complete_nexus_task(NexusTaskCompletion {
                                     task_token: token.clone(),
                                     status: Some(status),
@@ -859,14 +871,20 @@ impl NexusHalf {
     }
 }
 
+struct NexusTaskContext<'a> {
+    endpoint: String,
+    namespace: &'a str,
+    task_queue: &'a str,
+    deadline: Option<SystemTime>,
+    cancellation: CancellationToken,
+}
+
 async fn dispatch(
     services: NexusServices,
     client: Client,
     converter: DataConverter,
     request: Option<proto::Request>,
-    endpoint: String,
-    deadline: Option<SystemTime>,
-    cancellation: CancellationToken,
+    context: NexusTaskContext<'_>,
 ) -> Result<nexus_task_completion::Status, TemporalOperationError> {
     let request = request.ok_or_else(|| {
         TemporalOperationError::handler("BAD_REQUEST", "Missing Nexus request", false)
@@ -887,12 +905,14 @@ async fn dispatch(
             })?;
             let mut info = NexusInfo {
                 headers: request.header,
-                endpoint,
+                endpoint: context.endpoint,
+                namespace: context.namespace.to_owned(),
+                task_queue: context.task_queue.to_owned(),
                 service: start.service.clone(),
                 operation: start.operation.clone(),
                 request_id: start.request_id.clone(),
-                deadline,
-                cancellation_token: cancellation,
+                deadline: context.deadline,
+                cancellation_token: context.cancellation,
             };
             for interceptor in &services.interceptors {
                 interceptor.on_start(&mut info).await?;
@@ -1215,11 +1235,23 @@ mod tests {
         .unwrap()
     }
 
+    fn task_context() -> NexusTaskContext<'static> {
+        NexusTaskContext {
+            endpoint: "payments".to_owned(),
+            namespace: "test",
+            task_queue: "payments-queue",
+            deadline: None,
+            cancellation: CancellationToken::new(),
+        }
+    }
+
     struct HeaderInterceptor;
 
     #[async_trait::async_trait]
     impl NexusHandlerInterceptor for HeaderInterceptor {
         async fn on_start(&self, info: &mut NexusInfo) -> Result<(), TemporalOperationError> {
+            assert_eq!(info.namespace, "payments-namespace");
+            assert_eq!(info.task_queue, "payments-queue");
             assert_eq!(info.headers["caller"], "original");
             info.headers
                 .insert("intercepted".to_owned(), "yes".to_owned());
@@ -1246,6 +1278,8 @@ mod tests {
             let info = ctx.info();
             assert_eq!(info.headers["intercepted"], "yes");
             assert_eq!(info.endpoint, "payments");
+            assert_eq!(info.namespace, "payments-namespace");
+            assert_eq!(info.task_queue, "payments-queue");
             assert_eq!(info.service, Payments::name());
             assert_eq!(info.operation, "quote");
             assert_eq!(info.request_id, input);
@@ -1283,9 +1317,13 @@ mod tests {
                 )),
                 ..Default::default()
             }),
-            "payments".to_owned(),
-            Some(SystemTime::UNIX_EPOCH),
-            CancellationToken::new(),
+            NexusTaskContext {
+                endpoint: "payments".to_owned(),
+                namespace: "payments-namespace",
+                task_queue: "payments-queue",
+                deadline: Some(SystemTime::UNIX_EPOCH),
+                cancellation: CancellationToken::new(),
+            },
         )
         .await
         .unwrap();
@@ -1352,9 +1390,7 @@ mod tests {
                         )),
                         ..Default::default()
                     }),
-                    "payments".to_owned(),
-                    None,
-                    CancellationToken::new(),
+                    task_context(),
                 )
                 .await
                 .unwrap();
@@ -1590,9 +1626,7 @@ mod tests {
                     )),
                     ..Default::default()
                 }),
-                "payments".to_owned(),
-                None,
-                CancellationToken::new(),
+                task_context(),
             )
             .await
             .unwrap();
@@ -1647,9 +1681,7 @@ mod tests {
                     )),
                     ..Default::default()
                 }),
-                "payments".to_owned(),
-                None,
-                CancellationToken::new(),
+                task_context(),
             )
             .await
             .unwrap();
@@ -1714,9 +1746,7 @@ mod tests {
                 )),
                 ..Default::default()
             }),
-            "payments".to_owned(),
-            None,
-            CancellationToken::new(),
+            task_context(),
         );
         let status = execute_request(execute, &CancellationToken::new(), &converter, "test").await;
         let nexus_task_completion::Status::Completed(proto::Response {
@@ -2142,9 +2172,7 @@ mod tests {
                     )),
                     ..Default::default()
                 }),
-                "payments".to_owned(),
-                None,
-                CancellationToken::new(),
+                task_context(),
             );
             let nexus_task_completion::Status::Failure(failure) =
                 execute_request(execute, &CancellationToken::new(), &converter, "test").await
@@ -2339,9 +2367,7 @@ mod tests {
                 )),
                 ..Default::default()
             }),
-            "payments".to_owned(),
-            None,
-            CancellationToken::new(),
+            task_context(),
         );
         let nexus_task_completion::Status::Failure(failure) =
             execute_request(execute, &CancellationToken::new(), &converter, "test").await
@@ -2385,9 +2411,7 @@ mod tests {
                 )),
                 ..Default::default()
             }),
-            "payments".to_owned(),
-            None,
-            CancellationToken::new(),
+            task_context(),
         );
         let nexus_task_completion::Status::Failure(failure) =
             execute_request(execute, &CancellationToken::new(), &converter, "test").await
