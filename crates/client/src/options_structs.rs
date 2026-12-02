@@ -5,6 +5,8 @@ use crate::{
 use crate::{ClientPlugin, ErasedClientPlugin};
 use http::Uri;
 use std::{collections::HashMap, sync::Arc, time::Duration};
+#[cfg(feature = "payload-cache")]
+use temporalio_common::data_converters::PayloadCache;
 use temporalio_common::{
     ActivityCloseTimeouts, MemoValues, RetryPolicy, VersioningOverride,
     data_converters::{
@@ -215,6 +217,19 @@ pub struct ClientOptions {
     /// The data converter used for serializing/deserializing payloads.
     #[builder(default)]
     pub data_converter: DataConverter,
+    /// A payload cache shared by this client and the workers created from it. External storage
+    /// is currently the cache's only user: it reads cached payloads instead of downloading them
+    /// again. `None`, the default, turns caching off. Has no effect without external storage.
+    ///
+    /// The cache is fixed when the client is created: changing this field afterwards through
+    /// [`crate::Client::options_mut`] has no effect. The cache is attached to the data converter
+    /// at that point, so replacing `data_converter` there turns caching off.
+    ///
+    /// **Experimental:** This API may change or be removed.
+    #[cfg(feature = "payload-cache")]
+    #[builder(required, default = None)]
+    #[debug(skip)]
+    pub payload_cache: Option<Arc<dyn PayloadCache>>,
     /// Interceptors for high-level client operations, ordered outermost to innermost.
     #[builder(default)]
     #[debug(skip)]

@@ -7,6 +7,8 @@
 //! WASM, by the worker and client, never from workflow code. The reference wire format lives in
 //! `temporalio-common`, alongside the payload visitor and the proto JSON support it needs.
 
+#[cfg(feature = "payload-cache")]
+use crate::data_converters::PayloadCache;
 use crate::protos::temporal::api::common::v1::Payload;
 use futures::future::BoxFuture;
 use std::{
@@ -345,6 +347,8 @@ pub struct ExternalStorage {
     payload_size_threshold: usize,
     concurrency: ExternalStorageConcurrency,
     encode_references: bool,
+    #[cfg(feature = "payload-cache")]
+    payload_cache: Option<Arc<dyn PayloadCache>>,
 }
 
 impl fmt::Debug for ExternalStorage {
@@ -402,6 +406,8 @@ impl ExternalStorage {
             payload_size_threshold: DEFAULT_PAYLOAD_SIZE_THRESHOLD,
             concurrency: ExternalStorageConcurrency::default(),
             encode_references: true,
+            #[cfg(feature = "payload-cache")]
+            payload_cache: None,
         })
     }
 
@@ -454,6 +460,23 @@ impl ExternalStorage {
     #[doc(hidden)]
     pub fn max_operations_per_message(&self) -> usize {
         self.concurrency.max_operations_per_message
+    }
+
+    #[cfg(feature = "payload-cache")]
+    #[must_use]
+    pub(crate) fn with_payload_cache(
+        mut self,
+        payload_cache: Option<Arc<dyn PayloadCache>>,
+    ) -> Self {
+        self.payload_cache = payload_cache;
+        self
+    }
+
+    /// The payload cache the runner reads and writes, if one is bound.
+    #[cfg(feature = "payload-cache")]
+    #[doc(hidden)]
+    pub fn payload_cache(&self) -> Option<&Arc<dyn PayloadCache>> {
+        self.payload_cache.as_ref()
     }
 
     /// The registered drivers.
