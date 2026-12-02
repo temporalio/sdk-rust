@@ -134,6 +134,8 @@ use {
 };
 
 /// Experimental options enabling activity polling on the workflow worker's sticky queue.
+/// Session workers need a fixed-size activity slot supplier with at least two slots, one for each
+/// queue they poll.
 #[derive(Clone, Debug, Default, bon::Builder)]
 #[non_exhaustive]
 pub struct WorkerSessionOptions {}
@@ -817,6 +819,7 @@ impl Worker {
             sys_info = tuner_builder.get_sys_info();
             Arc::new(tuner_builder.build())
         });
+        validate_session_activity_slots(&config, tuner.as_ref())?;
 
         metrics.worker_registered();
         let shutdown_token = CancellationToken::new();
@@ -2610,6 +2613,38 @@ pub(crate) enum TaskPollers {
     },
 }
 
+/// The server uses a session worker's heartbeats to notice that it stopped, and the session options
+/// in its last heartbeat to drain its sessions to other workers on shutdown, so session workers
+/// cannot turn worker heartbeats off.
+pub(crate) fn validate_session_heartbeats(
+    config: &WorkerConfig,
+    heartbeat_interval: Option<Duration>,
+) -> Result<(), anyhow::Error> {
+    if config.session_worker_options.is_some() && heartbeat_interval.is_none() {
+        bail!("Session workers require worker heartbeats; set a runtime heartbeat interval");
+    }
+    Ok(())
+}
+
+/// Session workers need a fixed-size activity slot supplier with a slot for each queue they poll.
+/// This checks the supplier itself, so it covers `max_outstanding_activities` and suppliers
+/// configured through a tuner.
+fn validate_session_activity_slots(
+    config: &WorkerConfig,
+    tuner: &(dyn WorkerTuner + Send + Sync),
+) -> Result<(), anyhow::Error> {
+    if config.session_worker_options.is_none() {
+        return Ok(());
+    }
+    let Some(slots) = tuner.activity_task_slot_supplier().available_slots() else {
+        bail!("Session workers need a fixed-size activity slot supplier");
+    };
+    if slots < 2 {
+        bail!("Session workers need at least 2 activity slots, but the supplier has {slots}");
+    }
+    Ok(())
+}
+
 fn make_slots_info<SK>(
     dealer: &MeteredPermitDealer<SK>,
     slots_available: Arc<AtomicU64>,
@@ -2927,6 +2962,61 @@ mod tests {
             .session_worker_options(WorkerSessionOptions::default())
             .build();
         assert_eq!(result.is_ok(), valid, "{:?}", result.err());
+    }
+
+    #[rstest::rstest]
+    #[case::one_fixed_slot(Some(WorkerSessionOptions::default()), Some(1), false)]
+    #[case::two_fixed_slots(Some(WorkerSessionOptions::default()), Some(2), true)]
+    #[case::resource_based_slots(Some(WorkerSessionOptions::default()), None, false)]
+    #[case::not_a_session_worker(None, Some(1), true)]
+    fn session_worker_requires_activity_slot_per_queue(
+        #[case] session_options: Option<WorkerSessionOptions>,
+        #[case] fixed_slots: Option<usize>,
+        #[case] valid: bool,
+    ) {
+        let config = session_worker_config(session_options);
+        let result = match fixed_slots {
+            Some(slots) => {
+                let mut tuner = TunerBuilder::default();
+                tuner.activity_slot_supplier(Arc::new(FixedSizeSlotSupplier::new(slots)));
+                validate_session_activity_slots(&config, &tuner.build())
+            }
+            None => validate_session_activity_slots(&config, &ResourceBasedTuner::new(0.8, 0.8)),
+        };
+        assert_eq!(result.is_ok(), valid, "{result:?}");
+    }
+
+    #[rstest::rstest]
+    #[case::session_without_heartbeats(Some(WorkerSessionOptions::default()), None, false)]
+    #[case::session_with_heartbeats(
+        Some(WorkerSessionOptions::default()),
+        Some(Duration::from_secs(60)),
+        true
+    )]
+    #[case::no_session_without_heartbeats(None, None, true)]
+    fn multi_session_worker_requires_heartbeats(
+        #[case] session_options: Option<WorkerSessionOptions>,
+        #[case] heartbeat_interval: Option<Duration>,
+        #[case] valid: bool,
+    ) {
+        let config = session_worker_config(session_options);
+        let result = validate_session_heartbeats(&config, heartbeat_interval);
+        assert_eq!(result.is_ok(), valid, "{result:?}");
+    }
+
+    fn session_worker_config(session_options: Option<WorkerSessionOptions>) -> WorkerConfig {
+        WorkerConfig::builder()
+            .namespace("default")
+            .task_queue("queue")
+            .versioning_strategy(default_versioning_strategy())
+            .task_types(WorkerTaskTypes {
+                enable_nexus: false,
+                ..WorkerTaskTypes::all()
+            })
+            .max_cached_workflows(2_usize)
+            .maybe_session_worker_options(session_options)
+            .build()
+            .unwrap()
     }
 
     fn default_versioning_strategy() -> WorkerVersioningStrategy {
