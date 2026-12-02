@@ -39,6 +39,10 @@ relevant information.
 ### Added
 * [lang-internal] The experimental `temporalio-streams` crate provides the `StreamStore` trait,
   a validating `StreamRuntime` and `StoreLimits` for checking batches before dispatch.
+* Experimental session workers (`session_worker_options`) also poll their sticky queue for
+  activities, so an activity whose session options select `workflow_session` runs on the worker
+  that runs its workflow. The server enforces session placement, so session workflows replay on
+  any worker.
 
 ### Changed
 * The error logged when worker shutdown times out waiting for slots to be released now names the
