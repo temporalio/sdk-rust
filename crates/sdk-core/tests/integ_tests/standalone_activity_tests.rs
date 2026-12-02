@@ -1,8 +1,8 @@
-use crate::common::{CoreWfStarter, TEST_ENV_CONFIG_SERVER_ENV_VAR, TestWorker};
+use crate::common::{CoreWfStarter, TestWorker};
 use futures_util::{FutureExt, StreamExt, pin_mut, stream};
 use std::{
     collections::HashSet,
-    env, panic,
+    panic,
     panic::{AssertUnwindSafe, resume_unwind},
     sync::Arc,
     time::Duration,
@@ -204,21 +204,12 @@ async fn cancel() {
 
 #[tokio::test]
 async fn cancel_delivered_without_activity_heartbeat() {
-    // Skip local servers that require activity heartbeats to deliver standalone activity cancellation.
-    // Cloud does not expose GetClusterInfo, so envconfig runs use the capability check below.
-    let version_req = if env::var_os(TEST_ENV_CONFIG_SERVER_ENV_VAR).is_some() {
-        ""
-    } else {
-        ">=1.33.0-167.0"
-    };
-    let Some(mut starter) = CoreWfStarter::new_cloud_or_local(
+    let mut starter = CoreWfStarter::new_cloud_or_local(
         "standalone_activity_cancel_delivered_without_activity_heartbeat",
-        version_req,
+        "",
     )
     .await
-    else {
-        return;
-    };
+    .unwrap();
 
     struct WaitForCancelActivities {
         started: Arc<Notify>,
