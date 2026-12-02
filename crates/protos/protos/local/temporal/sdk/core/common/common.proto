@@ -5,9 +5,12 @@ option ruby_package = "Temporalio::Internal::Bridge::Api::Common";
 
 import "google/protobuf/duration.proto";
 
-// Timer-backed retries keep the original Producer identity even when the execution id changes.
+// Identifies one local activity in its workflow run, over all its attempts. A timer-backed backoff
+// schedules the next attempt as a new local activity, but that attempt keeps this origin.
 message LocalActivityOrigin {
+    // The `previous_started_event_id` of the workflow task that scheduled the first attempt.
     int64 workflow_task_id = 1;
+    // The activity id of the first attempt.
     string activity_id = 2;
 }
 

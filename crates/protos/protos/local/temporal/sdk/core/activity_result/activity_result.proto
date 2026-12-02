@@ -78,6 +78,7 @@ message DoBackoff {
     // The time the first attempt of this local activity was scheduled. Must be passed with attempt
     // to the retry LA.
     google.protobuf.Timestamp original_schedule_time = 3;
-    // Pass this origin to the retry so the timer cannot change its Producer identity.
+    // The origin of this local activity. Lang must pass it to the retry that it schedules after
+    // the backoff, so all attempts keep the same origin.
     coresdk.common.LocalActivityOrigin local_activity_origin = 4;
 }

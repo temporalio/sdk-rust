@@ -73,7 +73,8 @@ message Start {
     // For a local activity, the workflow task in which Core dispatched this execution. Retries that
     // Core runs locally keep the value. Unset for other activities.
     WorkflowTaskAttempt workflow_task = 21;
-    // Local Activity Stream writes keep their scheduling identity across retries.
+    // For a local activity, its origin. All its attempts have the same origin, also attempts that
+    // Lang schedules again after a timer-backed backoff. Unset for other activities.
     coresdk.common.LocalActivityOrigin local_activity_origin = 23;
 }
 

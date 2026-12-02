@@ -1399,7 +1399,7 @@ impl WorkflowMachines {
                 MachineResponse::IssueNewCommand(c) => {
                     if let Machines::LocalActivityMachine(lam) = self.machine(smk) {
                         let seq = lam.seq();
-                        self.local_activity_data.pending_origins.remove(&seq);
+                        self.local_activity_data.remove_pending_origin(seq);
                     }
                     self.current_wf_task_commands.push_back(CommandAndMachine {
                         command: c,
@@ -1597,7 +1597,7 @@ impl WorkflowMachines {
                             workflow_task_id: self.last_history_from_server.previous_wft_started_id,
                             activity_id: attrs.activity_id.clone(),
                         });
-                        self.local_activity_data.pending_origins.insert(seq);
+                        self.local_activity_data.add_pending_origin(seq);
                     }
                     let (la, mach_resp) = new_local_activity(
                         attrs,
@@ -1977,8 +1977,12 @@ pub(crate) struct MachinesWFTResponseContent<'a> {
 impl MachinesWFTResponseContent<'_> {
     /// A task heartbeat can complete before an Activity result exists. Preserve where each
     /// outstanding Activity was scheduled before replay can combine that task with a later one.
+    ///
+    /// The marker isn't written at every completion. Core writes it only when the task completes
+    /// while first attempts that this task scheduled still have no result, and each Local
+    /// Activity is in at most one marker. A heartbeat task that scheduled nothing writes none.
     pub(crate) fn take_local_activity_origins(&mut self) -> Option<ProtoCommand> {
-        let seqs = std::mem::take(&mut self.me.local_activity_data.pending_origins);
+        let seqs = self.me.local_activity_data.take_pending_origins();
         if seqs.is_empty() || self.me.workflow_is_finished() {
             return None;
         }
