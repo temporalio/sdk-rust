@@ -127,6 +127,11 @@ use {
     },
 };
 
+/// Experimental options enabling activity polling on the workflow worker's sticky destination.
+#[derive(Clone, Debug, Default, bon::Builder)]
+#[non_exhaustive]
+pub struct WorkerSessionOptions {}
+
 /// Defines per-worker configuration options
 #[derive(Clone, bon::Builder)]
 #[builder(on(String, into), state_mod(vis = "pub"), finish_fn(vis = "", name = build_internal))]
@@ -148,6 +153,9 @@ pub struct WorkerConfig {
     /// or failures.
     #[builder(default = 0)]
     pub max_cached_workflows: usize,
+    /// Experimental: enables sticky activity polling. Requires workflows, remote activities,
+    /// and a nonzero workflow cache. Activities still opt into session routing individually.
+    pub session_worker_options: Option<WorkerSessionOptions>,
     /// Set a [crate::WorkerTuner] for this worker. Either this or at least one of the
     /// `max_outstanding_*` fields must be set.
     pub tuner: Option<Arc<dyn WorkerTuner + Send + Sync>>,
@@ -336,6 +344,22 @@ impl<S: worker_config_builder::IsComplete> WorkerConfigBuilder<S> {
             return Err(
                 "`task_types` cannot enable local activities without workflows".to_string(),
             );
+        }
+        if config.session_worker_options.is_some()
+            && (!task_types.enable_workflows
+                || !task_types.enable_remote_activities
+                || config.max_cached_workflows == 0)
+        {
+            return Err("`session_worker_options` requires workflows, remote activities, and a nonzero workflow cache".to_string());
+        }
+        // The server does not support worker versioning for multi-session workers yet, and would
+        // reject every poll.
+        if config.session_worker_options.is_some()
+            && (config.versioning_strategy.uses_build_id_based()
+                || matches!(&config.versioning_strategy,
+                    WorkerVersioningStrategy::WorkerDeploymentBased(d) if d.use_worker_versioning))
+        {
+            return Err("Session workers do not support worker versioning yet".to_string());
         }
 
         if let Some(b) = config.workflow_task_poller_behavior {
@@ -2654,6 +2678,86 @@ mod tests {
                 .build()
                 .is_err()
         );
+    }
+
+    #[rstest::rstest]
+    #[case::valid(true, true, 2, true)]
+    #[case::no_workflows(false, true, 2, false)]
+    #[case::no_remote_activities(true, false, 2, false)]
+    #[case::no_workflow_cache(true, true, 0, false)]
+    fn session_worker_requires_workflows_activities_and_cache(
+        #[case] enable_workflows: bool,
+        #[case] enable_remote_activities: bool,
+        #[case] max_cached_workflows: usize,
+        #[case] valid: bool,
+    ) {
+        let result = WorkerConfig::builder()
+            .namespace("default")
+            .task_queue("queue")
+            .versioning_strategy(default_versioning_strategy())
+            .task_types(WorkerTaskTypes {
+                enable_workflows,
+                enable_remote_activities,
+                enable_local_activities: false,
+                enable_nexus: false,
+            })
+            .max_cached_workflows(max_cached_workflows)
+            .session_worker_options(WorkerSessionOptions::default())
+            .build();
+        assert_eq!(result.is_ok(), valid, "{:?}", result.err());
+    }
+
+    /// Verifies a current server limitation: multi-session workers do not support worker versioning
+    /// yet. Remove once the server supports it.
+    #[rstest::rstest]
+    #[case::unversioned(default_versioning_strategy(), true)]
+    #[case::deployment_without_versioning(deployment_without_versioning(), true)]
+    #[case::deployment_versioning(deployment_versioning(None), false)]
+    #[case::legacy_build_id(legacy_build_id_versioning(), false)]
+    fn session_worker_rejects_worker_versioning(
+        #[case] versioning: WorkerVersioningStrategy,
+        #[case] valid: bool,
+    ) {
+        let result = WorkerConfig::builder()
+            .namespace("default")
+            .task_queue("queue")
+            .versioning_strategy(versioning)
+            .task_types(WorkerTaskTypes::all())
+            .max_cached_workflows(2_usize)
+            .session_worker_options(WorkerSessionOptions::default())
+            .build();
+        assert_eq!(
+            result.err().as_deref(),
+            (!valid).then_some("Session workers do not support worker versioning yet")
+        );
+    }
+
+    fn deployment_without_versioning() -> WorkerVersioningStrategy {
+        WorkerVersioningStrategy::WorkerDeploymentBased(WorkerDeploymentOptions::from_build_id(
+            "1.0".to_owned(),
+        ))
+    }
+
+    fn legacy_build_id_versioning() -> WorkerVersioningStrategy {
+        WorkerVersioningStrategy::LegacyBuildIdBased {
+            build_id: "1.0".to_owned(),
+        }
+    }
+
+    fn deployment_versioning(
+        default_behavior: Option<VersioningBehavior>,
+    ) -> WorkerVersioningStrategy {
+        WorkerVersioningStrategy::WorkerDeploymentBased(
+            WorkerDeploymentOptions::new(
+                WorkerDeploymentVersion::builder()
+                    .deployment_name("deployment")
+                    .build_id("1.0")
+                    .build(),
+            )
+            .use_worker_versioning(true)
+            .maybe_default_versioning_behavior(default_behavior.map(Into::into))
+            .build(),
+        )
     }
 
     fn default_versioning_strategy() -> WorkerVersioningStrategy {
