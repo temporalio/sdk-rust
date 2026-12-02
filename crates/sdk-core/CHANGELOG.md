@@ -57,6 +57,9 @@ relevant information.
 ### Fixed
 * A failed History fetch for an uncached legacy query no longer sends its token to the Workflow
   Task failure RPC, which the server rejects.
+* Resource-based workflow slot suppliers no longer lose a poller's guaranteed first slot after the
+  poller releases a slot unused, such as after an empty poll. They also reserve a first slot for
+  session workers' sticky activity poller.
 * Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,
   matching live execution.
 
