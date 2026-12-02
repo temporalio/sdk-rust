@@ -643,6 +643,7 @@ impl WorkerClient for WorkerClientBag {
             sticky_attributes: request.sticky_attributes,
             return_new_workflow_task: request.return_new_workflow_task,
             force_create_new_workflow_task: request.force_create_new_workflow_task,
+            notification_triggered_heartbeat: false,
             worker_version_stamp: self.worker_version_stamp(),
             binary_checksum: self.binary_checksum(),
             query_results: request

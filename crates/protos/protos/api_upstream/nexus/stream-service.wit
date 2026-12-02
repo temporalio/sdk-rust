@@ -269,8 +269,6 @@ interface stream-service {
 
   // The Workflow API has no other way to create a Stream, so this function stays public.
   /// @nexus.operation name="CreateStream"
-  /// @nexus.output-transform python-type="Stream[BodyT]"
-  ///   python="_support.stream_from_create(result, nexus_client, body_type)"
   create-stream: func(request: create-stream-request) -> create-stream-result;
 
   /// @nexus.doc "Append one batch. For Workflow code, Core makes the call."
