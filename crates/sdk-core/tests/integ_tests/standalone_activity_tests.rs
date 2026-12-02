@@ -203,8 +203,8 @@ async fn cancel() {
 }
 
 #[tokio::test]
-async fn cancel_delivered_without_heartbeat() {
-    // Older dev servers support standalone activities but not cancellation through worker commands.
+async fn cancel_delivered_without_activity_heartbeat() {
+    // Skip local servers that require activity heartbeats to deliver standalone activity cancellation.
     // Cloud does not expose GetClusterInfo, so envconfig runs use the capability check below.
     let version_req = if env::var_os(TEST_ENV_CONFIG_SERVER_ENV_VAR).is_some() {
         ""
@@ -212,7 +212,7 @@ async fn cancel_delivered_without_heartbeat() {
         ">=1.33.0-167.0"
     };
     let Some(mut starter) = CoreWfStarter::new_cloud_or_local(
-        "standalone_activity_cancel_delivered_without_heartbeat",
+        "standalone_activity_cancel_delivered_without_activity_heartbeat",
         version_req,
     )
     .await
@@ -259,7 +259,7 @@ async fn cancel_delivered_without_heartbeat() {
         starter.get_task_queue().to_owned(),
         async |client, tq| {
             tokio::time::timeout(Duration::from_secs(10), async {
-                let reason = "test cancel without heartbeat";
+                let reason = "test cancel without activity heartbeat";
                 let handle = client
                     .start_activity(
                         WaitForCancelActivities::wait_for_cancel,
@@ -284,7 +284,7 @@ async fn cancel_delivered_without_heartbeat() {
                 assert_eq!(desc.canceled_reason(), Some(reason));
             })
             .await
-            .expect("standalone activity cancellation must arrive without heartbeats");
+            .expect("standalone activity cancellation must arrive without activity heartbeats");
         },
     )
     .await;
