@@ -135,7 +135,8 @@ use {
 
 /// Experimental options enabling activity polling on the workflow worker's sticky queue.
 /// Fixed-size activity slot suppliers need at least two slots, one for each queue, or one for a
-/// single-session worker, which polls only its sticky queue. Custom suppliers are not supported yet.
+/// single-session worker, which polls only its sticky queue. Resource-based suppliers always
+/// reserve a first slot for the sticky queue. Custom suppliers are not supported yet.
 #[derive(Clone, Debug, Default, bon::Builder)]
 #[non_exhaustive]
 pub struct WorkerSessionOptions {
