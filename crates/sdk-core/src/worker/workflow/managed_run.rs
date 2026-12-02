@@ -264,7 +264,9 @@ impl ManagedRun {
         };
 
         if activation.jobs.is_empty() {
-            if self.wfm.machines.outstanding_local_activity_count() > 0 {
+            if self.wfm.machines.outstanding_local_activity_count() > 0
+                && self.wfm.ready_to_apply_next_wft()
+            {
                 // If the activation has no jobs but there are outstanding LAs, we need to restart
                 // the WFT heartbeat.
                 if let Some(ref mut lawait) = self.waiting_on_la {
@@ -280,8 +282,8 @@ impl ManagedRun {
                     return Ok(None);
                 }
             }
-            // Autocomplete dispatches enqueued LAs that could not start during query replay
-            // and establishes the normal LA heartbeat.
+            // Autocomplete fetches missing replay history or dispatches enqueued LAs that could
+            // not start during query replay and establishes the normal LA heartbeat.
             return Ok(Some(ActivationOrAuto::Autocomplete {
                 run_id: self.wfm.machines.run_id.clone(),
             }));
@@ -1654,8 +1656,8 @@ impl WorkflowManager {
     /// Callers may also need to call [get_server_commands] after this to issue any pending commands
     /// to the server.
     fn get_next_activation(&mut self) -> Result<WorkflowActivation> {
-        // Replay may require another activation even without new history from the server.
-        if !self.machines.activation_needed() {
+        // Replay can produce another activation if the buffered history includes enough lookahead.
+        if !self.machines.activation_needed() && self.machines.ready_to_apply_next_wft() {
             self.machines.apply_next_wft_from_history()?;
         }
         self.awaiting_activation_completion = self.machines.activation_needed();

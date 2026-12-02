@@ -3620,6 +3620,133 @@ async fn fetching_to_continue_replay_works() {
 }
 
 #[tokio::test]
+async fn incoming_jobless_replay_fetches_before_advancing() {
+    let mut history = TestHistoryBuilder::default();
+    history.add_by_type(EventType::WorkflowExecutionStarted);
+    history.add_full_wf_task();
+    history.add_we_signaled("before-timeout", vec![]);
+    history.add_workflow_task_scheduled_and_started();
+    let stale = hist_to_poll_resp(&history, "wfid", ResponseType::OneTask(2)).resp;
+    history.add_workflow_task_timed_out();
+    history.add_we_signaled("after-timeout", vec![]);
+    history.add_workflow_task_scheduled_and_started();
+    let retry = hist_to_poll_resp(&history, "wfid", ResponseType::ToTaskNum(2)).resp;
+    history.add_workflow_task_completed();
+    history.add_full_wf_task(); // Jobless task.
+    history.add_we_signaled("after-jobless", vec![]);
+    history.add_full_wf_task();
+    let page_end = history.add_timer_started("1".to_owned());
+    history.add_timer_fired(page_end, "1".to_owned());
+    history.add_workflow_task_scheduled_and_started();
+
+    let mut first_page: GetWorkflowExecutionHistoryResponse =
+        history.get_full_history_info().unwrap().into();
+    first_page.next_page_token = vec![1];
+    let second_events = first_page
+        .history
+        .as_mut()
+        .unwrap()
+        .events
+        .split_off(page_end.try_into().unwrap());
+
+    // The stale task triggers a cache-miss reload. Its retry populates the cache
+    // before the reload returns history that extends past the retry.
+    let reload_started = Arc::new(Notify::new());
+    let retry_completed = Arc::new(Notify::new());
+    let mut client = mock_manual_worker_client();
+    client
+        .expect_get_workflow_execution_history()
+        .times(1)
+        .return_once({
+            let reload_started = reload_started.clone();
+            let retry_completed = retry_completed.clone();
+            move |_, _, token| {
+                assert!(token.is_empty());
+                async move {
+                    reload_started.notify_one();
+                    retry_completed.notified().await;
+                    Ok(first_page)
+                }
+                .boxed()
+            }
+        });
+    client
+        .expect_get_workflow_execution_history()
+        .times(1)
+        .return_once(move |_, _, token| {
+            assert_eq!(token, vec![1]);
+            async move {
+                Ok(GetWorkflowExecutionHistoryResponse {
+                    history: Some(History {
+                        events: second_events,
+                    }),
+                    ..Default::default()
+                })
+            }
+            .boxed()
+        });
+    client
+        .expect_fail_workflow_task()
+        .returning(|_, _, failure| panic!("incoming jobless replay failed: {failure:?}"));
+    let retry_token = retry.task_token.clone();
+    client
+        .expect_complete_workflow_task()
+        .times(2)
+        .returning(move |request, _| {
+            if request.task_token.into_inner() == retry_token {
+                retry_completed.notify_one();
+            }
+            async { Ok(Default::default()) }.boxed()
+        });
+
+    let polls = stream::iter([stale])
+        .chain(stream::once(async move {
+            reload_started.notified().await;
+            retry
+        }))
+        .chain(stream::pending());
+    let mut mocks = MocksHolder::from_wft_stream(client, polls);
+    mocks.worker_cfg(|cfg| {
+        cfg.max_cached_workflows = 2;
+        cfg.fetching_concurrency = 2;
+    });
+    let core = mock_worker(mocks);
+    time::timeout(
+        Duration::from_secs(5),
+        poll_and_reply(
+            &core,
+            NonSticky,
+            &[
+                gen_assert_and_reply(
+                    &job_assert!(workflow_activation_job::Variant::InitializeWorkflow(_)),
+                    vec![],
+                ),
+                gen_assert_and_reply(
+                    &job_assert!(
+                        workflow_activation_job::Variant::SignalWorkflow(_),
+                        workflow_activation_job::Variant::SignalWorkflow(_)
+                    ),
+                    vec![],
+                ),
+                gen_assert_and_reply(
+                    &job_assert!(workflow_activation_job::Variant::SignalWorkflow(_)),
+                    vec![start_timer_cmd(1, Duration::from_secs(1))],
+                ),
+                gen_assert_and_reply(
+                    &job_assert!(workflow_activation_job::Variant::FireTimer(FireTimer {
+                        seq: 1
+                    })),
+                    vec![],
+                ),
+            ],
+        ),
+    )
+    .await
+    .expect("jobless replay must fetch the next history page");
+    core.drain_pollers_and_shutdown().await;
+}
+
+#[tokio::test]
 async fn fetching_error_evicts_wf() {
     let mut mock_client = mock_worker_client();
     let mut t = TestHistoryBuilder::default();
