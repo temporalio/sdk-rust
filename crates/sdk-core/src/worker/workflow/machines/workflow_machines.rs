@@ -449,6 +449,10 @@ impl WorkflowMachines {
         self.failed_wft_started_ids.iter().copied().collect()
     }
 
+    pub(in super::super) fn has_failed_wft(&self, started_event_id: i64) -> bool {
+        self.failed_wft_started_ids.contains(&started_event_id)
+    }
+
     pub(crate) fn completed_wft(&self) -> Option<WftAttempt> {
         self.completed_wft
     }

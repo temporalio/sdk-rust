@@ -76,6 +76,7 @@ impl WFTExtractor {
                                 workflow_id: wft.workflow_execution.workflow_id.clone(),
                                 attempt: wft.attempt,
                                 workflow_type: wft.workflow_type.clone(),
+                                full_reload_started_event_id: None,
                             };
                             Ok(match HistoryPaginator::from_poll(wft, client).await {
                                 Ok((pag, prep)) => WFTExtractorOutput::NewWFT(PermittedWFT {
@@ -115,12 +116,17 @@ impl WFTExtractor {
                         // It's OK to simply drop the refcounters in the event of fetch
                         // failure. We'll just proceed with shutdown.
                         HistoryFetchReq::Full(req, rc) => {
-                            let run_id = req.original_wft.work.execution.run_id.clone();
+                            let work = &req.original_wft.work;
+                            let run_id = work.execution.run_id.clone();
                             let fail_info = UnstoredWftFailInfo {
-                                task_token: req.original_wft.work.task_token.clone(),
-                                workflow_id: req.original_wft.work.execution.workflow_id.clone(),
-                                attempt: req.original_wft.work.attempt,
-                                workflow_type: req.original_wft.work.workflow_type.clone(),
+                                task_token: work.task_token.clone(),
+                                workflow_id: work.execution.workflow_id.clone(),
+                                attempt: work.attempt,
+                                workflow_type: work.workflow_type.clone(),
+                                full_reload_started_event_id: work
+                                    .legacy_query
+                                    .is_none()
+                                    .then_some(work.update.wft_started_id),
                             };
                             match HistoryPaginator::from_fetchreq(req, client).await {
                                 Ok(r) => WFTExtractorOutput::FetchResult(r, rc),

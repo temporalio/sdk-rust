@@ -111,6 +111,19 @@ impl WFStream {
                         debug!(run_id=%pwft.work.execution.run_id, "New WFT");
                         state.instantiate_or_update(*pwft)
                     }
+                    WFStreamInput::FullHistoryReload(pwft) => {
+                        let work = &pwft.work;
+                        if work.legacy_query.is_none()
+                            && state.reload_is_superseded(
+                                &work.execution.run_id,
+                                work.update.wft_started_id,
+                            )
+                        {
+                            None
+                        } else {
+                            state.instantiate_or_update(*pwft)
+                        }
+                    }
                     WFStreamInput::Local(local_input) => {
                         let _span_g = local_input.span.enter();
                         if let Some(rid) = local_input.input.run_id()
@@ -176,7 +189,13 @@ impl WFStream {
                         auto_reply_fail,
                     } => {
                         let message = format!("Fetching history failed: {err:?}");
-                        if !state.runs.has_run(&run_id)
+                        if auto_reply_fail
+                            .as_ref()
+                            .and_then(|info| info.full_reload_started_event_id)
+                            .is_some_and(|id| state.reload_is_superseded(&run_id, id))
+                        {
+                            None
+                        } else if !state.runs.has_run(&run_id)
                             && let Some(info) = auto_reply_fail.clone()
                         {
                             actions.push(WorkflowStreamAction::FailUnstoredWft {
@@ -245,6 +264,17 @@ impl WFStream {
             })
             // Stop the stream once we have shut down
             .take_while(|o| future::ready(!matches!(o, Err(PollError::ShutDown))))
+    }
+
+    fn reload_is_superseded(&self, run_id: &str, started_event_id: i64) -> bool {
+        let superseded = self
+            .runs
+            .peek(run_id)
+            .is_some_and(|run| run.has_advanced_past_failed_task(started_event_id));
+        if superseded {
+            debug!(%run_id, started_event_id, "Discarding superseded history reload");
+        }
+        superseded
     }
 
     /// Instantiate or update run machines with a new WFT
@@ -650,6 +680,8 @@ impl WFStream {
 #[derive(derive_more::From, Debug)]
 enum WFStreamInput {
     NewWft(Box<PermittedWFT>),
+    #[from(skip)]
+    FullHistoryReload(Box<PermittedWFT>),
     Local(Box<LocalInput>),
     /// The stream given to us which represents the poller (or a mock) terminated.
     PollerDead,
@@ -746,7 +778,9 @@ impl From<ExternalPollerInputs> for WFStreamInput {
             ExternalPollerInputs::NewWft(v) => WFStreamInput::NewWft(Box::new(v)),
             ExternalPollerInputs::PollerDead => WFStreamInput::PollerDead,
             ExternalPollerInputs::PollerError(e) => WFStreamInput::PollerError(e),
-            ExternalPollerInputs::FetchedUpdate(wft) => WFStreamInput::NewWft(Box::new(wft)),
+            ExternalPollerInputs::FetchedUpdate(wft) => {
+                WFStreamInput::FullHistoryReload(Box::new(wft))
+            }
             ExternalPollerInputs::FailedFetch {
                 run_id,
                 err,

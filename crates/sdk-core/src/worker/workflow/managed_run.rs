@@ -164,6 +164,17 @@ impl ManagedRun {
         self.trying_to_evict.as_ref()
     }
 
+    pub(super) fn has_advanced_past_failed_task(&self, started_event_id: i64) -> bool {
+        let machines = &self.wfm.machines;
+        // Transient retries can reuse event IDs. Require a failure recorded in history.
+        machines.has_failed_wft(started_event_id)
+            && (machines.get_last_wft_started_id() > started_event_id
+                || self
+                    .wft
+                    .as_ref()
+                    .is_some_and(|task| task.info.started_event_id > started_event_id))
+    }
+
     /// Called whenever a new workflow task is obtained for this run
     pub(super) fn incoming_wft(&mut self, pwft: PermittedWFT) -> RunUpdateAct {
         let res = self._incoming_wft(pwft);
