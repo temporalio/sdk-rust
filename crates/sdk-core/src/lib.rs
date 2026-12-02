@@ -100,6 +100,7 @@ pub fn init_worker(
     if client_ident.is_empty() {
         bail!("Client identity cannot be empty. Either lang or user should be setting this value");
     }
+    worker::validate_session_heartbeats(&worker_config, runtime.heartbeat_interval)?;
     let sticky_q = sticky_q_name_for_worker(&client_ident, worker_config.max_cached_workflows);
 
     let worker_instance_key = uuid::Uuid::new_v4();
