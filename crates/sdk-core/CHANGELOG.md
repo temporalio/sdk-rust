@@ -36,6 +36,12 @@ relevant information.
 
 ## Unreleased
 
+### Added
+* Experimental session workers (`session_worker_options`) also poll their sticky queue for
+  activities, so an activity whose session options select `workflow_session` runs on the worker
+  that runs its workflow. The server enforces session placement, so session workflows replay on
+  any worker.
+
 ## [0.13.0] - 2026-12-07
 
 ### Added

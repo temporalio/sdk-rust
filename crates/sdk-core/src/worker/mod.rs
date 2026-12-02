@@ -46,16 +46,17 @@ pub(crate) use workflow::streams::{self, StreamRuntimes};
 use crate::{
     ActivityHeartbeat,
     abstractions::{MeteredPermitDealer, PermitDealerContextData, dbg_panic},
-    pollers::{
-        ActivityTaskOptions, BoxedActPoller, BoxedNexusPoller, LongPollBuffer, PollerHeartbeatState,
-    },
+    pollers::{BoxedActPoller, BoxedNexusPoller, LongPollBuffer, PollerHeartbeatState},
     protosext::validate_activity_completion,
     telemetry::metrics::{
-        MetricsContext, WorkerHeartbeatMetrics, activity_poller, activity_worker_type,
-        local_activity_worker_type, nexus_poller, nexus_worker_type, workflow_worker_type,
+        MetricsContext, WorkerHeartbeatMetrics, activity_worker_type, local_activity_worker_type,
+        nexus_poller, nexus_worker_type, workflow_worker_type,
     },
     worker::{
-        activities::{LACompleteAction, LocalActivityManager, NextPendingLAAction},
+        activities::{
+            LACompleteAction, LocalActivityManager, NextPendingLAAction,
+            act_poller::make_activity_poller,
+        },
         client::WorkerClient,
         heartbeat::SharedNamespaceWorker,
         nexus::NexusManager,
@@ -101,6 +102,10 @@ use temporalio_common::{
             deployment,
             enums::v1::{TaskQueueKind, TaskQueueType, WorkerStatus},
             namespace::v1::namespace_info::Capabilities as ApiNamespaceCapabilities,
+            session::v1::{
+                MultiSessionOptions as ApiMultiSessionOptions,
+                WorkerSessionOptions as ApiWorkerSessionOptions, worker_session_options,
+            },
             taskqueue::v1::{StickyExecutionAttributes, TaskQueue},
             worker::v1::{
                 EnvironmentInfo, WorkerHeartbeat, WorkerHostInfo, WorkerPollerInfo, WorkerSlotsInfo,
@@ -176,6 +181,7 @@ pub struct WorkerConfig {
     /// queue will allow 4 max pollers while the nonsticky queue will allow one. The minimum for
     /// either poller is 1, so if the maximum allowed is 1 and sticky queues are enabled, there will
     /// be 2 concurrent polls.
+    /// Session workers split activity pollers evenly between the normal and sticky queues instead.
     #[builder(default = 0.2)]
     pub nonsticky_to_sticky_poll_ratio: f32,
     /// Maximum number of concurrent poll activity task requests we will perform at a time on this
@@ -212,6 +218,9 @@ pub struct WorkerConfig {
     /// winning.
     ///
     /// Setting this to a nonzero value will also disable eager activity execution.
+    ///
+    /// Session activities, which are dispatched to a worker's sticky queue, are not counted
+    /// against this limit.
     pub max_task_queue_activities_per_second: Option<f64>,
 
     /// Limits the number of activities per second that this worker will process. The worker will
@@ -317,6 +326,18 @@ pub struct WorkerConfig {
 }
 
 impl WorkerConfig {
+    /// Session options sent on all of a session worker's polls and in its heartbeat. Their presence
+    /// tells the server this worker can serve sessions.
+    pub(crate) fn poll_session_options(&self) -> Option<ApiWorkerSessionOptions> {
+        self.session_worker_options
+            .as_ref()
+            .map(|_| ApiWorkerSessionOptions {
+                admission: Some(worker_session_options::Admission::MultiSession(
+                    ApiMultiSessionOptions {},
+                )),
+            })
+    }
+
     /// Returns true if the configuration specifies we should fail a workflow on a certain error
     /// type rather than failing the workflow task.
     pub fn should_fail_workflow(
@@ -769,6 +790,14 @@ impl Worker {
         worker_heartbeat_options: Option<WorkerHeartbeatOptions>,
         shared_namespace_worker: bool,
     ) -> Result<Worker, anyhow::Error> {
+        let worker_instance_key = client.worker_instance_key();
+        // The server requires a multi-session worker's sticky queue to be named after its
+        // worker instance key, which it receives on every poll.
+        let sticky_queue_name = if config.session_worker_options.is_some() {
+            Some(worker_instance_key.to_string())
+        } else {
+            sticky_queue_name
+        };
         let (metrics, meter) = if let Some(wt) = worker_telemetry.as_ref() {
             (
                 MetricsContext::top_level_with_meter(
@@ -825,6 +854,7 @@ impl Worker {
         let wf_poller_heartbeat = PollerHeartbeatState::default();
         let wf_sticky_poller_heartbeat = PollerHeartbeatState::default();
         let act_poller_heartbeat = PollerHeartbeatState::default();
+        let act_sticky_poller_heartbeat = PollerHeartbeatState::default();
         let nexus_poller_heartbeat = PollerHeartbeatState::default();
         let namespace_description = client
             .workers()
@@ -873,7 +903,6 @@ impl Worker {
             info!("Activity polling is disabled for this worker");
         };
 
-        let worker_instance_key = client.worker_instance_key();
         let worker_status = Arc::new(RwLock::new(WorkerStatus::Running));
         let sdk_name_and_ver = client.sdk_name_and_version();
 
@@ -907,6 +936,7 @@ impl Worker {
                 wf_poller: wf_poller_heartbeat.clone(),
                 wf_sticky_poller: wf_sticky_poller_heartbeat.clone(),
                 act_poller: act_poller_heartbeat.clone(),
+                act_sticky_poller: act_sticky_poller_heartbeat.clone(),
                 nexus_poller: nexus_poller_heartbeat.clone(),
                 status: worker_status.clone(),
                 sys_info: heartbeat_sys_info,
@@ -956,7 +986,7 @@ impl Worker {
                         let wft_stream = if config.task_types.enable_workflows {
                             let stream = make_wft_poller(
                                 &config,
-                                &sticky_queue_name,
+                                sticky_queue_name.as_deref(),
                                 &client,
                                 &metrics,
                                 &shutdown_token,
@@ -983,23 +1013,18 @@ impl Worker {
                         };
 
                         let act_poll_buffer = if config.task_types.enable_remote_activities {
-                            let act_metrics = metrics.with_new_attrs([activity_poller()]);
-                            let ap = LongPollBuffer::new_activity_task(
-                                client.clone(),
-                                config.task_queue.clone(),
-                                resolve_effective_behavior(
-                                    config.activity_task_poller_behavior,
-                                    &capabilities,
-                                ),
-                                act_slots.clone(),
-                                shutdown_token.child_token(),
-                                Some(move |np| act_metrics.record_num_pollers(np)),
-                                ActivityTaskOptions {
-                                    max_worker_acts_per_second: config
-                                        .max_worker_activities_per_second,
-                                    max_tps: config.max_task_queue_activities_per_second,
-                                },
+                            let activity_sticky_queue = sticky_queue_name
+                                .as_deref()
+                                .filter(|_| config.session_worker_options.is_some());
+                            let ap = make_activity_poller(
+                                &config,
+                                activity_sticky_queue,
+                                &client,
+                                &metrics,
+                                &shutdown_token,
+                                &act_slots,
                                 act_poller_heartbeat.clone(),
+                                act_sticky_poller_heartbeat.clone(),
                                 capabilities.clone(),
                             );
                             Some(Box::from(ap) as BoxedActPoller)
@@ -1972,7 +1997,7 @@ pub trait SlotReservationContext: Send + Sync {
     /// Returns the number of currently outstanding slot permits, whether used or un-used.
     fn num_issued_slots(&self) -> usize;
 
-    /// Returns true iff this is a sticky poll for a workflow task
+    /// Returns true iff this is a sticky poll for a workflow or activity task.
     fn is_sticky(&self) -> bool;
 
     /// Returns the metrics meter if metrics are enabled
@@ -2335,6 +2360,7 @@ struct HeartbeatMetrics {
     wf_poller: PollerHeartbeatState,
     wf_sticky_poller: PollerHeartbeatState,
     act_poller: PollerHeartbeatState,
+    act_sticky_poller: PollerHeartbeatState,
     nexus_poller: PollerHeartbeatState,
     status: Arc<RwLock<WorkerStatus>>,
     sys_info: Arc<dyn SystemResourceInfo + Send + Sync>,
@@ -2395,6 +2421,9 @@ impl WorkerHeartbeatManager {
                 }),
                 task_queue: config.task_queue.clone(),
                 deployment_version,
+                // Tells the server this is a session worker, so it can reassign the worker's
+                // sessions when it stops.
+                session_options: config.poll_session_options(),
 
                 status: (*heartbeat_manager_metrics.status.read()) as i32,
                 start_time: Some(start_time),
@@ -2459,21 +2488,30 @@ impl WorkerHeartbeatManager {
                     )
                     .is_autoscaling(),
                 });
+                // The heartbeat has no sticky activity entry (unlike workflows), so a session
+                // worker's sticky activity poller is reported together with its normal one.
+                let activity_poller_states = [
+                    &heartbeat_manager_metrics.act_poller,
+                    &heartbeat_manager_metrics.act_sticky_poller,
+                ];
                 worker_heartbeat.activity_poller_info = Some(WorkerPollerInfo {
-                    current_pollers: in_mem
+                    current_pollers: (in_mem
                         .num_pollers
                         .activity_current_pollers
-                        .load(Ordering::Relaxed) as i32,
-                    last_successful_poll_time: heartbeat_manager_metrics
-                        .act_poller
-                        .last_successful_poll_time
-                        .load()
+                        .load(Ordering::Relaxed)
+                        + in_mem
+                            .num_pollers
+                            .sticky_activity_current_pollers
+                            .load(Ordering::Relaxed)) as i32,
+                    last_successful_poll_time: activity_poller_states
+                        .iter()
+                        .filter_map(|state| state.last_successful_poll_time.load())
+                        .max()
                         .map(|time| time.into()),
-                    target_pollers: heartbeat_manager_metrics
-                        .act_poller
-                        .target
-                        .load()
-                        .unwrap_or_default(),
+                    target_pollers: activity_poller_states
+                        .iter()
+                        .map(|state| state.target.load().unwrap_or_default())
+                        .sum(),
                     is_autoscaling: resolve_effective_behavior(
                         config.activity_task_poller_behavior,
                         &capabilities,
@@ -2617,6 +2655,181 @@ mod tests {
         namespace::v1::namespace_info::Capabilities,
         workflowservice::v1::PollActivityTaskQueueResponse,
     };
+
+    /// Stands for the worker's instance key in [RecordedPolls] queues.
+    const KEY: &str = "<instance key>";
+
+    /// What a worker sent the server, recorded by [record_polls].
+    struct RecordedPolls {
+        /// Sticky queue (`None` for the normal queue) of each activity poll, sorted, with the
+        /// worker's instance key replaced by [KEY].
+        activity_queues: Vec<Option<String>>,
+        /// The same, for workflow polls.
+        workflow_queues: Vec<Option<String>>,
+        /// Session options sent on the polls; every poll sends the same ones.
+        session_options: Option<ApiWorkerSessionOptions>,
+        heartbeat_session_options: Option<ApiWorkerSessionOptions>,
+    }
+
+    /// Starts a worker with `session_options` against a mock server that never answers, records its
+    /// first polls, and shuts it down.
+    async fn record_polls(session_options: Option<WorkerSessionOptions>) -> RecordedPolls {
+        // Pollers per task type; the worker starts this many workflow polls and activity polls.
+        const POLLERS: usize = 2;
+        let (tx, mut rx) = unbounded_channel();
+        let mut client = mock_manual_worker_client();
+        let wf_tx = tx.clone();
+        client
+            .expect_poll_workflow_task()
+            .returning(move |_, options| {
+                let _ = wf_tx.send((
+                    "workflow",
+                    options.sticky_queue_name,
+                    options.session_options,
+                ));
+                std::future::pending().boxed()
+            });
+        client
+            .expect_poll_activity_task()
+            .returning(move |_, options| {
+                let _ = tx.send((
+                    "activity",
+                    options.sticky_queue_name,
+                    options.session_options,
+                ));
+                std::future::pending().boxed()
+            });
+        let config = WorkerConfig::builder()
+            .namespace("default")
+            .task_queue("normal")
+            .versioning_strategy(default_versioning_strategy())
+            .task_types(WorkerTaskTypes {
+                enable_nexus: false,
+                ..WorkerTaskTypes::all()
+            })
+            .max_cached_workflows(2_usize)
+            .workflow_task_poller_behavior(PollerBehavior::SimpleMaximum(POLLERS))
+            .activity_task_poller_behavior(PollerBehavior::SimpleMaximum(POLLERS))
+            .maybe_session_worker_options(session_options)
+            .build()
+            .unwrap();
+        let heartbeat_interval = Some(Duration::from_secs(3600));
+        let sticky_queue = Some("default-sticky".to_owned());
+        let worker = Worker::new(
+            config,
+            sticky_queue,
+            Arc::new(client),
+            None,
+            heartbeat_interval,
+            None,
+        );
+        let worker = Arc::new(worker.unwrap());
+        let heartbeat = worker
+            .client_worker_registrator
+            .heartbeat_manager
+            .as_ref()
+            .unwrap()
+            .heartbeat_callback
+            .clone();
+        worker.mark_started();
+        let heartbeat_session_options = heartbeat().unwrap().session_options;
+        let polling = tokio::spawn({
+            let worker = worker.clone();
+            async move {
+                tokio::join!(
+                    worker.poll_workflow_activation(),
+                    worker.poll_activity_task()
+                )
+            }
+        });
+        let mut polls = Vec::new();
+        for _ in 0..2 * POLLERS {
+            let poll = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+            polls.push(
+                poll.expect("the worker should start all its polls")
+                    .unwrap(),
+            );
+        }
+        worker.initiate_shutdown();
+        let (workflow, activity) = polling.await.unwrap();
+        assert!(workflow.is_err() && activity.is_err());
+        worker.shutdown().await;
+
+        let session_options = polls[0].2.clone();
+        assert!(
+            polls
+                .iter()
+                .all(|(_, _, options)| *options == session_options)
+        );
+        let instance_key = worker.worker_instance_key().to_string();
+        let queues = |task_type| {
+            let mut queues: Vec<_> = polls
+                .iter()
+                .filter(|(task, _, _)| *task == task_type)
+                .map(|(_, queue, _)| {
+                    queue.clone().map(|queue| {
+                        if queue == instance_key {
+                            KEY.to_owned()
+                        } else {
+                            queue
+                        }
+                    })
+                })
+                .collect();
+            queues.sort();
+            queues
+        };
+        RecordedPolls {
+            activity_queues: queues("activity"),
+            workflow_queues: queues("workflow"),
+            session_options,
+            heartbeat_session_options,
+        }
+    }
+
+    /// Which queues each kind of worker polls, and the session options it sends on polls and
+    /// heartbeats. Queues are sorted, `None` is the normal queue, and [KEY] is the worker's instance
+    /// key.
+    #[rstest::rstest]
+    #[case::non_session_polls_activities_only_on_normal_queue(
+        None,
+        [None, None],
+        [None, Some("default-sticky")],
+        None
+    )]
+    #[case::multi_session_polls_activities_on_instance_key_queue(
+        Some(WorkerSessionOptions::default()),
+        [None, Some(KEY)],
+        [None, Some(KEY)],
+        Some(multi_session_options())
+    )]
+    #[tokio::test]
+    async fn worker_polls_queues_for_session_mode(
+        #[case] session_options: Option<WorkerSessionOptions>,
+        #[case] activity_queues: [Option<&str>; 2],
+        #[case] workflow_queues: [Option<&str>; 2],
+        #[case] sent_session_options: Option<ApiWorkerSessionOptions>,
+    ) {
+        let polls = record_polls(session_options).await;
+        assert_eq!(
+            polls.activity_queues,
+            activity_queues.map(|q| q.map(String::from))
+        );
+        assert_eq!(
+            polls.workflow_queues,
+            workflow_queues.map(|q| q.map(String::from))
+        );
+        assert_eq!(polls.session_options, sent_session_options);
+        assert_eq!(polls.heartbeat_session_options, sent_session_options);
+    }
+
+    fn multi_session_options() -> ApiWorkerSessionOptions {
+        ApiWorkerSessionOptions {
+            admission: Some(worker_session_options::Admission::MultiSession(
+                Default::default(),
+            )),
+        }
+    }
 
     #[tokio::test]
     async fn activity_timeouts_maintain_permit() {
