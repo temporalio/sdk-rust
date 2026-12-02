@@ -44,6 +44,11 @@ relevant information.
   that runs its workflow. The server enforces session placement, so session workflows replay on
   any worker. Session workers need at least two activity slots and worker heartbeats (on by
   default), and do not support worker versioning yet.
+* Experimental single-session workers (`WorkerSessionOptions::single_session`) serve one workflow
+  for their lifetime, including across restarts with the same `stable_identity`. They poll only
+  their sticky queue, named after `stable_identity`, and refuse eager workflow starts. They need
+  only one activity slot and no heartbeats. They cannot enable Nexus, use legacy build-ID
+  versioning, or default to auto-upgrade versioning.
 
 ### Changed
 * The error logged when worker shutdown times out waiting for slots to be released now names the
