@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn make_wft_poller(
     config: &WorkerConfig,
-    sticky_queue_name: &Option<String>,
+    sticky_queue_name: Option<&str>,
     client: &Arc<dyn WorkerClient>,
     metrics: &MetricsContext,
     shutdown_token: &CancellationToken,
@@ -55,7 +55,11 @@ pub(crate) fn make_wft_poller(
         client.clone(),
         config.task_queue.clone(),
         None,
-        sticky_poller_behavior(effective_behavior, config, false),
+        sticky_poller_behavior(
+            effective_behavior,
+            config.nonsticky_to_sticky_poll_ratio,
+            false,
+        ),
         wft_slots.clone(),
         shutdown_token.child_token(),
         Some(move |np| {
@@ -63,23 +67,31 @@ pub(crate) fn make_wft_poller(
         }),
         WorkflowTaskOptions {
             wft_poller_shared: wft_poller_shared.clone(),
+            session_options: config.poll_session_options(),
         },
         heartbeat_state,
         capabilities.clone(),
     );
-    let sticky_queue_poller = sticky_queue_name.as_ref().map(|sqn| {
+    let sticky_queue_poller = sticky_queue_name.map(|sqn| {
         let sticky_metrics = metrics.with_new_attrs([workflow_sticky_poller()]);
         LongPollBuffer::new_workflow_task(
             client.clone(),
             config.task_queue.clone(),
-            Some(sqn.clone()),
-            sticky_poller_behavior(effective_behavior, config, true),
+            Some(sqn.to_owned()),
+            sticky_poller_behavior(
+                effective_behavior,
+                config.nonsticky_to_sticky_poll_ratio,
+                true,
+            ),
             wft_slots.clone().into_sticky(),
             shutdown_token.child_token(),
             Some(move |np| {
                 sticky_metrics.record_num_pollers(np);
             }),
-            WorkflowTaskOptions { wft_poller_shared },
+            WorkflowTaskOptions {
+                wft_poller_shared,
+                session_options: config.poll_session_options(),
+            },
             sticky_heartbeat_state,
             capabilities,
         )
@@ -313,7 +325,7 @@ mod tests {
         let client: Arc<dyn WorkerClient> = Arc::new(client);
         let stream = make_wft_poller(
             &cfg,
-            &Some("sticky-q".to_string()),
+            Some("sticky-q"),
             &client,
             &MetricsContext::no_op(),
             &CancellationToken::new(),
