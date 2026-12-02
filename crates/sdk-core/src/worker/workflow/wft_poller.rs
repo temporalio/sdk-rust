@@ -51,6 +51,43 @@ pub(crate) fn make_wft_poller(
     } else {
         None
     };
+    let single_session = config.is_single_session();
+    let sticky_queue_poller = sticky_queue_name.map(|sqn| {
+        let sticky_metrics = metrics.with_new_attrs([workflow_sticky_poller()]);
+        LongPollBuffer::new_workflow_task(
+            client.clone(),
+            config.task_queue.clone(),
+            Some(sqn.to_owned()),
+            if single_session {
+                effective_behavior
+            } else {
+                sticky_poller_behavior(
+                    effective_behavior,
+                    config.nonsticky_to_sticky_poll_ratio,
+                    true,
+                )
+            },
+            wft_slots.clone().into_sticky(),
+            shutdown_token.child_token(),
+            Some(move |np| {
+                sticky_metrics.record_num_pollers(np);
+            }),
+            WorkflowTaskOptions {
+                wft_poller_shared: wft_poller_shared.clone(),
+                session_options: config.poll_session_options(),
+            },
+            sticky_heartbeat_state,
+            capabilities.clone(),
+        )
+    });
+    if single_session {
+        // A single-session worker polls only its sticky queue.
+        let sticky = sticky_queue_poller.expect("single-session workers have a sticky queue");
+        return new_wft_poller(
+            Box::new(StickyTaskPoller::new(sticky, None)),
+            metrics.clone(),
+        );
+    }
     let wf_task_poll_buffer = LongPollBuffer::new_workflow_task(
         client.clone(),
         config.task_queue.clone(),
@@ -66,36 +103,12 @@ pub(crate) fn make_wft_poller(
             wft_metrics.record_num_pollers(np);
         }),
         WorkflowTaskOptions {
-            wft_poller_shared: wft_poller_shared.clone(),
+            wft_poller_shared,
             session_options: config.poll_session_options(),
         },
         heartbeat_state,
-        capabilities.clone(),
+        capabilities,
     );
-    let sticky_queue_poller = sticky_queue_name.map(|sqn| {
-        let sticky_metrics = metrics.with_new_attrs([workflow_sticky_poller()]);
-        LongPollBuffer::new_workflow_task(
-            client.clone(),
-            config.task_queue.clone(),
-            Some(sqn.to_owned()),
-            sticky_poller_behavior(
-                effective_behavior,
-                config.nonsticky_to_sticky_poll_ratio,
-                true,
-            ),
-            wft_slots.clone().into_sticky(),
-            shutdown_token.child_token(),
-            Some(move |np| {
-                sticky_metrics.record_num_pollers(np);
-            }),
-            WorkflowTaskOptions {
-                wft_poller_shared,
-                session_options: config.poll_session_options(),
-            },
-            sticky_heartbeat_state,
-            capabilities,
-        )
-    });
     let wf_task_poll_buffer = Box::new(StickyTaskPoller::new(
         wf_task_poll_buffer,
         sticky_queue_poller,

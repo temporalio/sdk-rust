@@ -42,6 +42,11 @@ relevant information.
   that runs its workflow. The server enforces session placement, so session workflows replay on
   any worker. Session workers need at least two fixed-size activity slots and worker heartbeats
   (on by default).
+* Experimental single-session workers (`WorkerSessionOptions::single_session`) serve one workflow
+  for their lifetime, including across restarts with the same `stable_identity`. They poll only
+  their sticky queue, named after `stable_identity`, and refuse eager workflow starts. They need
+  only one activity slot and no heartbeats. They cannot enable Nexus or default to auto-upgrade
+  versioning.
 
 ## [0.13.0] - 2026-12-07
 
