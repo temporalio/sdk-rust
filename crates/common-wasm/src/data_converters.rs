@@ -17,6 +17,8 @@ pub use failure_converter::{
 // client, never from workflow code.
 #[cfg(feature = "experimental")]
 pub use crate::external_storage::*;
+#[cfg(feature = "payload-cache")]
+pub use crate::payload_cache::*;
 use well_known::{BINARY_NULL_ENCODING_VAL, WellKnownType, binary_null_payload};
 
 use crate::protos::{ENCODING_PAYLOAD_KEY, JSON_ENCODING_VAL, temporal::api::common::v1::Payload};
@@ -75,6 +77,29 @@ impl DataConverter {
     #[cfg(feature = "experimental")]
     pub fn external_storage(&self) -> Option<&ExternalStorage> {
         self.external_storage.as_deref()
+    }
+
+    /// Bind a payload cache, replacing any bound before. `None` turns caching off. External
+    /// storage is currently the cache's only user, so this does nothing without external storage.
+    #[cfg(feature = "payload-cache")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_payload_cache(mut self, payload_cache: Option<Arc<dyn PayloadCache>>) -> Self {
+        if let Some(external_storage) = self.external_storage.take() {
+            self.external_storage = Some(Arc::new(
+                Arc::unwrap_or_clone(external_storage).with_payload_cache(payload_cache),
+            ));
+        }
+        self
+    }
+
+    /// The payload cache bound with [`Self::with_payload_cache`], if any.
+    #[cfg(feature = "payload-cache")]
+    #[doc(hidden)]
+    pub fn payload_cache(&self) -> Option<&Arc<dyn PayloadCache>> {
+        self.external_storage
+            .as_deref()
+            .and_then(ExternalStorage::payload_cache)
     }
 
     /// Serialize a value into a single payload, applying the codec.

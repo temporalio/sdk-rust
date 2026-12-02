@@ -17,6 +17,8 @@ use futures::{
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use prost::Message;
+#[cfg(feature = "payload-cache")]
+use temporalio_common_wasm::data_converters::PayloadCache;
 use temporalio_common_wasm::data_converters::{
     ExternalStorage, StorageDriver, StorageDriverClaim, StorageDriverError, StorageDriverLimiter,
     StorageDriverPermit, StorageDriverRetrieveContext, StorageDriverSelectContext,
@@ -92,6 +94,83 @@ impl<Item: Sync> StorageDriverLimiter<Item> for UnboundedLimiter {
         _item: &'a Item,
     ) -> BoxFuture<'a, Result<StorageDriverPermit, StorageDriverError>> {
         Box::pin(future::ready(Ok(StorageDriverPermit::new(Box::new(())))))
+    }
+}
+
+const CACHE_KEY_PREFIX: &str = "v0/temporal/extstore/";
+
+/// The payload cache key for a stored payload's claim. Each part is prefixed with its UTF-8 byte
+/// length, and claim entries are ordered by the UTF-8 bytes of their keys.
+fn claim_cache_key(driver_name: &str, claim_data: &HashMap<String, String>) -> String {
+    fn push_length_prefixed(key: &mut String, value: &str) {
+        key.push_str(&value.len().to_string());
+        key.push(':');
+        key.push_str(value);
+    }
+    let mut entries: Vec<_> = claim_data.iter().collect();
+    entries.sort_unstable_by_key(|(claim_key, _)| *claim_key);
+    let mut key = CACHE_KEY_PREFIX.to_owned();
+    push_length_prefixed(&mut key, driver_name);
+    for (claim_key, claim_value) in entries {
+        push_length_prefixed(&mut key, claim_key);
+        push_length_prefixed(&mut key, claim_value);
+    }
+    key
+}
+
+/// The payload cache bound to the external storage, if any. Cache failures are never errors: a
+/// failed lookup is a miss and a failed write is ignored.
+#[derive(Clone, Copy)]
+struct BoundCache<'a> {
+    #[cfg(feature = "payload-cache")]
+    cache: Option<&'a Arc<dyn PayloadCache>>,
+    #[cfg(not(feature = "payload-cache"))]
+    _storage: std::marker::PhantomData<&'a ExternalStorage>,
+}
+
+impl<'a> BoundCache<'a> {
+    fn new(storage: &'a ExternalStorage) -> Self {
+        #[cfg(feature = "payload-cache")]
+        return Self {
+            cache: storage.payload_cache(),
+        };
+        #[cfg(not(feature = "payload-cache"))]
+        {
+            let _ = storage;
+            Self {
+                _storage: std::marker::PhantomData,
+            }
+        }
+    }
+
+    fn is_enabled(&self) -> bool {
+        #[cfg(feature = "payload-cache")]
+        return self.cache.is_some();
+        #[cfg(not(feature = "payload-cache"))]
+        false
+    }
+
+    /// The cache key for a claim, or `None` when there is no cache to look it up in.
+    fn key(&self, driver_name: &str, claim_data: &HashMap<String, String>) -> Option<String> {
+        self.is_enabled()
+            .then(|| claim_cache_key(driver_name, claim_data))
+    }
+
+    async fn get(&self, key: &str) -> Option<Payload> {
+        #[cfg(feature = "payload-cache")]
+        if let Some(cache) = self.cache {
+            return cache.get(key).await.ok().flatten();
+        }
+        let _ = key;
+        None
+    }
+
+    async fn set(&self, key: &str, payload: &Payload) {
+        #[cfg(feature = "payload-cache")]
+        if let Some(cache) = self.cache {
+            let _ = cache.set(key, payload).await;
+        }
+        let _ = (key, payload);
     }
 }
 
@@ -179,27 +258,28 @@ impl<'a> ExternalStorageRunner<'a> {
     }
 }
 
-/// Replace every reference with the payload the driver returns for it.
+/// One driver's references: each payload's index and cache key, and the claims to retrieve.
+type ReferenceGroup = (Vec<(usize, Option<String>)>, Vec<StorageDriverClaim>);
+
+/// Replace every reference with the payload the cache or the driver returns for it. Only cache
+/// misses are requested from drivers, and only those count toward the returned totals.
 async fn retrieve_payloads(
     payloads: &mut [Payload],
     storage: &ExternalStorage,
     limiter: &Arc<dyn StorageDriverLimiter<StorageDriverClaim>>,
 ) -> Result<StorageOperationTotals, ExternalStorageError> {
-    let mut by_driver: HashMap<String, (Vec<usize>, Vec<StorageDriverClaim>)> = HashMap::new();
+    let cache = BoundCache::new(storage);
+    let mut by_driver: HashMap<String, ReferenceGroup> = HashMap::new();
     for (index, payload) in payloads.iter().enumerate() {
         if !is_plain_reference(payload) {
             continue;
         }
         let reference = parse_reference(payload)?;
+        let cache_key = cache.key(&reference.driver_name, &reference.claim_data);
         let (indices, claims) = by_driver.entry(reference.driver_name).or_default();
-        indices.push(index);
+        indices.push((index, cache_key));
         claims.push(StorageDriverClaim::new(reference.claim_data));
     }
-
-    let mut totals = StorageOperationTotals {
-        driver_names: by_driver.keys().cloned().collect(),
-        ..Default::default()
-    };
 
     // Resolve every driver first, so an unregistered name fails before any request is made.
     let mut work = Vec::with_capacity(by_driver.len());
@@ -209,6 +289,40 @@ async fn retrieve_payloads(
             .ok_or_else(|| ExternalStorageError::UnregisteredDriver(driver_name.clone()))?;
         work.push((driver_name, driver, group));
     }
+
+    let cache_hits = future::join_all(work.iter().map(|(_, _, (indices, _))| {
+        future::join_all(indices.iter().map(|(_, cache_key)| async move {
+            match cache_key {
+                Some(key) => cache.get(key).await,
+                None => None,
+            }
+        }))
+    }))
+    .await;
+    for ((_, _, (indices, claims)), group_hits) in work.iter_mut().zip(cache_hits) {
+        let mut misses = Vec::with_capacity(indices.len());
+        let mut missed_claims = Vec::with_capacity(claims.len());
+        for ((entry, claim), hit) in indices.drain(..).zip(claims.drain(..)).zip(group_hits) {
+            match hit {
+                Some(payload) => payloads[entry.0] = payload,
+                None => {
+                    misses.push(entry);
+                    missed_claims.push(claim);
+                }
+            }
+        }
+        *indices = misses;
+        *claims = missed_claims;
+    }
+    work.retain(|(_, _, (indices, _))| !indices.is_empty());
+
+    let mut totals = StorageOperationTotals {
+        driver_names: work
+            .iter()
+            .map(|(driver_name, _, _)| driver_name.clone())
+            .collect(),
+        ..Default::default()
+    };
 
     let mut pending: FuturesUnordered<_> = work
         .into_iter()
@@ -228,7 +342,14 @@ async fn retrieve_payloads(
                         returned: retrieved.len(),
                     });
                 }
-                Ok(indices.into_iter().zip(retrieved))
+                let mut placed = Vec::with_capacity(indices.len());
+                for ((index, cache_key), payload) in indices.into_iter().zip(retrieved) {
+                    if let Some(key) = cache_key {
+                        cache.set(&key, &payload).await;
+                    }
+                    placed.push((index, payload));
+                }
+                Ok(placed)
             }
         })
         .collect();
@@ -254,6 +375,7 @@ async fn store_payloads(
     target: Option<&StorageDriverTargetInfo>,
     limiter: &Arc<dyn StorageDriverLimiter<Payload>>,
 ) -> Result<StorageOperationTotals, ExternalStorageError> {
+    let cache = BoundCache::new(storage);
     let select_context = StorageDriverSelectContext::builder()
         .maybe_target(target.cloned())
         .maybe_namespace(namespace.map(str::to_owned))
@@ -308,6 +430,10 @@ async fn store_payloads(
                 .iter()
                 .map(|&(index, _)| std::mem::take(&mut payloads[index]))
                 .collect();
+            let cache_copies: Vec<_> = to_store
+                .iter()
+                .map(|payload| cache.is_enabled().then(|| payload.clone()))
+                .collect();
             let context = StorageDriverStoreContext::builder()
                 .maybe_target(target.cloned())
                 .maybe_namespace(namespace.map(str::to_owned))
@@ -326,8 +452,14 @@ async fn store_payloads(
                     });
                 }
                 let mut replaced = Vec::with_capacity(group.len());
-                for ((index, size), claim) in group.into_iter().zip(claims) {
+                for (((index, size), claim), cache_copy) in
+                    group.into_iter().zip(claims).zip(cache_copies)
+                {
+                    let cache_key = cache.key(&driver_name, &claim.claim_data);
                     let reference = create_reference_payload(&driver_name, claim.claim_data, size)?;
+                    if let (Some(key), Some(payload)) = (cache_key, cache_copy) {
+                        cache.set(&key, &payload).await;
+                    }
                     replaced.push((index, reference));
                 }
                 Ok::<_, ExternalStorageError>(replaced)
@@ -1249,5 +1381,306 @@ mod tests {
         retrieve_in(None, &mut request).await.unwrap();
 
         assert_eq!(request, before);
+    }
+
+    #[test]
+    fn the_cache_key_matches_every_other_sdk() {
+        let claim = |entries: &[(&str, &str)]| -> HashMap<String, String> {
+            entries
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+        assert_eq!(
+            claim_cache_key("aws-s3", &claim(&[("key", "1"), ("bucket", "abc")])),
+            "v0/temporal/extstore/6:aws-s36:bucket3:abc3:key1:1"
+        );
+        assert_eq!(
+            claim_cache_key("d", &claim(&[("k", "é")])),
+            "v0/temporal/extstore/1:d1:k2:é"
+        );
+        assert_eq!(
+            claim_cache_key("d", &claim(&[("\u{FF01}", "a"), ("\u{1D11E}", "b")])),
+            "v0/temporal/extstore/1:d3:\u{FF01}1:a4:\u{1D11E}1:b"
+        );
+        assert_ne!(
+            claim_cache_key("s3", &claim(&[("a", "1:b1:2")])),
+            claim_cache_key("s3", &claim(&[("a", "1"), ("b", "2")]))
+        );
+    }
+
+    #[cfg(feature = "payload-cache")]
+    mod payload_cache {
+        use super::*;
+        use crate::data_converters::DataConverter;
+        use temporalio_common_wasm::data_converters::{
+            InMemoryPayloadCache, PayloadCache, PayloadCacheError,
+        };
+
+        /// An in-memory cache that counts its calls.
+        #[derive(Default)]
+        struct CountingCache {
+            inner: InMemoryPayloadCache,
+            gets: AtomicUsize,
+        }
+
+        impl PayloadCache for CountingCache {
+            fn get<'a>(
+                &'a self,
+                key: &'a str,
+            ) -> BoxFuture<'a, Result<Option<Payload>, PayloadCacheError>> {
+                self.gets.fetch_add(1, Ordering::SeqCst);
+                self.inner.get(key)
+            }
+            fn set<'a>(
+                &'a self,
+                key: &'a str,
+                payload: &'a Payload,
+            ) -> BoxFuture<'a, Result<bool, PayloadCacheError>> {
+                self.inner.set(key, payload)
+            }
+        }
+
+        struct FailingCache;
+
+        impl PayloadCache for FailingCache {
+            fn get<'a>(
+                &'a self,
+                _key: &'a str,
+            ) -> BoxFuture<'a, Result<Option<Payload>, PayloadCacheError>> {
+                Box::pin(future::ready(Err(anyhow!("cache unreachable").into())))
+            }
+            fn set<'a>(
+                &'a self,
+                _key: &'a str,
+                _payload: &'a Payload,
+            ) -> BoxFuture<'a, Result<bool, PayloadCacheError>> {
+                Box::pin(future::ready(Err(anyhow!("cache unreachable").into())))
+            }
+        }
+
+        /// Every lookup waits until the barrier's other parties are also looking up, then misses.
+        struct BarrierCache(tokio::sync::Barrier);
+
+        impl PayloadCache for BarrierCache {
+            fn get<'a>(
+                &'a self,
+                _key: &'a str,
+            ) -> BoxFuture<'a, Result<Option<Payload>, PayloadCacheError>> {
+                Box::pin(async move {
+                    self.0.wait().await;
+                    Ok(None)
+                })
+            }
+            fn set<'a>(
+                &'a self,
+                _key: &'a str,
+                _payload: &'a Payload,
+            ) -> BoxFuture<'a, Result<bool, PayloadCacheError>> {
+                Box::pin(future::ready(Ok(true)))
+            }
+        }
+
+        /// Records each write only after yielding several times, so a write the runner did not
+        /// wait for would not be recorded yet when the operation returns.
+        #[derive(Default)]
+        struct SlowWriteCache {
+            written: Mutex<Vec<String>>,
+        }
+
+        impl PayloadCache for SlowWriteCache {
+            fn get<'a>(
+                &'a self,
+                _key: &'a str,
+            ) -> BoxFuture<'a, Result<Option<Payload>, PayloadCacheError>> {
+                Box::pin(future::ready(Ok(None)))
+            }
+            fn set<'a>(
+                &'a self,
+                key: &'a str,
+                _payload: &'a Payload,
+            ) -> BoxFuture<'a, Result<bool, PayloadCacheError>> {
+                Box::pin(async move {
+                    for _ in 0..10 {
+                        tokio::task::yield_now().await;
+                    }
+                    self.written.lock().unwrap().push(key.to_owned());
+                    Ok(true)
+                })
+            }
+        }
+
+        /// The recording driver with a threshold of zero, so every payload is offloaded, with the
+        /// cache bound the way the client binds it.
+        fn cached_converter(
+            batches: Arc<Mutex<Vec<usize>>>,
+            cache: Arc<dyn PayloadCache>,
+        ) -> DataConverter {
+            DataConverter::default()
+                .with_external_storage(storage("mem", batches).with_payload_size_threshold(0))
+                .with_payload_cache(Some(cache))
+        }
+
+        fn mem_key(key: &str) -> String {
+            claim_cache_key("mem", &HashMap::from([("key".to_owned(), key.to_owned())]))
+        }
+
+        #[tokio::test]
+        async fn an_upload_fills_the_cache_so_reading_it_back_skips_the_driver() {
+            let batches = Arc::new(Mutex::new(vec![]));
+            let cache = Arc::new(CountingCache::default());
+            let converter = cached_converter(Arc::clone(&batches), cache.clone());
+            let storage = converter.external_storage().unwrap();
+            let original = inline("large");
+            let mut payloads = vec![original.clone()];
+
+            store_payloads(&mut payloads, storage, None, None, &store_limiter())
+                .await
+                .unwrap();
+            let totals = retrieve_payloads(&mut payloads, storage, &limiter())
+                .await
+                .unwrap();
+
+            assert_eq!(payloads[0], original);
+            assert_eq!(
+                *batches.lock().unwrap(),
+                vec![1],
+                "only the store reached the driver"
+            );
+            assert_eq!(totals.payload_count, 0, "a hit is not a download");
+            assert!(totals.driver_names.is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_miss_is_downloaded_and_cached() {
+            let batches = Arc::new(Mutex::new(vec![]));
+            let cache = Arc::new(CountingCache::default());
+            let converter = cached_converter(Arc::clone(&batches), cache.clone());
+            let storage = converter.external_storage().unwrap();
+
+            let mut first = vec![reference("mem", "a")];
+            retrieve_payloads(&mut first, storage, &limiter())
+                .await
+                .unwrap();
+            let mut second = vec![reference("mem", "a")];
+            retrieve_payloads(&mut second, storage, &limiter())
+                .await
+                .unwrap();
+
+            assert_eq!(first[0].data, b"a");
+            assert_eq!(second, first);
+            assert_eq!(
+                *batches.lock().unwrap(),
+                vec![1],
+                "the second read was a hit"
+            );
+            assert_eq!(
+                cache.inner.get(&mem_key("a")).await.unwrap(),
+                Some(first[0].clone())
+            );
+        }
+
+        #[tokio::test]
+        async fn a_partial_hit_downloads_only_the_misses() {
+            let batches = Arc::new(Mutex::new(vec![]));
+            let cache = Arc::new(CountingCache::default());
+            cache
+                .inner
+                .set(&mem_key("a"), &inline("cached a"))
+                .await
+                .unwrap();
+            let converter = cached_converter(Arc::clone(&batches), cache.clone());
+            let storage = converter.external_storage().unwrap();
+            let mut payloads = vec![reference("mem", "a"), reference("mem", "b")];
+
+            let totals = retrieve_payloads(&mut payloads, storage, &limiter())
+                .await
+                .unwrap();
+
+            assert_eq!(payloads[0].data, b"cached a");
+            assert_eq!(payloads[1].data, b"b");
+            assert_eq!(*batches.lock().unwrap(), vec![1], "one claim requested");
+            assert_eq!(totals.payload_count, 1);
+        }
+
+        #[tokio::test]
+        async fn a_failing_cache_never_fails_the_operation() {
+            let batches = Arc::new(Mutex::new(vec![]));
+            let converter = cached_converter(Arc::clone(&batches), Arc::new(FailingCache));
+            let storage = converter.external_storage().unwrap();
+            let original = inline("large");
+            let mut payloads = vec![original.clone()];
+
+            store_payloads(&mut payloads, storage, None, None, &store_limiter())
+                .await
+                .unwrap();
+            retrieve_payloads(&mut payloads, storage, &limiter())
+                .await
+                .unwrap();
+
+            assert_eq!(payloads[0].data, b"large");
+            assert_eq!(
+                *batches.lock().unwrap(),
+                vec![1, 1],
+                "the read fell back to the driver"
+            );
+        }
+
+        #[tokio::test]
+        async fn lookups_run_concurrently() {
+            let batches = Arc::new(Mutex::new(vec![]));
+            let cache = Arc::new(BarrierCache(tokio::sync::Barrier::new(2)));
+            let converter = cached_converter(Arc::clone(&batches), cache);
+            let storage = converter.external_storage().unwrap();
+            let mut payloads = vec![reference("mem", "a"), reference("mem", "b")];
+
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                retrieve_payloads(&mut payloads, storage, &limiter()),
+            )
+            .await
+            .expect("lookups did not run concurrently")
+            .unwrap();
+
+            assert_eq!(payloads[0].data, b"a");
+            assert_eq!(payloads[1].data, b"b");
+        }
+
+        #[tokio::test]
+        async fn writes_finish_before_the_operation_returns() {
+            let cache = Arc::new(SlowWriteCache::default());
+            let converter = cached_converter(Arc::new(Mutex::new(vec![])), cache.clone());
+            let storage = converter.external_storage().unwrap();
+            let mut stored = vec![inline("x")];
+            let mut retrieved = vec![reference("mem", "y")];
+
+            store_payloads(&mut stored, storage, None, None, &store_limiter())
+                .await
+                .unwrap();
+            retrieve_payloads(&mut retrieved, storage, &limiter())
+                .await
+                .unwrap();
+
+            assert_eq!(
+                *cache.written.lock().unwrap(),
+                vec![mem_key("x"), mem_key("y")]
+            );
+        }
+
+        #[tokio::test]
+        async fn an_unregistered_driver_fails_before_any_lookup() {
+            let cache = Arc::new(CountingCache::default());
+            let converter = cached_converter(Arc::new(Mutex::new(vec![])), cache.clone());
+            let storage = converter.external_storage().unwrap();
+            let mut payloads = vec![reference("mem", "a"), reference("other", "b")];
+
+            let result = retrieve_payloads(&mut payloads, storage, &limiter()).await;
+
+            assert!(matches!(
+                result,
+                Err(ExternalStorageError::UnregisteredDriver(name)) if name == "other"
+            ));
+            assert_eq!(cache.gets.load(Ordering::SeqCst), 0);
+        }
     }
 }

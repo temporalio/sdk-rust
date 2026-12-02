@@ -15,6 +15,8 @@ pub mod error;
 #[cfg(feature = "experimental")]
 mod external_storage;
 mod memo;
+#[cfg(feature = "payload-cache")]
+mod payload_cache;
 mod priority;
 mod retry_policy;
 mod versioning_override;

@@ -1121,7 +1121,23 @@ impl Worker {
             .map_err(|error| WorkerCreateError::Initialization(anyhow!(error)))?;
         let core = init_worker(runtime.core(), wc, client.connection().clone())
             .map_err(WorkerCreateError::Initialization)?;
-        Self::new_from_core_options_prepared(Arc::new(core), client.options().clone(), options)
+        #[cfg_attr(not(feature = "experimental"), allow(unused_mut))]
+        let mut worker = Self::new_from_core_options_prepared(
+            Arc::new(core),
+            client.options().clone(),
+            options,
+        )?;
+        #[cfg(feature = "experimental")]
+        {
+            worker.common.data_converter = temporalio_client::bind_payload_cache(
+                worker.common.data_converter,
+                client.options().payload_cache.clone(),
+                runtime.core().telemetry().get_temporal_metric_meter(),
+                &client.namespace(),
+                Some(&worker.common.task_queue),
+            );
+        }
+        Ok(worker)
     }
 
     // TODO [rust-sdk-branch]: Eliminate this constructor in favor of passing in fake connection
@@ -1857,6 +1873,8 @@ impl ActivityHalf {
                     .lock()
                     .insert(task_token.clone().into(), ct.clone());
 
+                let mut client_options = client_options;
+                client_options.data_converter = data_converter.clone();
                 let (ctx, args) = ActivityContext::new(
                     worker.clone(),
                     client_options,

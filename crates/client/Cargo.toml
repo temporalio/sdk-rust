@@ -13,11 +13,12 @@ categories = ["development-tools"]
 readme = "README.md"
 
 [package.metadata.docs.rs]
-features = ["experimental"]
+features = ["experimental", "payload-cache"]
 
 [features]
 default = ["envconfig", "tls-ring"]
 experimental = ["temporalio-common/experimental"]
+payload-cache = ["experimental", "dep:prost", "temporalio-common/payload-cache"]
 tls-ring = ["tonic/tls-ring"]
 tls-aws-lc = ["tonic/tls-aws-lc"]
 telemetry = ["dep:opentelemetry"]
@@ -43,6 +44,7 @@ hyper = { version = "1.7.0" }
 hyper-util = "0.1.16"
 opentelemetry = { workspace = true, features = ["metrics"], optional = true }
 parking_lot = "0.12"
+prost = { version = "0.14", optional = true }
 thiserror = { workspace = true }
 tokio = { version = "1.47", default-features = false, features = [
   "io-util",

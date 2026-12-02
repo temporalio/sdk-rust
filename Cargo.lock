@@ -4441,6 +4441,7 @@ dependencies = [
  "erased-serde",
  "futures",
  "futures-util",
+ "lru 0.19.0",
  "parking_lot",
  "prost",
  "prost-wkt-types",
