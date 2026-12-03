@@ -34,8 +34,11 @@ fsm! {
     WaitingForHistory --(PeekMarker(StreamAppendResult), shared peek) --> RecordedResult;
     Queued --(QueueHead(WorkflowProducer), shared start) --> Writing;
     Writing --(StoreResult(stream_append_result::Result), shared resolve) --> StoreResultReady;
-    StoreResultReady --(Deliver(u64), deliver) --> Delivered;
-    RecordedResult --(Deliver(u64), deliver) --> Delivered;
+    StoreResultReady --(Deliver(u64), deliver) --> ResultNotified;
+    ResultNotified --(CommandRecordMarker) --> WaitingMarkerEvent;
+    WaitingMarkerEvent --(MarkerRecorded) --> MarkerRecorded;
+    RecordedResult --(Deliver(u64), deliver) --> ResolvedFromMarkerLookAhead;
+    ResolvedFromMarkerLookAhead --(MarkerRecorded) --> MarkerRecorded;
 
     WaitingForHistory --(Stop, discard) --> Stopped;
     Queued --(Stop, discard) --> Stopped;
@@ -59,7 +62,8 @@ pub(crate) struct LiveTask {
 pub(crate) enum AppendCommand {
     Run(Call),
     Cancel(u64),
-    Notify(ResolveStreamAppend, Option<StreamAppendResult>),
+    Notify(ResolveStreamAppend),
+    RecordResult(StreamAppendResult),
 }
 
 pub(crate) enum AppendPlacement {
@@ -90,7 +94,34 @@ pub(crate) struct StoreResultReady(StreamAppendResult);
 pub(crate) struct RecordedResult(StreamAppendResult);
 
 #[derive(Default, Clone)]
-pub(crate) struct Delivered;
+pub(crate) struct ResultNotified;
+
+#[derive(Default, Clone)]
+pub(crate) struct WaitingMarkerEvent;
+
+#[derive(Default, Clone)]
+pub(crate) struct ResolvedFromMarkerLookAhead;
+
+#[derive(Default, Clone)]
+pub(crate) struct MarkerRecorded;
+
+impl From<ResultNotified> for WaitingMarkerEvent {
+    fn from(_: ResultNotified) -> Self {
+        Self
+    }
+}
+
+impl From<WaitingMarkerEvent> for MarkerRecorded {
+    fn from(_: WaitingMarkerEvent) -> Self {
+        Self
+    }
+}
+
+impl From<ResolvedFromMarkerLookAhead> for MarkerRecorded {
+    fn from(_: ResolvedFromMarkerLookAhead) -> Self {
+        Self
+    }
+}
 
 #[derive(Default, Clone)]
 pub(crate) struct Stopped;
@@ -190,15 +221,18 @@ impl Writing {
 }
 
 impl StoreResultReady {
-    fn deliver(mut self, index: u64) -> StreamAppendMachineTransition<Delivered> {
+    fn deliver(mut self, index: u64) -> StreamAppendMachineTransition<ResultNotified> {
         self.0.activation_index = index;
-        TransitionResult::commands([AppendCommand::Notify(append_job(&self.0), Some(self.0))])
+        TransitionResult::commands([
+            AppendCommand::Notify(append_job(&self.0)),
+            AppendCommand::RecordResult(self.0),
+        ])
     }
 }
 
 impl RecordedResult {
-    fn deliver(self, _: u64) -> StreamAppendMachineTransition<Delivered> {
-        TransitionResult::commands([AppendCommand::Notify(append_job(&self.0), None)])
+    fn deliver(self, _: u64) -> StreamAppendMachineTransition<ResolvedFromMarkerLookAhead> {
+        TransitionResult::commands([AppendCommand::Notify(append_job(&self.0))])
     }
 }
 
@@ -342,11 +376,40 @@ impl StreamAppendMachine {
     ) -> (ResolveStreamAppend, Option<StreamAppendResult>) {
         let mut effects = self
             .on_event_mut(StreamAppendMachineEvents::Deliver(index))
-            .expect("A ready append can deliver its result");
-        let Some(AppendCommand::Notify(job, marker)) = effects.pop() else {
+            .expect("A ready append can deliver its result")
+            .into_iter();
+        let Some(AppendCommand::Notify(job)) = effects.next() else {
             unreachable!("A delivered append produces one result");
         };
+        let marker = effects.next().map(|effect| match effect {
+            AppendCommand::RecordResult(entry) => entry,
+            _ => unreachable!("Only the live result issues a marker entry"),
+        });
         (job, marker)
+    }
+
+    pub(crate) fn command_record_marker(&mut self) -> Result<(), WFMachinesError> {
+        self.on_event_mut(StreamAppendMachineEvents::CommandRecordMarker)
+            .map(|_| ())
+            .map_err(|_| {
+                WFMachinesError::Nondeterminism(format!(
+                    "Stream append {} did not issue a marker result",
+                    self.shared_state.seq
+                ))
+            })
+    }
+
+    pub(crate) fn waiting_for_marker(&self) -> bool {
+        matches!(
+            self.state(),
+            StreamAppendMachineState::WaitingMarkerEvent(_)
+                | StreamAppendMachineState::ResolvedFromMarkerLookAhead(_)
+        )
+    }
+
+    pub(crate) fn marker_recorded(&mut self) {
+        self.on_event_mut(StreamAppendMachineEvents::MarkerRecorded)
+            .expect("Every append in the recorded marker was waiting for it");
     }
 
     pub(crate) fn holds_task(&self) -> bool {
