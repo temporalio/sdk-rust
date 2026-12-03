@@ -36,12 +36,13 @@ OAPI_OUT := openapi
 OAPI3_PATH := .components.schemas.Payload
 
 NEX_GEN ?= nexgen
+BUF_BREAKING_AGAINST ?= https://github.com/temporalio/api.git\#branch=main
 
 $(PROTO_OUT):
 	mkdir $(PROTO_OUT)
 
 ##### Compile proto files for go #####
-grpc: buf-lint api-linter buf-breaking clean go-grpc fix-path
+grpc: buf-lint api-linter resource-id-lint buf-breaking clean go-grpc fix-path
 
 go-grpc: clean $(PROTO_OUT)
 	printf $(COLOR) "Compile for go-gRPC..."
@@ -109,6 +110,18 @@ api-linter:
 	printf $(COLOR) "Run api-linter..."
 	@api-linter --set-exit-status $(PROTO_IMPORTS) --config $(PROTO_ROOT)/api-linter.yaml --output-format json $(PROTO_FILES) | gojq -r 'map(select(.problems != []) | . as $$file | .problems[] | {rule: .rule_doc_uri, location: "\($$file.file_path):\(.location.start_position.line_number)"}) | group_by(.rule) | .[] | .[0].rule + ":\n" + (map("\t" + .location) | join("\n"))'
 
+# Every RPC needs a temporal-resource-id request_header annotation for routing, or an entry in
+# cmd/protoc-gen-resource-id-lint/exemptions.go.
+resource-id-lint: resource-id-lint-install
+	printf $(COLOR) "Check temporal-resource-id annotations..."
+	protoc $(PROTO_IMPORTS) \
+		--resource-id-lint_out=. \
+		$(PROTO_FILES)
+
+resource-id-lint-install:
+	printf $(COLOR) "Test, build and install protoc-gen-resource-id-lint..."
+	@cd cmd/protoc-gen-resource-id-lint && go test . && go install .
+
 $(STAMPDIR):
 	mkdir $@
 
@@ -122,8 +135,8 @@ buf-lint: $(STAMPDIR)/buf-dep-prune
 	(cd $(PROTO_ROOT) && buf lint)
 
 buf-breaking:
-	@printf $(COLOR) "Run buf breaking changes check against main branch..."
-	@(cd $(PROTO_ROOT) && buf breaking --against 'https://github.com/temporalio/api.git#branch=main')
+	@printf $(COLOR) "Running buf breaking changes check against $(BUF_BREAKING_AGAINST) "
+	@(cd $(PROTO_ROOT) && buf breaking --against '$(BUF_BREAKING_AGAINST)')
 
 nexus-rpc-yaml: nexus-rpc-yaml-install
 	printf $(COLOR) "Generate nexus/temporal-proto-models-nexusrpc.yaml..."
@@ -142,6 +155,7 @@ nexus-rpc-yaml-install:
 	@cd cmd/protoc-gen-nexus-rpc-yaml && go install .
 
 ##### Compile system Nexus WIT files #####
+# SDK requests contain Store routing. Store requests must not enter the generated SDK API.
 system-nexus-wit: system-nexus-wit-install nex-gen-install
 	printf $(COLOR) "Generate system Nexus WIT..."
 	tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
@@ -152,13 +166,24 @@ system-nexus-wit: system-nexus-wit-install nex-gen-install
 		--system-nexus-wit_opt=linked_input=nexus/deps \
 		--system-nexus-wit_out=. \
 		temporal/api/workflowservice/v1/service.proto \
-		temporal/api/notificationservice/v1/request_response.proto && \
+		temporal/api/notificationservice/v1/request_response.proto \
+		temporal/api/streamservice/v1/request_response.proto \
+		temporal/api/sdk/v1/stream.proto && \
 	$(NEX_GEN) add-message \
 		--descriptors "$$tmp/system.bin" \
 		--file temporal/api/notificationservice/v1/request_response.proto \
 		--input nexus/notification-service.wit \
 		--input nexus/deps \
-		--output nexus/notification-service.wit
+		--output nexus/notification-service.wit && \
+	$(NEX_GEN) add-message \
+		--descriptors "$$tmp/system.bin" \
+		--file temporal/api/sdk/v1/stream.proto \
+		--message temporal.api.streamservice.v1.AppendRecordsResponse \
+		--message temporal.api.streamservice.v1.ReadRecordsResponse \
+		--message temporal.api.streamservice.v1.DescribeStreamResponse \
+		--input nexus/stream-service.wit \
+		--input nexus/deps \
+		--output nexus/stream-service.wit
 
 system-nexus-wit-install:
 	printf $(COLOR) "Build and install protoc-gen-system-nexus-wit..."
@@ -166,7 +191,7 @@ system-nexus-wit-install:
 
 nex-gen-install:
 	printf $(COLOR) "Install nexgen if missing..."
-	command -v $(NEX_GEN) >/dev/null || cargo install nexgen --version ^0.2 --features advanced
+	command -v $(NEX_GEN) >/dev/null || cargo install nexgen --version "=0.2.14" --features advanced
 
 ##### Clean #####
 clean:

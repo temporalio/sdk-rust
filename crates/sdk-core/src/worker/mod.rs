@@ -1209,11 +1209,22 @@ impl Worker {
             nexus.shutdown().await;
         }
         // Wait for all permits to be released, but don't totally hang real-world shutdown.
-        tokio::select! {
-            _ = async { self.all_permits_tracker.lock().await.all_done().await } => {},
-            _ = tokio::time::sleep(Duration::from_secs(5)) => {
-                dbg_panic!("Waiting for all slot permits to release took too long!");
-            }
+        let all_done = async { self.all_permits_tracker.lock().await.all_done().await };
+        if tokio::time::timeout(Duration::from_secs(5), all_done)
+            .await
+            .is_err()
+        {
+            // The kind of slot left held, and the task queue to tie it to a worker, are what
+            // distinguish a leaked permit from work lang is still running after shutdown.
+            let tracker = self.all_permits_tracker.lock().await;
+            dbg_panic!(
+                "Waiting for all slot permits to release took too long! Task queue: {}, still \
+                 held: {} workflow, {} activity, {} local activity slots",
+                self.config.task_queue,
+                *tracker.wft_permits.borrow(),
+                *tracker.act_permits.borrow(),
+                *tracker.la_permits.borrow(),
+            );
         }
     }
 
@@ -1458,6 +1469,7 @@ impl Worker {
     /// It is important to understand that all activations must be responded to. There can only
     /// be one outstanding activation for a particular run of a workflow at any time. If an
     /// activation is not responded to, it will cause that workflow to become stuck forever.
+    /// Workflow tasks without activation jobs are handled internally and do not activate lang.
     ///
     /// See [WorkflowActivation] for more details on the expected behavior of lang w.r.t activation
     /// & job processing.
@@ -2513,6 +2525,8 @@ impl WorkerHeartbeatManager {
 pub(crate) struct PostActivateHookData<'a> {
     pub(crate) run_id: &'a str,
     pub(crate) replaying: bool,
+    /// The run's workflow task, which tells apart runs that share a run id.
+    pub(crate) task_token: Option<&'a TaskToken>,
 }
 
 pub(crate) enum TaskPollers {

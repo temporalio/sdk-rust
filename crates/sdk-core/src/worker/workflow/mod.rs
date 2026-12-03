@@ -634,7 +634,7 @@ impl Workflows {
             );
         }
 
-        let completion_outcome = if let Ok(c) = rx.await {
+        let mut completion_outcome = if let Ok(c) = rx.await {
             c
         } else if is_empty_completion {
             // The stream may shut down after accepting the message but before processing
@@ -651,6 +651,7 @@ impl Workflows {
             return Ok(());
         };
         let replaying = completion_outcome.replaying;
+        let task_token = completion_outcome.task_token.take();
 
         let mut wft_from_complete = None;
         let wft_report_status = self
@@ -677,6 +678,7 @@ impl Workflows {
             h(PostActivateHookData {
                 run_id: &run_id,
                 replaying,
+                task_token: task_token.as_ref(),
             });
         }
 
@@ -1089,6 +1091,8 @@ impl OutstandingTask {
 pub(crate) enum OutstandingActivation {
     /// A normal activation with a joblist
     Normal,
+    /// Queries whose responses complete the current workflow task
+    AttachedQueries,
     /// An eviction job
     Eviction,
     /// An activation for a legacy query
@@ -1164,6 +1168,16 @@ enum WftFailureKind {
     RetryableLegacyQuery,
 }
 
+impl WftFailureKind {
+    fn for_history_fetch(is_legacy_query: bool) -> Self {
+        if is_legacy_query {
+            Self::RetryableLegacyQuery
+        } else {
+            Self::Task
+        }
+    }
+}
+
 /// Identifies a WFT whose failure must be reported outside the normal activation completion path,
 /// because the run it belongs to was never stored or is being torn down.
 #[derive(Debug, Clone)]
@@ -1172,6 +1186,7 @@ struct UnstoredWftFailInfo {
     workflow_id: String,
     attempt: u32,
     workflow_type: String,
+    kind: WftFailureKind,
 }
 
 struct ServerCommandsWithWorkflowInfo {
@@ -1329,6 +1344,7 @@ struct GetStateInfoMsg {
 #[derive(Debug)]
 struct ActivationCompleteResult {
     replaying: bool,
+    task_token: Option<TaskToken>,
     outcome: ActivationCompleteOutcome,
 }
 
@@ -1522,6 +1538,12 @@ pub(crate) enum LocalResolution {
     LocalActivity(LocalActivityResolution),
 }
 impl LocalResolution {
+    fn seq(&self) -> u32 {
+        match self {
+            LocalResolution::LocalActivity(lar) => lar.seq,
+        }
+    }
+
     fn is_la_cancel_confirmation(&self) -> bool {
         match self {
             LocalResolution::LocalActivity(lar) => {
@@ -1535,7 +1557,7 @@ impl LocalResolution {
 #[error("Lang provided workflow command with empty variant")]
 struct EmptyWorkflowCommandErr;
 
-/// [DrivenWorkflow]s respond with these when called, to indicate what they want to do next.
+/// The language SDK responds with these commands to indicate what the workflow wants to do next.
 /// EX: Create a new timer, complete the workflow, etc.
 #[derive(Debug, derive_more::From, derive_more::Display)]
 #[display("{}", variant)]

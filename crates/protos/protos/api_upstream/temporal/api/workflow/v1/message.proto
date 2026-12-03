@@ -136,6 +136,7 @@ message WorkflowExecutionExtendedInfo {
     // Information about the workflow execution pause operation.
     WorkflowExecutionPauseInfo pause_info = 8;
 
+    // Experimental.
     // Information about time skipping of the workflow execution.
     // If the execution has never enabled time skipping, it will be nil.
     temporal.api.common.v1.TimeSkippingInfo time_skipping_info = 9;
@@ -291,6 +292,7 @@ message PendingActivityInfo {
     temporal.api.enums.v1.PendingActivityState state = 3;
     temporal.api.common.v1.Payloads heartbeat_details = 4;
     google.protobuf.Timestamp last_heartbeat_time = 5;
+    // Time the current attempt started, or the final attempt if the activity has closed; unset while waiting for a retry.
     google.protobuf.Timestamp last_started_time = 6;
     int32 attempt = 7;
     int32 maximum_attempts = 8;
@@ -597,6 +599,7 @@ message WorkflowExecutionOptions {
     // If set, overrides the workflow's priority sent by the SDK.
     temporal.api.common.v1.Priority priority = 2;
 
+    // Experimental.
     // The time-skipping configuration for this workflow execution.
     // When `fast_forward` is set, time will be fast-forwarded to a future point relative
     // to the current workflow timestamp. Each call takes effect, even if

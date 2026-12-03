@@ -318,6 +318,11 @@ async fn handle_worker_command_task(
                     temporalio_common::protos::temporal::api::worker::v1::CancelActivityResult {},
                 ))
             }
+            // Core does not advertise workflow heartbeat notification support on its polls.
+            Some(WorkerCommandType::WorkflowHeartbeatNotification(_)) => {
+                warn!("Ignoring unsupported workflow heartbeat notification worker command");
+                None
+            }
             None => {
                 warn!("Worker command has no type set");
                 None

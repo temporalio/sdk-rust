@@ -37,8 +37,44 @@ relevant information.
 ## Unreleased
 
 ### Added
+* [lang-internal] The experimental `temporalio-streams` crate provides the `StreamStore` trait,
+  a validating `StreamRuntime` and `StoreLimits` for checking batches before dispatch.
+
+### Changed
+* The error logged when worker shutdown times out waiting for slots to be released now names the
+  task queue and how many workflow, activity, and local activity slots were still held.
+
+### Fixed
+* A failed History fetch for an uncached legacy query no longer sends its token to the Workflow
+  Task failure RPC, which the server rejects.
+* Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,
+  matching live execution.
+
+* With `WorkflowErrorType::Nondeterminism` in `workflow_failure_errors`, a workflow that lang fails
+  for nondeterminism during replay now fails once, with lang's failure, and the completion has only
+  that `FailWorkflowExecution` command. Previously, the next event in history could replace that
+  failure with a nondeterminism error from Core, or add a second terminal command after it, which
+  the server refused, so the workflow task timed out and later attempts failed it without failing
+  the workflow. A nondeterminism error that Core finds during replay no longer sends lang's
+  commands of the replayed task, such as its `CompleteWorkflowExecution`, next to Core's fail
+  command.
+* When configured to fail workflows on nondeterminism, report the failure even if replay still
+  needs more history pages.
+
+* Calling into a worker after its shutdown has been finalized, such as completing or heartbeating an
+  activity that finishes late, now returns an error instead of aborting the process.
+
+## [0.12.0] - 2026-11-23
+
+### Added
+* Low-level Operator Service calls support namespace soft deletion, restoration, and restore
+  progress queries.
 * Cloud API bindings support v0.27.0, including user group memberships, projects,
   project-scoped custom roles, and caller rate limit operations.
+* SDK bridges can opt in at build time to preserving workflow task boundaries during replay,
+  for new workflows only. The mode is recorded on the first successful task completion and defaults to off.
+  Core handles tasks with no activation jobs internally, without polling workflow routines; see
+  [Disabling chunking](../../arch_docs/workflow_task_chunking.md#disabling-chunking).
 
 ### Fixed
 * Nexus operations cancelled or timed out before starting retain their cancellation or timeout
@@ -54,8 +90,32 @@ relevant information.
 * Workflows no longer get stuck failing workflow tasks when an activity cancelled with the
   `ABANDON` cancellation type later fails or times out. Those late outcomes are now ignored, as
   late completions of abandoned activities already were.
+* Core and lang SDK flags sent with a workflow task completion that the server discards, such as
+  an update rejected on the first task of a workflow started with a start delay, are no longer
+  treated as recorded. Core keeps sending them with later completions until history records them.
+  On a cached run, live and query activations still list lang flags that lang already reported in
+  `available_internal_flags`, even before history records them, while activations that replay
+  history list only the lang flags history has recorded, as a fresh replay would. Previously, a
+  later `patched` call could fail replay with a nondeterminism error, and lang flags used afterward
+  could be missing from history so that replay selected different flag-dependent behavior.
 * Draining a metrics buffer after it has overflowed no longer panics with "You must initialize the reference before using it" (Python: `MetricBuffer.retrieve_updates`). Core already drops an instrument or attribute set when the buffer cannot accept its creation, and now also drops later recordings that depend on that dropped creation, so the next drain keeps working.
+* Downloading an ephemeral dev or test server binary retries a transfer that breaks while the
+  archive streams in, such as a reset connection, instead of failing the server start.
+* A workflow whose first workflow task completion only rejects updates, such as an update rejected
+  during a start delay, is now evicted from the cache afterward (reason `UNSPECIFIED`), because the
+  server may discard that completion without recording it. Previously the cached workflow kept state
+  from initialization that history never recorded, so it could fail a later task with a
+  nondeterminism error when another worker had handled the first recorded task.
+* A local activity that finishes while the SDK answers a query attached to a workflow task now
+  records its result on the task that delivers it. This prevents replay nondeterminism when a
+  signal or other event arrives before that task. Command-free task coalescing remains subject
+  to [#1737](https://github.com/temporalio/sdk-rust/issues/1737).
+
 ### Changed
+* [lang-internal] A successful activation completion for attached queries must include a query
+  response. Core fails the workflow task if the SDK sends a success without one.
+* [lang-internal] Updated the vendored API to `dc25bae`, including System Nexus WIT definitions
+  compatible with current nexgen default expressions and workflow-target generation.
 * Workflow task completions and failures set `resource_id` to `workflow:<workflow_id>`, on every
   page of a paginated completion. Activity task completions, failures, cancellations, and
   heartbeats set it to `workflow:<workflow_id>`, or `activity:<activity_id>` for a standalone
