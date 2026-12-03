@@ -52,22 +52,15 @@ message WorkflowTaskCompletedMetadata {
   // since the last time recorded on the workflow (or be set on the first task).
   string sdk_version = 4;
 
-  // Local activities that this workflow task scheduled and that had no result when the task
-  // completed. Set only in that case. On replay, the SDK gives each of these local activities the
-  // origin that it had when this task scheduled it, so all its attempts keep the same origin.
+  // Sequence numbers of the local activities that this workflow task scheduled and that had no
+  // result when the task completed. Set only in that case. On replay, the SDK gives each of these
+  // local activities the origin that it had when this task scheduled it, so all its attempts keep
+  // the same origin. The origin uses the `started_event_id` of the workflow task completion before
+  // this one, so this field doesn't repeat it.
   //
   // Experimental. Might change in the future.
-  PendingLocalActivities pending_local_activities = 5;
-}
-
-// Local activities that one workflow task scheduled and that had no result when it completed.
-message PendingLocalActivities {
-  // The `previous_started_event_id` of the workflow task that scheduled the local activities.
-  int64 workflow_task_id = 1;
-
-  // The SDK sequence numbers of the local activities.
   //
   // (-- api-linter: core::0141::forbidden-types=disabled
   //     aip.dev/not-precedent: Sequence numbers are never negative. --)
-  repeated uint32 seqs = 2;
+  repeated uint32 pending_local_activity_seqs = 5;
 }

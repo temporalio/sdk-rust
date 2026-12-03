@@ -2164,13 +2164,7 @@ async fn eviction_requested_during_activation_cancels_la_before_evicting(
                 c.commands
             );
         };
-        let pending = c
-            .sdk_metadata
-            .pending_local_activities
-            .as_ref()
-            .expect("Expected the pending origin in the completion metadata");
-        assert_eq!(pending.workflow_task_id, 0);
-        assert_eq!(pending.seqs, [2]);
+        assert_eq!(c.sdk_metadata.pending_local_activity_seqs, [2]);
         let Some(Attributes::RecordMarkerCommandAttributes(marker)) = &result.attributes else {
             panic!("Expected LA result marker, got {result:?}");
         };

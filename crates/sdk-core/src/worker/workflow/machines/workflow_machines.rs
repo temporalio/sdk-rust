@@ -70,7 +70,7 @@ use temporalio_common::{
             enums::v1::EventType,
             history::v1::{HistoryEvent, history_event},
             protocol::v1::{Message as ProtocolMessage, message::SequencingId},
-            sdk::v1::{PendingLocalActivities, WorkflowTaskCompletedMetadata},
+            sdk::v1::WorkflowTaskCompletedMetadata,
         },
     },
     worker::WorkerDeploymentVersion,
@@ -159,6 +159,9 @@ pub(crate) struct WorkflowMachines {
     /// Set if the current WFT is already complete and that completion event had legacy build-id
     /// or a deployment version in it. Will use an empty deployment name if it's legacy build-id.
     current_wft_deployment_info: Option<WorkerDeploymentVersion>,
+    /// The `started_event_id` of the last task completion that this run applied from History.
+    /// It is the origin task of the Local Activities that the next completion lists as pending.
+    last_completed_wft_started_id: i64,
 
     all_machines: SlotMap<MachineKey, Machines>,
     /// If a machine key is in this map, that machine was created internally by core, not as a
@@ -323,6 +326,7 @@ impl WorkflowMachines {
             suggest_continue_as_new_reasons: Default::default(),
             target_worker_deployment_version_changed: false,
             current_wft_deployment_info: None,
+            last_completed_wft_started_id: 0,
             all_machines: Default::default(),
             machine_is_core_created: Default::default(),
             machines_by_event_id: Default::default(),
@@ -898,12 +902,18 @@ impl WorkflowMachines {
 
             if let Some(history_event::Attributes::WorkflowTaskCompletedEventAttributes(wtc)) =
                 &event.attributes
-                && let Some(pending) = wtc
-                    .sdk_metadata
-                    .as_ref()
-                    .and_then(|m| m.pending_local_activities.as_ref())
             {
-                self.restore_local_activity_origins(pending)?;
+                // A pending Local Activity got its origin from the completion before this one, so
+                // restore it before this completion takes that place.
+                if let Some(metadata) = wtc.sdk_metadata.as_ref()
+                    && !metadata.pending_local_activity_seqs.is_empty()
+                {
+                    self.restore_local_activity_origins(
+                        &metadata.pending_local_activity_seqs,
+                        self.last_completed_wft_started_id,
+                    )?;
+                }
+                self.last_completed_wft_started_id = wtc.started_event_id;
             }
 
             if do_handle_event {
@@ -1288,15 +1298,19 @@ impl WorkflowMachines {
     /// Gives the Local Activities that a completed task left without a result the origin that
     /// they had when that task scheduled them. A live run already has the origin, so this changes
     /// nothing there.
-    fn restore_local_activity_origins(&mut self, pending: &PendingLocalActivities) -> Result<()> {
-        for &seq in &pending.seqs {
+    fn restore_local_activity_origins(
+        &mut self,
+        seqs: &[u32],
+        workflow_task_id: i64,
+    ) -> Result<()> {
+        for &seq in seqs {
             let key = self.get_machine_key(CommandID::LocalActivity(seq))?;
             let Machines::LocalActivityMachine(lam) = self.machine_mut(key) else {
                 return Err(nondeterminism!(
                     "Local Activity {seq} in the task completion metadata has no matching schedule"
                 ));
             };
-            lam.restore_origin(pending.workflow_task_id);
+            lam.restore_origin(workflow_task_id);
         }
         Ok(())
     }
@@ -1972,21 +1986,18 @@ pub(crate) struct MachinesWFTResponseContent<'a> {
 }
 
 impl MachinesWFTResponseContent<'_> {
-    /// A task heartbeat can complete before an Activity result exists. The task completion
-    /// records where each of those Activities was scheduled, so a replay gives them the same
-    /// origin, also if it combines this task with a later one.
+    /// A task heartbeat can complete before an Activity result exists. The task completion lists
+    /// those Activities, so a replay gives them the origin that they had, also if it combines this
+    /// task with a later one. Their origin task is the completion before this one in History.
     ///
-    /// The completion metadata has this only when first attempts that this task scheduled still
-    /// have no result, and each Local Activity is in at most one completion.
-    pub(crate) fn take_local_activity_origins(&mut self) -> Option<PendingLocalActivities> {
+    /// The list is set only when first attempts that this task scheduled still have no result,
+    /// and each Local Activity is in at most one completion.
+    pub(crate) fn take_local_activity_origins(&mut self) -> Vec<u32> {
         let seqs = self.me.local_activity_data.take_pending_origins();
-        if seqs.is_empty() || self.me.workflow_is_finished() {
-            return None;
+        if self.me.workflow_is_finished() {
+            return vec![];
         }
-        Some(PendingLocalActivities {
-            workflow_task_id: self.me.last_history_from_server.previous_wft_started_id,
-            seqs: seqs.into_iter().collect(),
-        })
+        seqs.into_iter().collect()
     }
 
     pub(crate) fn commands(&self) -> Peekable<impl Iterator<Item = ProtoCommand> + '_> {

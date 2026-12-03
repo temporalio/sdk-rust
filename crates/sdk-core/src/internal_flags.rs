@@ -162,7 +162,7 @@ impl InternalFlags {
             lang_used_flags: lang_newly_used,
             sdk_name,
             sdk_version,
-            pending_local_activities: None,
+            pending_local_activity_seqs: vec![],
         }
     }
 
@@ -233,7 +233,7 @@ mod tests {
                 lang_used_flags: vec![2],
                 sdk_name: "".to_string(),
                 sdk_version: "".to_string(),
-                pending_local_activities: None,
+                pending_local_activity_seqs: vec![],
             }),
             ..Default::default()
         });
@@ -304,7 +304,7 @@ mod tests {
                 lang_used_flags: vec![2],
                 sdk_name: "name".to_string(),
                 sdk_version: "ver".to_string(),
-                pending_local_activities: None,
+                pending_local_activity_seqs: vec![],
             }),
             ..Default::default()
         });

@@ -2116,16 +2116,9 @@ fn command_types(completion: &WorkflowTaskCompletion) -> Vec<CommandType> {
 /// Checks the pending origins in the completion metadata, and gives the commands.
 fn commands_with_pending_origins<'a>(
     completion: &'a WorkflowTaskCompletion,
-    workflow_task_id: i64,
     seqs: &[u32],
 ) -> &'a [Command] {
-    let pending = completion
-        .sdk_metadata
-        .pending_local_activities
-        .as_ref()
-        .expect("missing pending origins in the completion metadata");
-    assert_eq!(pending.workflow_task_id, workflow_task_id);
-    assert_eq!(pending.seqs, seqs);
+    assert_eq!(completion.sdk_metadata.pending_local_activity_seqs, seqs);
     &completion.commands
 }
 
@@ -2498,7 +2491,7 @@ async fn la_resolved_while_answering_attached_query_replays_like_live(
     assert_eq!(query_completion.query_responses.len(), 1);
     assert!(query_completion.force_create_new_workflow_task);
     // Recording the result here would make replay deliver it before Workflow code saw it.
-    assert!(commands_with_pending_origins(&query_completion, 3, &[1]).is_empty());
+    assert!(commands_with_pending_origins(&query_completion, &[1]).is_empty());
 
     let forced_task_queries: &[&str] = if query_on_forced_task { &["q2"] } else { &[] };
     run.send_forced_task_after_signal(forced_task_queries);
@@ -2587,7 +2580,7 @@ async fn attached_query_on_heartbeat_task_forces_replacement() {
                 .await
                 .unwrap();
             assert!(heartbeat.force_create_new_workflow_task);
-            assert!(commands_with_pending_origins(&heartbeat, 3, &[1]).is_empty());
+            assert!(commands_with_pending_origins(&heartbeat, &[1]).is_empty());
             record_completion(history, &heartbeat);
             history.add_workflow_task_scheduled_and_started();
             tasks.send(task_with_queries(history, &["q"])).unwrap();
@@ -2616,6 +2609,79 @@ async fn attached_query_on_heartbeat_task_forces_replacement() {
     run.shut_down().await;
 }
 
+fn local_activity_origin(
+    task: &ActivityTask,
+) -> temporalio_common::protos::coresdk::common::LocalActivityOrigin {
+    let Some(act_task::Variant::Start(start)) = &task.variant else {
+        panic!("Expected a local activity start, got {task:?}");
+    };
+    start
+        .local_activity_origin
+        .clone()
+        .expect("missing local activity origin")
+}
+
+/// A task can complete at its heartbeat while a local activity that it scheduled still runs. A
+/// worker that takes over the run replays that task and runs the local activity again. It must
+/// give the local activity its live origin, which comes from the heartbeat completion in History.
+#[temporalio_macros::cloud_test_exclusion(crate::CloudTestExclusionReason::DoesNotUseServer)]
+#[tokio::test]
+async fn replay_after_heartbeat_keeps_local_activity_origin() {
+    let mut history = TestHistoryBuilder::default();
+    history.add_wfe_started_with_wft_timeout(Duration::from_millis(200));
+    history.add_workflow_task_scheduled_and_started();
+    let mut run = LiveRun::new(history, SignalAfterLocalActivitiesWf::new(1), 1);
+    let activation = run.next_activation().await;
+    run.complete(&activation).await;
+    run.next_completion().await;
+    run.history
+        .add_timer_fired(run.history.current_event_id(), "1".to_owned());
+    run.history.add_workflow_task_scheduled_and_started();
+    run.send_task(&[]);
+    let activation = run.next_activation().await;
+    run.complete(&activation).await;
+    let live_origin = local_activity_origin(&run.poll_local_activity().await);
+
+    // Core reports the heartbeat while lang polls. This worker gets no task after it.
+    let LiveRun {
+        core,
+        completions,
+        history,
+        ..
+    } = &mut run;
+    let heartbeat = within("waiting for the heartbeat", async {
+        select! {
+            completion = completions.recv() => completion.unwrap(),
+            activation = core.poll_workflow_activation() => {
+                panic!("Expected only the heartbeat, got {activation:?}")
+            }
+        }
+    })
+    .await;
+    assert!(heartbeat.force_create_new_workflow_task);
+    assert!(commands_with_pending_origins(&heartbeat, &[1]).is_empty());
+    let mut taken_over = history.clone();
+    record_completion(&mut taken_over, &heartbeat);
+    taken_over.add_workflow_task_scheduled_and_started();
+
+    let mut replay = LiveRun::new(taken_over, SignalAfterLocalActivitiesWf::new(1), 1);
+    let LiveRun { core, workflow, .. } = &mut replay;
+    let task = within("waiting for the local activity again", async {
+        loop {
+            select! {
+                task = core.poll_activity_task() => break task.unwrap(),
+                activation = core.poll_workflow_activation() => {
+                    let completion = workflow.activate(&activation.unwrap());
+                    core.complete_workflow_activation(completion).await.unwrap();
+                }
+            }
+        }
+    })
+    .await;
+    assert_eq!(local_activity_origin(&task), live_origin);
+    assert_eq!(live_origin.workflow_task_id, 3);
+}
+
 #[rstest::rstest]
 #[case::both_held_without_cache(0, &["q1", "q2"], false)]
 #[case::second_finishes_after_first_activation(1, &["q"], true)]
@@ -2642,7 +2708,7 @@ async fn local_activity_results_across_attached_query(
     let query_completion = run.next_completion().await;
     assert_eq!(query_completion.query_responses.len(), queries.len());
     assert!(query_completion.force_create_new_workflow_task);
-    assert!(commands_with_pending_origins(&query_completion, 3, &[1, 2]).is_empty());
+    assert!(commands_with_pending_origins(&query_completion, &[1, 2]).is_empty());
 
     run.send_forced_task_after_signal(&[]);
     let activation = run.next_activation().await;
@@ -2764,7 +2830,7 @@ async fn eviction_while_la_result_held_executes_la_again() {
         .await;
     run.answer_queries(query, vec![]).await;
     let query_completion = run.next_completion().await;
-    assert!(commands_with_pending_origins(&query_completion, 3, &[1]).is_empty());
+    assert!(commands_with_pending_origins(&query_completion, &[1]).is_empty());
 
     run.core.request_workflow_eviction(&run_id);
     let eviction = run.poll().await;
@@ -4993,7 +5059,7 @@ async fn mixed_la_completion_times(#[values(true, false)] replay: bool) {
             assertions
                 .then(move |completion| {
                     assert_matches!(
-                        commands_with_pending_origins(completion, 0, &[1]),
+                        commands_with_pending_origins(completion, &[1]),
                         [command] if command.command_type() == CommandType::RecordMarker
                     );
                     // Releasing here ensures LA1 cannot complete until Core has reported the
@@ -5091,7 +5157,7 @@ async fn two_las_with_heartbeat(
         } else {
             assertions
                 .then(move |completion| {
-                    assert!(commands_with_pending_origins(completion, 0, &[1, 2]).is_empty());
+                    assert!(commands_with_pending_origins(completion, &[1, 2]).is_empty());
                     // Both activities stay blocked until the heartbeat WFT is reported.
                     release_activities_after_heartbeat.cancel();
                 })
@@ -5483,7 +5549,7 @@ async fn cancel_after_act_starts_canned(
             asserts
                 .then(move |wft| {
                     assert_matches!(
-                        commands_with_pending_origins(wft, 0, &[1]),
+                        commands_with_pending_origins(wft, &[1]),
                         [timer] if timer.command_type() == CommandType::StartTimer
                     );
                 })

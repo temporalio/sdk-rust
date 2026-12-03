@@ -1281,11 +1281,11 @@ impl ManagedRun {
                 && machines_wft_response.only_rejects_updates();
             // Broken evictions cannot pass should_respond or contain query responses. Keep this
             // fallback to avoid sending buffered output if those invariants regress.
-            let (commands, messages, pending_local_activities) = if self.am_broken
+            let (commands, messages, pending_local_activity_seqs) = if self.am_broken
                 && data.activation_was_eviction
             {
                 dbg_panic!("Attempted to report a successful completion for a broken evicted run");
-                (vec![], vec![], None)
+                (vec![], vec![], vec![])
             } else {
                 let mut commands: Vec<_> = machines_wft_response.commands().collect();
                 // The server already has the replayed task that lang's queued commands came from,
@@ -1308,7 +1308,7 @@ impl ManagedRun {
 
             let attempt = self.wft.as_ref().map(|t| t.info.attempt).unwrap_or(1);
             let mut sdk_metadata = machines_wft_response.metadata_for_complete();
-            sdk_metadata.pending_local_activities = pending_local_activities;
+            sdk_metadata.pending_local_activity_seqs = pending_local_activity_seqs;
             ActivationCompleteOutcome::ReportWFTSuccess(ServerCommandsWithWorkflowInfo {
                 task_token: data.task_token,
                 workflow_id,

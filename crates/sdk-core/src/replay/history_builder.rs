@@ -124,6 +124,7 @@ impl TestHistoryBuilder {
     pub fn add_workflow_task_completed(&mut self) {
         let id = self.add(WorkflowTaskCompletedEventAttributes {
             scheduled_event_id: self.workflow_task_scheduled_event_id,
+            started_event_id: self.final_workflow_task_started_event_id,
             ..Default::default()
         });
         self.previous_task_completed_id = id;

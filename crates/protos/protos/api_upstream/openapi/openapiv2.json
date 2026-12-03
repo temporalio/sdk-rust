@@ -18464,25 +18464,6 @@
         }
       }
     },
-    "v1PendingLocalActivities": {
-      "type": "object",
-      "properties": {
-        "workflowTaskId": {
-          "type": "string",
-          "format": "int64",
-          "description": "The `previous_started_event_id` of the workflow task that scheduled the local activities."
-        },
-        "seqs": {
-          "type": "array",
-          "items": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "description": "The SDK sequence numbers of the local activities.\n"
-        }
-      },
-      "description": "Local activities that one workflow task scheduled and that had no result when it completed."
-    },
     "v1PendingNexusOperationInfo": {
       "type": "object",
       "properties": {
@@ -22952,9 +22933,13 @@
           "type": "string",
           "description": "Version of the SDK that processed the task. This is usually something like \"1.20.0\" and is\nusually the same as client-version gRPC header. This should only be set if its value changed\nsince the last time recorded on the workflow (or be set on the first task)."
         },
-        "pendingLocalActivities": {
-          "$ref": "#/definitions/v1PendingLocalActivities",
-          "description": "Local activities that this workflow task scheduled and that had no result when the task\ncompleted. Set only in that case. On replay, the SDK gives each of these local activities the\norigin that it had when this task scheduled it, so all its attempts keep the same origin.\n\nExperimental. Might change in the future."
+        "pendingLocalActivitySeqs": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "description": "Sequence numbers of the local activities that this workflow task scheduled and that had no\nresult when the task completed. Set only in that case. On replay, the SDK gives each of these\nlocal activities the origin that it had when this task scheduled it, so all its attempts keep\nthe same origin. The origin uses the `started_event_id` of the workflow task completion before\nthis one, so this field doesn't repeat it.\n\nExperimental. Might change in the future.\n"
         }
       }
     },
