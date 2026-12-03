@@ -353,14 +353,6 @@ impl StreamAppendMachine {
             })
     }
 
-    pub(crate) fn waiting_for_marker(&self) -> bool {
-        matches!(
-            self.state(),
-            StreamAppendMachineState::WaitingMarkerEvent(_)
-                | StreamAppendMachineState::ResolvedFromMarkerLookAhead(_)
-        )
-    }
-
     pub(crate) fn marker_recorded(&mut self) {
         self.on_event_mut(StreamAppendMachineEvents::MarkerRecorded)
             .expect("Every append in the recorded marker was waiting for it");
