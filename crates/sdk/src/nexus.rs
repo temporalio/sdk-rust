@@ -928,7 +928,7 @@ async fn dispatch(
             for interceptor in &services.interceptors {
                 interceptor.on_start(&mut info).await?;
             }
-            retrieve_external_payloads(&mut start, &converter)
+            retrieve_external_payloads(&mut start, &converter, &serialization_context())
                 .await
                 .map_err(TemporalOperationError::from)?;
             let result = handler(
@@ -1041,7 +1041,14 @@ async fn execute_request(
             completion.status = Some(TemporalOperationError::from(error).into_status(converter));
             encode_payloads(&mut completion, converter.codec(), &serialization_context()).await?;
         }
-        store_external_payloads(&mut completion, converter, namespace, None).await?;
+        store_external_payloads(
+            &mut completion,
+            converter,
+            &serialization_context(),
+            namespace,
+            None,
+        )
+        .await?;
         Ok::<_, PayloadConversionError>(completion.status.expect("completion has a status"))
     };
     tokio::select! {
