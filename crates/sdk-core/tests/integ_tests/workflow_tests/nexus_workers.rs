@@ -69,11 +69,9 @@ impl PaymentHandlers {
             .start_workflow(
                 ChargeWorkflow::run,
                 input,
-                WorkflowStartOptions::new(
-                    self.task_queue.clone(),
-                    format!("charge-{}", ctx.info().request_id),
-                )
-                .build(),
+                client
+                    .workflow_start_options(format!("charge-{}", ctx.info().request_id))
+                    .build(),
             )
             .await
     }
