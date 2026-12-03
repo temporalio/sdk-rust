@@ -436,9 +436,6 @@ mod tests {
         retrieve_external_payloads(&mut message, &reader, &workflow_context())
             .await
             .unwrap();
-        crate::payload_visitor::decode_payloads(&mut message, reader.codec(), &workflow_context())
-            .await
-            .unwrap();
 
         let value: String = reader
             .from_payload(&workflow_context(), message.payloads.remove(0))
