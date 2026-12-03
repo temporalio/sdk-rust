@@ -236,18 +236,6 @@ mod tests {
         data_converters::ExternalStorageError, protos::temporal::api::common::v1::Payloads,
     };
     use std::{collections::HashMap, time::Duration};
-    #[cfg(feature = "experimental")]
-    use {
-        crate::{
-            data_converters::{
-                DefaultFailureConverter, ExternalStorage, PayloadCodec, PayloadConverter,
-                WorkflowSerializationContext,
-            },
-            protos::temporal::api::common::v1::Payload,
-        },
-        futures::future::{self, BoxFuture},
-        std::sync::{Arc, Mutex},
-    };
 
     #[test]
     fn merged_passes_report_the_time_they_spanned() {
@@ -296,207 +284,211 @@ mod tests {
         assert!(err.to_string().contains("TMPRL1105"));
     }
 
-    /// Reverses each payload's data, and marks it so decoding can tell what it encoded.
     #[cfg(feature = "experimental")]
-    struct ReversingCodec;
+    mod experimental {
+        use super::*;
+        use crate::{
+            data_converters::{
+                DefaultFailureConverter, ExternalStorage, PayloadCodec, PayloadConverter,
+                WorkflowSerializationContext,
+            },
+            protos::temporal::api::common::v1::Payload,
+        };
+        use futures::future::{self, BoxFuture};
+        use std::sync::{Arc, Mutex};
 
-    #[cfg(feature = "experimental")]
-    impl PayloadCodec for ReversingCodec {
-        fn encode(
-            &self,
-            _: &SerializationContextData,
-            payloads: Vec<Payload>,
-        ) -> BoxFuture<'static, Result<Vec<Payload>, PayloadConversionError>> {
-            let encoded = payloads
-                .into_iter()
-                .map(|mut p| {
-                    p.data.reverse();
-                    p.metadata.insert("reversed".to_owned(), b"1".to_vec());
-                    p
-                })
-                .collect();
-            Box::pin(future::ready(Ok(encoded)))
-        }
+        /// Reverses each payload's data, and marks it so decoding can tell what it encoded.
+        struct ReversingCodec;
 
-        fn decode(
-            &self,
-            _: &SerializationContextData,
-            payloads: Vec<Payload>,
-        ) -> BoxFuture<'static, Result<Vec<Payload>, PayloadConversionError>> {
-            let decoded = payloads
-                .into_iter()
-                .map(|mut p| {
-                    if p.metadata.remove("reversed").is_some() {
+        impl PayloadCodec for ReversingCodec {
+            fn encode(
+                &self,
+                _: &SerializationContextData,
+                payloads: Vec<Payload>,
+            ) -> BoxFuture<'static, Result<Vec<Payload>, PayloadConversionError>> {
+                let encoded = payloads
+                    .into_iter()
+                    .map(|mut p| {
                         p.data.reverse();
-                    }
-                    p
-                })
-                .collect();
-            Box::pin(future::ready(Ok(decoded)))
+                        p.metadata.insert("reversed".to_owned(), b"1".to_vec());
+                        p
+                    })
+                    .collect();
+                Box::pin(future::ready(Ok(encoded)))
+            }
+
+            fn decode(
+                &self,
+                _: &SerializationContextData,
+                payloads: Vec<Payload>,
+            ) -> BoxFuture<'static, Result<Vec<Payload>, PayloadConversionError>> {
+                let decoded = payloads
+                    .into_iter()
+                    .map(|mut p| {
+                        if p.metadata.remove("reversed").is_some() {
+                            p.data.reverse();
+                        }
+                        p
+                    })
+                    .collect();
+                Box::pin(future::ready(Ok(decoded)))
+            }
         }
-    }
 
-    /// Fails the test if the payload codec is ever asked to decode.
-    #[cfg(feature = "experimental")]
-    struct NoDecodeCodec;
+        /// Fails the test if the payload codec is ever asked to decode.
+        struct NoDecodeCodec;
 
-    #[cfg(feature = "experimental")]
-    impl PayloadCodec for NoDecodeCodec {
-        fn encode(
-            &self,
-            _: &SerializationContextData,
-            payloads: Vec<Payload>,
-        ) -> BoxFuture<'static, Result<Vec<Payload>, PayloadConversionError>> {
-            Box::pin(future::ready(Ok(payloads)))
+        impl PayloadCodec for NoDecodeCodec {
+            fn encode(
+                &self,
+                _: &SerializationContextData,
+                payloads: Vec<Payload>,
+            ) -> BoxFuture<'static, Result<Vec<Payload>, PayloadConversionError>> {
+                Box::pin(future::ready(Ok(payloads)))
+            }
+
+            fn decode(
+                &self,
+                _: &SerializationContextData,
+                _: Vec<Payload>,
+            ) -> BoxFuture<'static, Result<Vec<Payload>, PayloadConversionError>> {
+                panic!("nothing in the message needed decoding");
+            }
         }
 
-        fn decode(
-            &self,
-            _: &SerializationContextData,
-            _: Vec<Payload>,
-        ) -> BoxFuture<'static, Result<Vec<Payload>, PayloadConversionError>> {
-            panic!("nothing in the message needed decoding");
+        fn converter_storing_everything(encode_references: bool) -> DataConverter {
+            let driver = Arc::new(runner::tests::RoundTripDriver {
+                stored: Arc::new(Mutex::new(HashMap::new())),
+            });
+            DataConverter::new(
+                PayloadConverter::default(),
+                DefaultFailureConverter::default(),
+                ReversingCodec,
+            )
+            .with_external_storage(
+                ExternalStorage::new(driver)
+                    .unwrap()
+                    .with_payload_size_threshold(0)
+                    .with_encoded_references(encode_references),
+            )
         }
-    }
 
-    #[cfg(feature = "experimental")]
-    fn converter_storing_everything(encode_references: bool) -> DataConverter {
-        let driver = Arc::new(runner::tests::RoundTripDriver {
-            stored: Arc::new(Mutex::new(HashMap::new())),
-        });
-        DataConverter::new(
-            PayloadConverter::default(),
-            DefaultFailureConverter::default(),
-            ReversingCodec,
-        )
-        .with_external_storage(
-            ExternalStorage::new(driver)
-                .unwrap()
-                .with_payload_size_threshold(0)
-                .with_encoded_references(encode_references),
-        )
-    }
+        fn workflow_context() -> SerializationContextData {
+            SerializationContextData::Workflow(WorkflowSerializationContext::new())
+        }
 
-    #[cfg(feature = "experimental")]
-    fn workflow_context() -> SerializationContextData {
-        SerializationContextData::Workflow(WorkflowSerializationContext::new())
-    }
-
-    #[cfg(feature = "experimental")]
-    async fn stored(data_converter: &DataConverter, value: &str) -> Payloads {
-        let mut message = Payloads {
-            payloads: vec![
-                data_converter
-                    .to_payload(&workflow_context(), &value.to_owned())
-                    .await
-                    .unwrap(),
-            ],
-        };
-        store_external_payloads(&mut message, data_converter, &workflow_context(), "", None)
-            .await
-            .unwrap();
-        message
-    }
-
-    #[cfg(feature = "experimental")]
-    #[tokio::test]
-    async fn references_are_written_plain_unless_encoding_them_is_enabled() {
-        let plain = stored(&converter_storing_everything(false), "value").await;
-        assert!(references::is_plain_reference(&plain.payloads[0]));
-        assert!(!references::is_marked_reference(&plain.payloads[0]));
-
-        let encoded = stored(&converter_storing_everything(true), "value").await;
-        assert!(references::is_marked_reference(&encoded.payloads[0]));
-        assert_eq!(encoded.payloads[0].metadata["reversed"], b"1");
-        let mut unreversed = encoded.payloads[0].data.clone();
-        unreversed.reverse();
-        assert_eq!(unreversed, plain.payloads[0].data);
-        assert_eq!(
-            encoded.payloads[0].external_payloads,
-            plain.payloads[0].external_payloads
-        );
-    }
-
-    #[cfg(feature = "experimental")]
-    #[tokio::test]
-    async fn encoded_references_are_read_whether_or_not_encoding_them_is_enabled() {
-        let writer = converter_storing_everything(true);
-        let mut message = stored(&writer, "value").await;
-        // The reader shares the writer's driver, but not its setting.
-        let reader = DataConverter::new(
-            PayloadConverter::default(),
-            DefaultFailureConverter::default(),
-            ReversingCodec,
-        )
-        .with_external_storage(
-            ExternalStorage::new(Arc::clone(&writer.external_storage().unwrap().drivers()[0]))
-                .unwrap(),
-        );
-
-        retrieve_external_payloads(&mut message, &reader, &workflow_context())
-            .await
-            .unwrap();
-
-        let value: String = reader
-            .from_payload(&workflow_context(), message.payloads.remove(0))
-            .await
-            .unwrap();
-        assert_eq!(value, "value");
-    }
-
-    #[cfg(feature = "experimental")]
-    #[tokio::test]
-    async fn an_encoded_reference_with_no_storage_to_retrieve_it_is_tmprl1105() {
-        let mut message = stored(&converter_storing_everything(true), "value").await;
-        let without_storage = DataConverter::new(
-            PayloadConverter::default(),
-            DefaultFailureConverter::default(),
-            ReversingCodec,
-        );
-
-        let err = retrieve_external_payloads(&mut message, &without_storage, &workflow_context())
-            .await
-            .unwrap_err();
-
-        assert!(matches!(
-            err,
-            PayloadConversionError::ExternalStorage(ExternalStorageError::NotConfigured)
-        ));
-    }
-
-    #[cfg(feature = "experimental")]
-    #[tokio::test]
-    async fn only_marked_references_reach_the_codec_on_retrieval() {
-        let writer = converter_storing_everything(false);
-        let reader = DataConverter::new(
-            PayloadConverter::default(),
-            DefaultFailureConverter::default(),
-            NoDecodeCodec,
-        )
-        .with_external_storage(
-            ExternalStorage::new(Arc::clone(&writer.external_storage().unwrap().drivers()[0]))
-                .unwrap(),
-        );
-        let ordinary = Payload {
-            data: b"inline".to_vec(),
-            ..Default::default()
-        };
-
-        let mut without_references = Payloads {
-            payloads: vec![ordinary.clone()],
-        };
-        let metrics =
-            retrieve_external_payloads(&mut without_references, &reader, &workflow_context())
+        async fn stored(data_converter: &DataConverter, value: &str) -> Payloads {
+            let mut message = Payloads {
+                payloads: vec![
+                    data_converter
+                        .to_payload(&workflow_context(), &value.to_owned())
+                        .await
+                        .unwrap(),
+                ],
+            };
+            store_external_payloads(&mut message, data_converter, &workflow_context(), "", None)
                 .await
                 .unwrap();
-        assert_eq!(metrics, None);
-        assert_eq!(without_references.payloads, vec![ordinary]);
+            message
+        }
 
-        let mut plain = stored(&writer, "value").await;
-        let metrics = retrieve_external_payloads(&mut plain, &reader, &workflow_context())
-            .await
-            .unwrap();
-        assert_eq!(metrics.unwrap().into_proto().payload_count, 1);
-        assert!(!references::is_plain_reference(&plain.payloads[0]));
+        #[tokio::test]
+        async fn references_are_written_plain_unless_encoding_them_is_enabled() {
+            let plain = stored(&converter_storing_everything(false), "value").await;
+            assert!(references::is_plain_reference(&plain.payloads[0]));
+            assert!(!references::is_marked_reference(&plain.payloads[0]));
+
+            let encoded = stored(&converter_storing_everything(true), "value").await;
+            assert!(references::is_marked_reference(&encoded.payloads[0]));
+            assert_eq!(encoded.payloads[0].metadata["reversed"], b"1");
+            let mut unreversed = encoded.payloads[0].data.clone();
+            unreversed.reverse();
+            assert_eq!(unreversed, plain.payloads[0].data);
+            assert_eq!(
+                encoded.payloads[0].external_payloads,
+                plain.payloads[0].external_payloads
+            );
+        }
+
+        #[tokio::test]
+        async fn encoded_references_are_read_whether_or_not_encoding_them_is_enabled() {
+            let writer = converter_storing_everything(true);
+            let mut message = stored(&writer, "value").await;
+            // The reader shares the writer's driver, but not its setting.
+            let reader = DataConverter::new(
+                PayloadConverter::default(),
+                DefaultFailureConverter::default(),
+                ReversingCodec,
+            )
+            .with_external_storage(
+                ExternalStorage::new(Arc::clone(&writer.external_storage().unwrap().drivers()[0]))
+                    .unwrap(),
+            );
+
+            retrieve_external_payloads(&mut message, &reader, &workflow_context())
+                .await
+                .unwrap();
+
+            let value: String = reader
+                .from_payload(&workflow_context(), message.payloads.remove(0))
+                .await
+                .unwrap();
+            assert_eq!(value, "value");
+        }
+
+        #[tokio::test]
+        async fn an_encoded_reference_with_no_storage_to_retrieve_it_is_tmprl1105() {
+            let mut message = stored(&converter_storing_everything(true), "value").await;
+            let without_storage = DataConverter::new(
+                PayloadConverter::default(),
+                DefaultFailureConverter::default(),
+                ReversingCodec,
+            );
+
+            let err =
+                retrieve_external_payloads(&mut message, &without_storage, &workflow_context())
+                    .await
+                    .unwrap_err();
+
+            assert!(matches!(
+                err,
+                PayloadConversionError::ExternalStorage(ExternalStorageError::NotConfigured)
+            ));
+        }
+
+        #[tokio::test]
+        async fn only_marked_references_reach_the_codec_on_retrieval() {
+            let writer = converter_storing_everything(false);
+            let reader = DataConverter::new(
+                PayloadConverter::default(),
+                DefaultFailureConverter::default(),
+                NoDecodeCodec,
+            )
+            .with_external_storage(
+                ExternalStorage::new(Arc::clone(&writer.external_storage().unwrap().drivers()[0]))
+                    .unwrap(),
+            );
+            let ordinary = Payload {
+                data: b"inline".to_vec(),
+                ..Default::default()
+            };
+
+            let mut without_references = Payloads {
+                payloads: vec![ordinary.clone()],
+            };
+            let metrics =
+                retrieve_external_payloads(&mut without_references, &reader, &workflow_context())
+                    .await
+                    .unwrap();
+            assert_eq!(metrics, None);
+            assert_eq!(without_references.payloads, vec![ordinary]);
+
+            let mut plain = stored(&writer, "value").await;
+            let metrics = retrieve_external_payloads(&mut plain, &reader, &workflow_context())
+                .await
+                .unwrap();
+            assert_eq!(metrics.unwrap().into_proto().payload_count, 1);
+            assert!(!references::is_plain_reference(&plain.payloads[0]));
+        }
     }
 }
