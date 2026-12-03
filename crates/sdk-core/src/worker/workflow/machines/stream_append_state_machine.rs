@@ -367,6 +367,7 @@ pub(crate) fn producer(run: &WorkflowProducer, task: WorkflowTask) -> Producer {
     }
 }
 
+// A retry keeps the original attempt and seq so the Store can recognize the same write.
 fn request_id(run_id: &str, producer: &Producer, seq: u32) -> String {
     let key: String = (attempt_key(producer.kind.as_ref()).iter())
         .map(|byte| format!("{byte:02x}"))
