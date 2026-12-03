@@ -80,7 +80,6 @@ where
         self.config.workflow_task_poller_behavior = Some(PollerBehavior::SimpleMaximum(1));
         self.config.task_types = WorkerTaskTypes::workflow_only();
         self.config.skip_client_worker_set_check = true;
-        self.config.replays_only = true;
         let historator = Historator::new(self.history_stream);
         let post_activate = historator.get_post_activate_hook();
         let shutdown_tok = historator.get_shutdown_setter();
@@ -289,6 +288,8 @@ impl Historator {
                 run_id: hist_info.orig_run_id().to_string(),
             };
             let mut resp = hist_info.into_poll_wft_response();
+            // An offline History has no new Workflow Task, even if it ends at a started event.
+            resp.previous_started_event_id = resp.started_event_id;
             resp.workflow_execution = Some(execution);
             self.last_delivered = Some(resp.task_token.clone().into());
             resp

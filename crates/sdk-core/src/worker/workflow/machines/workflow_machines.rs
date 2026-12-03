@@ -42,8 +42,7 @@ use crate::{
             },
             nondeterminism,
             streams::{
-                Phase, StreamRequest, TaskState, WorkflowStreamState, is_stream_marker,
-                peeked_marker,
+                StreamRequest, TaskState, WorkflowStreamState, is_stream_marker, peeked_marker,
             },
         },
     },
@@ -310,11 +309,6 @@ impl WorkflowMachines {
             &basics.workflow_id,
             &basics.run_id,
             config.stream_runtimes.clone(),
-            if config.replays_only {
-                Phase::ReplayOnly
-            } else {
-                Phase::Replaying
-            },
         );
         Self {
             last_history_from_server: basics.history,
@@ -442,7 +436,9 @@ impl WorkflowMachines {
                 }
                 self.local_activities.done_executing(seq);
             }
-            LocalResolution::Stream(resolution) => self.streams.resolve(resolution),
+            LocalResolution::Stream(resolution) => {
+                result_important = self.streams.resolve(resolution)
+            }
         }
         Ok(result_important)
     }
@@ -1106,9 +1102,13 @@ impl WorkflowMachines {
         if !self.replaying && !pending_jobs.is_empty() {
             self.update_only_task = !Self::has_non_update_jobs(pending_jobs);
         }
-        // Core must match recorded results before a live task starts unmatched work.
-        // A legacy query may already have consumed the started event of this task.
-        if !self.replaying && !self.update_only_task {
+        // An empty sequence ends replay. Only a new Workflow Task can start unmatched local
+        // work. A legacy query may have consumed its started event already.
+        if !self.replaying
+            && !self.update_only_task
+            && self.last_history_from_server.wft_started_id
+                > self.last_history_from_server.previous_wft_started_id
+        {
             self.streams.start_unrecorded_operations()?;
             let mut resps = vec![];
             for (k, mach) in self.all_machines.iter_mut() {
@@ -1872,7 +1872,10 @@ impl WorkflowMachines {
                         annotations
                     );
                 }
-                WFCommandVariant::AppendToStream(attrs) => self.streams.append(attrs)?,
+                WFCommandVariant::AppendToStream(attrs) => {
+                    self.streams
+                        .append(attrs, self.replaying || self.update_only_task)?;
+                }
             }
         }
         Ok(())
