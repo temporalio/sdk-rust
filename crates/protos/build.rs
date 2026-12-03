@@ -194,8 +194,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for prefix in SERDE_DERIVE_PREFIXES {
         builder = builder.type_attribute(*prefix, SERDE_ATTR);
     }
-    // A Stream marker's JSON has its `oneof` cases in snake case. This attribute is added after the
-    // loop above, which adds the serde derive. A serde attribute before the derive is a warning.
+    // A Stream marker's JSON has its `oneof` cases in snake case. The attribute must come after the
+    // serde derive that the loop above adds, or rustc warns.
     builder = builder.type_attribute(
         "coresdk.external_data.StreamAppendResult.result",
         "#[serde(rename_all = \"snake_case\")]",

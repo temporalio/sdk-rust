@@ -849,8 +849,8 @@ impl ManagedRun {
             if self.wfm.machines.outstanding_local_work() == 0 {
                 Ok(None)
             } else {
-                // A forced task for a call that waits on a Store in an outage would only add
-                // events. So the task fails at its heartbeat, and the server retries it.
+                // Forcing a task while a call waits out a Store outage would only add events. So
+                // the task fails at its heartbeat and the server retries it.
                 if heartbeat_timeout_pending && let Some(outage) = self.streams.outage() {
                     return Err(WFMachinesError::Stream(outage));
                 }
@@ -1027,14 +1027,14 @@ impl ManagedRun {
         self.task_buffer.has_tasks()
     }
 
-    /// Returns true if the run must replay from History before it can process the task `work`.
-    /// That's the case when both of these hold.
+    /// Returns true if the run must replay from History before it can process `work`. Both of
+    /// these must hold.
     ///
-    /// - `work` isn't the next task of the run's History. It replaces the task that the run holds,
-    ///   or its `previous_started_event_id` is above the last started event id that the run knows,
-    ///   so another Worker completed a task.
-    /// - The run has Stream work, which is a call with no result in a marker, a marker that History
-    ///   doesn't have yet, or a Stream marker in the events of `work`.
+    /// - `work` doesn't continue the run's History. Either it replaces the task that the run
+    ///   holds, or its `previous_started_event_id` is past the run's last started event, so
+    ///   another Worker completed a task.
+    /// - The run has Stream work. That's a call with no result in a marker, a marker that
+    ///   History doesn't have yet, or a Stream marker in the events of `work`.
     pub(super) fn stream_work_is_stale_for(&self, work: &PreparedWFT) -> bool {
         let machines = &self.wfm.machines;
         let update = &work.update;
@@ -1066,8 +1066,8 @@ impl ManagedRun {
         self.streams.cancel();
     }
 
-    /// Stops the Stream calls of the run, and evicts it. The run that replaces it processes `work`,
-    /// and replays from History what the other attempt or Worker recorded.
+    /// Stops the run's Stream calls and evicts it. The replacement run processes `work` and replays
+    /// what the other attempt or Worker recorded.
     pub(super) fn evict_for_stale_stream_work(&mut self, work: PermittedWFT) -> RunUpdateAct {
         // A broken run doesn't give lang a query, and a run with a legacy query must still answer
         // it before it's evicted.
@@ -1345,7 +1345,7 @@ impl ManagedRun {
         let workflow_id = self.wfm.machines.workflow_id.clone();
         let can_report_eviction =
             data.activation_was_eviction && self.wft.is_some() && !self.am_broken;
-        // An evicted run with an open Stream call completes its task, and doesn't let it time out.
+        // An evicted run with an open Stream call completes its task rather than let it time out.
         let stream_calls_open = self.wfm.machines.streams_need_next_task();
         let mut machines_wft_response = self.wfm.prepare_for_wft_response();
         let eviction_has_output = can_report_eviction

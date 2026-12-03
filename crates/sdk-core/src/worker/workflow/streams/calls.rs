@@ -243,8 +243,8 @@ impl WorkflowStreamState {
         Ok(())
     }
 
-    /// Handles the event of a marker. Each entry of the markers of its task must already have its
-    /// call, and Workflow code must have its result.
+    /// Handles a marker event. Every entry in the task's markers must already have its call, and
+    /// Workflow code must have its result.
     pub(crate) fn marker_recorded(
         &mut self,
         data: &StreamAppendMarkerData,
