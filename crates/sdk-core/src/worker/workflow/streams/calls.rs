@@ -866,20 +866,22 @@ mod tests {
         let mut live = calls(Phase::Live, 3);
         for seq in 1..=2 {
             live.append(append(seq, "s")).unwrap();
+        }
+        let origin = live.take_completion_marker().unwrap();
+        assert!(origin.appends.is_empty());
+        next_task(&mut live, 7);
+        live.marker_recorded(&origin).unwrap();
+        for seq in 1..=2 {
             finish(&mut live, CallKey::Append(seq), None);
         }
         assert_eq!(jobs(&mut live, 0), ["append 1", "append 2"]);
         let batch = live.take_marker().unwrap();
-        live.command_record_marker(&batch).unwrap();
         assert_eq!(live.outstanding(), 0);
         assert!(!live.needs_next_task());
         assert_eq!(live.take_completion_marker(), None);
 
-        live.append(append(3, "s")).unwrap();
-        let origin = live.take_completion_marker().unwrap();
-        assert_eq!(origin.pending_origin.unwrap().first_seq, 3);
-        live.marker_recorded(&origin).unwrap();
         live.stop_for_terminal();
+        live.command_record_marker(&batch).unwrap();
         live.marker_recorded(&batch).unwrap();
         assert!(live.marker_recorded(&batch).is_err());
     }
@@ -976,9 +978,6 @@ mod tests {
             .map(|(_, job)| job)
             .collect();
             let marker = self.calls.take_marker();
-            if let Some(data) = &marker {
-                self.calls.command_record_marker(data)?;
-            }
             self.activation += 1;
             for command in commands {
                 match command {
@@ -988,6 +987,9 @@ mod tests {
                         self.ended = true;
                     }
                 }
+            }
+            if let Some(data) = &marker {
+                self.calls.command_record_marker(data)?;
             }
             Ok((jobs, marker))
         }
