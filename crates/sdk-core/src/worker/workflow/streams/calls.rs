@@ -1289,6 +1289,11 @@ mod tests {
         /// Fails the current task. A new run replays History and goes live in the next attempt.
         fn retry(&mut self) {
             self.seen.failed_tasks += 1;
+            // The server writes the failure of a first attempt, so the second attempt starts at a
+            // new event. Each later attempt has the events of the second one.
+            if self.task_attempt.attempt.attempt == 1 {
+                self.task_attempt.attempt.started_event_id += 3;
+            }
             self.run.calls.stop();
             self.in_flight.clear();
             self.deferred.clear();
