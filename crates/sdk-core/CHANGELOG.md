@@ -55,6 +55,8 @@ relevant information.
   one. Activity tasks report it in `Start.local_activity_origin`.
 
 ### Fixed
+* A replay Worker no longer runs a Local Activity for a History that ends in an unfinished
+  Workflow Task. It reports the last completed Workflow Task as the started one.
 * A failed History fetch for an uncached legacy query no longer sends its token to the Workflow
   Task failure RPC, which the server rejects.
 * Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,
