@@ -41,7 +41,6 @@ impl fmt::Display for CallKey {
 
 #[derive(Default)]
 struct ReplayResults {
-    pending_origin: Option<StreamAppendOrigin>,
     // A marker can arrive before Workflow code issues its command.
     unmatched: HashMap<u32, StreamAppendResult>,
     ready: BTreeSet<(u64, CallKey)>,
@@ -93,6 +92,8 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     stopped: bool,
     task: TaskState,
     appends: BTreeMap<u32, StreamAppendMachine>,
+    // Workflow code may end the run after receiving its result and before History records it.
+    notified_appends: BTreeMap<u32, StreamAppendMachine>,
     /// The appends of each Stream, in the order that they were queued. Only the head runs.
     queues: HashMap<(String, String), VecDeque<CallKey>>,
     last_append: u32,
@@ -125,6 +126,7 @@ impl WorkflowStreamState {
             stopped: false,
             task: TaskState::NoTask,
             appends: BTreeMap::new(),
+            notified_appends: BTreeMap::new(),
             queues: HashMap::new(),
             last_append: 0,
             done: BTreeSet::new(),
@@ -229,9 +231,6 @@ impl WorkflowStreamState {
 
     /// Holds the entries of a marker from History, each for its call.
     pub(crate) fn peeked(&mut self, data: StreamAppendMarkerData) -> Result<(), WFMachinesError> {
-        if let Some(origin) = data.pending_origin {
-            self.replay.pending_origin = Some(origin);
-        }
         for append in data.appends {
             let seq = append.seq;
             if let Some(machine) = self.appends.get_mut(&seq) {
@@ -246,9 +245,28 @@ impl WorkflowStreamState {
 
     /// Handles the event of a marker. Each entry of the markers of its task must already have its
     /// call, and Workflow code must have its result.
-    pub(crate) fn marker_recorded(&mut self) -> Result<(), WFMachinesError> {
+    pub(crate) fn marker_recorded(
+        &mut self,
+        data: &StreamAppendMarkerData,
+    ) -> Result<(), WFMachinesError> {
         self.replay.validate_consumed()?;
-        if let Some(origin) = self.replay.pending_origin.take() {
+        let mut seen = HashSet::new();
+        for entry in &data.appends {
+            if !seen.insert(entry.seq) {
+                return Err(second("result", CallKey::Append(entry.seq)));
+            }
+            if !self
+                .notified_appends
+                .get(&entry.seq)
+                .is_some_and(StreamAppendMachine::waiting_for_marker)
+            {
+                return Err(WFMachinesError::Nondeterminism(format!(
+                    "History records Stream append {} before its result or after its marker",
+                    entry.seq
+                )));
+            }
+        }
+        if let Some(origin) = data.pending_origin {
             if origin.last_seq > self.last_append {
                 return Err(WFMachinesError::Nondeterminism(format!(
                     "History has a pending Stream append {} that Workflow code never issued",
@@ -268,6 +286,30 @@ impl WorkflowStreamState {
                     append.restore_origin(task);
                 }
             }
+        }
+        for entry in &data.appends {
+            self.notified_appends
+                .remove(&entry.seq)
+                .expect("A validated append is present")
+                .marker_recorded();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn command_record_marker(
+        &mut self,
+        data: &StreamAppendMarkerData,
+    ) -> Result<(), WFMachinesError> {
+        for entry in &data.appends {
+            self.notified_appends
+                .get_mut(&entry.seq)
+                .ok_or_else(|| {
+                    WFMachinesError::Nondeterminism(format!(
+                        "A Stream marker has no append {}",
+                        entry.seq
+                    ))
+                })?
+                .command_record_marker()?;
         }
         Ok(())
     }
@@ -391,6 +433,7 @@ impl WorkflowStreamState {
     pub(crate) fn stop(&mut self) {
         self.stop_for_terminal();
         self.task = TaskState::NoTask;
+        self.notified_appends.clear();
         self.replay = ReplayResults::default();
         self.marker = StreamAppendMarkerData::default();
         self.marked = false;
@@ -404,6 +447,7 @@ impl WorkflowStreamState {
             .remove(&seq)
             .expect("A ready append has a machine");
         let (job, entry) = append.deliver(index);
+        self.notified_appends.insert(seq, append);
         if let Some(entry) = entry {
             self.marker.appends.push(entry);
             self.marked = true;
@@ -804,17 +848,40 @@ mod tests {
         assert_eq!(original.len(), 2);
 
         let mut replay = calls(Phase::Replaying, 15);
-        replay.peeked(first).unwrap();
+        replay.peeked(first.clone()).unwrap();
         replay.append(append(1, "s")).unwrap();
-        replay.marker_recorded().unwrap();
-        replay.peeked(second).unwrap();
+        replay.marker_recorded(&first).unwrap();
+        replay.peeked(second.clone()).unwrap();
         replay.append(append(2, "t")).unwrap();
-        replay.marker_recorded().unwrap();
-        replay.peeked(heartbeat).unwrap();
-        replay.marker_recorded().unwrap();
+        replay.marker_recorded(&second).unwrap();
+        replay.peeked(heartbeat.clone()).unwrap();
+        replay.marker_recorded(&heartbeat).unwrap();
         assert!(requests(&mut replay).is_empty());
         replay.start_unrecorded_operations().unwrap();
         assert_eq!(requests(&mut replay), original);
+    }
+
+    #[test]
+    fn a_terminal_command_keeps_the_result_batch_until_history_records_it() {
+        let mut live = calls(Phase::Live, 3);
+        for seq in 1..=2 {
+            live.append(append(seq, "s")).unwrap();
+            finish(&mut live, CallKey::Append(seq), None);
+        }
+        assert_eq!(jobs(&mut live, 0), ["append 1", "append 2"]);
+        let batch = live.take_marker().unwrap();
+        live.command_record_marker(&batch).unwrap();
+        assert_eq!(live.outstanding(), 0);
+        assert!(!live.needs_next_task());
+        assert_eq!(live.take_completion_marker(), None);
+
+        live.append(append(3, "s")).unwrap();
+        let origin = live.take_completion_marker().unwrap();
+        assert_eq!(origin.pending_origin.unwrap().first_seq, 3);
+        live.marker_recorded(&origin).unwrap();
+        live.stop_for_terminal();
+        live.marker_recorded(&batch).unwrap();
+        assert!(live.marker_recorded(&batch).is_err());
     }
 
     #[test]
@@ -909,6 +976,9 @@ mod tests {
             .map(|(_, job)| job)
             .collect();
             let marker = self.calls.take_marker();
+            if let Some(data) = &marker {
+                self.calls.command_record_marker(data)?;
+            }
             self.activation += 1;
             for command in commands {
                 match command {
@@ -953,8 +1023,10 @@ mod tests {
         let mut replayed = vec![];
         let mut sent_in = None;
         for (index, task) in history.iter().enumerate() {
-            if index > 0 && !history[index - 1].markers.is_empty() {
-                run.calls.marker_recorded()?;
+            if index > 0 {
+                for marker in &history[index - 1].markers {
+                    run.calls.marker_recorded(marker)?;
+                }
             }
             // Core peeks the markers that the task's completion recorded before it activates.
             for marker in &task.markers {
@@ -986,8 +1058,10 @@ mod tests {
             assert!(requests.is_empty(), "seed {seed}: {requests:?}");
             replayed.push(activations);
         }
-        if history.last().is_some_and(|task| !task.markers.is_empty()) {
-            run.calls.marker_recorded()?;
+        if let Some(task) = history.last() {
+            for marker in &task.markers {
+                run.calls.marker_recorded(marker)?;
+            }
         }
         run.activation = 0;
         run.calls.start_unrecorded_operations()?;
@@ -1082,8 +1156,10 @@ mod tests {
 
         fn start_task(&mut self) {
             self.run.calls.set_task(TaskState::Open(self.task_attempt));
-            if (self.history.last()).is_some_and(|task| !task.markers.is_empty()) {
-                self.run.calls.marker_recorded().unwrap();
+            if let Some(task) = self.history.last() {
+                for marker in &task.markers {
+                    self.run.calls.marker_recorded(marker).unwrap();
+                }
             }
             self.run.activation = 0;
             for resolution in std::mem::take(&mut self.deferred) {
@@ -1685,7 +1761,7 @@ mod tests {
         replay.append(append(1, "s")).unwrap();
         replay.peeked(marker(0, 1, "s")).unwrap();
         assert_eq!(jobs(&mut replay, 0), ["append 1"]);
-        replay.marker_recorded().unwrap();
+        replay.marker_recorded(&marker(0, 1, "s")).unwrap();
         replay.append(append(2, "t")).unwrap();
         assert!(replay.take_requests().is_empty());
     }
