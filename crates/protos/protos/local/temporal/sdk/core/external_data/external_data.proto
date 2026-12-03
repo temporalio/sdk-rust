@@ -37,17 +37,6 @@ message LocalActivityMarkerData {
   coresdk.common.LocalActivityOrigin local_activity_origin = 9;
 }
 
-// The data of a `core_local_activity_origins` marker. It lists the local activities that a
-// workflow task scheduled and that had no result when the task completed. A replay gives them
-// their origin from this marker, because their result marker doesn't exist yet. Each local
-// activity is in at most one of these markers.
-message PendingLocalActivityOrigins {
-  // The `previous_started_event_id` of the workflow task that scheduled them.
-  int64 workflow_task_id = 1;
-  // The sequence numbers of the local activities.
-  repeated uint32 seqs = 2;
-}
-
 message PatchedMarkerData {
   // The patch id
   string id = 1;

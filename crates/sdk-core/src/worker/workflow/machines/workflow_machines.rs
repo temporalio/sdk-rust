@@ -58,24 +58,19 @@ use temporalio_common::{
     protos::{
         VERSION_SEARCH_ATTR_KEY,
         coresdk::{
-            AsJsonPayloadExt, FromJsonPayloadExt,
             common::{LocalActivityOrigin, NamespacedWorkflowExecution, VersioningIntent},
-            external_data::PendingLocalActivityOrigins,
             workflow_activation::{
                 self, NotifyHasPatch, UpdateRandomSeed, WorkflowActivation, workflow_activation_job,
             },
             workflow_commands::{ContinueAsNewWorkflowExecution, update_response},
         },
         temporal::api::{
-            command::v1::{
-                Command as ProtoCommand, RecordMarkerCommandAttributes,
-                command::Attributes as ProtoCmdAttrs,
-            },
+            command::v1::{Command as ProtoCommand, command::Attributes as ProtoCmdAttrs},
             common::v1::SearchAttributes,
             enums::v1::EventType,
             history::v1::{HistoryEvent, history_event},
             protocol::v1::{Message as ProtocolMessage, message::SequencingId},
-            sdk::v1::WorkflowTaskCompletedMetadata,
+            sdk::v1::{PendingLocalActivities, WorkflowTaskCompletedMetadata},
         },
     },
     worker::WorkerDeploymentVersion,
@@ -87,8 +82,6 @@ slotmap::new_key_type! { struct MachineKey; }
 
 /// The maximum number of failed workflow tasks in a local activity start.
 const MAX_FAILED_WFTS: usize = 100;
-
-const LOCAL_ACTIVITY_ORIGINS: &str = "core_local_activity_origins";
 
 /// One workflow task attempt, from its scheduled and started events.
 #[derive(Clone, Copy, Debug, Default)]
@@ -903,6 +896,16 @@ impl WorkflowMachines {
                 self.handle_protocol_message(msg)?;
             }
 
+            if let Some(history_event::Attributes::WorkflowTaskCompletedEventAttributes(wtc)) =
+                &event.attributes
+                && let Some(pending) = wtc
+                    .sdk_metadata
+                    .as_ref()
+                    .and_then(|m| m.pending_local_activities.as_ref())
+            {
+                self.restore_local_activity_origins(pending)?;
+            }
+
             if do_handle_event {
                 let eho = self.handle_event(
                     HistEventData {
@@ -1130,28 +1133,6 @@ impl WorkflowMachines {
     ) -> Result<EventHandlingOutcome> {
         let event = &event_dat.event;
 
-        if let Some(history_event::Attributes::MarkerRecordedEventAttributes(marker)) =
-            &event.attributes
-            && marker.marker_name == LOCAL_ACTIVITY_ORIGINS
-        {
-            let data = marker
-                .details
-                .get("data")
-                .and_then(|d| d.payloads.first())
-                .ok_or_else(|| fatal!("Local Activity origins marker has no data"))?;
-            let origins = PendingLocalActivityOrigins::from_json_payload(data)
-                .map_err(|e| fatal!("Invalid Local Activity origins marker: {e}"))?;
-            for seq in origins.seqs {
-                let key = self.get_machine_key(CommandID::LocalActivity(seq))?;
-                let Machines::LocalActivityMachine(lam) = self.machine_mut(key) else {
-                    return Err(nondeterminism!(
-                        "Local Activity {seq} in origins marker has no matching schedule"
-                    ));
-                };
-                lam.restore_origin(origins.workflow_task_id);
-            }
-            return Ok(EventHandlingOutcome::Normal);
-        }
         if event.is_local_activity_marker() {
             let deets = event
                 .extract_local_activity_marker_data()
@@ -1304,6 +1285,22 @@ impl WorkflowMachines {
     /// already an event corresponding to the result of some protocol message which would have
     /// existed to create that result.
     #[instrument(skip(self))]
+    /// Gives the Local Activities that a completed task left without a result the origin that
+    /// they had when that task scheduled them. A live run already has the origin, so this changes
+    /// nothing there.
+    fn restore_local_activity_origins(&mut self, pending: &PendingLocalActivities) -> Result<()> {
+        for &seq in &pending.seqs {
+            let key = self.get_machine_key(CommandID::LocalActivity(seq))?;
+            let Machines::LocalActivityMachine(lam) = self.machine_mut(key) else {
+                return Err(nondeterminism!(
+                    "Local Activity {seq} in the task completion metadata has no matching schedule"
+                ));
+            };
+            lam.restore_origin(pending.workflow_task_id);
+        }
+        Ok(())
+    }
+
     fn handle_protocol_message(&mut self, message: IncomingProtocolMessage) -> Result<()> {
         static SEQIDERR: &str = "Update request messages must contain an event sequencing id! \
                                  This is a server bug.";
@@ -1975,32 +1972,21 @@ pub(crate) struct MachinesWFTResponseContent<'a> {
 }
 
 impl MachinesWFTResponseContent<'_> {
-    /// A task heartbeat can complete before an Activity result exists. Preserve where each
-    /// outstanding Activity was scheduled before replay can combine that task with a later one.
+    /// A task heartbeat can complete before an Activity result exists. The task completion
+    /// records where each of those Activities was scheduled, so a replay gives them the same
+    /// origin, also if it combines this task with a later one.
     ///
-    /// The marker isn't written at every completion. Core writes it only when the task completes
-    /// while first attempts that this task scheduled still have no result, and each Local
-    /// Activity is in at most one marker. A heartbeat task that scheduled nothing writes none.
-    pub(crate) fn take_local_activity_origins(&mut self) -> Option<ProtoCommand> {
+    /// The completion metadata has this only when first attempts that this task scheduled still
+    /// have no result, and each Local Activity is in at most one completion.
+    pub(crate) fn take_local_activity_origins(&mut self) -> Option<PendingLocalActivities> {
         let seqs = self.me.local_activity_data.take_pending_origins();
         if seqs.is_empty() || self.me.workflow_is_finished() {
             return None;
         }
-        let origins = PendingLocalActivityOrigins {
+        Some(PendingLocalActivities {
             workflow_task_id: self.me.last_history_from_server.previous_wft_started_id,
             seqs: seqs.into_iter().collect(),
-        };
-        let data = origins
-            .as_json_payload()
-            .expect("Integer fields encode as JSON");
-        Some(
-            ProtoCmdAttrs::RecordMarkerCommandAttributes(RecordMarkerCommandAttributes {
-                marker_name: LOCAL_ACTIVITY_ORIGINS.to_string(),
-                details: [("data".to_string(), data.into())].into(),
-                ..Default::default()
-            })
-            .into(),
-        )
+        })
     }
 
     pub(crate) fn commands(&self) -> Peekable<impl Iterator<Item = ProtoCommand> + '_> {

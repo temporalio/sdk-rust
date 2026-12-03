@@ -1281,14 +1281,13 @@ impl ManagedRun {
                 && machines_wft_response.only_rejects_updates();
             // Broken evictions cannot pass should_respond or contain query responses. Keep this
             // fallback to avoid sending buffered output if those invariants regress.
-            let (commands, messages) = if self.am_broken && data.activation_was_eviction {
+            let (commands, messages, pending_local_activities) = if self.am_broken
+                && data.activation_was_eviction
+            {
                 dbg_panic!("Attempted to report a successful completion for a broken evicted run");
-                (vec![], vec![])
+                (vec![], vec![], None)
             } else {
                 let mut commands: Vec<_> = machines_wft_response.commands().collect();
-                if let Some(marker) = machines_wft_response.take_local_activity_origins() {
-                    commands.insert(0, marker);
-                }
                 // The server already has the replayed task that lang's queued commands came from,
                 // so sending them again would repeat or contradict its history. Core pushes the
                 // forced FailWorkflow after anything lang queued.
@@ -1300,10 +1299,16 @@ impl ManagedRun {
                 {
                     commands = vec![commands.swap_remove(fail_ix)];
                 }
-                (commands, machines_wft_response.messages())
+                (
+                    commands,
+                    machines_wft_response.messages(),
+                    machines_wft_response.take_local_activity_origins(),
+                )
             };
 
             let attempt = self.wft.as_ref().map(|t| t.info.attempt).unwrap_or(1);
+            let mut sdk_metadata = machines_wft_response.metadata_for_complete();
+            sdk_metadata.pending_local_activities = pending_local_activities;
             ActivationCompleteOutcome::ReportWFTSuccess(ServerCommandsWithWorkflowInfo {
                 task_token: data.task_token,
                 workflow_id,
@@ -1312,7 +1317,7 @@ impl ManagedRun {
                     commands,
                     messages,
                     query_responses,
-                    sdk_metadata: machines_wft_response.metadata_for_complete(),
+                    sdk_metadata,
                     versioning_behavior: data.versioning_behavior,
                     attempt,
                 },

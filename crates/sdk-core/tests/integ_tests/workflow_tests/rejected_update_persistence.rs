@@ -240,11 +240,11 @@ async fn rejected_update_on_forced_task_replays_real_history(
                 EventType::WorkflowTaskScheduled,
                 "rejected-update-only tasks must not advance workflow code",
             );
-            assert!(!events.iter().any(|e| matches!(
-                e.attributes.as_ref(),
-                Some(Attributes::MarkerRecordedEventAttributes(attrs))
-                    if attrs.marker_name == "core_local_activity"
-            )));
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| e.event_type() == EventType::MarkerRecorded)
+            );
         }
         assert!(
             !events
