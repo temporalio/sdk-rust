@@ -430,6 +430,10 @@ where
                     let target_pollers = Some(report_handle.target_pollers());
                     let capabilities = capabilities.clone();
                     let poll_task = tokio::spawn(async move {
+                        // Shutdown may begin while this poll is waiting to start.
+                        if shutdown.is_cancelled() {
+                            return;
+                        }
                         let r = if capabilities.graceful_poll_shutdown() {
                             pf(timeout_override, target_pollers).await
                         } else {
@@ -1080,6 +1084,49 @@ mod tests {
 
         // Should not see error, unwraps should get empty response
         pb.poll().await.unwrap().unwrap();
+        pb.shutdown().await;
+    }
+
+    #[rstest]
+    #[case::legacy(false, None)]
+    #[case::legacy_delayed_interrupt(false, Some(Duration::from_secs(60)))]
+    #[case::graceful(true, None)]
+    #[tokio::test]
+    async fn shutdown_before_spawned_poll_starts_does_not_poll(
+        #[case] graceful: bool,
+        #[case] interrupt_wait: Option<Duration>,
+    ) {
+        let mut mock_client = mock_manual_worker_client();
+        mock_client.expect_poll_workflow_task().times(0);
+
+        let shutdown = CancellationToken::new();
+        let shutdown_on_reservation = shutdown.clone();
+        let previous_interrupt = POLL_SHUTDOWN_INTERRUPT.with(|v| v.replace(interrupt_wait));
+        let pb = LongPollBuffer::new_workflow_task(
+            Arc::new(mock_client),
+            "sometq".to_string(),
+            None,
+            PollerBehavior::SimpleMaximum(1),
+            fixed_size_permit_dealer(1),
+            shutdown,
+            Some(move |active| {
+                if active == 1 {
+                    // The reservation callback makes the shutdown-before-start race deterministic.
+                    shutdown_on_reservation.cancel();
+                }
+            }),
+            WorkflowTaskOptions {
+                wft_poller_shared: None,
+            },
+            PollerHeartbeatState::default(),
+            Arc::new(NamespaceCapabilities::resolved(Capabilities {
+                worker_poll_complete_on_shutdown: graceful,
+                ..Default::default()
+            })),
+        );
+        POLL_SHUTDOWN_INTERRUPT.with(|v| v.replace(previous_interrupt));
+
+        assert!(pb.poll().await.is_none());
         pb.shutdown().await;
     }
 
