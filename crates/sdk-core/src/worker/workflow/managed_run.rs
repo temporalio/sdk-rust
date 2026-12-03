@@ -279,8 +279,6 @@ impl ManagedRun {
             }
             r
         };
-        self.streams
-            .dispatch(self.wfm.machines.drain_stream_requests());
 
         if activation.jobs.is_empty() {
             if self.wfm.machines.outstanding_local_work() > 0 {
@@ -717,11 +715,6 @@ impl ManagedRun {
                 });
         }
 
-        // History gets no marker from a failed task, so Workflow code must not get any of its
-        // Stream results.
-        if !is_no_report_query_fail {
-            self.stop_streams();
-        }
         self.reply_to_complete(
             ActivationCompleteOutcome::ReportWFTFail(Box::new(FailedActivationWFTReport::new(
                 tt,
@@ -843,8 +836,6 @@ impl ManagedRun {
             let mut new_local_acts = self.wfm.drain_queued_local_activities();
             self.stamp_dispatching_task(&mut new_local_acts);
             self.sink_la_requests(new_local_acts)?;
-            self.streams
-                .dispatch(self.wfm.machines.drain_stream_requests());
 
             if self.wfm.machines.outstanding_local_work() == 0 {
                 Ok(None)
@@ -956,8 +947,6 @@ impl ManagedRun {
             return self._check_more_activations();
         }
         self.wfm.notify_of_local_result(res)?;
-        self.streams
-            .dispatch(self.wfm.machines.drain_stream_requests());
         if self.activation.is_none() {
             self._check_more_activations()
         } else {
@@ -1027,21 +1016,13 @@ impl ManagedRun {
         self.task_buffer.has_tasks()
     }
 
-    /// Returns true if the run must replay from History before it can process `work`. Both of
-    /// these must hold.
-    ///
-    /// - `work` doesn't continue the run's History. Either it replaces the task that the run
-    ///   holds, or its `previous_started_event_id` is past the run's last started event, so
-    ///   another Worker completed a task.
-    /// - The run has Stream work. That's a call with no result in a marker, a marker that
-    ///   History doesn't have yet, or a Stream marker in the events of `work`.
+    /// Returns true if `work` doesn't continue the run's History and has a Stream marker. The run
+    /// must then replay from History, because it can't take a result that another Worker recorded.
     pub(super) fn stream_work_is_stale_for(&self, work: &PreparedWFT) -> bool {
         let machines = &self.wfm.machines;
         let update = &work.update;
-        // The server hands out a task only after the previous one is over. So a task that arrives
-        // while the run still holds an unreported one replaces it, whatever its started event id.
-        // `awaiting_next_wft` is already set while lang answers attached queries. A replacing task
-        // then waits, and the held task's completion gets `NotFound`, which also replays the run.
+        // The server gives out a task only after the one before it is over, so this task replaces
+        // an unreported one. A run that answers attached queries waits, and gets `NotFound` later.
         let replaces_held_task = self.wft.is_some()
             && !self.wfm.awaiting_next_wft
             && !self.pending_work_is_legacy_query()
@@ -1055,10 +1036,10 @@ impl ManagedRun {
                 ]
             })
             .fold(machines.get_last_wft_started_id(), i64::max);
+        // Another Worker completed a task if the events of `work` start after the run's last one.
         let after_other_tasks = update.is_real() && update.previous_wft_started_id > held;
         (replaces_held_task || after_other_tasks)
-            && (machines.has_unrecorded_stream_work()
-                || update.get_events().iter().any(is_stream_marker))
+            && update.get_events().iter().any(is_stream_marker)
     }
 
     fn stop_streams(&mut self) {
@@ -1181,6 +1162,8 @@ impl ManagedRun {
                         }
                     }
                 }
+                self.streams
+                    .dispatch(self.wfm.machines.drain_stream_requests());
                 let r = match maybe_act {
                     Some(ActivationOrAuto::LangActivation(activation)) => {
                         if activation.jobs.is_empty() {
@@ -2405,29 +2388,14 @@ mod tests {
             })
         }
 
-        #[rstest]
-        fn a_trailing_signal_has_no_workflow_task_for_local_work(
-            #[values(false, true)] completed_task: bool,
-        ) {
+        #[test]
+        fn a_trailing_signal_has_no_workflow_task_for_local_work() {
             let mut history = TestHistoryBuilder::default();
             history.add_by_type(EventType::WorkflowExecutionStarted);
-            if completed_task {
-                history.add_workflow_task_scheduled_and_started();
-                history.add_workflow_task_completed();
-            } else {
-                history.add_workflow_task_scheduled();
-            }
+            history.add_workflow_task_scheduled();
             history.add_we_signaled("go", vec![]);
             let mut replay = manager(&history);
-            let mut activation = replay.get_next_activation().unwrap();
-            if !activation
-                .jobs
-                .iter()
-                .any(|j| matches!(j.variant, Some(Variant::SignalWorkflow(_))))
-            {
-                replay.push_commands_and_iterate(vec![]).unwrap();
-                activation = replay.get_next_activation().unwrap();
-            }
+            let activation = replay.get_next_activation().unwrap();
             assert!(
                 activation
                     .jobs

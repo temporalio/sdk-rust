@@ -7,11 +7,10 @@ use super::{
 };
 use crate::worker::workflow::{
     WFMachinesError,
-    activation_order::ResultActivation,
     machines::stream_append_state_machine::{AppendPlacement, StreamAppendMachine},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fmt,
 };
 use temporalio_common::protos::coresdk::{
@@ -55,33 +54,16 @@ impl ReplayResults {
         Ok(())
     }
 
-    fn has_due_result(&self, group: ResultActivation) -> bool {
-        self.ready
-            .first()
-            .is_some_and(|(index, _)| group.stream_is_due(*index))
+    fn has_due_result(&self, activation: u64) -> bool {
+        (self.ready.first()).is_some_and(|(index, _)| *index <= activation)
     }
 
-    fn take_due_result(&mut self, group: ResultActivation) -> Option<(u64, CallKey)> {
-        if self.has_due_result(group) {
+    fn take_due_result(&mut self, activation: u64) -> Option<(u64, CallKey)> {
+        if self.has_due_result(activation) {
             self.ready.pop_first()
         } else {
             None
         }
-    }
-
-    fn validate_consumed(&self) -> Result<(), WFMachinesError> {
-        if let Some(seq) = self.unmatched.keys().min() {
-            return Err(WFMachinesError::Nondeterminism(format!(
-                "History has a result of Stream {} that Workflow code never issued",
-                CallKey::Append(*seq)
-            )));
-        }
-        if let Some((_, call)) = self.ready.first() {
-            return Err(WFMachinesError::Nondeterminism(format!(
-                "History has a result of Stream {call} that Workflow code never got"
-            )));
-        }
-        Ok(())
     }
 }
 
@@ -201,33 +183,41 @@ impl WorkflowStreamState {
             return false;
         }
         let queue = key(append.stream());
-        let call = CallKey::Append(seq);
-        self.done.insert(call);
-        self.leave_queue(&queue, call);
+        self.done.insert(CallKey::Append(seq));
+        // Only the head of a queue runs, so this call is the head, and the next one can start.
+        if let Some(calls) = self.queues.get_mut(&queue) {
+            calls.pop_front();
+            if calls.is_empty() {
+                self.queues.remove(&queue);
+            }
+        }
+        self.start_head(&queue);
         true
     }
 
-    pub(in crate::worker::workflow) fn has_jobs(&self, group: ResultActivation) -> bool {
+    /// Returns true if the activation with the index `activation` has a Stream result to give.
+    pub(in crate::worker::workflow) fn has_jobs(&self, activation: u64) -> bool {
         // A run that stopped its calls gives no result, even one that History has.
         !self.stopped
-            && (self.replay.has_due_result(group) || (self.task.is_open() && !self.done.is_empty()))
+            && (self.replay.has_due_result(activation)
+                || (self.task.is_open() && !self.done.is_empty()))
     }
 
     pub(in crate::worker::workflow) fn take_jobs(
         &mut self,
-        group: ResultActivation,
-    ) -> Vec<(u64, workflow_activation_job::Variant)> {
+        activation: u64,
+    ) -> Vec<workflow_activation_job::Variant> {
         // Another job can ask for an activation after the last command dropped the calls.
         if self.stopped {
             return vec![];
         }
         let mut jobs = vec![];
-        while let Some((index, call)) = self.replay.take_due_result(group) {
-            jobs.push((index, self.deliver(call, index)));
+        while let Some((index, call)) = self.replay.take_due_result(activation) {
+            jobs.push(self.deliver(call, index));
         }
         if self.task.is_open() {
             while let Some(call) = self.done.pop_first() {
-                jobs.push((group.index, self.deliver(call, group.index)));
+                jobs.push(self.deliver(call, activation));
             }
         }
         jobs
@@ -253,7 +243,6 @@ impl WorkflowStreamState {
         &mut self,
         data: &StreamAppendMarkerData,
     ) -> Result<(), WFMachinesError> {
-        self.replay.validate_consumed()?;
         for entry in &data.appends {
             if !self
                 .notified_appends
@@ -314,7 +303,8 @@ impl WorkflowStreamState {
         Ok(())
     }
 
-    /// Starts unmatched calls after replay. Calls from a completed task keep its original stamp.
+    /// Starts the calls that History has no result for. A call that a completed task issued keeps
+    /// that task as its origin.
     pub(crate) fn start_unrecorded_operations(&mut self) -> Result<(), WFMachinesError> {
         // Implicit and explicit refs can share a queue, so both must enter it in seq order.
         for (&seq, append) in &mut self.appends {
@@ -329,21 +319,15 @@ impl WorkflowStreamState {
         Ok(())
     }
 
-    /// Drops each call at a command that ends the Workflow, as Core drops a Local Activity there.
-    /// The markers keep the results that Workflow code already got in the task.
-    pub(crate) fn stop_for_terminal(&mut self) {
-        let mut unsent = HashSet::new();
-        self.requests.retain(|request| match request {
-            Request::Run(call) => {
-                unsent.insert(call.call_id);
-                false
-            }
-            Request::Stop(_) => true,
-        });
+    /// Drops each call, as Core drops a Local Activity at a command that ends the Workflow. The
+    /// markers keep the results that Workflow code already got in the task.
+    pub(crate) fn stop(&mut self) {
+        // A call that Core didn't send yet must not start.
+        self.requests
+            .retain(|request| matches!(request, Request::Stop(_)));
         let running = std::mem::take(&mut self.appends)
             .into_values()
-            .filter_map(StreamAppendMachine::stop)
-            .filter(|call_id| !unsent.contains(call_id));
+            .filter_map(|append| append.call_id());
         self.requests.extend(running.map(Request::Stop));
         self.stopped = true;
         self.queues.clear();
@@ -353,12 +337,6 @@ impl WorkflowStreamState {
     /// Returns true while a call has no result in a marker, so the run needs another task.
     pub(crate) fn needs_next_task(&self) -> bool {
         !self.appends.is_empty()
-    }
-
-    /// Returns true if the current task gave a live result, so it has a marker that History doesn't
-    /// have yet.
-    pub(crate) fn has_marker(&self) -> bool {
-        self.marked
     }
 
     /// Returns the number of live calls that hold the task open, as a Local Activity does.
@@ -371,14 +349,6 @@ impl WorkflowStreamState {
 
     pub(crate) fn next_ready_activation(&self) -> Option<u64> {
         self.replay.ready.first().map(|(at, _)| *at)
-    }
-
-    pub(crate) fn first_held_activation(&self) -> Option<u64> {
-        self.replay
-            .unmatched
-            .values()
-            .map(|entry| entry.activation_index)
-            .min()
     }
 
     /// Returns the marker of the live results that the last [`Self::take_jobs`] gave, if it gave
@@ -407,8 +377,8 @@ impl WorkflowStreamState {
         })
     }
 
-    /// A completed task can leave a Store write in flight. A new worker needs its original stamp
-    /// to resend the same request even if the Store wrote it before the response was lost.
+    /// Returns the marker of a completion that leaves an append open. A new Worker resends the
+    /// append with the origin of that task, so the Store can recognize the request.
     pub(crate) fn take_completion_marker(&mut self) -> Option<StreamAppendMarkerData> {
         if self.done.is_empty() && self.outstanding() == 0 {
             return None;
@@ -428,18 +398,6 @@ impl WorkflowStreamState {
         std::mem::take(&mut self.requests)
     }
 
-    /// Drops every call, the marker of the activation and the entries of History, and leaves the
-    /// run with no task, as a failed task does. The run records no call after this.
-    pub(crate) fn stop(&mut self) {
-        self.stop_for_terminal();
-        self.task = TaskState::NoTask;
-        self.notified_appends.clear();
-        self.replay = ReplayResults::default();
-        self.marker = StreamAppendMarkerData::default();
-        self.marked = false;
-        self.requests.clear();
-    }
-
     fn deliver(&mut self, call: CallKey, index: u64) -> workflow_activation_job::Variant {
         let CallKey::Append(seq) = call;
         let mut append = self
@@ -455,9 +413,8 @@ impl WorkflowStreamState {
         job.into()
     }
 
-    /// Starts the call at the head of each queue, once the run is live and its task is open. It
-    /// runs only when the task opens and at go-live, because any other change starts the head of
-    /// its own queue.
+    /// Starts the head of each queue, when the task opens and when the run goes live. Any other
+    /// change starts the head of its own queue.
     fn start_heads(&mut self) {
         if !self.task.is_open() {
             return;
@@ -487,24 +444,6 @@ impl WorkflowStreamState {
             .and_then(|append| append.start(&self.producer))
         {
             self.requests.push(Request::Run(call));
-        }
-    }
-
-    /// Removes `call` from its queue. If it was the head, the next call of the queue starts.
-    fn leave_queue(&mut self, queue: &(String, String), call: CallKey) {
-        let Some(calls) = self.queues.get_mut(queue) else {
-            return;
-        };
-        let was_head = calls.front() == Some(&call);
-        if was_head {
-            calls.pop_front();
-        } else {
-            calls.retain(|queued| *queued != call);
-        }
-        if calls.is_empty() {
-            self.queues.remove(queue);
-        } else if was_head {
-            self.start_head(queue);
         }
     }
 }
@@ -749,17 +688,10 @@ mod tests {
         });
     }
 
-    fn result_group(index: u64) -> ResultActivation {
-        ResultActivation {
-            index,
-            next_local_marker: None,
-        }
-    }
-
     /// Returns the results of the activation at `activation`, as `append 1` or `append 2: <text>`.
     fn jobs(calls: &mut TestCalls, activation: u64) -> Vec<String> {
-        (calls.take_jobs(result_group(activation)).into_iter())
-            .map(|(_, job)| match job {
+        (calls.take_jobs(activation).into_iter())
+            .map(|job| match job {
                 Variant::ResolveStreamAppend(ResolveStreamAppend {
                     seq,
                     status: Some(resolve_stream_append::Status::Failed(failure)),
@@ -817,6 +749,19 @@ mod tests {
         assert_eq!(started(&mut calls), ["append 3 of s at 7"]);
     }
 
+    // An evicted run can answer after its replacement started the same append.
+    #[test]
+    fn a_result_of_an_evicted_run_matches_no_call_of_its_replacement() {
+        let (mut evicted, mut replacement) = (calls(Phase::Live, 3), calls(Phase::Live, 3));
+        let (mut old, mut new) = (vec![], vec![]);
+        evicted.append(append(1, "s")).unwrap();
+        dispatch(&mut evicted, &mut old);
+        replacement.append(append(1, "s")).unwrap();
+        dispatch(&mut replacement, &mut new);
+        assert!(!replacement.resolve(answer(&old[0], None)));
+        assert!(replacement.resolve(answer(&new[0], None)));
+    }
+
     #[test]
     fn pending_appends_from_two_completed_tasks_resume_with_their_original_requests() {
         let requests = |calls: &mut TestCalls| -> BTreeMap<_, _> {
@@ -870,11 +815,11 @@ mod tests {
         finish(&mut live, CallKey::Append(2), None);
         finish(&mut live, CallKey::Append(1), None);
         live.set_task(TaskState::Completing(task_attempt(3)));
-        assert!(!live.has_jobs(result_group(4)));
+        assert!(!live.has_jobs(4));
         assert_eq!(jobs(&mut live, 4), Vec::<String>::new());
         assert_eq!(live.take_marker(), None);
         next_task(&mut live, 7);
-        assert!(live.has_jobs(result_group(0)));
+        assert!(live.has_jobs(0));
         assert_eq!(jobs(&mut live, 0), ["append 1", "append 2"]);
         assert_eq!(entries(live.take_marker()), [(1, 0), (2, 0)]);
         live.append(append(3, "s")).unwrap();
@@ -946,19 +891,14 @@ mod tests {
             &mut self,
             commands: &[Command],
         ) -> Result<(Vec<Variant>, Option<StreamAppendMarkerData>), WFMachinesError> {
-            let jobs = (self
-                .calls
-                .take_jobs(result_group(self.activation))
-                .into_iter())
-            .map(|(_, job)| job)
-            .collect();
+            let jobs = self.calls.take_jobs(self.activation);
             let marker = self.calls.take_marker();
             self.activation += 1;
             for command in commands {
                 match command {
                     Command::Append(append) => self.calls.append(append.clone())?,
                     Command::Terminal => {
-                        self.calls.stop_for_terminal();
+                        self.calls.stop();
                         self.ended = true;
                     }
                 }
@@ -1013,7 +953,7 @@ mod tests {
             let mut activations = vec![];
             let mut first = task.has_events;
             while !run.ended {
-                if !first && !run.calls.has_jobs(result_group(run.activation)) {
+                if !first && !run.calls.has_jobs(run.activation) {
                     // For a History with chunking off, Core sets its activation index to that of
                     // the next result from History when nothing else needs an activation.
                     match run.calls.next_ready_activation() {
@@ -1148,7 +1088,7 @@ mod tests {
         /// Runs the current task until it completes, and returns an error if it fails.
         fn run_task(&mut self) -> Result<(), ()> {
             self.task.has_events = self.history.is_empty() || self.rng.random_bool(0.6);
-            if self.task.has_events || self.run.calls.has_jobs(result_group(self.run.activation)) {
+            if self.task.has_events || self.run.calls.has_jobs(self.run.activation) {
                 self.activate()?;
             }
             loop {
@@ -1156,7 +1096,7 @@ mod tests {
                     self.complete();
                     return Ok(());
                 }
-                if self.run.calls.has_jobs(result_group(self.run.activation)) {
+                if self.run.calls.has_jobs(self.run.activation) {
                     self.activate()?;
                     continue;
                 }
@@ -1471,7 +1411,7 @@ mod tests {
                     }
                     16 => {
                         // The last command of the Workflow stops each call.
-                        calls.stop_for_terminal();
+                        calls.stop();
                         queues.clear();
                         ended = true;
                     }
@@ -1503,7 +1443,8 @@ mod tests {
                     let oldest = queues.get(&id).and_then(|queue| queue.front().copied());
                     assert_eq!(running, Vec::from_iter(oldest), "seed {seed}: Stream {id}");
                 }
-                let streams: HashSet<&str> = in_flight.iter().map(|call| target(call).1).collect();
+                let streams: std::collections::HashSet<&str> =
+                    in_flight.iter().map(|call| target(call).1).collect();
                 together += usize::from(streams.len() > 1);
             }
         }
@@ -1515,6 +1456,8 @@ mod tests {
     enum Change {
         /// The command of a call is on another Stream.
         Stream,
+        /// The command of a call is on another Store.
+        Store,
         /// Workflow code never issues a call that History has an entry of.
         Missing,
         /// History has an entry twice.
@@ -1539,12 +1482,13 @@ mod tests {
         let (task, at_marker, call) = entries[rng.random_range(0..entries.len())];
         let change = [
             Change::Stream,
+            Change::Store,
             Change::Missing,
             Change::Twice,
             Change::Seq,
             Change::Activation,
-        ][rng.random_range(0..5)];
-        if let Change::Stream | Change::Missing = change {
+        ][rng.random_range(0..6)];
+        if let Change::Stream | Change::Store | Change::Missing = change {
             let commands = (history.iter_mut())
                 .flat_map(|task| task.activations.iter_mut())
                 .map(|activation| &mut activation.commands)
@@ -1555,6 +1499,9 @@ mod tests {
             match (change, &mut commands[at]) {
                 (Change::Missing, _) => {
                     commands.remove(at);
+                }
+                (Change::Store, Command::Append(append)) => {
+                    append.stream.as_mut().unwrap().store.push('!')
                 }
                 (_, Command::Append(append)) => append.stream.as_mut().unwrap().id.push('!'),
                 (_, Command::Terminal) => return None,
@@ -1568,7 +1515,7 @@ mod tests {
             Change::Twice => appends.push(appends[at].clone()),
             Change::Seq => appends[at].seq = 999,
             Change::Activation => appends[at].activation_index += 1,
-            Change::Stream | Change::Missing => unreachable!("Handled above"),
+            Change::Stream | Change::Store | Change::Missing => unreachable!("Handled above"),
         }
         Some(change)
     }
@@ -1613,7 +1560,7 @@ mod tests {
         let mut replay = calls(Phase::Replaying, 3);
         replay.append(append(1, "s")).unwrap();
         replay.peeked(marker(1, 1, "s")).unwrap();
-        replay.stop_for_terminal();
+        replay.stop();
         assert!(jobs(&mut replay, 1).is_empty());
         assert!(matches!(
             replay.marker_recorded(&marker(1, 1, "s")),

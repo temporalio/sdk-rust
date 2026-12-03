@@ -1793,10 +1793,8 @@ pub(crate) enum WFMachinesError {
     Nondeterminism(String),
     #[error("Fatal error in workflow machines: {0}")]
     Fatal(String),
-    /// A Stream call that this Worker can't serve (no runtime for its Store, or a Store outage), or
-    /// a Stream marker over its size limit. The Workflow Task fails with this message as-is. It
-    /// starts with `StreamStoreUnavailable:` for an outage and `StreamMarkerTooLarge:` for a
-    /// marker.
+    /// A Stream call that this Worker can't serve, or a Stream marker over its size limit. The
+    /// Workflow Task fails with this message as-is.
     #[error("{0}")]
     Stream(String),
 }

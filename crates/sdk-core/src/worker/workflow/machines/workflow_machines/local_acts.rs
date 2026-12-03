@@ -1,9 +1,7 @@
 use super::super::local_activity_state_machine::ResolveDat;
 use crate::{
     protosext::{CompleteLocalActivityData, ValidScheduleLA},
-    worker::{
-        ExecutingLAId, LocalActRequest, NewLocalAct, workflow::activation_order::ResultActivation,
-    },
+    worker::{ExecutingLAId, LocalActRequest, NewLocalAct},
 };
 use std::{
     collections::{HashSet, VecDeque},
@@ -104,9 +102,11 @@ impl LocalActivityData {
         self.preresolutions.front().map(|item| &item.marker_dat)
     }
 
-    pub(super) fn has_held_preresolution(&self, seq: u32, group: ResultActivation) -> bool {
+    /// Returns true if History has the result of `seq` for an activation after `activation`.
+    pub(super) fn has_held_preresolution(&self, seq: u32, activation: u64) -> bool {
         self.preresolutions.iter().any(|item| {
-            item.marker_dat.seq == seq && group.holds_local(item.marker_dat.activation_index)
+            let marker = &item.marker_dat;
+            marker.seq == seq && marker.activation_index.is_some_and(|at| at > activation)
         })
     }
 
