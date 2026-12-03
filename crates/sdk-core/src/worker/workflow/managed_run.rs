@@ -2405,6 +2405,54 @@ mod tests {
             })
         }
 
+        #[rstest]
+        fn a_trailing_signal_has_no_workflow_task_for_local_work(
+            #[values(false, true)] completed_task: bool,
+        ) {
+            let mut history = TestHistoryBuilder::default();
+            history.add_by_type(EventType::WorkflowExecutionStarted);
+            if completed_task {
+                history.add_workflow_task_scheduled_and_started();
+                history.add_workflow_task_completed();
+            } else {
+                history.add_workflow_task_scheduled();
+            }
+            history.add_we_signaled("go", vec![]);
+            let mut replay = manager(&history);
+            let mut activation = replay.get_next_activation().unwrap();
+            if !activation
+                .jobs
+                .iter()
+                .any(|j| matches!(j.variant, Some(Variant::SignalWorkflow(_))))
+            {
+                replay.push_commands_and_iterate(vec![]).unwrap();
+                activation = replay.get_next_activation().unwrap();
+            }
+            assert!(
+                activation
+                    .jobs
+                    .iter()
+                    .any(|j| matches!(j.variant, Some(Variant::SignalWorkflow(_))))
+            );
+            let append = temporalio_common::protos::coresdk::workflow_commands::AppendToStream {
+                seq: 1,
+                stream: Some(temporalio_streams::proto::sdk::StreamRef {
+                    id: "s".into(),
+                    store: "mem".into(),
+                }),
+                bodies: vec![Payload::default()],
+            };
+            let local = FanoutWorkflow::default().schedule(Activity::Work(1));
+            replay
+                .push_commands_and_iterate(vec![
+                    local,
+                    WFCommand::new(WFCommandVariant::AppendToStream(append)),
+                ])
+                .unwrap();
+            assert!(replay.drain_queued_local_activities().is_empty());
+            assert!(replay.machines.drain_stream_requests().is_empty());
+        }
+
         #[test]
         fn local_activity_timeout_failure_matches_on_replay() {
             let mut history = TestHistoryBuilder::default();
