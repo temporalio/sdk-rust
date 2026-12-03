@@ -260,12 +260,6 @@ impl WorkflowStreamState {
     ) -> Result<(), WFMachinesError> {
         self.replay.validate_consumed()?;
         if let Some(origin) = data.pending_origin {
-            if origin.last_seq > self.last_append {
-                return Err(WFMachinesError::Nondeterminism(format!(
-                    "History has a pending Stream append {} that Workflow code never issued",
-                    origin.last_seq
-                )));
-            }
             let task = WorkflowTask {
                 workflow_task_id: origin.workflow_task_id,
                 attempt: WorkflowTaskAttempt {
@@ -274,10 +268,9 @@ impl WorkflowStreamState {
                     started_time: origin.started_time,
                 },
             };
-            for (seq, append) in &mut self.appends {
-                if (origin.first_seq..=origin.last_seq).contains(seq) {
-                    append.restore_origin(task);
-                }
+            // An open append of an earlier task has its origin, so the others are of this task.
+            for append in self.appends.values_mut() {
+                append.restore_origin(task);
             }
         }
         for entry in &data.appends {
@@ -363,22 +356,15 @@ impl WorkflowStreamState {
 
     fn pending_origin(&self) -> Option<StreamAppendOrigin> {
         let task = self.task.task()?;
-        let mut pending = self
-            .appends
-            .iter()
-            .filter_map(|(&seq, a)| (a.origin() == Some(task)).then_some(seq));
-        let first = pending.next()?;
-        let (first_seq, last_seq) = pending.fold((first, first), |(min, max), seq| {
-            (min.min(seq), max.max(seq))
-        });
-        Some(StreamAppendOrigin {
-            first_seq,
-            last_seq,
-            workflow_task_id: task.workflow_task_id,
-            started_event_id: task.attempt.started_event_id,
-            attempt: task.attempt.attempt,
-            started_time: task.attempt.started_time,
-        })
+        let mut appends = self.appends.values();
+        appends
+            .any(|append| append.origin() == Some(task))
+            .then_some(StreamAppendOrigin {
+                workflow_task_id: task.workflow_task_id,
+                started_event_id: task.attempt.started_event_id,
+                attempt: task.attempt.attempt,
+                started_time: task.attempt.started_time,
+            })
     }
 
     /// Returns the marker of a completion that leaves an append open. A new Worker resends the
@@ -818,7 +804,7 @@ mod tests {
         started(&mut live);
         finish(&mut live, CallKey::Append(2), None);
         finish(&mut live, CallKey::Append(1), None);
-        live.set_task(TaskState::Completing(task_attempt(3)));
+        live.set_task(TaskState::NoTask);
         assert!(!live.has_jobs(4));
         assert_eq!(jobs(&mut live, 4), Vec::<String>::new());
         assert_eq!(live.take_marker(), None);
@@ -866,6 +852,13 @@ mod tests {
     type TaskJobs = Vec<(u64, Vec<Variant>)>;
 
     impl Task {
+        /// Returns true if an activation of the task issued append `seq`.
+        fn issued(&self, seq: u32) -> bool {
+            let mut commands =
+                (self.activations.iter()).flat_map(|activation| &activation.commands);
+            commands.any(|command| is_command_of(command, CallKey::Append(seq)))
+        }
+
         fn jobs(&self) -> TaskJobs {
             (self.activations.iter())
                 .map(|activation| (activation.index, activation.jobs.clone()))
@@ -1121,19 +1114,8 @@ mod tests {
                         self.dispatch();
                     }
                     36..=38 => {
-                        // The heartbeat completes the task. Results that arrive before the
-                        // completion wait for the next task.
+                        // The heartbeat completes the task while calls run.
                         self.seen.heartbeats += 1;
-                        self.run
-                            .calls
-                            .set_task(TaskState::Completing(self.task_attempt));
-                        for _ in 0..self.rng.random_range(0..=2) {
-                            if !self.in_flight.is_empty() {
-                                let resolution = self.answer();
-                                self.run.calls.resolve(resolution);
-                                self.dispatch();
-                            }
-                        }
                         self.complete();
                         return Ok(());
                     }
@@ -1347,12 +1329,9 @@ mod tests {
                 };
                 let (key, sent) = (CallKey::Append(*seq), &append.producer);
                 assert!(!recorded.contains(&key), "seed {seed}: {key} ran again");
-                let original = self
-                    .history
-                    .iter()
-                    .flat_map(|task| &task.markers)
-                    .filter_map(|m| m.pending_origin)
-                    .find(|o| (o.first_seq..=o.last_seq).contains(seq));
+                let original = (self.history.iter())
+                    .find(|task| task.issued(*seq))
+                    .and_then(|task| task.markers.iter().find_map(|m| m.pending_origin));
                 let mut expected = live;
                 if let Some(o) = original {
                     expected.workflow_task_id = o.workflow_task_id;

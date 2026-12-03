@@ -975,7 +975,6 @@ impl ManagedRun {
         if let Some(ref mut wait_dat) = self.waiting_on_la {
             wait_dat.hb_timeout_handle.abort();
             wait_dat.heartbeat_timeout_pending = true;
-            self.complete_stream_task();
             return self.activation.is_none();
         }
         false
@@ -1443,15 +1442,6 @@ impl ManagedRun {
                 task_token: self.wft.as_ref().map(|t| t.info.task_token.clone()),
             },
             resp_chan,
-        }
-    }
-
-    /// Closes the task to the Stream calls, so that it can complete while results still arrive.
-    /// Until the next task, no call starts and Workflow code gets no live result.
-    fn complete_stream_task(&mut self) {
-        if let Some(wft) = self.wft.as_ref() {
-            let task = TaskState::Completing((&wft.info).into());
-            self.wfm.machines.set_stream_task(task);
         }
     }
 

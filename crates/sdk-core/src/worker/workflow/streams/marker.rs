@@ -110,9 +110,7 @@ fn decode(
     let data = StreamAppendMarkerData::from_json_payload(payload)
         .map_err(|error| bad(format!("doesn't decode: {error}")))?;
     if let Some(origin) = data.pending_origin
-        && (origin.first_seq == 0
-            || origin.first_seq > origin.last_seq
-            || origin.workflow_task_id < 0
+        && (origin.workflow_task_id < 0
             || origin.started_event_id <= 0
             || origin.attempt <= 0
             || origin
@@ -191,8 +189,6 @@ mod tests {
             result: Some(result),
         };
         let origin = StreamAppendOrigin {
-            first_seq: 5,
-            last_seq: 6,
             workflow_task_id: 3,
             started_event_id: 7,
             attempt: 2,
@@ -221,8 +217,8 @@ mod tests {
             r#"{"seq":4,"stream_id":"audit","store":"redis","activation_index":1,"#,
             r#""result":{"failure":{"reason":"STREAM_ERROR_REASON_FENCED","#,
             r#""message":"A later attempt wrote"}}}],"#,
-            r#""pending_origin":{"first_seq":5,"last_seq":6,"workflow_task_id":3,"#,
-            r#""started_event_id":7,"attempt":2,"started_time":{"seconds":1,"nanos":500}}}"#,
+            r#""pending_origin":{"workflow_task_id":3,"started_event_id":7,"attempt":2,"#,
+            r#""started_time":{"seconds":1,"nanos":500}}}"#,
         ];
         assert_eq!(std::str::from_utf8(&data.data).unwrap(), json.concat());
         assert_eq!(peeked_marker(&event(details)), Some(Ok(marker)));
@@ -319,18 +315,15 @@ mod tests {
         *broken.pointer_mut("/result/appended/first_offset").unwrap() = json!("?");
         assert!(fatal(event(encoded(&broken))).starts_with("The Stream marker doesn't decode:"));
         let origin = StreamAppendOrigin {
-            first_seq: 2,
-            last_seq: 1,
             started_event_id: 3,
-            attempt: 1,
             ..Default::default()
         };
-        let reversed = StreamAppendMarkerData {
+        let no_attempt = StreamAppendMarkerData {
             pending_origin: Some(origin),
             appends: vec![],
         };
         assert_eq!(
-            fatal(event(details(json(&reversed)))),
+            fatal(event(details(json(&no_attempt)))),
             "The Stream marker has an invalid pending append origin"
         );
 

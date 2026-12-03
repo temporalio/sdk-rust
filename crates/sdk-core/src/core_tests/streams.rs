@@ -23,7 +23,6 @@ use prost::Message;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use std::{
     collections::{HashMap, HashSet},
-    ops::RangeInclusive,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -364,12 +363,10 @@ fn add_stream_marker(t: &mut TestHistoryBuilder, completed: i64, data: &StreamAp
     });
 }
 
-/// Adds the marker that Core writes when the completion `completed` of the first task leaves the
-/// appends `seqs` open.
-fn add_origin_marker(t: &mut TestHistoryBuilder, completed: i64, seqs: RangeInclusive<u32>) {
+/// Adds the marker that Core writes when the completion `completed` of the first task leaves an
+/// append open.
+fn add_origin_marker(t: &mut TestHistoryBuilder, completed: i64) {
     let origin = StreamAppendOrigin {
-        first_seq: *seqs.start(),
-        last_seq: *seqs.end(),
         workflow_task_id: 0,
         started_event_id: completed - 1,
         attempt: 1,
@@ -827,7 +824,7 @@ impl Ending {
         let mut t = history(task_timeout);
         t.add_workflow_task_completed();
         let completed = t.current_event_id();
-        add_origin_marker(&mut t, completed, 1..=self.in_history as u32);
+        add_origin_marker(&mut t, completed);
         t.add_we_signaled("go", vec![]);
         t.add_workflow_task_scheduled_and_started();
         t
@@ -1124,8 +1121,12 @@ async fn the_answer_of_a_query_completes_a_task_that_a_call_holds() {
     let origin = marker.pending_origin.unwrap();
     assert!(marker.appends.is_empty());
     assert_eq!(
-        (origin.workflow_task_id, origin.first_seq, origin.last_seq),
-        (0, 1, 1)
+        (
+            origin.workflow_task_id,
+            origin.started_event_id,
+            origin.attempt
+        ),
+        (0, 3, 1)
     );
     assert_eq!(command_types(&sent[0]), [CommandType::RecordMarker]);
     assert_eq!(sent[0].query_responses.len(), 1);
@@ -1190,12 +1191,7 @@ async fn a_forced_completion_with_an_open_append_keeps_its_task_apart_on_replay(
     assert_eq!((store.requests().len(), request_ids.len()), (2, 2));
     assert_eq!(command_types(&sent[0]), [CommandType::RecordMarker]);
     let [marker]: [StreamAppendMarkerData; 1] = markers(&sent[0]).try_into().unwrap();
-    let origin = marker.pending_origin.unwrap();
-    assert!(marker.appends.is_empty());
-    assert_eq!(
-        (origin.workflow_task_id, origin.first_seq, origin.last_seq),
-        (0, 1, 2)
-    );
+    assert!(marker.appends.is_empty() && marker.pending_origin.is_some());
     run.worker.drain_pollers_and_shutdown_ref().await;
     assert_eq!(run.replay(workflow).await, live);
 }
@@ -1241,12 +1237,7 @@ async fn an_eviction_completes_a_task_that_a_call_holds(#[case] with_a_marker: b
     let recorded = markers(last);
     let results: usize = recorded.iter().map(|m| m.appends.len()).sum();
     assert_eq!(results, usize::from(with_a_marker));
-    let origin = recorded.last().unwrap().pending_origin.unwrap();
-    let pending_seq = if with_a_marker { 2 } else { 1 };
-    assert_eq!(
-        (origin.first_seq, origin.last_seq),
-        (pending_seq, pending_seq)
-    );
+    assert!(recorded.last().unwrap().pending_origin.is_some());
     // The eviction stopped the call, so the Store writes nothing when it answers again.
     store.release();
     tokio::task::yield_now().await;
@@ -1523,7 +1514,7 @@ async fn a_cached_run_that_meets_another_workers_task_replays_from_history(
     if !retried {
         other.add_workflow_task_completed();
         let completed = other.current_event_id();
-        add_origin_marker(&mut other, completed, 1..=1);
+        add_origin_marker(&mut other, completed);
         other.add_workflow_task_scheduled_and_started();
     }
     other.add_workflow_task_completed();
@@ -1865,12 +1856,9 @@ async fn replay_calls(
         t.add_timer_started("1".to_string());
     }
     // Task 1 leaves its appends open, so its completion has their origin.
-    let mut open = (1..)
-        .zip(calls)
-        .filter(|(_, call)| call.kind == Kind::Append && call.after.is_none())
-        .map(|(seq, _)| seq);
-    if let Some(first) = open.next() {
-        add_origin_marker(&mut t, task_1, first..=open.last().unwrap_or(first));
+    let open = |call: &Call| call.kind == Kind::Append && call.after.is_none();
+    if calls.iter().any(open) {
+        add_origin_marker(&mut t, task_1);
     }
     t.add_workflow_task_scheduled_and_started();
     t.add_workflow_task_completed();

@@ -177,9 +177,6 @@ pub(crate) enum TaskState {
     NoTask,
     /// Calls start, and each new call writes with this task's attempt.
     Open(WorkflowTask),
-    /// The run completes the task as soon as it can. Until the next task, no call starts and
-    /// Workflow code gets no live result.
-    Completing(WorkflowTask),
 }
 
 impl TaskState {
@@ -189,7 +186,7 @@ impl TaskState {
 
     fn task(&self) -> Option<WorkflowTask> {
         match self {
-            TaskState::Open(task) | TaskState::Completing(task) => Some(*task),
+            TaskState::Open(task) => Some(*task),
             TaskState::NoTask => None,
         }
     }
