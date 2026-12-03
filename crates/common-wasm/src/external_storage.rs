@@ -323,9 +323,8 @@ pub trait StorageDriverSelector: Send + Sync {
 ///
 /// - Up to 8 of a message's payload fields are stored or retrieved at once. Storage requests are not
 ///   otherwise limited.
-/// - References are not passed through the payload codec, so the
-///   [`claim_data`](StorageDriverClaim::claim_data) they carry is written to history unencrypted,
-///   and a reference that another SDK encoded with a codec is not recognized.
+/// - References are written without passing through the payload codec, so the
+///   [`claim_data`](StorageDriverClaim::claim_data) they carry is written to history unencrypted.
 /// - Replaying a workflow stores its payloads again.
 #[derive(Clone)]
 pub struct ExternalStorage {
