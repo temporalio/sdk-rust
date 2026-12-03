@@ -254,11 +254,7 @@ impl WorkflowStreamState {
         data: &StreamAppendMarkerData,
     ) -> Result<(), WFMachinesError> {
         self.replay.validate_consumed()?;
-        let mut seen = HashSet::new();
         for entry in &data.appends {
-            if !seen.insert(entry.seq) {
-                return Err(second("result", CallKey::Append(entry.seq)));
-            }
             if !self
                 .notified_appends
                 .get(&entry.seq)
