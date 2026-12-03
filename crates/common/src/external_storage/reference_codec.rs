@@ -40,13 +40,12 @@ pub(crate) async fn decode_references_in<M: PayloadFieldCollectable + Send>(
             // codec server receives.
             let encoded = std::mem::take(payload);
             let external_payloads = encoded.external_payloads.clone();
-            let mut decoded = codec.decode(context, vec![encoded]).await?;
-            let mut reference = match decoded.pop() {
-                Some(reference) if decoded.is_empty() && is_plain_reference(&reference) => {
-                    reference
-                }
-                _ => return Err(ExternalStorageError::UndecodableReference.into()),
-            };
+            let decoded = codec.decode(context, vec![encoded]).await?;
+            let [mut reference] = <[_; 1]>::try_from(decoded)
+                .map_err(|_| ExternalStorageError::UndecodableReference)?;
+            if !is_plain_reference(&reference) {
+                return Err(ExternalStorageError::UndecodableReference.into());
+            }
             if reference.external_payloads.is_empty() {
                 reference.external_payloads = external_payloads;
             }
