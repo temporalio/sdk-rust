@@ -1091,33 +1091,25 @@ pub mod coresdk {
                 }
             }
 
-            // An offset is opaque bytes, which can only be compared. Hex keeps the order of
-            // two offsets.
-            pub(crate) mod hex_bytes {
+            pub(crate) mod base64_bytes {
                 use super::*;
-                use serde::de::Error;
+                use base64::{Engine, prelude::BASE64_STANDARD};
 
                 pub(crate) fn serialize<S>(value: &[u8], serializer: S) -> Result<S::Ok, S::Error>
                 where
                     S: Serializer,
                 {
-                    let hex: String = value.iter().map(|byte| format!("{byte:02x}")).collect();
-                    serializer.serialize_str(&hex)
+                    serializer.serialize_str(&BASE64_STANDARD.encode(value))
                 }
 
                 pub(crate) fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
                 where
                     D: Deserializer<'de>,
                 {
-                    let hex = String::deserialize(deserializer)?;
-                    let digit = |digit: &u8| char::from(*digit).to_digit(16);
-                    let byte = |pair: &[u8]| match pair {
-                        [high, low] => Some((digit(high)? << 4 | digit(low)?) as u8),
-                        _ => None,
-                    };
-                    (hex.as_bytes().chunks(2))
-                        .map(|pair| byte(pair).ok_or_else(|| Error::custom("The bytes aren't hex")))
-                        .collect()
+                    let encoded = String::deserialize(deserializer)?;
+                    BASE64_STANDARD
+                        .decode(encoded)
+                        .map_err(serde::de::Error::custom)
                 }
             }
         }
