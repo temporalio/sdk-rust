@@ -44,14 +44,18 @@ message PatchedMarkerData {
   bool deprecated = 2;
 }
 
-// JSON data of a `core_stream_append` marker. Its `bytes` fields are Base64. An empty marker
-// separates a task that has an open append from the next task when chunking is on.
+// JSON data of a `core_stream_append` marker. Its `bytes` fields are Base64. A marker with no
+// result keeps a task that has an open append apart from the next task in a replay with chunking
+// on.
 message StreamAppendMarkerData {
   repeated StreamAppendResult appends = 1;
-  // Replay must resend outstanding writes with the original Producer, attempt and request id.
+  // Set if the task completed with an open append that it issued. A new Worker resends each of
+  // them with this Producer attempt and the same request id.
   StreamAppendOrigin pending_origin = 2;
 }
 
+// The Workflow Task that issued the appends `first_seq` to `last_seq` that had no result when the
+// task completed.
 message StreamAppendOrigin {
   uint32 first_seq = 1;
   uint32 last_seq = 2;
