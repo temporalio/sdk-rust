@@ -86,10 +86,10 @@ pub(crate) struct AppendData {
     origin: Option<WorkflowTask>,
 }
 
-/// What an append needs to go live: the run's task, if it has one, and the Store name of the
-/// runtime that serves the append.
+/// What an append needs to go live: the run's task and the Store name of the runtime that serves
+/// the append.
 pub(crate) struct LiveTask {
-    task: Option<WorkflowTask>,
+    task: WorkflowTask,
     store: String,
 }
 
@@ -180,7 +180,7 @@ impl WaitingForHistory {
         live: LiveTask,
     ) -> StreamAppendMachineTransition<Queued> {
         data.stream.store = live.store;
-        data.origin = data.origin.or(live.task);
+        data.origin.get_or_insert(live.task);
         TransitionResult::ok(
             [],
             Queued {
@@ -312,6 +312,13 @@ impl StreamAppendMachine {
         if !matches!(self.state(), StreamAppendMachineState::WaitingForHistory(_)) {
             return Ok(false);
         }
+        // A run goes live only in a Workflow Task, so this fails one task and not the Worker.
+        let task = task.ok_or_else(|| {
+            let seq = self.shared_state.seq;
+            WFMachinesError::Fatal(format!(
+                "Stream append {seq} went live with no Workflow Task"
+            ))
+        })?;
         let store = if self.stream().store.is_empty() {
             runtimes.default_store().ok_or_else(|| WFMachinesError::Stream(format!(
                 "A Stream call with no Store name needs a Stream runtime under the empty name or \
