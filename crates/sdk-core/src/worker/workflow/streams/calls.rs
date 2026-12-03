@@ -65,6 +65,21 @@ impl ReplayResults {
             None
         }
     }
+
+    fn validate_consumed(&self) -> Result<(), WFMachinesError> {
+        if let Some(seq) = self.unmatched.keys().min() {
+            return Err(WFMachinesError::Nondeterminism(format!(
+                "History has a result of Stream {} that Workflow code never issued",
+                CallKey::Append(*seq)
+            )));
+        }
+        if let Some((_, call)) = self.ready.first() {
+            return Err(WFMachinesError::Nondeterminism(format!(
+                "History has a result of Stream {call} that Workflow code never got"
+            )));
+        }
+        Ok(())
+    }
 }
 
 pub(in crate::worker::workflow) struct WorkflowStreamState {
@@ -243,18 +258,7 @@ impl WorkflowStreamState {
         &mut self,
         data: &StreamAppendMarkerData,
     ) -> Result<(), WFMachinesError> {
-        for entry in &data.appends {
-            if !self
-                .notified_appends
-                .get(&entry.seq)
-                .is_some_and(StreamAppendMachine::waiting_for_marker)
-            {
-                return Err(WFMachinesError::Nondeterminism(format!(
-                    "History records Stream append {} before its result or after its marker",
-                    entry.seq
-                )));
-            }
-        }
+        self.replay.validate_consumed()?;
         if let Some(origin) = data.pending_origin {
             if origin.last_seq > self.last_append {
                 return Err(WFMachinesError::Nondeterminism(format!(
@@ -279,7 +283,7 @@ impl WorkflowStreamState {
         for entry in &data.appends {
             self.notified_appends
                 .remove(&entry.seq)
-                .expect("A validated append is present")
+                .expect("Workflow code got each result of the marker")
                 .marker_recorded();
         }
         Ok(())
