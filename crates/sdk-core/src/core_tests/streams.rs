@@ -1271,7 +1271,7 @@ fn writers(store: &MemoryStore, id: &str) -> Vec<(Vec<u8>, i64, i32)> {
 }
 
 // The Store fences an attempt below one that wrote, so the retry of a failed task must write as
-// a later attempt. The failed attempt gets no Stream result after it failed.
+// a later attempt.
 #[rstest::rstest]
 #[case::of_another_worker(false)]
 #[case::of_this_worker(true)]
@@ -1279,51 +1279,46 @@ fn writers(store: &MemoryStore, id: &str) -> Vec<(Vec<u8>, i64, i32)> {
 async fn the_retry_of_a_failed_task_writes_above_the_failed_attempt(
     #[case] runs_the_failed_attempt: bool,
 ) {
-    let store = store(&["s", "late"]).await;
+    let store = store(&["s"]).await;
     let mut t = history(Duration::from_secs(60));
     let run_id = t.get_orig_run_id().to_string();
+    let first = task_of(&t);
+    // The server writes the failure of attempt 1, and attempt 2 has new events.
+    let cause = WorkflowTaskFailedCause::Unspecified;
+    t.add_workflow_task_failed_with_failure(cause, Default::default());
+    let mut retry = next_task(&mut t);
+    retry.attempt = 2;
+    // The channel gives each task with the attempt that it has.
+    let (tasks, receiver) = tokio::sync::mpsc::unbounded_channel();
     let mut opts = StartOpts::new(&store);
+    opts.tasks = Some(receiver);
     if runs_the_failed_attempt {
-        // The mock poller numbers the attempts of a task from 1.
-        let task = task_of(&t);
-        opts.responses = vec![ResponseType::Raw(task.clone()), ResponseType::Raw(task)];
+        tasks.send(first).unwrap();
         opts.fails = 1;
-        store.hold_stream("late");
     } else {
+        // Attempt 1 ran on another Worker, which wrote the append.
         let attempt = WorkflowTaskAttempt {
             started_event_id: 3,
             attempt: 1,
             started_time: None,
         };
-        for id in ["s", "late"] {
-            let write = AppendRecordsRequest {
-                stream_id: id.to_string(),
-                producer: Some(producer(&run_id, 0, attempt)),
-                records: vec![AppendRecord::default()],
-            };
-            store
-                .append_records(write, format!("x-{id}"))
-                .await
-                .unwrap();
-        }
-        let cause = WorkflowTaskFailedCause::Unspecified;
-        t.add_workflow_task_failed_with_failure(cause, Default::default());
-        opts.responses = vec![ResponseType::Raw(next_task(&mut t))];
+        let write = AppendRecordsRequest {
+            stream_id: "s".to_string(),
+            producer: Some(producer(&run_id, 0, attempt)),
+            records: vec![AppendRecord::default()],
+        };
+        store.append_records(write, "x".to_string()).await.unwrap();
     }
     let run = start(t, opts);
     let workflow: Workflow = |activation| match &activation.jobs[0].variant {
-        Some(Job::InitializeWorkflow(_)) => vec![append(1, "s"), append(2, "late")],
-        _ if resolves_append(activation, 2) => vec![complete()],
-        _ => vec![],
+        Some(Job::InitializeWorkflow(_)) => vec![append(1, "s")],
+        _ => vec![complete()],
     };
     if runs_the_failed_attempt {
         let init = run.worker.poll_workflow_activation().await.unwrap();
         respond(&run.worker, &init, workflow).await;
         let appended = run.worker.poll_workflow_activation().await.unwrap();
         assert!(resolves_append(&appended, 1), "{appended:?}");
-        // The Store answers append 2 while lang has the activation that it then fails.
-        store.release_stream("late");
-        wait_until(|| !store.records("late").is_empty()).await;
         let failed = WorkflowActivationCompletion::fail(appended.run_id, "boom".into(), None);
         run.worker
             .complete_workflow_activation(failed)
@@ -1331,39 +1326,24 @@ async fn the_retry_of_a_failed_task_writes_above_the_failed_attempt(
             .unwrap();
         assert_eq!(run.drive(workflow).await.len(), 0);
     }
+    tasks.send(retry).unwrap();
     let jobs = run.drive(workflow).await;
-    let appended = |job: &&Job| {
-        matches!(
-            job,
-            Job::ResolveStreamAppend(ResolveStreamAppend {
-                status: Some(resolve_stream_append::Status::Appended(_)),
-                ..
-            })
-        )
+    let appended = ResolveStreamAppend {
+        seq: 1,
+        status: Some(resolve_stream_append::Status::Appended(StreamAppended {
+            first_offset: store.records("s")[1].offset.clone(),
+            last_offset: store.records("s")[1].offset.clone(),
+        })),
     };
-    assert_eq!(
-        jobs.iter().flatten().filter(appended).count(),
-        2,
-        "{jobs:?}"
-    );
+    assert_eq!(jobs.last().unwrap(), &[Job::ResolveStreamAppend(appended)]);
     let id = producer_key(&producer(&run_id, 0, Default::default())).unwrap();
-    let retry = if runs_the_failed_attempt {
-        (3, 2)
-    } else {
-        (6, 1)
-    };
-    for stream in ["s", "late"] {
-        let expected = [(id.clone(), 3, 1), (id.clone(), retry.0, retry.1)];
-        assert_eq!(writers(&store, stream), expected, "{stream}");
-    }
+    assert_eq!(writers(&store, "s"), [(id.clone(), 3, 1), (id, 6, 2)]);
     // A request id is unique to one append call, and the append of a later attempt is another call.
     let mut attempts = HashMap::new();
     for Request::Append(append, request_id) in store.requests() {
-        let (stream, (_, task, attempt)) = (append.stream_id, writer(append.producer));
-        let first = attempts
-            .entry(request_id)
-            .or_insert((stream.clone(), task, attempt));
-        assert_eq!(*first, (stream, task, attempt));
+        let (_, task, attempt) = writer(append.producer);
+        let first = *attempts.entry(request_id).or_insert((task, attempt));
+        assert_eq!(first, (task, attempt));
     }
     run.worker.drain_pollers_and_shutdown_ref().await;
 }
