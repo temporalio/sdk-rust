@@ -48,13 +48,12 @@ import "temporal/sdk/core/nexus/nexus.proto";
 //  in that same activation (prime example: cancelling not-wait-for-cancel activities). So, we do
 //  this to ensure the LA resolution happens after that cancel (or whatever else it may be) as it
 //  normally would have when executing.
-// * Stream results go with the local activity resolutions, for the same reason. Core records a
-//  Stream result in a `core_stream_append` marker, which History has after the
-//  `WorkflowTaskCompleted` event of its task. A replay must give the result before it reaches
-//  that event, so it scans ahead in History for the marker, as for a local activity marker. Each
-//  result in the marker has the index of the activation that got it, so the replay gives it in
-//  that same activation. In one activation, the Stream results go first, in `seq` order, and then
-//  the local activity resolutions. A task with a Stream marker retains its recorded groups.
+// * Stream results share this slot with local activity resolutions, for the same reason. Both
+//  are recorded in markers that replay scans ahead for. Each marker entry has the index of the
+//  activation that delivered it. Both kinds share that index, so replay delivers every result
+//  in its original activation. Within one activation, Stream results go first in `seq` order,
+//  then local activity resolutions. A task with a Stream marker replays in its recorded
+//  activations.
 // * Queries always go last (and, in fact, always come in their own activation)
 // * Evictions also always come in their own activation
 //
@@ -442,15 +441,14 @@ message RemoveFromCache {
     EvictionReason reason = 2;
 }
 
-// The shared activation index lets replay wake Workflow code in the recorded order. At each
-// index, Core delivers Stream results in seq order, followed by Local Activity results.
+// The result of an `AppendToStream` command.
 message ResolveStreamAppend {
     // The `seq` of the `AppendToStream`.
     uint32 seq = 1;
     oneof status {
         StreamAppended appended = 2;
-        // An `ApplicationFailureInfo` of the type `stream_<reason>`, such as `stream_fenced`, with
-        // `non_retryable` set. Its details have one `binary/protobuf` payload of a
+        // An `ApplicationFailureInfo` of type `stream_<reason>`, such as `stream_fenced`, with
+        // `non_retryable` set. Its details are one `binary/protobuf` payload of a
         // `temporal.api.stream.v1.StreamErrorDetails`.
         temporal.api.failure.v1.Failure failed = 3;
     }

@@ -1375,10 +1375,10 @@ fn marker_sizes(completion: &WorkflowTaskCompletion) -> Vec<usize> {
         .collect()
 }
 
-// The server refuses an event over 2 MB, so the data of one marker can have at most 1 MiB. Each
-// failed append has a Store message of 4 KiB, the most that a marker keeps, so about 247 results
-// fill one marker. The results of `streams` appends all arrive while one activation is
-// outstanding, so the next activation gives them all and its marker records them all.
+// The server rejects an event over 2 MB, so marker data is limited to 1 MiB. Each failed append has
+// a 4 KiB Store message, the most that a marker keeps, so about 247 results fill one marker. All
+// `streams` results arrive while one activation is outstanding, so the next activation delivers
+// them all and one marker records them.
 #[rstest::rstest]
 #[case::under_the_bound(200, false)]
 #[case::over_the_bound(300, true)]

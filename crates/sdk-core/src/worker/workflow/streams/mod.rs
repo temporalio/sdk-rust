@@ -57,8 +57,8 @@ impl StreamRuntimes {
         self.runtimes.get(store)
     }
 
-    /// Returns the Store name that a ref with no Store name uses. That is the empty name if a
-    /// runtime has it, else the name of the only runtime.
+    /// Returns the Store name for a ref that has none. It's the empty name if a runtime uses it,
+    /// else the name of the only runtime.
     pub(crate) fn default_store(&self) -> Option<&str> {
         if self.runtimes.contains_key("") {
             return Some("");
@@ -180,7 +180,7 @@ pub(crate) enum TaskState {
     /// The run has no task, so no call starts and Workflow code gets no result.
     #[default]
     NoTask,
-    /// Calls start, and each call that Workflow code makes writes with the attempt of the task.
+    /// Calls start, and each new call writes with this task's attempt.
     Open(WorkflowTask),
     /// The run completes the task as soon as it can. Until the next task, no call starts and
     /// Workflow code gets no live result.
@@ -200,15 +200,14 @@ impl TaskState {
     }
 }
 
-/// The Stream manager of a Worker, with the channel of local inputs that it and a heartbeat timer
-/// send to.
+/// A Worker's Stream manager, with the local input channel that it and the heartbeat timer send to.
 pub(super) struct Streams {
     manager: StreamManager,
     local_tx: UnboundedSender<LocalInput>,
 }
 
 impl Streams {
-    /// Creates the manager. It runs the calls on the caller's runtime, which is the Worker's.
+    /// Creates the manager, which runs calls on the caller's (the Worker's) runtime.
     pub(super) fn new(config: &WorkerConfig, local_tx: UnboundedSender<LocalInput>) -> Self {
         let results = local_tx.clone();
         let sink = move |run_id, resolution| {
@@ -226,7 +225,7 @@ impl Streams {
     }
 }
 
-/// The Stream manager of a Worker for one run, with the id of that run.
+/// A Worker's Stream manager, scoped to one run.
 pub(super) struct RunStreams {
     streams: Arc<Streams>,
     run_id: String,
@@ -247,18 +246,18 @@ impl RunStreams {
         }
     }
 
-    /// Stops every call of the run in the manager. The calls of the machines stay as they are.
+    /// Stops the run's calls in the manager. The machines keep their state.
     pub(super) fn cancel(&self) {
         self.streams.manager.cancel_run(&self.run_id);
     }
 
-    /// Returns the failure of the run's call that waits to try again after an outage.
+    /// Returns the failure of the run's call that waits to retry after an outage.
     pub(super) fn outage(&self) -> Option<String> {
         self.streams.manager.outage(&self.run_id)
     }
 
-    /// Sends a heartbeat timeout for the run at `deadline`. A Worker uses this when it has no Local
-    /// Activity manager to run the timer. It must be called on the thread of the runs.
+    /// Sends the run a heartbeat timeout at `deadline`. A Worker with no Local Activity manager
+    /// uses this to run the timer. Call it on the thread of the runs.
     pub(super) fn heartbeat_at(&self, deadline: Instant, abort: AbortRegistration) {
         let run_id = self.run_id.clone();
         let local_tx = self.streams.local_tx.clone();

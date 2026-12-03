@@ -490,7 +490,7 @@ impl WorkflowMachines {
         self.local_activities.outstanding_la_count()
     }
 
-    /// Returns the number of Local Activities and live Stream calls, which hold the Workflow Task
+    /// Returns the number of Local Activities and live Stream calls that hold the Workflow Task
     /// open.
     pub(crate) fn outstanding_local_work(&self) -> usize {
         self.local_activities.outstanding_la_count() + self.streams.outstanding()
@@ -529,8 +529,8 @@ impl WorkflowMachines {
         self.streams_need_next_task() || self.streams.has_marker()
     }
 
-    /// Adds the marker of a completion that leaves a live Stream call open with no marker in its
-    /// task. The task's last `prepare_commands` already ran, so the command goes in directly.
+    /// Adds an empty Stream marker when a completion leaves a live call open and its task has no
+    /// marker. `prepare_commands` already ran for the task, so the command is added directly.
     fn mark_open_stream_calls(&mut self) {
         let Some(data) = self.streams.take_completion_marker() else {
             return;
@@ -654,7 +654,7 @@ impl WorkflowMachines {
     ///
     /// The job list may be empty, in which case it is expected the caller handles what to do in a
     /// "no work" situation. Possibly, it may know about some work the machines don't, like queries.
-    /// It fails if the Stream marker of the activation is over its size bound.
+    /// Fails if the activation's Stream marker is over its size limit.
     pub(crate) fn get_wf_activation(&mut self) -> Result<WorkflowActivation> {
         let jobs = if self.activation_needed() {
             let jobs = self.drive_me.drain_jobs();
@@ -663,8 +663,8 @@ impl WorkflowMachines {
             let jobs = self
                 .activation_order
                 .order_results(jobs, results, group.index);
-            // A replay places these results by their marker, so the marker must go where Workflow
-            // code gets them, before the commands of this activation.
+            // Replay places these results by their marker, so the marker goes before this
+            // activation's commands.
             if let Some(data) = self.streams.take_marker() {
                 self.current_wf_task_commands
                     .push_back(CommandAndMachine::stream_batch(data)?);
@@ -2167,8 +2167,8 @@ impl MachinesWFTResponseContent<'_> {
         self.me.get_metadata_for_wft_complete()
     }
 
-    /// Adds a Stream marker with no entry if the task leaves a live call open and has no marker.
-    /// Call it only for a completion that goes to the server.
+    /// Adds an empty Stream marker if the task leaves a live call open and has no marker. Call it
+    /// only for a completion that goes to the server.
     pub(crate) fn mark_open_stream_calls(&mut self) {
         self.me.mark_open_stream_calls();
     }

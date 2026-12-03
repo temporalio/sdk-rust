@@ -44,8 +44,8 @@ message PatchedMarkerData {
   bool deprecated = 2;
 }
 
-// The data of a `core_stream_append` marker, as JSON with `bytes` fields in Base64. An
-// empty marker keeps a task with an open append apart from the next task when chunking is on.
+// JSON data of a `core_stream_append` marker. Its `bytes` fields are Base64. An empty marker
+// separates a task that has an open append from the next task when chunking is on.
 message StreamAppendMarkerData {
   repeated StreamAppendResult appends = 1;
   // Replay must resend outstanding writes with the original Producer, attempt and request id.
@@ -64,10 +64,10 @@ message StreamAppendOrigin {
 message StreamAppendResult {
   uint32 seq = 1;
   string stream_id = 2;
-  // The name of the Store that the append used. For a ref with no Store name, it is the empty
-  // name if the Worker has a Stream runtime under it, else the name of its only runtime.
+  // The Store that the append used. A ref with no Store name uses the runtime under the empty name,
+  // else the only runtime.
   string store = 3;
-  // The index of the activation, within its Workflow Task, in which Workflow code got the result.
+  // The activation, counted within its Workflow Task, that delivered the result.
   uint64 activation_index = 4;
   oneof result {
     StreamAppendOffsets appended = 5;
@@ -80,11 +80,11 @@ message StreamAppendOffsets {
   bytes last_offset = 2;
 }
 
-// Why a Stream call failed. Core builds the failure that Workflow code gets from these two.
+// Why a Stream call failed. Core builds the failure for Workflow code from these two fields.
 message StreamFailure {
-  // The name of the `temporal.api.enums.v1.StreamErrorReason`, such as
-  // `STREAM_ERROR_REASON_FENCED`. History stores the name, so a reason must never change its name.
+  // A `temporal.api.enums.v1.StreamErrorReason` name, such as `STREAM_ERROR_REASON_FENCED`. History
+  // stores it, so a reason can never be renamed.
   string reason = 1;
-  // The message of the failure, of at most 4096 bytes.
+  // The failure message, at most 4096 bytes.
   string message = 2;
 }
