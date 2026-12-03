@@ -4,6 +4,7 @@ use super::{StreamRuntimes, StreamSettings};
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
 use parking_lot::Mutex;
 use std::{collections::HashMap, fmt, future::Future, sync::Arc, time::Duration};
+use temporalio_client::jittered;
 use temporalio_common::protos::{
     coresdk::external_data::{StreamAppendOffsets, StreamFailure, stream_append_result},
     temporal::api::{
@@ -262,9 +263,7 @@ fn retry_waits(settings: &StreamSettings) -> ExponentialBackoff {
 /// Returns the next wait, with random jitter of up to [`RETRY_RANDOMIZATION`], so that many runs
 /// don't retry at the same moment.
 fn next_wait(waits: &mut ExponentialBackoff) -> Duration {
-    let wait = waits.next().unwrap_or_default();
-    let jitter = 1.0 + RETRY_RANDOMIZATION * (2.0 * rand::random::<f64>() - 1.0);
-    Duration::try_from_secs_f64(wait.as_secs_f64() * jitter).unwrap_or(wait)
+    jittered(waits.next().unwrap_or_default(), RETRY_RANDOMIZATION)
 }
 
 /// A call's handle to its own entry in the manager.
@@ -319,24 +318,22 @@ pub(super) fn recorded<R: Copy + Into<StreamErrorReason>>(error: &StreamError<R>
     }
 }
 
-/// Returns the failure that Workflow code gets for a failed call that a marker recorded.
+/// Returns the failure that Workflow code gets for a failed call that a marker recorded. Its type
+/// is the reason's token, and its details hold the encoded
+/// [`StreamErrorDetails`](temporalio_streams::proto::StreamErrorDetails).
 pub(super) fn failure_of(recorded: &StreamFailure) -> Failure {
     let reason = StreamErrorReason::from_str_name(&recorded.reason)
         .expect("The decode of a marker checks the reason of each failure");
-    let message = recorded.message.clone();
-    failure(&StreamError { reason, message })
-}
-
-/// Returns the failure that Workflow code gets for `error`. Its message is the error's message, its
-/// type is the reason's token, and its details hold the encoded
-/// [`StreamErrorDetails`](temporalio_streams::proto::StreamErrorDetails).
-fn failure<R: Copy + Into<StreamErrorReason>>(error: &StreamError<R>) -> Failure {
+    let error = StreamError {
+        reason,
+        message: recorded.message.clone(),
+    };
     Failure {
-        message: cut(error.message.clone()),
+        message: recorded.message.clone(),
         failure_info: Some(FailureInfo::ApplicationFailureInfo(
             ApplicationFailureInfo {
                 r#type: error.token(),
-                non_retryable: !is_outage(error),
+                non_retryable: !is_outage(&error),
                 details: Some(Payloads {
                     payloads: vec![Payload {
                         metadata: HashMap::from([
@@ -532,7 +529,6 @@ mod tests {
                 message: text.clone(),
             };
             let read_back = failure_of(&recorded(&error));
-            assert_eq!(read_back, failure(&error), "seed {seed}: {reason:?}");
             let kept = &read_back.message;
             if text.len() <= 4096 {
                 assert_eq!(*kept, text, "seed {seed}");
