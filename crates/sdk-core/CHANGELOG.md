@@ -63,6 +63,11 @@ relevant information.
 
 * Calling into a worker after its shutdown has been finalized, such as completing or heartbeating an
   activity that finishes late, now returns an error instead of aborting the process.
+* Fix replay failures on paginated cache-miss reloads when history has advanced beyond the polled
+  Workflow Task. Replay preserves patch markers, continues through tasks with no activation jobs,
+  and delivers activity cancellation activations before advancing past their task. Ignore history
+  reloads for expired workflow tasks when a newer task has already taken over, preventing stale
+  fetch errors from evicting the cached workflow.
 
 ## [0.12.0] - 2026-11-23
 

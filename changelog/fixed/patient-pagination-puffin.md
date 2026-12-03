@@ -1,0 +1,1 @@
+Fix workflow replay failures when a worker reloads history that spans multiple pages, including false nondeterminism in workflows that use patch markers or activity cancellation. Ignore history reloads for expired workflow tasks when a newer task has already taken over, preventing stale fetch errors from evicting the cached workflow.

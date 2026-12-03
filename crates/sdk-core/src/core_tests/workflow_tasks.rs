@@ -64,7 +64,7 @@ use temporalio_common::{
             enums::v1::{CommandType, EventType, RetryState, WorkflowTaskFailedCause},
             failure::v1::Failure,
             history::v1::{
-                ActivityTaskFailedEventAttributes, ActivityTaskTimedOutEventAttributes,
+                ActivityTaskFailedEventAttributes, ActivityTaskTimedOutEventAttributes, History,
                 TimerFiredEventAttributes, WorkflowPropertiesModifiedExternallyEventAttributes,
                 history_event,
             },
@@ -77,7 +77,7 @@ use temporalio_common::{
 };
 use tokio::{
     join,
-    sync::{Barrier, Notify, Semaphore},
+    sync::{Barrier, Notify, Semaphore, oneshot},
     time,
 };
 
@@ -3619,6 +3619,167 @@ async fn fetching_to_continue_replay_works() {
     );
 }
 
+#[rstest]
+#[case::page_returned(false, false)]
+#[case::fetch_failed(true, false)]
+#[case::retry_still_replaying(false, true)]
+#[tokio::test]
+async fn ignores_reload_for_timed_out_task_after_retry_advances_cache(
+    #[case] fetch_failed: bool,
+    #[case] retry_still_replaying: bool,
+) {
+    let mut history = TestHistoryBuilder::default();
+    history.add_by_type(EventType::WorkflowExecutionStarted);
+    history.add_full_wf_task();
+    history.add_we_signaled("before-timeout", vec![]);
+    history.add_workflow_task_scheduled_and_started();
+    let stale = hist_to_poll_resp(&history, "wfid", ResponseType::OneTask(2)).resp;
+    history.add_workflow_task_timed_out();
+    history.add_we_signaled("after-timeout", vec![]);
+    history.add_workflow_task_scheduled_and_started();
+    let retry = hist_to_poll_resp(&history, "wfid", ResponseType::ToTaskNum(2)).resp;
+    history.add_workflow_task_completed();
+    history.add_full_wf_task();
+    history.add_we_signaled("from-reload", vec![]);
+    history.add_full_wf_task();
+    history.add_we_signaled("live-task", vec![]);
+    let mut first_page: GetWorkflowExecutionHistoryResponse =
+        history.get_full_history_info().unwrap().into();
+    first_page.next_page_token = vec![1];
+    history.add_workflow_task_scheduled_and_started();
+    let live = hist_to_poll_resp(&history, "wfid", ResponseType::AllHistory).resp;
+
+    let reload_started = Arc::new(Notify::new());
+    let (release_reload, release_reload_rx) = oneshot::channel();
+    let (poll_live, poll_live_rx) = oneshot::channel();
+    let extra_page = Arc::new(Notify::new());
+    let mut client = mock_manual_worker_client();
+    client
+        .expect_get_workflow_execution_history()
+        .times(1)
+        .withf(|_, _, token| token.is_empty())
+        .return_once({
+            let reload_started = reload_started.clone();
+            move |_, _, _| {
+                async move {
+                    reload_started.notify_one();
+                    release_reload_rx.await.unwrap();
+                    if fetch_failed {
+                        Err(tonic::Status::unavailable("history fetch failed"))
+                    } else {
+                        Ok(first_page)
+                    }
+                }
+                .boxed()
+            }
+        });
+    client
+        .expect_get_workflow_execution_history()
+        .withf(|_, _, token| !token.is_empty())
+        .returning({
+            let extra_page = extra_page.clone();
+            move |_, _, _| {
+                extra_page.notify_one();
+                futures_util::future::pending().boxed()
+            }
+        });
+    let retry_token = retry.task_token.clone();
+    let live_token = live.task_token.clone();
+    client
+        .expect_complete_workflow_task()
+        .times(2)
+        .returning(move |request, _| {
+            let token = request.task_token.into_inner();
+            assert!(token == retry_token || token == live_token);
+            async { Ok(Default::default()) }.boxed()
+        });
+    client.expect_fail_workflow_task().never();
+
+    let polls = stream::iter([stale])
+        .chain(stream::once(async move {
+            reload_started.notified().await;
+            retry
+        }))
+        .chain(stream::once(async move {
+            poll_live_rx.await.unwrap();
+            live
+        }))
+        .chain(stream::pending());
+    let mut mocks = MocksHolder::from_wft_stream(client, polls);
+    mocks.worker_cfg(|cfg| {
+        cfg.max_cached_workflows = 2;
+        cfg.max_outstanding_workflow_tasks = Some(2);
+        cfg.fetching_concurrency = 2;
+    });
+    let core = mock_worker(mocks);
+    time::timeout(Duration::from_secs(5), async {
+        let reply_on_signal = |activation: &WorkflowActivation| {
+            assert!(activation.jobs.iter().all(|j| {
+                matches!(
+                    j.variant,
+                    Some(workflow_activation_job::Variant::SignalWorkflow(_))
+                )
+            }));
+        };
+        let discard_reload = async |release: oneshot::Sender<()>, free_slots| {
+            assert_eq!(core.available_wft_permits(), Some(free_slots - 1));
+            release.send(()).unwrap();
+            // The stale reload must release its slot before the new task can mask the race.
+            tokio::select! {
+                _ = extra_page.notified() => panic!("the stale reload requested another history page"),
+                activation = core.poll_workflow_activation() => {
+                    panic!("the stale reload produced an activation: {activation:?}");
+                }
+                _ = async {
+                    while core.available_wft_permits() != Some(free_slots) {
+                        tokio::task::yield_now().await;
+                    }
+                } => {}
+            }
+        };
+
+        let init = core.poll_workflow_activation().await.unwrap();
+        assert_matches!(
+            init.jobs.as_slice(),
+            [WorkflowActivationJob {
+                variant: Some(workflow_activation_job::Variant::InitializeWorkflow(_)),
+            }]
+        );
+        let release_reload = if retry_still_replaying {
+            discard_reload(release_reload, 1).await;
+            None
+        } else {
+            Some(release_reload)
+        };
+        core.complete_workflow_activation(WorkflowActivationCompletion::empty(init.run_id))
+            .await
+            .unwrap();
+        poll_and_reply(
+            &core,
+            NonSticky,
+            &[gen_assert_and_reply(&reply_on_signal, vec![])],
+        )
+        .await;
+        if let Some(release) = release_reload {
+            discard_reload(release, 2).await;
+        }
+        assert_eq!(core.cached_workflows().await, 1);
+        poll_live.send(()).unwrap();
+        poll_and_reply(
+            &core,
+            NonSticky,
+            &[
+                gen_assert_and_reply(&reply_on_signal, vec![]),
+                gen_assert_and_reply(&reply_on_signal, vec![]),
+            ],
+        )
+        .await;
+    })
+    .await
+    .expect("the discarded reload must release its slot and leave the cached run usable");
+    core.drain_pollers_and_shutdown().await;
+}
+
 #[tokio::test]
 async fn fetching_error_evicts_wf() {
     let mut mock_client = mock_worker_client();
@@ -3685,19 +3846,34 @@ async fn ensure_fetching_fail_during_complete_sends_task_failure() {
 
     let mut next_page: GetWorkflowExecutionHistoryResponse =
         t.get_full_history_info().unwrap().into();
-    next_page.history.as_mut().unwrap().events.truncate(9);
+    let events = &mut next_page.history.as_mut().unwrap().events;
+    let later_event = events.remove(9);
+    events.truncate(9);
     next_page.next_page_token = vec![2];
 
     let mut mock = mock_worker_client();
     mock.expect_get_workflow_execution_history()
-        .returning(move |_, _, _| {
-            error!("Called fetch!");
+        .returning(move |_, _, token| {
+            assert!(token.is_empty());
             Ok(next_page.clone())
         })
         .times(1);
+    // Keep fetching after appending an event to the unread prefix.
     mock.expect_get_workflow_execution_history()
-        .returning(move |_, _, _| {
-            error!("Called fetch second time!");
+        .times(1)
+        .return_once(move |_, _, token| {
+            assert_eq!(token, [2]);
+            Ok(GetWorkflowExecutionHistoryResponse {
+                history: Some(History {
+                    events: vec![later_event],
+                }),
+                next_page_token: vec![3],
+                ..Default::default()
+            })
+        });
+    mock.expect_get_workflow_execution_history()
+        .returning(move |_, _, token| {
+            assert_eq!(token, [3]);
             Err(tonic::Status::not_found("Ahh broken"))
         })
         .times(1);
@@ -3718,7 +3894,6 @@ async fn ensure_fetching_fail_during_complete_sends_task_failure() {
         .await
         .unwrap();
 
-    // Expect to see eviction b/c of history fetching error here.
     let wf_task = core.poll_workflow_activation().await.unwrap();
     assert_matches!(
         wf_task.jobs.as_slice(),
@@ -3977,6 +4152,210 @@ async fn _do_post_terminal_commands_test(
     .await
     .unwrap();
 
+    core.drain_pollers_and_shutdown().await;
+}
+
+#[tokio::test]
+async fn jobless_replay_fetch_preserves_patch_lookahead() {
+    let patch_id = "late-patch";
+    let mut history = TestHistoryBuilder::default();
+    history.add_by_type(EventType::WorkflowExecutionStarted);
+    history.add_full_wf_task();
+    // A recorded command keeps initialization separate from the jobless task.
+    history.add_timer_started("1".to_owned());
+    history.add_workflow_task_scheduled_and_started();
+    let stale = hist_to_poll_resp(&history, "wfid", ResponseType::OneTask(2)).resp;
+    history.add_workflow_task_timed_out();
+    history.add_full_wf_task();
+    history.add_we_signaled("after-page", vec![]);
+    history.add_full_wf_task();
+    // The marker follows the last task boundary retained in the first history update.
+    history.add_has_change_marker(patch_id, false);
+    let page_end = history.add_timer_started("2".to_owned());
+    history.add_workflow_task_scheduled_and_started();
+
+    let mut first_page: GetWorkflowExecutionHistoryResponse =
+        history.get_full_history_info().unwrap().into();
+    first_page.next_page_token = vec![1];
+    let second_events = first_page
+        .history
+        .as_mut()
+        .unwrap()
+        .events
+        .split_off(page_end.try_into().unwrap());
+
+    let mut client = mock_worker_client();
+    client
+        .expect_get_workflow_execution_history()
+        .times(1)
+        .return_once(move |_, _, token| {
+            assert!(token.is_empty());
+            Ok(first_page)
+        });
+    client
+        .expect_get_workflow_execution_history()
+        .times(1)
+        .return_once(move |_, _, token| {
+            assert_eq!(token, [1]);
+            Ok(GetWorkflowExecutionHistoryResponse {
+                history: Some(History {
+                    events: second_events,
+                }),
+                ..Default::default()
+            })
+        });
+    client
+        .expect_complete_workflow_task()
+        .times(1)
+        .returning(|_, _| Err(tonic::Status::not_found("stale task expired")));
+    let core = mock_worker(MocksHolder::from_wft_stream(
+        client,
+        stream::iter([stale]).chain(stream::pending()),
+    ));
+
+    let initial = core.poll_workflow_activation().await.unwrap();
+    core.complete_workflow_activation(WorkflowActivationCompletion::from_cmd(
+        initial.run_id,
+        start_timer_cmd(1, Duration::from_secs(1)),
+    ))
+    .await
+    .unwrap();
+
+    let resumed = time::timeout(Duration::from_secs(5), core.poll_workflow_activation())
+        .await
+        .expect("run A must resume replay after its fetch")
+        .unwrap();
+    assert!(resumed.is_replaying);
+    assert_matches!(
+        resumed.jobs.as_slice(),
+        [
+            WorkflowActivationJob {
+                variant: Some(workflow_activation_job::Variant::NotifyHasPatch(patch)),
+            },
+            WorkflowActivationJob {
+                variant: Some(workflow_activation_job::Variant::SignalWorkflow(signal)),
+            },
+        ] if patch.patch_id == patch_id && signal.signal_name == "after-page"
+    );
+    core.complete_workflow_activation(WorkflowActivationCompletion::from_cmds(
+        resumed.run_id,
+        vec![
+            SetPatchMarker {
+                patch_id: patch_id.to_owned(),
+                deprecated: false,
+            }
+            .into(),
+            start_timer_cmd(2, Duration::from_secs(1)),
+        ],
+    ))
+    .await
+    .unwrap();
+    core.handle_eviction().await;
+    core.drain_pollers_and_shutdown().await;
+}
+
+#[tokio::test]
+async fn paginated_replay_runs_cancellation_activation_before_advancing() {
+    let mut history = TestHistoryBuilder::default();
+    history.add_by_type(EventType::WorkflowExecutionStarted);
+    history.add_full_wf_task();
+    let scheduled = history.add_activity_task_scheduled("1");
+    history.add_activity_task_started(scheduled);
+    history.add_we_signaled("stale", vec![]);
+    history.add_workflow_task_scheduled_and_started();
+    let stale = hist_to_poll_resp(&history, "wfid", ResponseType::OneTask(2)).resp;
+    history.add_workflow_task_timed_out();
+    history.add_we_signaled("cancel", vec![]);
+    history.add_full_wf_task();
+    history.add_activity_task_cancel_requested(scheduled);
+    history.add_timer_started("1".to_owned());
+    history.add_we_signaled("after", vec![]);
+    history.add_full_wf_task();
+    let page_end = history.add_timer_started("2".to_owned());
+    history.add_workflow_task_scheduled_and_started();
+    let mut first_page: GetWorkflowExecutionHistoryResponse =
+        history.get_full_history_info().unwrap().into();
+    let rest = first_page
+        .history
+        .as_mut()
+        .unwrap()
+        .events
+        .split_off(page_end.try_into().unwrap());
+    first_page.next_page_token = vec![1];
+    let mut pages = VecDeque::from([
+        first_page,
+        GetWorkflowExecutionHistoryResponse {
+            history: Some(History { events: rest }),
+            ..Default::default()
+        },
+    ]);
+    let mut client = mock_worker_client();
+    client
+        .expect_get_workflow_execution_history()
+        .times(2)
+        .returning(move |_, _, _| Ok(pages.pop_front().unwrap()));
+    client
+        .expect_fail_workflow_task()
+        .returning(|_, _, failure| panic!("valid cancellation replay failed: {failure:?}"));
+    client
+        .expect_complete_workflow_task()
+        .times(1)
+        .returning(|_, _| Err(tonic::Status::not_found("stale task expired")));
+    let core = mock_worker(MocksHolder::from_wft_stream(
+        client,
+        stream::iter([stale]).chain(stream::pending()),
+    ));
+    let initial = core.poll_workflow_activation().await.unwrap();
+    core.complete_workflow_activation(WorkflowActivationCompletion::from_cmd(
+        initial.run_id,
+        ScheduleActivity {
+            seq: 1,
+            activity_id: "1".to_owned(),
+            cancellation_type: ActivityCancellationType::TryCancel as i32,
+            ..default_act_sched()
+        }
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let cancel = core.poll_workflow_activation().await.unwrap();
+    assert!(cancel.jobs.iter().any(|job| matches!(&job.variant, Some(workflow_activation_job::Variant::SignalWorkflow(signal)) if signal.signal_name == "cancel")));
+    core.complete_workflow_activation(WorkflowActivationCompletion::from_cmd(
+        cancel.run_id,
+        RequestCancelActivity { seq: 1 }.into(),
+    ))
+    .await
+    .unwrap();
+    let resolution = core.poll_workflow_activation().await.unwrap();
+    assert_matches!(
+        resolution.jobs.as_slice(),
+        [WorkflowActivationJob {
+            variant: Some(workflow_activation_job::Variant::ResolveActivity(
+                ResolveActivity {
+                    seq: 1,
+                    result: Some(ActivityResolution {
+                        status: Some(activity_resolution::Status::Cancelled(_))
+                    }),
+                    ..
+                }
+            )),
+        }]
+    );
+    core.complete_workflow_activation(WorkflowActivationCompletion::from_cmd(
+        resolution.run_id,
+        start_timer_cmd(1, Duration::from_secs(1)),
+    ))
+    .await
+    .unwrap();
+    let after = core.poll_workflow_activation().await.unwrap();
+    assert_matches!(after.jobs.as_slice(), [WorkflowActivationJob { variant: Some(workflow_activation_job::Variant::SignalWorkflow(signal)) }] if signal.signal_name == "after");
+    core.complete_workflow_activation(WorkflowActivationCompletion::from_cmd(
+        after.run_id,
+        start_timer_cmd(2, Duration::from_secs(1)),
+    ))
+    .await
+    .unwrap();
+    core.handle_eviction().await;
     core.drain_pollers_and_shutdown().await;
 }
 

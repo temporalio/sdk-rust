@@ -1187,6 +1187,8 @@ struct UnstoredWftFailInfo {
     attempt: u32,
     workflow_type: String,
     kind: WftFailureKind,
+    /// Identifies a normal task whose cache miss triggered the fetch.
+    full_reload_started_event_id: Option<i64>,
 }
 
 struct ServerCommandsWithWorkflowInfo {
