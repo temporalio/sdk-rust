@@ -282,6 +282,7 @@ impl WorkflowStreamState {
         Ok(())
     }
 
+    /// Gives the marker command to the machine of each append in `data`.
     pub(crate) fn command_record_marker(
         &mut self,
         data: &StreamAppendMarkerData,
