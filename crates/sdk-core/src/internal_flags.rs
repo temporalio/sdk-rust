@@ -1,11 +1,23 @@
 //! Utilities for and tracking of internal versions which alter history in incompatible ways
 //! so that we can use older code paths for workflows executed on older core versions.
 
-use std::collections::{BTreeSet, HashSet};
+use std::{
+    collections::{BTreeSet, HashSet},
+    sync::LazyLock,
+};
 use temporalio_common::protos::temporal::api::{
     history::v1::WorkflowTaskCompletedEventAttributes, sdk::v1::WorkflowTaskCompletedMetadata,
     workflowservice::v1::get_system_info_response,
 };
+
+type CoreReleaseLine = (u64, u64);
+
+static CORE_RELEASE_LINE: LazyLock<CoreReleaseLine> = LazyLock::new(|| {
+    (
+        env!("CARGO_PKG_VERSION_MAJOR").parse().unwrap(),
+        env!("CARGO_PKG_VERSION_MINOR").parse().unwrap(),
+    )
+});
 
 /// This enumeration contains internal flags that may result in incompatible history changes with
 /// older workflows, or other breaking changes.
@@ -98,31 +110,29 @@ impl InternalFlags {
         }
     }
 
-    /// Returns true if this flag may currently be used. If `should_record` is true, and new SDK
-    /// metadata can be written, returns true and records the flag.
+    /// Returns true for flags already in history. Otherwise, `should_record` allows adopting
+    /// and recording an eligible flag if the server supports SDK metadata.
     pub(crate) fn try_use(&mut self, flag: CoreInternalFlags, should_record: bool) -> bool {
-        if should_record {
-            if self.can_write_sdk_metadata {
-                self.core_since_last_complete.insert(flag);
-                true
-            } else {
-                false
-            }
+        if self.core.contains(&flag) {
+            true
+        } else if should_record && self.can_write_sdk_metadata && flag.allows_new_adoption() {
+            self.core_since_last_complete.insert(flag);
+            true
         } else {
-            self.core.contains(&flag)
+            false
         }
     }
 
-    /// Writes all known core flags to the set which should be recorded in the current WFT if not
-    /// already known. Must only be called if not replaying.
-    pub(crate) fn write_all_known(&mut self) {
+    /// Queues default-enabled core flags for recording on the current WFT.
+    /// Must only be called if not replaying.
+    pub(crate) fn write_default_enabled(&mut self) {
         if self.can_write_sdk_metadata {
             self.core_since_last_complete
                 // Chunking mode is chosen only when completing a workflow's first task.
-                .extend(
-                    CoreInternalFlags::all_except_too_high()
-                        .filter(|f| !matches!(f, CoreInternalFlags::DisableWorkflowTaskChunking)),
-                );
+                .extend(CoreInternalFlags::all_except_too_high().filter(|f| {
+                    f.allows_new_adoption()
+                        && !matches!(f, CoreInternalFlags::DisableWorkflowTaskChunking)
+                }));
         }
     }
 
@@ -191,6 +201,31 @@ impl InternalFlags {
 }
 
 impl CoreInternalFlags {
+    /// For new flags, supply the `(major, minor)` of the first Core release expected to ship the
+    /// flag, not the last published version in `Cargo.toml`. For example, a flag introduced in
+    /// Core 0.13.x first becomes eligible in 0.15.0. `None` preserves existing adoption rules.
+    fn introduced_in(self) -> Option<CoreReleaseLine> {
+        match self {
+            Self::IdAndTypeDeterminismChecks
+            | Self::UpsertSearchAttributeOnPatch
+            | Self::MoveTerminalCommands
+            | Self::NexusOperationDeterminismChecks
+            | Self::TooHigh => None,
+            Self::DisableWorkflowTaskChunking => Some((0, 12)),
+        }
+    }
+
+    pub(crate) fn allows_new_adoption(self) -> bool {
+        self.allows_new_adoption_at(*CORE_RELEASE_LINE)
+    }
+
+    fn allows_new_adoption_at(self, current: CoreReleaseLine) -> bool {
+        !matches!(self, Self::TooHigh)
+            && self
+                .introduced_in()
+                .is_none_or(|(major, minor)| current >= (major, minor + 2))
+    }
+
     fn from_u32(v: u32) -> Self {
         match v {
             1 => Self::IdAndTypeDeterminismChecks,
@@ -220,6 +255,15 @@ mod tests {
     }
 
     #[test]
+    fn chunking_flag_waits_for_two_minor_version_bumps() {
+        let flag = CoreInternalFlags::DisableWorkflowTaskChunking;
+        assert!(!flag.allows_new_adoption_at((0, 12)));
+        assert!(!flag.allows_new_adoption_at((0, 13)));
+        assert!(flag.allows_new_adoption_at((0, 14)));
+        assert!(flag.allows_new_adoption_at((1, 0)));
+    }
+
+    #[test]
     fn metadata_disabled_honors_flags_from_history() {
         let mut f = InternalFlags::new(
             &Capabilities::default(),
@@ -237,6 +281,7 @@ mod tests {
         });
 
         assert!(f.try_use(CoreInternalFlags::IdAndTypeDeterminismChecks, false));
+        assert!(f.try_use(CoreInternalFlags::IdAndTypeDeterminismChecks, true));
         assert!(f.all_lang().any(|flag| flag == 2));
     }
 
@@ -251,7 +296,7 @@ mod tests {
 
         assert!(!f.try_use(CoreInternalFlags::IdAndTypeDeterminismChecks, true));
 
-        f.write_all_known();
+        f.write_default_enabled();
         let gathered = f.gather_for_wft_complete();
         assert_matches!(gathered.core_used_flags.as_slice(), &[]);
         assert_matches!(gathered.lang_used_flags.as_slice(), &[]);

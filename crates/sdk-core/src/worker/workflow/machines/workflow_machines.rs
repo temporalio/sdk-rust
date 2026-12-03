@@ -527,11 +527,9 @@ impl WorkflowMachines {
     /// sent off to the server. They are not removed from the internal queue, that happens when
     /// corresponding history events from the server are being handled.
     pub(crate) fn get_commands(&self) -> impl Iterator<Item = ProtoCommand> + '_ {
-        // Since we're about to write a WFT, record any internal flags we know about which aren't
-        // already recorded.
         (*self.observed_internal_flags)
             .borrow_mut()
-            .write_all_known();
+            .write_default_enabled();
         self.commands
             .iter()
             .filter(|c| !self.machine(c.machine).is_final_state())
