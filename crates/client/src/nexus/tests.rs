@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     ClientInterceptor, ClientOptions, ConnectionOptions,
     callback_based::{CallbackBasedGrpcService, GrpcRequest, GrpcSuccessResponse},
-    interceptors::StartNexusOperationInput,
+    interceptors::{StartNexusOperationInput, StartNexusOperationOutput},
     test_helpers::XorCodec,
 };
 use futures_util::future::BoxFuture;
@@ -20,7 +20,8 @@ use temporalio_common::{
         },
         nexus::v1::NexusOperationExecutionInfo,
         workflowservice::v1::{
-            ListNexusOperationExecutionsResponse, RequestCancelNexusOperationExecutionResponse,
+            CountNexusOperationExecutionsResponse, ListNexusOperationExecutionsResponse,
+            PollNexusOperationExecutionResponse, RequestCancelNexusOperationExecutionResponse,
             StartNexusOperationExecutionResponse, count_nexus_operation_executions_response,
             describe_nexus_operation_execution_response,
         },
@@ -75,13 +76,10 @@ impl ClientInterceptor for Headers {
         next: Next<
             'a,
             StartNexusOperationInput,
-            BoxFuture<'a, Result<StartNexusOperationExecutionResponse, NexusClientError>>,
+            BoxFuture<'a, Result<StartNexusOperationOutput, NexusClientError>>,
         >,
-    ) -> BoxFuture<'a, Result<StartNexusOperationExecutionResponse, NexusClientError>> {
-        input
-            .request
-            .nexus_header
-            .insert("trace".into(), "span".into());
+    ) -> BoxFuture<'a, Result<StartNexusOperationOutput, NexusClientError>> {
+        input.headers.insert("trace".into(), "span".into());
         next.run(input)
     }
 }
@@ -154,10 +152,6 @@ async fn request_codec_and_run_pinned_result(#[values(false, true)] latest_run: 
                         NexusOperationIdConflictPolicy::UseExisting as i32
                     );
                     assert_eq!(request.search_attributes.unwrap().indexed_fields.len(), 1);
-                    assert_eq!(
-                        request.user_metadata.unwrap().summary.unwrap().data,
-                        b"\"summary\""
-                    );
                     StartNexusOperationExecutionResponse {
                         run_id: "run-1".into(),
                         started: false,
@@ -218,7 +212,6 @@ async fn request_codec_and_run_pinned_result(#[values(false, true)] latest_run: 
                     "order",
                 )
                 .value_set("123".into())]))
-                .static_summary("summary")
                 .rpc_options(rpc_options)
                 .build(),
         )
@@ -238,7 +231,7 @@ async fn request_codec_and_run_pinned_result(#[values(false, true)] latest_run: 
 }
 
 #[tokio::test]
-async fn describe_decodes_operation_payloads_but_preserves_ui_metadata() {
+async fn start_and_describe_apply_codec_to_json_ui_metadata() {
     let converter = PayloadConverter::default();
     let plain = converter
         .to_payload(
@@ -252,15 +245,29 @@ async fn describe_decodes_operation_payloads_but_preserves_ui_metadata() {
         .unwrap()
         .pop()
         .unwrap();
-    let metadata = UserMetadata {
-        summary: Some(plain.clone()),
-        details: Some(plain.clone()),
-    };
+    let encoded_metadata = Arc::new(Mutex::new(None));
     let calls = Arc::new(Mutex::new((0, 0)));
     let client = client(
         {
-            let metadata = metadata.clone();
+            let encoded_metadata = encoded_metadata.clone();
             move |request| {
+                if request.rpc == "StartNexusOperationExecution" {
+                    let request =
+                        StartNexusOperationExecutionRequest::decode(request.proto).unwrap();
+                    let metadata = request.user_metadata.unwrap();
+                    for payload in [
+                        metadata.summary.as_ref().unwrap(),
+                        metadata.details.as_ref().unwrap(),
+                    ] {
+                        assert_eq!(payload, &encoded);
+                    }
+                    *encoded_metadata.lock() = Some(metadata);
+                    return StartNexusOperationExecutionResponse {
+                        run_id: "run".into(),
+                        started: true,
+                    }
+                    .encode_to_vec();
+                }
                 assert_eq!(request.rpc, "DescribeNexusOperationExecution");
                 let request =
                     DescribeNexusOperationExecutionRequest::decode(request.proto).unwrap();
@@ -272,7 +279,7 @@ async fn describe_decodes_operation_payloads_but_preserves_ui_metadata() {
                 DescribeNexusOperationExecutionResponse {
                     run_id: "run".into(),
                     info: Some(NexusOperationExecutionInfo {
-                        user_metadata: Some(metadata.clone()),
+                        user_metadata: encoded_metadata.lock().take(),
                         ..Default::default()
                     }),
                     input: Some(encoded.clone()),
@@ -294,19 +301,35 @@ async fn describe_decodes_operation_payloads_but_preserves_ui_metadata() {
         vec![],
     )
     .await;
-    let response = client
-        .get_nexus_operation_handle::<RawValue>("operation", Some("run".into()))
-        .unwrap()
-        .describe()
+    let handle = client
+        .nexus_client(Payments, "endpoint")
+        .start(
+            Payments::charge,
+            "order".into(),
+            NexusOperationStartOptions::new("operation")
+                .static_summary("order")
+                .static_details("order")
+                .build(),
+        )
         .await
         .unwrap();
+    let description = handle.describe().await.unwrap();
+    let response = description.raw();
     assert_eq!(response.input, Some(plain.clone()));
     assert_eq!(
         response.outcome,
-        Some(describe_nexus_operation_execution_response::Outcome::Result(plain)),
+        Some(describe_nexus_operation_execution_response::Outcome::Result(plain.clone())),
     );
-    assert_eq!(response.info.unwrap().user_metadata, Some(metadata));
-    assert_eq!(*calls.lock(), (0, 2));
+    let metadata = response
+        .info
+        .as_ref()
+        .unwrap()
+        .user_metadata
+        .as_ref()
+        .unwrap();
+    assert_eq!(metadata.summary.as_ref(), Some(&plain));
+    assert_eq!(metadata.details.as_ref(), Some(&plain));
+    assert_eq!(*calls.lock(), (3, 4));
 }
 
 #[tokio::test]
@@ -520,7 +543,7 @@ async fn visibility_lists_across_empty_pages_and_preserves_count_groups() {
                 .rpc_options(rpc_options.clone())
                 .build(),
         )
-        .map_ok(|execution| execution.operation_id)
+        .map_ok(|execution| execution.operation_id().to_owned())
         .try_collect()
         .await
         .unwrap();
@@ -536,5 +559,5 @@ async fn visibility_lists_across_empty_pages_and_preserves_count_groups() {
         .unwrap();
     assert_eq!(count.count, 2);
     assert_eq!(count.groups[0].count, 2);
-    assert_eq!(count.groups[0].group_values[0].data, b"\"Completed\"");
+    assert_eq!(count.groups[0].values.payloads[0].data, b"\"Completed\"");
 }

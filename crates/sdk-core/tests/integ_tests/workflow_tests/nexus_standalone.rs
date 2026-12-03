@@ -87,7 +87,8 @@ async fn nexus_standalone(
                 },
             );
             if asynchronous {
-                let description = handle.describe().await.unwrap().info.unwrap();
+                let description = handle.describe().await.unwrap();
+                let description = description.raw().info.as_ref().unwrap();
                 let [
                     Link {
                         variant: Some(link::Variant::WorkflowEvent(workflow_link)),
@@ -201,7 +202,7 @@ async fn nexus_standalone_management_and_visibility() {
     let second = start().await.unwrap();
     assert_ne!(second.run_id(), first.run_id());
     assert_eq!(
-        latest.describe().await.unwrap().run_id,
+        latest.describe().await.unwrap().run_id(),
         second.run_id().unwrap()
     );
     second.terminate().await.unwrap();
@@ -244,12 +245,8 @@ async fn nexus_standalone_management_and_visibility() {
                     .iter()
                     .all(|op| op.status() == NexusOperationExecutionStatus::Terminated)
             );
-            anyhow::ensure!(listed.iter().any(|op| op.run_id == first_run));
-            anyhow::ensure!(
-                listed
-                    .iter()
-                    .any(|op| Some(op.run_id.as_str()) == second.run_id())
-            );
+            anyhow::ensure!(listed.iter().any(|op| op.run_id() == first_run));
+            anyhow::ensure!(listed.iter().any(|op| Some(op.run_id()) == second.run_id()));
             Ok::<_, anyhow::Error>(())
         },
         Duration::from_secs(15),

@@ -47,21 +47,20 @@ use temporalio_common::{
         TemporalDeserializable, TemporalSerializable,
     },
     external_storage::{retrieve_external_payloads, store_external_payloads},
-    payload_visitor::decode_payloads,
+    payload_visitor::{decode_payloads, encode_payloads},
     protos::{
         temporal::api::{
             enums::v1::{
-                NexusOperationIdConflictPolicy, NexusOperationIdReusePolicy,
-                NexusOperationWaitStage,
+                NexusOperationExecutionStatus, NexusOperationIdConflictPolicy,
+                NexusOperationIdReusePolicy, NexusOperationWaitStage,
             },
             errordetails::v1::NexusOperationExecutionAlreadyStartedFailure,
             nexus::v1::NexusOperationExecutionListInfo,
             sdk::v1::UserMetadata,
             workflowservice::v1::{
-                CountNexusOperationExecutionsRequest, CountNexusOperationExecutionsResponse,
-                DescribeNexusOperationExecutionRequest, DescribeNexusOperationExecutionResponse,
-                ListNexusOperationExecutionsRequest, PollNexusOperationExecutionRequest,
-                PollNexusOperationExecutionResponse, RequestCancelNexusOperationExecutionRequest,
+                CountNexusOperationExecutionsRequest, DescribeNexusOperationExecutionRequest,
+                DescribeNexusOperationExecutionResponse, ListNexusOperationExecutionsRequest,
+                PollNexusOperationExecutionRequest, RequestCancelNexusOperationExecutionRequest,
                 StartNexusOperationExecutionRequest, TerminateNexusOperationExecutionRequest,
                 poll_nexus_operation_execution_response::Outcome,
             },
@@ -140,9 +139,9 @@ pub struct NexusOperationStartOptions {
     pub id_conflict_policy: NexusOperationIdConflictPolicy,
     /// Indexed attributes. These are not passed through payload codecs.
     pub search_attributes: Option<SearchAttributes>,
-    /// Fixed UI summary, encoded with the default payload converter.
+    /// Fixed UI summary, encoded as JSON and passed through the configured payload codec.
     pub static_summary: Option<String>,
-    /// Fixed UI details, encoded with the default payload converter.
+    /// Fixed UI details, encoded as JSON and passed through the configured payload codec.
     pub static_details: Option<String>,
     /// Controls for the start RPC.
     #[builder(default)]
@@ -168,6 +167,68 @@ pub struct NexusOperationCountOptions {
     /// Controls for the count RPC.
     #[builder(default)]
     pub rpc_options: RpcOptions,
+}
+
+/// A standalone Nexus execution returned by a visibility query.
+#[derive(Clone, Debug)]
+pub struct NexusOperationExecution(NexusOperationExecutionListInfo);
+
+impl NexusOperationExecution {
+    /// Caller-assigned operation ID.
+    pub fn operation_id(&self) -> &str {
+        &self.0.operation_id
+    }
+
+    /// Exact server-assigned run ID.
+    pub fn run_id(&self) -> &str {
+        &self.0.run_id
+    }
+
+    /// Execution status at the time of the visibility query.
+    pub fn status(&self) -> NexusOperationExecutionStatus {
+        self.0.status()
+    }
+
+    /// Access the underlying visibility record.
+    pub fn raw(&self) -> &NexusOperationExecutionListInfo {
+        &self.0
+    }
+}
+
+/// A description of a standalone Nexus operation with codec-decoded payloads.
+#[derive(Clone, Debug)]
+pub struct NexusOperationExecutionDescription(DescribeNexusOperationExecutionResponse);
+
+impl NexusOperationExecutionDescription {
+    /// Exact server-assigned run ID.
+    pub fn run_id(&self) -> &str {
+        &self.0.run_id
+    }
+
+    /// Access the complete description, including links and any input, outcome, or metadata.
+    pub fn raw(&self) -> &DescribeNexusOperationExecutionResponse {
+        &self.0
+    }
+}
+
+/// Approximate count of standalone Nexus executions matching a visibility query.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct NexusOperationExecutionCount {
+    /// Approximate total, or the sum of the group counts when grouping was used.
+    pub count: i64,
+    /// Individual group counts when the query includes `GROUP BY`.
+    pub groups: Vec<NexusOperationCountGroup>,
+}
+
+/// An aggregation group from a standalone Nexus visibility count.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct NexusOperationCountGroup {
+    /// Approximate number of matching executions in this group.
+    pub count: i64,
+    /// Group values in the order of the `GROUP BY` fields.
+    pub values: RawValue,
 }
 
 /// A typed client for a single Nexus service.
@@ -250,7 +311,7 @@ impl Client {
         &self,
         query: impl Into<String>,
         options: NexusOperationListOptions,
-    ) -> BoxStream<'static, Result<NexusOperationExecutionListInfo, NexusClientError>> {
+    ) -> BoxStream<'static, Result<NexusOperationExecution, NexusClientError>> {
         let client = self.clone();
         let query = query.into();
         stream::try_unfold(Some(Vec::new()), move |next_page_token| {
@@ -264,23 +325,34 @@ impl Client {
                 let response = interceptors::call_list_nexus_operations_page(
                     client.client_interceptors(),
                     interceptors::ListNexusOperationsPageInput {
-                        request: ListNexusOperationExecutionsRequest {
-                            namespace: client.namespace(),
-                            query,
-                            page_size: options.page_size,
-                            next_page_token,
-                        },
+                        query,
+                        page_size: options.page_size,
+                        next_page_token,
                         rpc_options: options.rpc_options,
                     },
                     Next::new(|input: interceptors::ListNexusOperationsPageInput| {
                         let mut client = client.clone();
                         async move {
-                            let mut request = tonic::Request::new(input.request);
+                            let mut request =
+                                tonic::Request::new(ListNexusOperationExecutionsRequest {
+                                    namespace: client.namespace(),
+                                    query: input.query,
+                                    page_size: input.page_size,
+                                    next_page_token: input.next_page_token,
+                                });
                             input.rpc_options.apply_to(&mut request);
-                            Ok(client
+                            let response = client
                                 .list_nexus_operation_executions(request)
                                 .await?
-                                .into_inner())
+                                .into_inner();
+                            Ok(interceptors::ListNexusOperationsPageOutput {
+                                operations: response
+                                    .operations
+                                    .into_iter()
+                                    .map(NexusOperationExecution)
+                                    .collect(),
+                                next_page_token: response.next_page_token,
+                            })
                         }
                         .boxed()
                     }),
@@ -305,25 +377,36 @@ impl Client {
         &self,
         query: impl Into<String>,
         options: NexusOperationCountOptions,
-    ) -> Result<CountNexusOperationExecutionsResponse, NexusClientError> {
+    ) -> Result<NexusOperationExecutionCount, NexusClientError> {
         interceptors::call_count_nexus_operations(
             self.client_interceptors(),
             interceptors::CountNexusOperationsInput {
-                request: CountNexusOperationExecutionsRequest {
-                    namespace: self.namespace(),
-                    query: query.into(),
-                },
-                rpc_options: options.rpc_options,
+                query: query.into(),
+                options,
             },
             Next::new(|input: interceptors::CountNexusOperationsInput| {
                 async move {
-                    let mut request = tonic::Request::new(input.request);
-                    input.rpc_options.apply_to(&mut request);
-                    Ok(self
+                    let mut request = tonic::Request::new(CountNexusOperationExecutionsRequest {
+                        namespace: self.namespace(),
+                        query: input.query,
+                    });
+                    input.options.rpc_options.apply_to(&mut request);
+                    let response = self
                         .clone()
                         .count_nexus_operation_executions(request)
                         .await?
-                        .into_inner())
+                        .into_inner();
+                    Ok(NexusOperationExecutionCount {
+                        count: response.count,
+                        groups: response
+                            .groups
+                            .into_iter()
+                            .map(|group| NexusOperationCountGroup {
+                                count: group.count,
+                                values: RawValue::new(group.group_values),
+                            })
+                            .collect(),
+                    })
                 }
                 .boxed()
             }),
@@ -357,117 +440,133 @@ impl<S: NexusService> NexusClient<S> {
     ) -> Result<NexusOperationHandle<O::Output>, NexusClientError>
     where
         O: NexusOperation<Service = S>,
-        O::Input: TemporalSerializable,
+        O::Input: TemporalSerializable + Send + 'static,
         O::Output: TemporalDeserializable + 'static,
     {
-        let operation_id = options.operation_id;
-        if operation_id.is_empty() {
-            return Err(NexusClientError::InvalidExecutionId);
-        }
-        let converter = self.client.data_converter();
-        let context = context();
-        let payload = converter.payload_converter().to_payload(
-            &SerializationContext::new(&context, converter.payload_converter()),
-            &input,
-        )?;
-        let mut payloads = converter.codec().encode(&context, vec![payload]).await?;
-        if payloads.len() != 1 {
-            return Err(PayloadConversionError::WrongEncoding.into());
-        }
-        let metadata_converter = temporalio_common::data_converters::PayloadConverter::default();
-        let metadata_context = SerializationContext::new(&context, &metadata_converter);
-        let request = StartNexusOperationExecutionRequest {
-            namespace: self.client.namespace(),
-            identity: self.client.identity(),
-            request_id: Uuid::new_v4().to_string(),
-            operation_id: operation_id.clone(),
-            endpoint: self.endpoint.clone(),
-            service: S::name().to_owned(),
-            operation: operation.name().to_owned(),
-            input: payloads.pop(),
-            schedule_to_close_timeout: options
-                .schedule_to_close_timeout
-                .map(TryInto::try_into)
-                .transpose()
-                .map_err(|_| NexusClientError::InvalidTimeout("schedule-to-close"))?,
-            schedule_to_start_timeout: options
-                .schedule_to_start_timeout
-                .map(TryInto::try_into)
-                .transpose()
-                .map_err(|_| NexusClientError::InvalidTimeout("schedule-to-start"))?,
-            start_to_close_timeout: options
-                .start_to_close_timeout
-                .map(TryInto::try_into)
-                .transpose()
-                .map_err(|_| NexusClientError::InvalidTimeout("start-to-close"))?,
-            id_reuse_policy: options.id_reuse_policy as i32,
-            id_conflict_policy: options.id_conflict_policy as i32,
-            search_attributes: options.search_attributes.map(SearchAttributes::into_proto),
-            user_metadata: Some(UserMetadata {
-                summary: options
-                    .static_summary
-                    .map(|s| metadata_converter.to_payload(&metadata_context, &s))
-                    .transpose()?,
-                details: options
-                    .static_details
-                    .map(|s| metadata_converter.to_payload(&metadata_context, &s))
-                    .transpose()?,
-            }),
-            ..Default::default()
-        };
         let response = interceptors::call_start_nexus_operation(
             self.client.client_interceptors(),
             interceptors::StartNexusOperationInput {
-                request,
-                rpc_options: options.rpc_options,
+                endpoint: self.endpoint.clone(),
+                service: S::name().to_owned(),
+                operation: operation.name().to_owned(),
+                options,
+                headers: Default::default(),
+                args: Box::new(input),
             },
             Next::new(|input: interceptors::StartNexusOperationInput| {
                 async move {
-                    let mut request = input.request;
-                    let user_metadata = request.user_metadata.take();
+                    let converter = self.client.data_converter();
+                    let context = context();
+                    if input.options.operation_id.is_empty() {
+                        return Err(NexusClientError::InvalidExecutionId);
+                    }
+                    let payload = input.serialize_arg(&SerializationContext::new(
+                        &context,
+                        converter.payload_converter(),
+                    ))?;
+                    let payloads = converter.codec().encode(&context, vec![payload]).await?;
+                    let [payload] = payloads
+                        .try_into()
+                        .map_err(|_| PayloadConversionError::WrongEncoding)?;
+                    let options = input.options;
+                    let operation_id = options.operation_id;
+                    let json_converter =
+                        temporalio_common::data_converters::PayloadConverter::default();
+                    let json_context = SerializationContext::new(&context, &json_converter);
+                    let summary = options
+                        .static_summary
+                        .as_ref()
+                        .map(|s| json_converter.to_payload(&json_context, s))
+                        .transpose()?;
+                    let details = options
+                        .static_details
+                        .as_ref()
+                        .map(|s| json_converter.to_payload(&json_context, s))
+                        .transpose()?;
+                    let mut user_metadata = (summary.is_some() || details.is_some())
+                        .then_some(UserMetadata { summary, details });
+                    if let Some(metadata) = &mut user_metadata {
+                        encode_payloads(metadata, converter.codec(), &context).await?;
+                    }
+                    let mut request = StartNexusOperationExecutionRequest {
+                        namespace: self.client.namespace(),
+                        identity: self.client.identity(),
+                        request_id: Uuid::new_v4().to_string(),
+                        operation_id: operation_id.clone(),
+                        endpoint: input.endpoint,
+                        service: input.service,
+                        operation: input.operation,
+                        nexus_header: input.headers,
+                        input: Some(payload),
+                        schedule_to_close_timeout: options
+                            .schedule_to_close_timeout
+                            .map(TryInto::try_into)
+                            .transpose()
+                            .map_err(|_| NexusClientError::InvalidTimeout("schedule-to-close"))?,
+                        schedule_to_start_timeout: options
+                            .schedule_to_start_timeout
+                            .map(TryInto::try_into)
+                            .transpose()
+                            .map_err(|_| NexusClientError::InvalidTimeout("schedule-to-start"))?,
+                        start_to_close_timeout: options
+                            .start_to_close_timeout
+                            .map(TryInto::try_into)
+                            .transpose()
+                            .map_err(|_| NexusClientError::InvalidTimeout("start-to-close"))?,
+                        id_reuse_policy: options.id_reuse_policy as i32,
+                        id_conflict_policy: options.id_conflict_policy as i32,
+                        search_attributes: options
+                            .search_attributes
+                            .map(SearchAttributes::into_proto),
+                        user_metadata,
+                        ..Default::default()
+                    };
                     store_external_payloads(
                         &mut request,
-                        self.client.data_converter(),
+                        converter,
                         &self.client.namespace(),
                         None,
                     )
                     .await?;
-                    request.user_metadata = user_metadata;
                     let mut request = tonic::Request::new(request);
-                    input.rpc_options.apply_to(&mut request);
-                    Ok(self
+                    options.rpc_options.apply_to(&mut request);
+                    let response = self
                         .client
                         .clone()
                         .start_nexus_operation_execution(request)
-                        .await?
-                        .into_inner())
+                        .await
+                        .map_err(|source| {
+                            if source.code() == tonic::Code::AlreadyExists
+                                && let Some(detail) =
+                                    decode_status_detail::<
+                                        NexusOperationExecutionAlreadyStartedFailure,
+                                    >(source.details())
+                            {
+                                return NexusClientError::AlreadyStarted {
+                                    operation_id: operation_id.clone(),
+                                    run_id: (!detail.run_id.is_empty()).then_some(detail.run_id),
+                                    source,
+                                };
+                            }
+                            NexusClientError::Rpc(source)
+                        })?
+                        .into_inner();
+                    Ok(interceptors::StartNexusOperationOutput {
+                        operation_id,
+                        run_id: response.run_id,
+                    })
                 }
                 .boxed()
             }),
         )
-        .await
-        .map_err(|error| match error {
-            NexusClientError::Rpc(source) if source.code() == tonic::Code::AlreadyExists => {
-                match decode_status_detail::<NexusOperationExecutionAlreadyStartedFailure>(
-                    source.details(),
-                ) {
-                    Some(detail) => NexusClientError::AlreadyStarted {
-                        operation_id: operation_id.clone(),
-                        run_id: (!detail.run_id.is_empty()).then_some(detail.run_id),
-                        source,
-                    },
-                    None => NexusClientError::Rpc(source),
-                }
-            }
-            other => other,
-        })?;
+        .await?;
         if response.run_id.is_empty() {
             return Err(NexusClientError::MalformedResponse(
                 "start returned an empty run ID",
             ));
         }
         self.client
-            .get_nexus_operation_handle(operation_id, Some(response.run_id))
+            .get_nexus_operation_handle(response.operation_id, Some(response.run_id))
     }
 
     /// Schedule an execution and await its typed result.
@@ -479,7 +578,7 @@ impl<S: NexusService> NexusClient<S> {
     ) -> Result<O::Output, NexusClientError>
     where
         O: NexusOperation<Service = S>,
-        O::Input: TemporalSerializable,
+        O::Input: TemporalSerializable + Send + 'static,
         O::Output: TemporalDeserializable + 'static,
     {
         self.start(operation, input, options).await?.result().await
@@ -520,47 +619,74 @@ impl<Output> NexusOperationHandle<Output> {
         &self,
         stage: NexusOperationWaitStage,
         options: RpcOptions,
-    ) -> Result<PollNexusOperationExecutionResponse, NexusClientError> {
-        let mut run_id = self.run_id.clone().unwrap_or_default();
+    ) -> Result<interceptors::PollNexusOperationOutput, NexusClientError> {
+        let mut run_id = self.run_id.clone();
         loop {
             let response = interceptors::call_poll_nexus_operation(
                 self.client.client_interceptors(),
                 interceptors::PollNexusOperationInput {
-                    request: PollNexusOperationExecutionRequest {
-                        namespace: self.client.namespace(),
-                        operation_id: self.operation_id.clone(),
-                        run_id: run_id.clone(),
-                        wait_stage: stage as i32,
-                    },
+                    operation_id: self.operation_id.clone(),
+                    run_id: run_id.clone(),
+                    wait_stage: stage,
                     rpc_options: options.clone(),
                 },
                 Next::new(|input: interceptors::PollNexusOperationInput| {
                     async move {
-                        let mut request = tonic::Request::new(input.request);
+                        let mut request = tonic::Request::new(PollNexusOperationExecutionRequest {
+                            namespace: self.client.namespace(),
+                            operation_id: input.operation_id,
+                            run_id: input.run_id.unwrap_or_default(),
+                            wait_stage: input.wait_stage as i32,
+                        });
                         input.rpc_options.apply_to(&mut request);
-                        Ok(self
+                        let mut response = self
                             .client
                             .clone()
                             .poll_nexus_operation_execution(request)
                             .await?
-                            .into_inner())
+                            .into_inner();
+                        let wait_stage = NexusOperationWaitStage::try_from(response.wait_stage)
+                            .map_err(|_| {
+                                NexusClientError::MalformedResponse("unknown wait stage")
+                            })?;
+                        let converter = self.client.data_converter();
+                        retrieve_external_payloads(&mut response, converter).await?;
+                        decode_payloads(&mut response, converter.codec(), &context()).await?;
+                        let outcome = match response.outcome {
+                            Some(Outcome::Result(payload)) => {
+                                Some(Ok(RawValue::new(vec![payload])))
+                            }
+                            Some(Outcome::Failure(failure)) => Some(Err(converter.to_error(
+                                &context(),
+                                failure,
+                                NexusOperationDecodeHint::Failed,
+                            )?)),
+                            None => None,
+                        };
+                        Ok(interceptors::PollNexusOperationOutput {
+                            run_id: response.run_id,
+                            wait_stage,
+                            operation_token: (!response.operation_token.is_empty())
+                                .then_some(response.operation_token),
+                            outcome,
+                        })
                     }
                     .boxed()
                 }),
             )
             .await?;
-            if response.run_id.is_empty() || (!run_id.is_empty() && response.run_id != run_id) {
+            if response.run_id.is_empty()
+                || run_id.as_ref().is_some_and(|id| id != &response.run_id)
+            {
                 return Err(NexusClientError::MalformedResponse(
                     "poll returned a different run ID",
                 ));
             }
-            let actual = NexusOperationWaitStage::try_from(response.wait_stage)
-                .map_err(|_| NexusClientError::MalformedResponse("unknown wait stage"))?;
-            if actual as i32 >= stage as i32 {
+            if response.wait_stage as i32 >= stage as i32 {
                 return Ok(response);
             }
             // An ID can be reused while waiting; keep polling the run selected by the first RPC.
-            run_id = response.run_id;
+            run_id = Some(response.run_id);
         }
     }
 
@@ -576,32 +702,19 @@ impl<Output> NexusOperationHandle<Output> {
         &self,
         options: RpcOptions,
     ) -> Result<Option<String>, NexusClientError> {
-        let mut response = self.poll(NexusOperationWaitStage::Started, options).await?;
-        self.decode_failure(&mut response).await?;
-        Ok((!response.operation_token.is_empty()).then_some(response.operation_token))
+        let response = self.poll(NexusOperationWaitStage::Started, options).await?;
+        if let Some(Err(source)) = response.outcome {
+            return Err(self.operation_error(response.run_id, source));
+        }
+        Ok(response.operation_token)
     }
 
-    async fn decode_failure(
-        &self,
-        response: &mut PollNexusOperationExecutionResponse,
-    ) -> Result<(), NexusClientError> {
-        if matches!(response.outcome, Some(Outcome::Failure(_))) {
-            let converter = self.client.data_converter();
-            retrieve_external_payloads(response, converter).await?;
-            decode_payloads(response, converter.codec(), &context()).await?;
-            if let Some(Outcome::Failure(failure)) = response.outcome.take() {
-                return Err(NexusClientError::Operation {
-                    operation_id: self.operation_id.clone(),
-                    run_id: response.run_id.clone(),
-                    source: converter.to_error(
-                        &context(),
-                        failure,
-                        NexusOperationDecodeHint::Failed,
-                    )?,
-                });
-            }
+    fn operation_error(&self, run_id: String, source: NexusOperationError) -> NexusClientError {
+        NexusClientError::Operation {
+            operation_id: self.operation_id.clone(),
+            run_id,
+            source,
         }
-        Ok(())
     }
 
     /// Request cancellation. Completion remains observable through `result`.
@@ -618,32 +731,33 @@ impl<Output> NexusOperationHandle<Output> {
         interceptors::call_cancel_nexus_operation(
             self.client.client_interceptors(),
             interceptors::CancelNexusOperationInput {
-                request: RequestCancelNexusOperationExecutionRequest {
-                    namespace: self.client.namespace(),
-                    operation_id: self.operation_id.clone(),
-                    run_id: self.run_id.clone().unwrap_or_default(),
-                    identity: self.client.identity(),
-                    request_id: Uuid::new_v4().to_string(),
-                    reason: reason.into(),
-                },
+                operation_id: self.operation_id.clone(),
+                run_id: self.run_id.clone(),
+                reason: reason.into(),
                 rpc_options: options,
             },
             Next::new(|input: interceptors::CancelNexusOperationInput| {
                 async move {
-                    let mut request = tonic::Request::new(input.request);
+                    let mut request =
+                        tonic::Request::new(RequestCancelNexusOperationExecutionRequest {
+                            namespace: self.client.namespace(),
+                            operation_id: input.operation_id,
+                            run_id: input.run_id.unwrap_or_default(),
+                            identity: self.client.identity(),
+                            request_id: Uuid::new_v4().to_string(),
+                            reason: input.reason,
+                        });
                     input.rpc_options.apply_to(&mut request);
-                    Ok(self
-                        .client
+                    self.client
                         .clone()
                         .request_cancel_nexus_operation_execution(request)
-                        .await?
-                        .into_inner())
+                        .await?;
+                    Ok(())
                 }
                 .boxed()
             }),
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     /// Terminate the execution without waiting for the Nexus handler to finish.
@@ -660,38 +774,37 @@ impl<Output> NexusOperationHandle<Output> {
         interceptors::call_terminate_nexus_operation(
             self.client.client_interceptors(),
             interceptors::TerminateNexusOperationInput {
-                request: TerminateNexusOperationExecutionRequest {
-                    namespace: self.client.namespace(),
-                    operation_id: self.operation_id.clone(),
-                    run_id: self.run_id.clone().unwrap_or_default(),
-                    identity: self.client.identity(),
-                    request_id: Uuid::new_v4().to_string(),
-                    reason: reason.into(),
-                },
+                operation_id: self.operation_id.clone(),
+                run_id: self.run_id.clone(),
+                reason: reason.into(),
                 rpc_options: options,
             },
             Next::new(|input: interceptors::TerminateNexusOperationInput| {
                 async move {
-                    let mut request = tonic::Request::new(input.request);
+                    let mut request =
+                        tonic::Request::new(TerminateNexusOperationExecutionRequest {
+                            namespace: self.client.namespace(),
+                            operation_id: input.operation_id,
+                            run_id: input.run_id.unwrap_or_default(),
+                            identity: self.client.identity(),
+                            request_id: Uuid::new_v4().to_string(),
+                            reason: input.reason,
+                        });
                     input.rpc_options.apply_to(&mut request);
-                    Ok(self
-                        .client
+                    self.client
                         .clone()
                         .terminate_nexus_operation_execution(request)
-                        .await?
-                        .into_inner())
+                        .await?;
+                    Ok(())
                 }
                 .boxed()
             }),
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     /// Describe the execution, including codec-decoded input and outcome.
-    pub async fn describe(
-        &self,
-    ) -> Result<DescribeNexusOperationExecutionResponse, NexusClientError> {
+    pub async fn describe(&self) -> Result<NexusOperationExecutionDescription, NexusClientError> {
         self.describe_with_options(RpcOptions::default()).await
     }
 
@@ -699,61 +812,50 @@ impl<Output> NexusOperationHandle<Output> {
     pub async fn describe_with_options(
         &self,
         options: RpcOptions,
-    ) -> Result<DescribeNexusOperationExecutionResponse, NexusClientError> {
-        let mut response = interceptors::call_describe_nexus_operation(
+    ) -> Result<NexusOperationExecutionDescription, NexusClientError> {
+        interceptors::call_describe_nexus_operation(
             self.client.client_interceptors(),
             interceptors::DescribeNexusOperationInput {
-                request: DescribeNexusOperationExecutionRequest {
-                    namespace: self.client.namespace(),
-                    operation_id: self.operation_id.clone(),
-                    run_id: self.run_id.clone().unwrap_or_default(),
-                    include_input: true,
-                    include_outcome: true,
-                    ..Default::default()
-                },
+                operation_id: self.operation_id.clone(),
+                run_id: self.run_id.clone(),
                 rpc_options: options,
             },
             Next::new(|input: interceptors::DescribeNexusOperationInput| {
                 async move {
-                    let mut request = tonic::Request::new(input.request);
+                    let mut request = tonic::Request::new(DescribeNexusOperationExecutionRequest {
+                        namespace: self.client.namespace(),
+                        operation_id: input.operation_id,
+                        run_id: input.run_id.clone().unwrap_or_default(),
+                        include_input: true,
+                        include_outcome: true,
+                        ..Default::default()
+                    });
                     input.rpc_options.apply_to(&mut request);
-                    Ok(self
+                    let mut response = self
                         .client
                         .clone()
                         .describe_nexus_operation_execution(request)
                         .await?
-                        .into_inner())
+                        .into_inner();
+                    if response.run_id.is_empty()
+                        || input
+                            .run_id
+                            .as_ref()
+                            .is_some_and(|id| id != &response.run_id)
+                    {
+                        return Err(NexusClientError::MalformedResponse(
+                            "describe returned a different run ID",
+                        ));
+                    }
+                    let converter = self.client.data_converter();
+                    retrieve_external_payloads(&mut response, converter).await?;
+                    decode_payloads(&mut response, converter.codec(), &context()).await?;
+                    Ok(NexusOperationExecutionDescription(response))
                 }
                 .boxed()
             }),
         )
-        .await?;
-        if response.run_id.is_empty()
-            || self
-                .run_id
-                .as_ref()
-                .is_some_and(|id| id != &response.run_id)
-        {
-            return Err(NexusClientError::MalformedResponse(
-                "describe returned a different run ID",
-            ));
-        }
-        // Fixed UI metadata uses the default converter without a codec so the server can read it.
-        let user_metadata = response
-            .info
-            .as_mut()
-            .and_then(|info| info.user_metadata.take());
-        retrieve_external_payloads(&mut response, self.client.data_converter()).await?;
-        decode_payloads(
-            &mut response,
-            self.client.data_converter().codec(),
-            &context(),
-        )
-        .await?;
-        if let Some(info) = response.info.as_mut() {
-            info.user_metadata = user_metadata;
-        }
-        Ok(response)
+        .await
     }
 }
 
@@ -768,17 +870,21 @@ impl<Output: TemporalDeserializable + 'static> NexusOperationHandle<Output> {
         &self,
         options: RpcOptions,
     ) -> Result<Output, NexusClientError> {
-        let mut response = self.poll(NexusOperationWaitStage::Closed, options).await?;
-        self.decode_failure(&mut response).await?;
+        let response = self.poll(NexusOperationWaitStage::Closed, options).await?;
         let converter = self.client.data_converter();
-        retrieve_external_payloads(&mut response, converter).await?;
-        decode_payloads(&mut response, converter.codec(), &context()).await?;
         match response.outcome {
-            Some(Outcome::Result(payload)) => Ok(converter.payload_converter().from_payload(
-                &SerializationContext::new(&context(), converter.payload_converter()),
-                payload,
-            )?),
-            _ => Err(NexusClientError::MalformedResponse(
+            Some(Ok(value)) => {
+                let [payload] = value
+                    .payloads
+                    .try_into()
+                    .map_err(|_| PayloadConversionError::WrongEncoding)?;
+                Ok(converter.payload_converter().from_payload(
+                    &SerializationContext::new(&context(), converter.payload_converter()),
+                    payload,
+                )?)
+            }
+            Some(Err(source)) => Err(self.operation_error(response.run_id, source)),
+            None => Err(NexusClientError::MalformedResponse(
                 "closed execution has no outcome",
             )),
         }
