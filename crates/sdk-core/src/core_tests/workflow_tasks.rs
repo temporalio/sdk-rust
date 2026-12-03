@@ -14,7 +14,7 @@ use crate::{
     },
     worker::{
         PollerBehavior, SlotMarkUsedContext, SlotReleaseContext, SlotReservationContext,
-        SlotSupplier, SlotSupplierPermit, TunerBuilder, WorkflowSlotKind,
+        SlotSupplier, SlotSupplierPermit, TunerBuilder, WorkerVersioningStrategy, WorkflowSlotKind,
         client::mocks::{mock_manual_worker_client, mock_worker_client},
     },
 };
@@ -56,12 +56,15 @@ use temporalio_common::{
                 SetPatchMarker, StartChildWorkflowExecution, UpdateResponse,
                 update_response::Response, workflow_command,
             },
-            workflow_completion::WorkflowActivationCompletion,
+            workflow_completion::{self, WorkflowActivationCompletion},
         },
         temporal::api::{
             command::v1::command::Attributes,
             common::v1::{Payload, RetryPolicy},
-            enums::v1::{CommandType, EventType, RetryState, WorkflowTaskFailedCause},
+            enums::v1::{
+                CommandType, EventType, RetryState, VersioningBehavior as ProtoVersioningBehavior,
+                WorkflowTaskFailedCause,
+            },
             failure::v1::Failure,
             history::v1::{
                 ActivityTaskFailedEventAttributes, ActivityTaskTimedOutEventAttributes,
@@ -73,11 +76,11 @@ use temporalio_common::{
             },
         },
     },
-    worker::WorkerTaskTypes,
+    worker::{VersioningBehavior, WorkerDeploymentOptions, WorkerTaskTypes},
 };
 use tokio::{
     join,
-    sync::{Barrier, Notify, Semaphore},
+    sync::{Barrier, Notify, Semaphore, mpsc::unbounded_channel},
     time,
 };
 
@@ -4771,4 +4774,95 @@ async fn cached_run_fetch_failure_doesnt_spam_task_fails() {
         ),
         2
     );
+}
+
+/// Core completes WFT heartbeats without lang, so heartbeats must carry the versioning behavior
+/// lang reported, otherwise Core will use the default versioning behavior (i.e. a pinned workflow
+/// could run under autoupgrade).
+#[tokio::test]
+async fn wft_heartbeat_carries_lang_versioning_behavior() {
+    // Fake server history
+    let mut t = TestHistoryBuilder::default();
+    // The WFT is heartbeated at 80% of this timeout
+    t.add_wfe_started_with_wft_timeout(Duration::from_millis(100));
+    t.add_full_wf_task();
+    // Task created by the heartbeat
+    t.add_workflow_task_scheduled_and_started();
+
+    // Fake server endpoints, reporting the versioning behavior of each heartbeat
+    let mut mock_cfg =
+        MockPollCfg::from_resp_batches("fake_wf_id", t, [1, 2], mock_worker_client());
+    let (heartbeat_tx, mut heartbeats) = unbounded_channel();
+    mock_cfg.completion_mock_fn = Some(Box::new(move |c| {
+        if c.force_create_new_workflow_task {
+            heartbeat_tx.send(c.versioning_behavior).unwrap();
+        }
+        Ok(Default::default())
+    }));
+    let core = worker_with_default_versioning_behavior(mock_cfg, VersioningBehavior::AutoUpgrade);
+
+    // Lang reports Pinned and starts a local activity
+    let act = core.poll_workflow_activation().await.unwrap();
+    let la_cmd = schedule_local_activity_cmd(
+        1,
+        "1",
+        ActivityCancellationType::TryCancel,
+        Duration::from_secs(60),
+    );
+    core.complete_workflow_activation(pinned_completion(act.run_id, la_cmd))
+        .await
+        .unwrap();
+    let la = core.poll_activity_task().await.unwrap();
+
+    // Heartbeat, then finish the workflow
+    join!(
+        // Core heartbeats the WFT while this poll waits on the local activity
+        async {
+            let act = core.poll_workflow_activation().await.unwrap();
+            core.complete_execution(&act.run_id).await;
+        },
+        async {
+            let heartbeat = time::timeout(Duration::from_secs(5), heartbeats.recv())
+                .await
+                .expect("WFT should be heartbeated while the local activity runs");
+            assert_eq!(heartbeat, Some(ProtoVersioningBehavior::Pinned));
+            core.complete_activity_task(ActivityTaskCompletion {
+                task_token: la.task_token,
+                result: Some(ActivityExecutionResult::ok(vec![1].into())),
+            })
+            .await
+            .unwrap();
+        }
+    );
+    core.drain_pollers_and_shutdown_ref().await;
+}
+
+fn worker_with_default_versioning_behavior(
+    mock_cfg: MockPollCfg,
+    default: VersioningBehavior,
+) -> Worker {
+    let mut mock = build_mock_pollers(mock_cfg);
+    mock.worker_cfg(|wc| {
+        wc.max_cached_workflows = 1;
+        wc.versioning_strategy = WorkerVersioningStrategy::WorkerDeploymentBased(
+            WorkerDeploymentOptions::new("deployment.1".parse().unwrap())
+                .use_worker_versioning(true)
+                .default_versioning_behavior(default)
+                .build(),
+        );
+    });
+    mock_worker(mock)
+}
+
+fn pinned_completion(
+    run_id: String,
+    cmd: workflow_command::Variant,
+) -> WorkflowActivationCompletion {
+    let mut success = workflow_completion::Success::from_variants(vec![cmd]);
+    success.versioning_behavior = ProtoVersioningBehavior::Pinned.into();
+    WorkflowActivationCompletion {
+        run_id,
+        status: Some(success.into()),
+        ..Default::default()
+    }
 }

@@ -62,7 +62,7 @@ use std::{
 };
 use temporalio_client::{
     Client, NamespacedClient, Url, WorkflowCancelOptions, WorkflowExecutionInfo,
-    WorkflowStartOptions,
+    WorkflowStartOptions, WorkflowStartOptionsBuilder,
     errors::{WorkflowInteractionError, WorkflowStartError},
     tonic::Code,
 };
@@ -192,6 +192,7 @@ impl NexusContext {
 #[derive(Clone, Debug)]
 pub struct TemporalNexusClient {
     client: Client,
+    worker_task_queue: String,
     request: proto::StartOperationRequest,
     outbound_links: Arc<Mutex<Vec<proto::Link>>>,
 }
@@ -223,6 +224,16 @@ impl TemporalNexusClient {
     /// Configured Temporal client, including the worker's converters and codecs.
     pub fn client(&self) -> &Client {
         &self.client
+    }
+
+    /// Create a workflow start options builder targeting the worker's task queue.
+    ///
+    /// To target a different task queue, use [`WorkflowStartOptions::new`] instead.
+    pub fn workflow_start_options(
+        &self,
+        workflow_id: impl Into<String>,
+    ) -> WorkflowStartOptionsBuilder {
+        WorkflowStartOptions::new(self.worker_task_queue.clone(), workflow_id)
     }
 
     /// Start a workflow that completes this Nexus operation when it completes.
@@ -917,13 +928,14 @@ async fn dispatch(
             for interceptor in &services.interceptors {
                 interceptor.on_start(&mut info).await?;
             }
-            retrieve_external_payloads(&mut start, &converter)
+            retrieve_external_payloads(&mut start, &converter, &serialization_context())
                 .await
                 .map_err(TemporalOperationError::from)?;
             let result = handler(
                 NexusContext { info: info.clone() },
                 TemporalNexusClient {
                     client,
+                    worker_task_queue: context.task_queue.to_owned(),
                     request: start,
                     outbound_links: Arc::default(),
                 },
@@ -1029,7 +1041,14 @@ async fn execute_request(
             completion.status = Some(TemporalOperationError::from(error).into_status(converter));
             encode_payloads(&mut completion, converter.codec(), &serialization_context()).await?;
         }
-        store_external_payloads(&mut completion, converter, namespace, None).await?;
+        store_external_payloads(
+            &mut completion,
+            converter,
+            &serialization_context(),
+            namespace,
+            None,
+        )
+        .await?;
         Ok::<_, PayloadConversionError>(completion.status.expect("completion has a status"))
     };
     tokio::select! {
@@ -1505,6 +1524,8 @@ mod tests {
             let expected_link = proto::workflow_event_link_from_nexus(&inbound).unwrap();
             let cancelled = Arc::new(AtomicBool::new(false));
             let observed_cancel = cancelled.clone();
+            let context = task_context();
+            let worker_task_queue = context.task_queue;
             let mut options = ConnectionOptions::new(Url::parse("http://localhost:7233").unwrap())
                 .dns_load_balancing(None)
                 .service_override(CallbackBasedGrpcService {
@@ -1514,7 +1535,7 @@ mod tests {
                                 let request =
                                     StartWorkflowExecutionRequest::decode(request.proto).unwrap();
                                 assert_eq!(request.request_id, "stable-request");
-                                assert_eq!(request.task_queue.unwrap().name, "backing-queue");
+                                assert_eq!(request.task_queue.unwrap().name, worker_task_queue);
                                 assert_eq!(request.links, vec![expected_link.clone()]);
                                 assert_eq!(
                                     request.completion_callbacks.len(),
@@ -1585,8 +1606,7 @@ mod tests {
                                     .start_workflow(
                                         BackingWorkflow,
                                         input,
-                                        WorkflowStartOptions::new("backing-queue", "backing/id")
-                                            .build(),
+                                        client.workflow_start_options("backing/id").build(),
                                     )
                                     .await
                             })
@@ -1626,7 +1646,7 @@ mod tests {
                     )),
                     ..Default::default()
                 }),
-                task_context(),
+                context,
             )
             .await
             .unwrap();
