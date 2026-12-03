@@ -204,8 +204,8 @@ mod tests {
         assert_eq!(data.metadata, encoding("json/plain"));
         let json = [
             r#"{"appends":[{"seq":3,"stream_id":"orders","store":"redis","activation_index":1,"#,
-            r#""result":{"appended":{"first_offset":"000000000000002a","#,
-            r#""last_offset":"000000000000002b"}}},"#,
+            r#""result":{"appended":{"first_offset":"AAAAAAAAACo=","#,
+            r#""last_offset":"AAAAAAAAACs="}}},"#,
             r#"{"seq":4,"stream_id":"audit","store":"redis","activation_index":1,"#,
             r#""result":{"failure":{"reason":"STREAM_ERROR_REASON_FENCED","#,
             r#""message":"A later attempt wrote"}}}]}"#,
@@ -312,9 +312,9 @@ mod tests {
                 fatal(event(details(payload))).starts_with("The Stream marker doesn't decode:")
             );
         }
-        for hex in ["f", "gg"] {
+        for encoded_offset in ["?", "gg="] {
             let mut broken = entry.clone();
-            *broken.pointer_mut("/result/appended/first_offset").unwrap() = json!(hex);
+            *broken.pointer_mut("/result/appended/first_offset").unwrap() = json!(encoded_offset);
             assert!(
                 fatal(event(encoded(&broken))).starts_with("The Stream marker doesn't decode:")
             );
