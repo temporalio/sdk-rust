@@ -161,17 +161,19 @@ impl HistoryInfo {
             history: Some(History {
                 events: self.events.clone(),
             }),
-            ..self.poll_wft_response()
+            ..self.poll_wft_response(self.workflow_task_started_event_id)
         }
     }
 
-    pub(super) fn into_poll_wft_response(self) -> PollWorkflowTaskQueueResponse {
-        let mut response = self.poll_wft_response();
+    pub(super) fn into_replay_poll_wft_response(self) -> PollWorkflowTaskQueueResponse {
+        // A retry may have started without completing. Replay has no new task to run and must
+        // keep the previous task as its boundary.
+        let mut response = self.poll_wft_response(self.previous_started_event_id);
         response.history = Some(self.into());
         response
     }
 
-    fn poll_wft_response(&self) -> PollWorkflowTaskQueueResponse {
+    fn poll_wft_response(&self, started_event_id: i64) -> PollWorkflowTaskQueueResponse {
         let task_token: [u8; 16] = random();
         PollWorkflowTaskQueueResponse {
             task_token: task_token.to_vec(),
@@ -190,12 +192,12 @@ impl HistoryInfo {
                 normal_name: "".to_string(),
             }),
             previous_started_event_id: self.previous_started_event_id,
-            started_event_id: self.workflow_task_started_event_id,
+            started_event_id,
             // The server sets this to the time of the task's started event.
             started_time: self
                 .events
                 .iter()
-                .find(|e| e.event_id == self.workflow_task_started_event_id)
+                .find(|e| e.event_id == started_event_id)
                 .and_then(|e| e.event_time),
             ..Default::default()
         }
