@@ -101,6 +101,10 @@ pub(super) struct ManagedRun {
     paginator: Option<HistoryPaginator>,
     completion_waiting_on_page_fetch: Option<RunActivationCompletion>,
     config: Arc<WorkerConfig>,
+    /// The most recent versioning behavior lang reported for this run. Completions Core issues on
+    /// its own (ex: WFT heartbeats while LAs run) have no behavior from lang, so they reuse this
+    /// one rather than falling back to the worker's default.
+    lang_versioning_behavior: VersioningBehavior,
 }
 impl ManagedRun {
     pub(super) fn new(
@@ -125,6 +129,7 @@ impl ManagedRun {
             paginator: None,
             completion_waiting_on_page_fetch: None,
             config,
+            lang_versioning_behavior: VersioningBehavior::Unspecified,
         };
         let rua = me.incoming_wft(wft);
         (me, rua)
@@ -422,10 +427,15 @@ impl ManagedRun {
         &mut self,
         mut commands: Vec<WFCommand>,
         used_flags: Vec<u32>,
-        versioning_behavior: VersioningBehavior,
+        mut versioning_behavior: VersioningBehavior,
         resp_chan: Option<oneshot::Sender<ActivationCompleteResult>>,
         is_forced_failure: bool,
     ) -> Result<RunUpdateAct, Box<NextPageReq>> {
+        // Core completes WFT heartbeats without lang, so they reuse lang's last reported behavior
+        if matches!(self.activation, Some(OutstandingActivation::Autocomplete)) {
+            versioning_behavior = self.lang_versioning_behavior;
+        }
+        self.lang_versioning_behavior = versioning_behavior;
         let activation_was_only_eviction = self.activation_is_eviction();
         if activation_was_only_eviction && !commands.is_empty() {
             dbg_panic!("Reply to an eviction included commands");
