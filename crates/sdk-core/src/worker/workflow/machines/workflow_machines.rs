@@ -27,7 +27,7 @@ use crate::{
             CommandAnnotations, CommandID, DrivenWorkflow, HistoryUpdate, InternalFlagsRef,
             LocalResolution, OutgoingJob, ProtoCommandExt, RunBasics, WFCommand, WFCommandVariant,
             WFMachinesError, WorkflowStartedInfo,
-            activation_order::{ActivationOrder, ResultActivation},
+            activation_order::ActivationOrder,
             fatal,
             history_update::NextWFT,
             machines::{
@@ -196,10 +196,11 @@ pub(crate) struct WorkflowMachines {
     /// Information about patch markers we have already seen while replaying history
     encountered_patch_markers: HashMap<String, ChangeInfo>,
 
-    local_activities: LocalActivityData,
+    /// Contains extra local-activity related data
+    local_activity_data: LocalActivityData,
     streams: WorkflowStreamState,
-    // Lookahead gives Workflow code its results before History reaches the marker. Its event ID
-    // lets replay acknowledge those appends without consuming the next queued command.
+    // Lookahead gives Workflow code the results of a marker before History reaches its event.
+    // The event ID keeps that event from taking the next queued command.
     peeked_stream_markers: HashMap<i64, StreamAppendMarkerData>,
     activation_order: ActivationOrder,
 
@@ -382,8 +383,8 @@ impl WorkflowMachines {
             current_wf_task_commands: Default::default(),
             message_outbox: Default::default(),
             encountered_patch_markers: Default::default(),
+            local_activity_data: LocalActivityData::default(),
             peeked_stream_markers: Default::default(),
-            local_activities: Default::default(),
             streams,
             activation_order: Default::default(),
             have_seen_terminal_event: false,
@@ -470,7 +471,7 @@ impl WorkflowMachines {
                         local activity!"
                     ));
                 }
-                self.local_activities.done_executing(seq);
+                self.local_activity_data.done_executing(seq);
             }
             LocalResolution::Stream(resolution) => {
                 result_important = self.streams.resolve(resolution)
@@ -481,19 +482,19 @@ impl WorkflowMachines {
 
     /// Drain all queued local activities that need executing or cancellation
     pub(crate) fn drain_queued_local_activities(&mut self) -> Vec<LocalActRequest> {
-        self.local_activities
+        self.local_activity_data
             .take_all_reqs(&self.workflow_type, &self.workflow_id, &self.run_id)
     }
 
     /// Returns the number of local activities we know we need to execute but have not yet finished
     pub(crate) fn outstanding_local_activity_count(&self) -> usize {
-        self.local_activities.outstanding_la_count()
+        self.local_activity_data.outstanding_la_count()
     }
 
     /// Returns the number of Local Activities and live Stream calls that hold the Workflow Task
     /// open.
     pub(crate) fn outstanding_local_work(&self) -> usize {
-        self.local_activities.outstanding_la_count() + self.streams.outstanding()
+        self.local_activity_data.outstanding_la_count() + self.streams.outstanding()
     }
 
     pub(in crate::worker::workflow) fn set_stream_task(&mut self, task: TaskState) {
@@ -523,21 +524,6 @@ impl WorkflowMachines {
 
     pub(in crate::worker::workflow) fn streams_need_next_task(&self) -> bool {
         self.streams.needs_next_task()
-    }
-
-    pub(in crate::worker::workflow) fn has_unrecorded_stream_work(&self) -> bool {
-        self.streams_need_next_task() || self.streams.has_marker()
-    }
-
-    /// Adds an empty Stream marker when a completion leaves a live call open and its task has no
-    /// marker. `prepare_commands` already ran for the task, so the command is added directly.
-    fn mark_open_stream_calls(&mut self) {
-        let Some(data) = self.streams.take_completion_marker() else {
-            return;
-        };
-        let marker =
-            CommandAndMachine::stream_batch(data).expect("An origin fits in a Stream marker");
-        self.commands.push_back(marker);
     }
 
     /// Returns start info for the workflow if it has started
@@ -649,20 +635,20 @@ impl WorkflowMachines {
     }
 
     /// Returns the next activation that needs to be performed by the lang sdk. Things like unblock
-    /// timer, etc. This does *not* cause any advancement of the state machines, it merely drains
-    /// from the outgoing queue of activation jobs.
+    /// timer, etc. It drains the outgoing queue of activation jobs. It also gives the Stream
+    /// results that are due and queues their marker, and it advances no other state machine.
     ///
     /// The job list may be empty, in which case it is expected the caller handles what to do in a
     /// "no work" situation. Possibly, it may know about some work the machines don't, like queries.
     /// Fails if the activation's Stream marker is over its size limit.
     pub(crate) fn get_wf_activation(&mut self) -> Result<WorkflowActivation> {
         let jobs = if self.activation_needed() {
-            let jobs = self.drive_me.drain_jobs();
-            let group = self.result_activation();
-            let results = self.streams.take_jobs(group);
-            let jobs = self
-                .activation_order
-                .order_results(jobs, results, group.index);
+            // The sort of the outgoing activation is stable, so the Stream results stay ahead of
+            // the Local Activity results.
+            let results = self.streams.take_jobs(self.result_activation());
+            let mut jobs: Vec<OutgoingJob> = results.into_iter().map(Into::into).collect();
+            jobs.extend(self.drive_me.drain_jobs());
+            self.activation_order.results_given();
             // Replay places these results by their marker, so the marker goes before this
             // activation's commands.
             if let Some(data) = self.streams.take_marker() {
@@ -725,16 +711,13 @@ impl WorkflowMachines {
         })
     }
 
-    fn result_activation(&self) -> ResultActivation {
+    fn result_activation(&self) -> u64 {
         let local = self
-            .local_activities
+            .local_activity_data
             .next_resolution()
             .and_then(|marker| marker.activation_index);
-        self.activation_order.result_activation(
-            local,
-            self.streams.next_ready_activation(),
-            self.streams.first_held_activation(),
-        )
+        self.activation_order
+            .result_activation(local, self.streams.next_ready_activation())
     }
 
     pub(crate) fn activation_needed(&self) -> bool {
@@ -747,10 +730,7 @@ impl WorkflowMachines {
                     job.variant,
                     workflow_activation_job::Variant::NotifyHasPatch(_)
                 )
-        }) || {
-            let group = self.result_activation();
-            self.streams.has_jobs(group)
-        }
+        }) || self.streams.has_jobs(self.result_activation())
     }
 
     fn has_non_update_jobs(jobs: &[OutgoingJob]) -> bool {
@@ -1130,7 +1110,7 @@ impl WorkflowMachines {
                         })
                         .unwrap_or(true);
                     if should_queue {
-                        self.local_activities.insert_peeked_marker(*la_dat);
+                        self.local_activity_data.insert_peeked_marker(*la_dat);
                         self.apply_local_activity_peeked_resolutions(false)?;
                     }
                 }
@@ -1149,6 +1129,8 @@ impl WorkflowMachines {
         if !self.replaying && !pending_jobs.is_empty() {
             self.update_only_task = !Self::has_non_update_jobs(pending_jobs);
         }
+        // Wait until marker lookahead is applied before starting LAs without recorded results.
+        // This also covers a live task whose started event was already consumed by a legacy query.
         if self.can_execute_local_work() {
             self.streams.start_unrecorded_operations()?;
             let mut resps = vec![];
@@ -1288,8 +1270,8 @@ impl WorkflowMachines {
         }
 
         let event_id = event.event_id;
-        if let Some(expected) = self.peeked_stream_markers.remove(&event_id) {
-            self.acknowledge_stream_marker(expected, event)?;
+        if let Some(data) = self.peeked_stream_markers.remove(&event_id) {
+            self.streams.marker_recorded(&data)?;
             return Ok(EventHandlingOutcome::Normal);
         }
 
@@ -1329,19 +1311,19 @@ impl WorkflowMachines {
         }
     }
 
+    /// Checks that `event` records the marker that this run sent, and gives it to the appends.
     fn acknowledge_stream_marker(
         &mut self,
-        expected: StreamAppendMarkerData,
+        sent: StreamAppendMarkerData,
         event: &HistoryEvent,
     ) -> Result<()> {
-        let recorded = peeked_marker(event).transpose()?;
-        if recorded.as_ref() != Some(&expected) {
+        if peeked_marker(event).transpose()?.as_ref() != Some(&sent) {
             return Err(nondeterminism!(
                 "History event {} does not match the expected Stream marker",
                 event.event_id
             ));
         }
-        self.streams.marker_recorded(&expected)
+        self.streams.marker_recorded(&sent)
     }
 
     fn handle_non_stateful_event(&mut self, event_dat: HistEventData) -> Result<()> {
@@ -1583,13 +1565,13 @@ impl WorkflowMachines {
                     }
                 },
                 MachineResponse::QueueLocalActivity(act) => {
-                    self.local_activities.enqueue(act);
+                    self.local_activity_data.enqueue(act);
                 }
                 MachineResponse::RequestCancelLocalActivity(seq) => {
                     // A resolution recorded for a later activation must wait for it, even when lang
                     // cancels the activity during an earlier one.
                     if self
-                        .local_activities
+                        .local_activity_data
                         .has_held_preresolution(seq, self.result_activation())
                     {
                         continue;
@@ -1598,7 +1580,7 @@ impl WorkflowMachines {
                     // We need to do this because otherwise we might need to perform additional
                     // activations during replay that didn't happen during execution, just like
                     // we sometimes pre-resolve activities when first requested.
-                    if let Some(preres) = self.local_activities.take_preresolution(seq) {
+                    if let Some(preres) = self.local_activity_data.take_preresolution(seq) {
                         if let Machines::LocalActivityMachine(lam) = self.machine_mut(smk) {
                             let more_responses = lam.try_resolve_with_dat(preres)?;
                             self.process_machine_responses(smk, more_responses)?;
@@ -1609,7 +1591,9 @@ impl WorkflowMachines {
                         }
                     }
                     // If it's in the request queue, just rip it out.
-                    else if let Some(removed_act) = self.local_activities.remove_from_queue(seq) {
+                    else if let Some(removed_act) =
+                        self.local_activity_data.remove_from_queue(seq)
+                    {
                         // We removed it. Notify the machine that the activity cancelled.
                         let activation_index = self.activation_order.current_index();
                         if let Machines::LocalActivityMachine(lam) = self.machine_mut(smk) {
@@ -1630,14 +1614,14 @@ impl WorkflowMachines {
                     } else {
                         // Finally, if we know about the LA at all, it's currently running, so
                         // queue the cancel request to be given to the LA manager.
-                        self.local_activities.enqueue_cancel(ExecutingLAId {
+                        self.local_activity_data.enqueue_cancel(ExecutingLAId {
                             run_id: self.run_id.clone(),
                             seq_num: seq,
                         });
                     }
                 }
                 MachineResponse::AbandonLocalActivity(seq) => {
-                    self.local_activities.done_executing(seq);
+                    self.local_activity_data.done_executing(seq);
                 }
                 MachineResponse::UpdateWFTime(t) => {
                     if let Some(t) = t {
@@ -1969,8 +1953,10 @@ impl WorkflowMachines {
         let (_, cwfm) = self.add_new_command_machine(machine, annotations);
         self.workflow_end_time = Some(SystemTime::now());
         self.current_wf_task_commands.push_back(cwfm);
-        self.local_activities.indicate_terminating();
-        self.streams.stop_for_terminal();
+        // Wipe out any pending / executing local activity data since we're about to terminate
+        // and there's nothing to be done with them.
+        self.local_activity_data.indicate_terminating();
+        self.streams.stop();
     }
 
     /// Add a new command/machines for that command to the current workflow task
@@ -2065,7 +2051,7 @@ impl WorkflowMachines {
             {
                 // Advance to the next marker's activation index without sending an empty activation.
                 // Stop there so resolutions recorded in later activations remain separate.
-                if let Some(next) = self.local_activities.next_resolution()
+                if let Some(next) = self.local_activity_data.next_resolution()
                     && self
                         .get_machine_key(CommandID::LocalActivity(next.seq))
                         .is_ok()
@@ -2094,14 +2080,12 @@ impl WorkflowMachines {
     /// activation in this WFT. Older markers lack grouping information and retain the historical
     /// batching behavior.
     fn apply_local_activity_peeked_resolutions(&mut self, include_held: bool) -> Result<()> {
-        let group = self.result_activation();
-        while let Some(marker) = self.local_activities.next_resolution() {
-            if !group.local_is_due(
-                marker.activation_index,
-                include_held,
-                self.streams.next_ready_activation(),
-                self.streams.first_held_activation(),
-            ) {
+        let activation = self.result_activation();
+        while let Some(marker) = self.local_activity_data.next_resolution() {
+            let held = marker
+                .activation_index
+                .is_some_and(|index| index > activation);
+            if held && !include_held {
                 break;
             }
             let seq = marker.seq;
@@ -2109,11 +2093,11 @@ impl WorkflowMachines {
                 break;
             };
             let dat = self
-                .local_activities
+                .local_activity_data
                 .take_preresolution(seq)
                 .expect("The next local resolution is still queued");
             self.activation_order
-                .queue_local_result(seq, dat.activation_index);
+                .queue_local_result(dat.activation_index);
             if let Machines::LocalActivityMachine(lam) = self.machine_mut(mk) {
                 let responses = lam.try_resolve_with_dat(dat)?;
                 self.process_machine_responses(mk, responses)?;
@@ -2167,10 +2151,16 @@ impl MachinesWFTResponseContent<'_> {
         self.me.get_metadata_for_wft_complete()
     }
 
-    /// Adds an empty Stream marker if the task leaves a live call open and has no marker. Call it
-    /// only for a completion that goes to the server.
+    /// Records the origin of the appends that the task leaves open, in a marker with no result.
+    /// Call it only for a completion that goes to the server. `prepare_commands` already ran for
+    /// the task, so the command is added directly.
     pub(crate) fn mark_open_stream_calls(&mut self) {
-        self.me.mark_open_stream_calls();
+        let Some(data) = self.me.streams.take_completion_marker() else {
+            return;
+        };
+        let marker =
+            CommandAndMachine::stream_batch(data).expect("An origin fits in a Stream marker");
+        self.me.commands.push_back(marker);
     }
 }
 

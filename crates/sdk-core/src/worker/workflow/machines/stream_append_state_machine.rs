@@ -31,7 +31,7 @@ fsm! {
     shared_state AppendData;
 
     WaitingForHistory --(NonReplayTask(LiveTask), shared enqueue) --> Queued;
-    WaitingForHistory --(PeekMarker(StreamAppendResult), shared peek) --> RecordedResult;
+    WaitingForHistory --(PeekMarker(StreamAppendResult), peek) --> RecordedResult;
     Queued --(QueueHead(WorkflowProducer), shared start) --> Writing;
     Writing --(StoreResult(stream_append_result::Result), shared resolve) --> StoreResultReady;
     StoreResultReady --(Deliver(u64), deliver) --> ResultNotified;
@@ -39,12 +39,6 @@ fsm! {
     WaitingMarkerEvent --(MarkerRecorded) --> MarkerRecorded;
     RecordedResult --(Deliver(u64), deliver) --> ResolvedFromMarkerLookAhead;
     ResolvedFromMarkerLookAhead --(MarkerRecorded) --> MarkerRecorded;
-
-    WaitingForHistory --(Stop, discard) --> Stopped;
-    Queued --(Stop, discard) --> Stopped;
-    Writing --(Stop, cancel) --> Stopped;
-    StoreResultReady --(Stop, discard) --> Stopped;
-    RecordedResult --(Stop, discard) --> Stopped;
 }
 
 #[derive(Clone)]
@@ -61,7 +55,6 @@ pub(crate) struct LiveTask {
 
 pub(crate) enum AppendCommand {
     Run(Call),
-    Cancel(u64),
     Notify(ResolveStreamAppend),
     RecordResult(StreamAppendResult),
 }
@@ -123,23 +116,6 @@ impl From<ResolvedFromMarkerLookAhead> for MarkerRecorded {
     }
 }
 
-#[derive(Default, Clone)]
-pub(crate) struct Stopped;
-
-trait Discard {
-    fn discard(self) -> StreamAppendMachineTransition<Stopped>
-    where
-        Self: Sized,
-    {
-        TransitionResult::default()
-    }
-}
-
-impl Discard for WaitingForHistory {}
-impl Discard for Queued {}
-impl Discard for StoreResultReady {}
-impl Discard for RecordedResult {}
-
 impl WaitingForHistory {
     fn enqueue(
         self,
@@ -156,14 +132,7 @@ impl WaitingForHistory {
         )
     }
 
-    fn peek(
-        self,
-        data: &mut AppendData,
-        entry: StreamAppendResult,
-    ) -> StreamAppendMachineTransition<RecordedResult> {
-        if data.stream.store.is_empty() {
-            data.stream.store.clone_from(&entry.store);
-        }
+    fn peek(self, entry: StreamAppendResult) -> StreamAppendMachineTransition<RecordedResult> {
         TransitionResult::ok([], RecordedResult(entry))
     }
 }
@@ -200,10 +169,6 @@ impl Queued {
 }
 
 impl Writing {
-    fn cancel(self) -> StreamAppendMachineTransition<Stopped> {
-        TransitionResult::commands([AppendCommand::Cancel(self.call_id)])
-    }
-
     fn resolve(
         self,
         data: &mut AppendData,
@@ -331,7 +296,7 @@ impl StreamAppendMachine {
     }
 
     pub(crate) fn start(&mut self, run: &WorkflowProducer) -> Option<Call> {
-        if self.origin().is_none() || !matches!(self.state(), StreamAppendMachineState::Queued(_)) {
+        if !matches!(self.state(), StreamAppendMachineState::Queued(_)) {
             return None;
         }
         let mut effects = self
@@ -341,17 +306,6 @@ impl StreamAppendMachine {
             unreachable!("Starting an append produces a Store request");
         };
         Some(call)
-    }
-
-    pub(crate) fn stop(mut self) -> Option<u64> {
-        let mut effects = self
-            .on_event_mut(StreamAppendMachineEvents::Stop)
-            .expect("An open append can stop");
-        match effects.pop() {
-            Some(AppendCommand::Cancel(call_id)) => Some(call_id),
-            None => None,
-            _ => unreachable!("Stopping an append can only cancel its write"),
-        }
     }
 
     pub(crate) fn call_id(&self) -> Option<u64> {
