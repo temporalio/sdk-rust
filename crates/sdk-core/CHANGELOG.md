@@ -63,6 +63,10 @@ relevant information.
 
 * Calling into a worker after its shutdown has been finalized, such as completing or heartbeating an
   activity that finishes late, now returns an error instead of aborting the process.
+* Workflow task heartbeats sent while a Local Activity runs now report the Workflow's versioning
+  behavior instead of the worker's default. Previously, a Pinned Workflow on a worker defaulting to
+  Auto-Upgrade could be moved to a new Worker Deployment Version and fail with a nondeterminism
+  error.
 
 ## [0.12.0] - 2026-11-23
 
