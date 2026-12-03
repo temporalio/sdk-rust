@@ -658,9 +658,14 @@ mod tests {
         assert!(manager.outage("a").is_some());
         manager.dispatch("a", vec![Request::Stop(3)]);
         let tries_of_3 = || {
-            let requests = store.requests().into_iter();
-            requests
-                .filter(|request| matches!(request, StoreRequest::Append(_, id) if id == "r3"))
+            let of_3 = |request: &StoreRequest| match request {
+                StoreRequest::Append(_, id) => id == "r3",
+                StoreRequest::Read(_) => false,
+            };
+            store
+                .requests()
+                .iter()
+                .filter(|request| of_3(request))
                 .count()
         };
         let tries = tries_of_3();
