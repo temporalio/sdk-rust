@@ -385,7 +385,6 @@ Register a handler to serve Nexus tasks on a worker. Handler method names refer 
 operation markers on the service, including any wire-name overrides in its definition.
 
 ```rust
-use temporalio_client::WorkflowStartOptions;
 use temporalio_sdk::nexus::{
     NexusContext, TemporalNexusClient, TemporalOperationError, TemporalOperationResult,
     temporal_nexus_service_handler,
@@ -407,7 +406,7 @@ impl PaymentHandlers {
             .start_workflow(
                 ChargeWorkflow::run,
                 input,
-                WorkflowStartOptions::new("payments", workflow_id).build(),
+                client.workflow_start_options(workflow_id).build(),
             )
             .await
     }
@@ -422,8 +421,10 @@ let options = WorkerOptions::new("payments")
 Request metadata, including headers, request ID, deadline, and cancellation, is available on the
 `NexusInfo` returned by `ctx.info()`. Return `TemporalOperationResult::Sync(output)`
 for a synchronous result, or use `client.start_workflow`
-to attach the Nexus completion callback to a typed workflow. Nexus polling is enabled only when
-services are registered.
+to attach the Nexus completion callback to a typed workflow. `client.workflow_start_options`
+uses the task queue of the worker serving the Nexus request. To start on a different queue,
+build the options with `WorkflowStartOptions::new(task_queue, workflow_id)` instead.
+Nexus polling is enabled only when services are registered.
 
 Return `nexus_rpc::OperationError::failed(...)` or `OperationError::canceled(...)` through
 `TemporalOperationError` for terminal operation outcomes. Both support `with_source` to preserve an
