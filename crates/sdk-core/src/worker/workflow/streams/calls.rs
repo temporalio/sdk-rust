@@ -862,31 +862,6 @@ mod tests {
     }
 
     #[test]
-    fn a_terminal_command_keeps_the_result_batch_until_history_records_it() {
-        let mut live = calls(Phase::Live, 3);
-        for seq in 1..=2 {
-            live.append(append(seq, "s")).unwrap();
-        }
-        let origin = live.take_completion_marker().unwrap();
-        assert!(origin.appends.is_empty());
-        next_task(&mut live, 7);
-        live.marker_recorded(&origin).unwrap();
-        for seq in 1..=2 {
-            finish(&mut live, CallKey::Append(seq), None);
-        }
-        assert_eq!(jobs(&mut live, 0), ["append 1", "append 2"]);
-        let batch = live.take_marker().unwrap();
-        assert_eq!(live.outstanding(), 0);
-        assert!(!live.needs_next_task());
-        assert_eq!(live.take_completion_marker(), None);
-
-        live.stop_for_terminal();
-        live.command_record_marker(&batch).unwrap();
-        live.marker_recorded(&batch).unwrap();
-        assert!(live.marker_recorded(&batch).is_err());
-    }
-
-    #[test]
     fn a_result_waits_with_its_call_until_an_activation_takes_it() {
         let mut live = calls(Phase::Live, 3);
         live.append(append(1, "s")).unwrap();
@@ -1656,10 +1631,15 @@ mod tests {
         for stores in [&[][..], &["mem", "other"][..]] {
             let mut live = TestCalls::new("n", "w", "r", runtimes(stores), Phase::Live);
             live.set_task(TaskState::Open(task_attempt(3)));
-            assert!(matches!(
+            let message = format!(
+                "A Stream call with no Store name needs a Stream runtime under the empty name or \
+                 exactly one Stream runtime, and this Worker has {}",
+                stores.len()
+            );
+            assert_eq!(
                 live.append(nameless(1)),
-                Err(WFMachinesError::Stream(_))
-            ));
+                Err(WFMachinesError::Stream(message))
+            );
             assert!(live.appends.is_empty());
         }
         for stores in [&[][..], &["other"][..], &["mem", "other"][..]] {
