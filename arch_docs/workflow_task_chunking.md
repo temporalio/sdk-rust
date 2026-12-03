@@ -42,7 +42,7 @@ The non-default Core Cargo feature `disable_workflow_task_chunking` records Core
 `DisableWorkflowTaskChunking`, in the first successful `WorkflowTaskCompleted` event's SDK
 metadata. That selects unchunked replay for the entire workflow. Workflows whose first completion
 does not record the flag retain legacy chunking for their lifetime, even on a worker built with
-the feature enabled. Server SDK metadata support is required to adopt the new mode.
+the feature enabled. New adoption requires Core 0.14.0 or later and server SDK metadata support.
 
 In unchunked mode, successful workflow tasks are processed separately, preserving the timestamps
 and grouping of their activation jobs. Tasks with no jobs are handled internally without

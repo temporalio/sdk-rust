@@ -25,7 +25,7 @@ use temporalio_sdk::{
     interceptors::WorkerInterceptor,
     workflow_replayer::{WorkflowReplayer, WorkflowReplayerOptions},
 };
-use temporalio_sdk_core::test_help::CoreInternalFlags;
+use temporalio_sdk_core::test_help::{CoreInternalFlags, core_flag_allows_new_adoption};
 use tokio_util::sync::CancellationToken;
 
 struct GatedActivity {
@@ -145,6 +145,10 @@ impl WorkerInterceptor for RejectionTask {
 async fn rejected_update_on_forced_task_replays_real_history(
     #[case] resolve_in_rejected_task: bool,
 ) {
+    if !core_flag_allows_new_adoption(CoreInternalFlags::DisableWorkflowTaskChunking) {
+        // The live workflow must record unchunked mode for this replay regression to apply.
+        return;
+    }
     let mut starter = CoreWfStarter::new("rejected_update_on_forced_task_replays_real_history");
     starter.workflow_options.task_timeout = Some(Duration::from_secs(2));
     starter

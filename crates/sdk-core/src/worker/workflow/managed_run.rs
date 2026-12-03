@@ -2608,6 +2608,7 @@ mod tests {
                 !already_completed_task
                     && sdk_metadata
                     && cfg!(feature = "disable_workflow_task_chunking")
+                    && CoreInternalFlags::DisableWorkflowTaskChunking.allows_new_adoption()
             );
         }
 
