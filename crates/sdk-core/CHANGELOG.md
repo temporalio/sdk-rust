@@ -45,6 +45,8 @@ relevant information.
   task queue and how many workflow, activity, and local activity slots were still held.
 
 ### Fixed
+* A failed History fetch for an uncached legacy query no longer sends its token to the Workflow
+  Task failure RPC, which the server rejects.
 * Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,
   matching live execution.
 
