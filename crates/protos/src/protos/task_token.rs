@@ -62,14 +62,18 @@ pub(crate) fn format_task_token(tt: &[u8]) -> String {
     BASE64_STANDARD.encode(tt)
 }
 
+/// The part of the Server's own task token that Core reads. In the Server's `TaskToken` message,
+/// field 4 is the scheduling event ID. That message isn't a public contract, so a change in the
+/// Server can break this.
 #[derive(Clone, PartialEq, Message)]
 struct ServerActivityToken {
     #[prost(int64, tag = "4")]
     scheduled_event_id: i64,
 }
 
-/// The server exposes the scheduling event ID only in its internal task token.
-/// An unreadable token must not prevent Activity task delivery.
+/// Gives the event ID of the `ActivityTaskScheduled` event, or 0 if Core can't read it. The poll
+/// response has no field for this yet, so Core reads the task token as best effort. A token that
+/// Core can't read doesn't stop the Activity task. A field in the poll response would replace this.
 pub(crate) fn scheduled_event_id(task_token: &[u8]) -> i64 {
     ServerActivityToken::decode(task_token).map_or(0, |token| token.scheduled_event_id.max(0))
 }
