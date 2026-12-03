@@ -270,7 +270,7 @@ impl RunStreams {
 impl From<&WorkflowTaskInfo> for WorkflowTask {
     fn from(info: &WorkflowTaskInfo) -> Self {
         Self {
-            // Failed or timed-out attempts do not advance the last completed Workflow Task.
+            // A failed or timed-out attempt doesn't advance the last completed Workflow Task.
             workflow_task_id: info.previous_started_event_id,
             attempt: WorkflowTaskAttempt {
                 started_event_id: info.started_event_id,
