@@ -1638,17 +1638,42 @@ async fn an_eviction_completes_a_task_that_a_call_holds(
     run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
+#[rstest::rstest]
+#[case::first_task(false, false)]
+#[case::later_task(true, false)]
+#[case::last_result(false, true)]
+#[case::later_task_after_result(true, true)]
 #[tokio::test]
-async fn a_replay_worker_makes_no_live_call() {
+async fn a_replay_worker_makes_no_live_call(#[case] later_task: bool, #[case] recorded: bool) {
     let store = store(&["s"]).await;
     let mut t = history(Duration::from_secs(60));
-    t.add_workflow_task_completed();
-    t.add_workflow_task_scheduled_and_started();
+    if later_task || recorded {
+        t.add_workflow_task_completed();
+    }
+    if recorded {
+        let completed = t.current_event_id();
+        let data = StreamAppendMarkerData {
+            appends: vec![appended(1, "s", vec![1], 1)],
+            pending_origin: None,
+        };
+        add_stream_marker(&mut t, completed, &data);
+    }
+    if later_task {
+        t.add_workflow_task_scheduled_and_started();
+    }
     let mut opts = StartOpts::new(&store);
     opts.replay = true;
     let run = start(t, opts);
-    let jobs = run.drive(|_| vec![append(1, "s")]).await;
-    assert_eq!(jobs.len(), 1);
+    let jobs = run
+        .drive(|activation| {
+            let seq = if resolves_append(activation, 1) { 2 } else { 1 };
+            vec![append(seq, "s")]
+        })
+        .await;
+    assert_eq!(jobs.len(), 1 + usize::from(recorded));
+    if recorded {
+        assert!(matches!(&jobs[1][..], [Job::ResolveStreamAppend(result)] if result.seq == 1));
+    }
     assert_eq!(store.requests(), []);
     run.worker.drain_pollers_and_shutdown_ref().await;
 }

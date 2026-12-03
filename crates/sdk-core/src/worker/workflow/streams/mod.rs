@@ -2,10 +2,10 @@
 //! writes with the attempt of a Workflow Task.
 
 mod calls;
-mod manager;
-mod marker;
+pub(super) mod manager;
+pub(super) mod marker;
 
-pub(in crate::worker::workflow) use calls::{Phase, WorkflowStreamState};
+pub(in crate::worker::workflow) use calls::WorkflowStreamState;
 pub(in crate::worker::workflow) use manager::Request as StreamRequest;
 pub(crate) use manager::{StreamManager, StreamResolution};
 pub(crate) use marker::{is_stream_marker, marker_details, peeked_marker};
@@ -164,8 +164,8 @@ impl StreamSettings {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct WorkflowTask {
-    workflow_task_id: i64,
-    attempt: WorkflowTaskAttempt,
+    pub(super) workflow_task_id: i64,
+    pub(super) attempt: WorkflowTaskAttempt,
 }
 
 /// The state of the run's current Workflow Task, as its Stream calls see it.
