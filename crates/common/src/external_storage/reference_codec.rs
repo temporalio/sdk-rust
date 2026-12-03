@@ -74,19 +74,16 @@ pub(crate) async fn encode_references_in<M: PayloadFieldCollectable + Send>(
             // The server reads offloaded sizes from the outermost payload, and a codec that builds
             // a new payload drops them.
             let external_payloads = reference.external_payloads.clone();
-            let mut encoded = codec.encode(context, vec![reference]).await?;
-            let mut encoded = match (encoded.pop(), encoded.len()) {
-                (Some(encoded), 0) => encoded,
-                (popped, remaining) => {
-                    return Err(PayloadConversionError::EncodingError(
-                        format!(
-                            "payload codec returned {} payloads for one external storage reference",
-                            remaining + usize::from(popped.is_some())
-                        )
-                        .into(),
-                    ));
-                }
-            };
+            let encoded = codec.encode(context, vec![reference]).await?;
+            let [mut encoded] = <[_; 1]>::try_from(encoded).map_err(|payloads| {
+                PayloadConversionError::EncodingError(
+                    format!(
+                        "payload codec returned {} payloads for one external storage reference",
+                        payloads.len()
+                    )
+                    .into(),
+                )
+            })?;
             mark_reference(&mut encoded);
             if encoded.external_payloads.is_empty() {
                 encoded.external_payloads = external_payloads;
