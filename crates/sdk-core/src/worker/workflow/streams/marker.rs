@@ -1,5 +1,5 @@
-//! The `core_stream_append` marker of an activation, which records the results of appends that
-//! Workflow code got in that activation.
+//! The `core_stream_append` marker, which records the append results that Workflow code got in one
+//! activation.
 
 use super::manager::failure_of;
 use crate::worker::workflow::WFMachinesError;
@@ -19,21 +19,20 @@ use temporalio_common::protos::{
 };
 use temporalio_streams::proto::StreamErrorReason;
 
-/// The maximum activation index that Core takes from a marker entry. A replay adds one to the
-/// index of an entry for each later activation, and the bound prevents an overflow of that sum.
+/// Maximum activation index that Core accepts in a marker entry. Replay adds to the index for each
+/// later activation, and the limit keeps that sum from overflowing.
 const MAX_ACTIVATION: u64 = u32::MAX as u64;
 
-/// The maximum size of the data of one marker, half the limit of the server for one event. A
-/// marker holds each result of its activation, so many results with long Store messages can pass
-/// it.
+/// Maximum size of one marker's data, half the server's limit for an event. A marker holds every
+/// result of its activation, so many results with long Store messages can exceed it.
 const MAX_MARKER_DATA_BYTES: usize = 1024 * 1024;
 
-/// The key of the marker's details that holds its data. It can't change, because History keeps
-/// the markers that earlier releases wrote.
+/// Key of the marker detail that holds the data. It can't change, because History keeps markers
+/// from earlier releases.
 const MARKER_DATA_KEY: &str = "data";
 
-/// Returns the job that gives Workflow code the result of an append in a marker. A replay and a
-/// live run both build their jobs from the entry, so both give Workflow code the same job for it.
+/// Returns the job for a marker entry. Live runs and replays both build the job from the entry, so
+/// Workflow code gets the same job either way.
 pub(crate) fn append_job(entry: &StreamAppendResult) -> ResolveStreamAppend {
     let status = entry.result.as_ref().map(|result| match result {
         stream_append_result::Result::Appended(offsets) => {
@@ -52,14 +51,13 @@ pub(crate) fn append_job(entry: &StreamAppendResult) -> ResolveStreamAppend {
     }
 }
 
-/// Returns `value` as the JSON payload of a marker. The data of a marker has no map, so its JSON
-/// can always be written.
+/// Returns `value` as a marker's JSON payload. Marker data has no map, so serializing can't fail.
 fn json(value: &impl Serialize) -> Payload {
     (value.as_json_payload()).expect("The data of a Stream marker has a JSON form")
 }
 
-/// Returns the details of the marker command that records `data`. Data over
-/// [`MAX_MARKER_DATA_BYTES`] fails the Workflow Task, because the server would refuse its event.
+/// Returns the marker command details that record `data`. Data over [`MAX_MARKER_DATA_BYTES`] fails
+/// the Workflow Task, because the server would reject the event.
 pub(crate) fn marker_details(
     data: &StreamAppendMarkerData,
 ) -> Result<HashMap<String, Payloads>, WFMachinesError> {
@@ -81,8 +79,8 @@ pub(crate) fn is_stream_marker(event: &HistoryEvent) -> bool {
     marker_of(event).is_some()
 }
 
-/// Decodes a `core_stream_append` marker event, and returns `None` for any other event. A marker
-/// that doesn't decode, or that has a result which Core can't give Workflow code, is an error.
+/// Decodes a `core_stream_append` marker event. Returns `None` for any other event, and an error
+/// for a marker that doesn't decode or has a result that Core can't deliver.
 pub(crate) fn peeked_marker(
     event: &HistoryEvent,
 ) -> Option<Result<StreamAppendMarkerData, WFMachinesError>> {
@@ -140,8 +138,8 @@ fn decode(
             failure.reason
         )));
     }
-    // A replay sets its activation index to the activation of an entry, and each later activation
-    // of the task adds one to it.
+    // Replay starts its activation index at an entry's activation and adds one for each later
+    // activation of the task.
     let mut activations = data.appends.iter().map(|append| append.activation_index);
     if let Some(activation) = activations.find(|at| *at > MAX_ACTIVATION) {
         return Err(bad(format!(
@@ -171,8 +169,8 @@ mod tests {
         }
     }
 
-    // History keeps the markers of earlier releases, so the JSON of the data and the key of its
-    // detail can't change.
+    // History keeps markers from earlier releases, so the data's JSON and its detail key can't
+    // change.
     #[test]
     fn the_details_of_a_known_marker_never_change() {
         let offset = |at: u64| at.to_be_bytes().to_vec();
@@ -214,7 +212,7 @@ mod tests {
         assert_eq!(peeked_marker(&event(details)), Some(Ok(marker)));
     }
 
-    // The server refuses an event over 2 MB, so the data of a marker can have at most 1 MiB.
+    // The server rejects an event over 2 MB, so marker data is limited to 1 MiB.
     #[test]
     fn a_marker_with_more_than_1_mib_of_data_fails_its_task() {
         let marker = |message: usize| StreamAppendMarkerData {
@@ -243,7 +241,7 @@ mod tests {
         );
     }
 
-    // A marker records a failed call by the name of its reason, and a replay reads that name.
+    // A marker records a failed call by its reason name, which replay reads back.
     #[test]
     fn the_names_of_the_reasons_never_change() {
         let names: Vec<&str> = (0..)

@@ -17,12 +17,12 @@ use temporalio_streams::{
 };
 use tokio::{runtime::Handle, task::AbortHandle};
 
-/// The maximum length of a failure message that Workflow code gets and a marker records, in bytes.
-/// A Store can return error text of any size, so the message needs a bound.
+/// Maximum length in bytes of a failure message, as Workflow code gets it and a marker records it.
+/// A Store can return error text of any size.
 const MAX_FAILURE_MESSAGE_BYTES: usize = 4096;
 
-/// The maximum random change of the wait before the next try, as a fraction of that wait. A retry
-/// of a client call has the same value.
+/// Maximum jitter of a retry wait, as a fraction of the wait. Client call retries use the same
+/// value.
 const RETRY_RANDOMIZATION: f64 = 0.2;
 
 /// A request to start or stop a call of a run.
@@ -39,14 +39,14 @@ pub(crate) enum Request {
 pub(crate) struct Call {
     pub(crate) call_id: u64,
     pub(crate) seq: u32,
-    /// The Store name of the call's ref, which picks the runtime of the call.
+    /// The Store name of the call's ref, which selects its runtime.
     pub(crate) store: String,
     pub(crate) op: Op,
 }
 
 #[derive(Debug)]
 pub(crate) enum Op {
-    /// An append, with the request id that each of its tries passes.
+    /// An append, with the request id that every try sends.
     Append(AppendRecordsRequest, String),
 }
 
@@ -73,8 +73,8 @@ struct Task {
     outage: Option<String>,
 }
 
-/// The runner of a Worker's Stream calls. It runs them on the Worker's runtime, so Store work
-/// never blocks the thread of the runs, and dropping it stops every call.
+/// Runs a Worker's Stream calls on the Worker's runtime, so Store work never blocks the thread of
+/// the runs. Dropping it stops every call.
 pub(crate) struct StreamManager {
     runtimes: StreamRuntimes,
     handle: Handle,
@@ -139,8 +139,8 @@ impl StreamManager {
         }
     }
 
-    /// Returns the failure of the run's call that waits to try again after an outage. If several
-    /// do, it's the one with the lowest call id.
+    /// Returns the failure of the run's call that waits to retry after an outage. If several do,
+    /// it's the one with the lowest call id.
     pub(crate) fn outage(&self, run_id: &str) -> Option<String> {
         let tasks = self.tasks.lock();
         let run = tasks.get(run_id)?;
@@ -217,10 +217,10 @@ async fn run(runtime: &StreamRuntime, op: Op, settings: StreamSettings, note: &N
     }
 }
 
-/// Sends the request again while the Store is in an outage. The loop has no time limit of its own,
-/// because the run fails its Workflow Task if, at the task's heartbeat, a call has had no answer
-/// since a try that failed. A resend is safe, because a Store doesn't write a batch whose request
-/// id it still remembers.
+/// Resends the request while the Store is in an outage. The loop needs no time limit, because the
+/// run fails its Workflow Task at the heartbeat if a call still has no answer after a failed try.
+/// Resending is safe, because a Store doesn't write a batch again while it remembers the request
+/// id.
 async fn tries<T, R, F>(
     settings: StreamSettings,
     note: &Note,
@@ -248,7 +248,7 @@ where
     }
 }
 
-/// Returns the waits between the tries of a call, which double from `retry_initial_interval` up to
+/// Returns the waits between tries, which double from `retry_initial_interval` up to
 /// `retry_max_interval`.
 fn retry_waits(settings: &StreamSettings) -> ExponentialBackoff {
     ExponentialBuilder::new()
@@ -259,9 +259,8 @@ fn retry_waits(settings: &StreamSettings) -> ExponentialBackoff {
         .build()
 }
 
-/// Returns the next wait of `waits`, made longer or shorter at random by up to
-/// [`RETRY_RANDOMIZATION`] of its length, so that the calls of many runs don't all try again at
-/// the same moment.
+/// Returns the next wait, with random jitter of up to [`RETRY_RANDOMIZATION`], so that many runs
+/// don't retry at the same moment.
 fn next_wait(waits: &mut ExponentialBackoff) -> Duration {
     let wait = waits.next().unwrap_or_default();
     let jitter = 1.0 + RETRY_RANDOMIZATION * (2.0 * rand::random::<f64>() - 1.0);
@@ -307,13 +306,12 @@ impl Note {
     }
 }
 
-/// Returns true if `error` says that the Store is in an outage, so that another try of the call may
-/// succeed.
+/// Returns true if `error` reports a Store outage, so a retry may succeed.
 pub(super) fn is_outage<R: Copy + Into<StreamErrorReason>>(error: &StreamError<R>) -> bool {
     error.reason.into() == StreamErrorReason::StoreUnavailable
 }
 
-/// Returns the reason and the message of `error`, as a marker records a failed call.
+/// Returns the reason and message of `error`, as a marker records them.
 pub(super) fn recorded<R: Copy + Into<StreamErrorReason>>(error: &StreamError<R>) -> StreamFailure {
     StreamFailure {
         reason: error.reason.into().as_str_name().to_string(),
@@ -321,7 +319,7 @@ pub(super) fn recorded<R: Copy + Into<StreamErrorReason>>(error: &StreamError<R>
     }
 }
 
-/// Returns the failure that Workflow code gets for a failed call that a marker records.
+/// Returns the failure that Workflow code gets for a failed call that a marker recorded.
 pub(super) fn failure_of(recorded: &StreamFailure) -> Failure {
     let reason = StreamErrorReason::from_str_name(&recorded.reason)
         .expect("The decode of a marker checks the reason of each failure");
