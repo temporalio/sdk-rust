@@ -217,6 +217,10 @@ impl WorkflowStreamState {
         &mut self,
         group: ResultActivation,
     ) -> Vec<(u64, workflow_activation_job::Variant)> {
+        // Another job can ask for an activation after the last command dropped the calls.
+        if self.stopped {
+            return vec![];
+        }
         let mut jobs = vec![];
         while let Some((index, call)) = self.replay.take_due_result(group) {
             jobs.push((index, self.deliver(call, index)));
@@ -1630,6 +1634,20 @@ mod tests {
             }
         }
         assert!(mutated > SEEDS / 2, "{mutated}");
+    }
+
+    // Another job can ask for an activation after the last command dropped the calls.
+    #[test]
+    fn a_last_command_before_a_recorded_result_is_a_nondeterminism_error() {
+        let mut replay = calls(Phase::Replaying, 3);
+        replay.append(append(1, "s")).unwrap();
+        replay.peeked(marker(1, 1, "s")).unwrap();
+        replay.stop_for_terminal();
+        assert!(jobs(&mut replay, 1).is_empty());
+        assert!(matches!(
+            replay.marker_recorded(&marker(1, 1, "s")),
+            Err(WFMachinesError::Nondeterminism(_))
+        ));
     }
 
     #[test]
