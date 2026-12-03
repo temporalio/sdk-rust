@@ -219,9 +219,13 @@ struct CommandAndMachine {
     owner: CommandOwner,
 }
 
+/// What a command of the task belongs to. Its History event goes to the same owner.
 #[derive(Debug)]
 enum CommandOwner {
     Machine(MachineKey),
+    /// A `core_stream_append` marker. It records the append results of one activation, so no
+    /// single machine owns it. The command and its event go to the `StreamAppendMachine` of each
+    /// of those results.
     StreamAppendBatch(StreamAppendMarkerData),
 }
 
@@ -1475,6 +1479,7 @@ impl WorkflowMachines {
                         .handle_command(c.command.command_type())?;
                     self.process_machine_responses(*key, responses)?;
                 }
+                // The machine of each append in the marker takes the command.
                 CommandOwner::StreamAppendBatch(data) => {
                     self.streams.command_record_marker(data)?
                 }
