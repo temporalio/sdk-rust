@@ -13771,6 +13771,11 @@ components:
         standaloneNexusOperationBatchOperations:
           type: boolean
           description: True if the namespace supports batch operations on standalone Nexus operations.
+        standaloneNexusOperationNexusHandlerCallbacks:
+          type: boolean
+          description: |-
+            True if the namespace supports attaching NexusHandler-variant callbacks
+             to standalone Nexus operations.
       description: Namespace capability details. Should contain what features are enabled in a namespace.
     NamespaceInfo_Limits:
       type: object
@@ -15152,6 +15157,10 @@ components:
           type: string
         weight:
           type: number
+          description: |-
+            Weight for the worker to use to allocate polls. If using poller groups,
+             the worker should keep at least one pending poll per advertised poller group
+             (even if a poller's weight is 0), then allocate remaining pollers based upon weight.
           format: float
     PollerGroupsInfo:
       type: object
