@@ -137,11 +137,11 @@ fn history(task_timeout: Duration) -> TestHistoryBuilder {
     t
 }
 
-/// The task that the mock server gives after completion `number`, if any.
+/// The Workflow Task that the mock server gives after completion `number`, if any.
 type NextTask =
     Box<dyn FnMut(usize, &mut TestHistoryBuilder) -> Option<PollWorkflowTaskQueueResponse> + Send>;
 
-/// The task that the mock server gives in its answer to a completion, if any.
+/// The Workflow Task that the mock server gives in its answer to a completion, if any.
 type Eager = Box<
     dyn FnMut(
             &WorkflowTaskCompletion,
@@ -151,26 +151,27 @@ type Eager = Box<
 >;
 
 struct StartOpts {
-    /// The tasks of the History that the poller gives.
+    /// The Workflow Tasks of the History that the poller gives.
     responses: Vec<ResponseType>,
-    /// When set, the poller gives the tasks that the test sends here instead of `responses`, as
-    /// soon as they arrive. Core can then get a task while an activation is outstanding.
+    /// When set, the poller gives the Workflow Tasks that the test sends here instead of
+    /// `responses`, as soon as they arrive. Core can then get a task while an activation is
+    /// outstanding.
     tasks: Option<UnboundedReceiver<PollWorkflowTaskQueueResponse>>,
-    /// While the mock server answers completion `number`, it sends the task that this returns to
-    /// `tasks` and closes it. It answers once Core took the task.
+    /// While the mock server answers completion `number`, it sends the Workflow Task that this
+    /// returns to `tasks` and closes `tasks`. It answers once Core took that task.
     during_report: Option<(UnboundedSender<PollWorkflowTaskQueueResponse>, NextTask)>,
     store: Arc<MemoryStore>,
-    /// The mock server answers a forced completion with the next task, inline.
+    /// When a completion asks for a new Workflow Task, the mock server answers with that task.
     served: Option<NextTask>,
-    /// When set, the mock server answers each completion with the task that this returns, inline,
-    /// in place of `served`.
+    /// When set, the mock server answers each completion with the Workflow Task that this
+    /// returns, in place of `served`.
     eager: Option<Eager>,
     /// Runs a replay Worker on the History.
     replay: bool,
     /// The mock server writes the flag that turns chunking off in the first completion, as Core
     /// does in a run with chunking off.
     chunking_off: bool,
-    /// The failed Workflow Tasks that the server gets.
+    /// The number of Workflow Task failures that the test expects.
     fails: usize,
     configure: fn(&mut WorkerConfig),
 }
@@ -200,8 +201,8 @@ struct Run {
     failed: Arc<Mutex<Vec<(WorkflowTaskFailedCause, String)>>>,
     /// The History that the completions wrote.
     history: Arc<Mutex<TestHistoryBuilder>>,
-    /// Resolves once Core has taken each task of `StartOpts::tasks`, after the test dropped its
-    /// sender.
+    /// Resolves once Core has taken each Workflow Task of `StartOpts::tasks`, after the test
+    /// dropped its sender.
     all_taken: Option<oneshot::Receiver<()>>,
 }
 
@@ -237,7 +238,6 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
             all_taken: None,
         };
     }
-    // Resolves once Core polled past the last task of `tasks`.
     let (taken, all_taken) = oneshot::channel();
     let (mut during_report, all_taken) = match during_report {
         Some((sender, next_task)) => (Some((Some(sender), next_task, all_taken)), None),
@@ -271,7 +271,7 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
             let sender = sender.take().expect("One task comes during a report");
             sender.send(task).unwrap();
             drop(sender);
-            // Core takes the task on its own thread while this one waits.
+            // Core takes the Workflow Task on its own thread while this thread waits.
             let deadline = Instant::now() + Duration::from_secs(30);
             while matches!(taken.try_recv(), Err(TryRecvError::Empty)) {
                 assert!(Instant::now() < deadline, "Core never took the task");
@@ -326,7 +326,8 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
         wc.max_cached_workflows = 1;
         wc.stream_runtimes = runtimes(&store);
         if from_channel {
-            // With one extractor, Core polls past a task of the channel once it processed it.
+            // With one History fetch at a time, Core polls for the next Workflow Task of the
+            // channel only after it processed the last one.
             wc.fetching_concurrency = 1;
         }
         configure(wc);
@@ -376,8 +377,8 @@ fn add_stream_marker(t: &mut TestHistoryBuilder, completed: i64, data: &StreamAp
     });
 }
 
-/// Adds the marker that Core writes when the completion `completed` of the first task leaves an
-/// append open.
+/// Adds the marker that Core writes in the completion `completed` of the first Workflow Task,
+/// while an append still runs.
 fn add_origin_marker(t: &mut TestHistoryBuilder, completed: i64) {
     let origin = StreamAppendOrigin {
         workflow_task_id: 0,
@@ -779,9 +780,9 @@ enum AtTheEnd {
     /// The Store answered while the last activation was outstanding, so no activation got the
     /// result.
     Answered,
-    /// The Store has the request, and gave no answer.
+    /// The Store has the request, and hasn't answered.
     Runs,
-    /// The append waits behind an append of its Stream that runs.
+    /// The append waits behind a running append to the same Stream.
     Waits,
     /// The call is in the completion that has the last command.
     WithTheCommand,
@@ -804,12 +805,12 @@ impl EndingCall {
     }
 }
 
-/// A Workflow that ends in task 2 while it has Stream calls, and a Signal starts task 2. Task 1
-/// left its appends open, so they run again in task 2.
+/// A Workflow that ends in Workflow Task 2 while it has Stream calls with no result. A Signal
+/// starts task 2. Task 1 completed while its appends still ran, so they run again in task 2.
 #[derive(Debug)]
 struct Ending {
     calls: Vec<EndingCall>,
-    /// The number of the appends of task 1. They're the first appends.
+    /// The number of appends that Workflow Task 1 started. They come first in `calls`.
     in_history: usize,
     /// The indexes of the calls whose results Workflow code takes, in the order of their results.
     taken: Vec<usize>,
@@ -912,8 +913,8 @@ async fn the_last_command_of_a_workflow_drops_each_call_with_no_result(#[case] d
     let mut live = vec![];
     let last = 1 + ending.taken.len();
     let mut activation = worker.poll_workflow_activation().await.unwrap();
-    // Core got the task before it gave this activation, so the heartbeat of the task fires
-    // before `heartbeat`.
+    // Core got the Workflow Task before it gave this activation, so the heartbeat of the task
+    // comes before `heartbeat`.
     let heartbeat = Instant::now() + task_timeout.mul_f32(0.9);
     for number in 0..=last {
         if number > 1 {
@@ -931,8 +932,8 @@ async fn the_last_command_of_a_workflow_drops_each_call_with_no_result(#[case] d
         let run_id = activation.run_id.clone();
         let completion = WorkflowActivationCompletion::from_cmds(run_id, ending.commands(number));
         if number == last {
-            // Each call that reaches the Store is there, and the Store answers some of them
-            // while the activation is outstanding.
+            // Wait until each call that reaches the Store is there. The Store then answers some
+            // of them while the activation is outstanding.
             let reached = ending.calls.iter().filter(|call| call.reaches_the_store());
             let reached = reached.count();
             wait_until(|| calls_at(&store).len() == reached).await;
@@ -949,13 +950,17 @@ async fn the_last_command_of_a_workflow_drops_each_call_with_no_result(#[case] d
             .await
             .unwrap();
     }
+    // A call that the last command didn't stop would now write.
+    for call in &ending.calls {
+        store.release_stream(&call.stream);
+    }
     // Lang gets no job after the last command.
     let after = run.drive(|_| vec![]).await;
     assert_eq!(after, Vec::<Vec<Job>>::new(), "{ending:?}");
     worker.drain_pollers_and_shutdown_ref().await;
 
     // The completion has a marker for each result that Workflow code took, and then the last
-    // command. It forces no task.
+    // command. It doesn't ask for a new Workflow Task.
     let expected: Vec<StreamAppendMarkerData> = (1..)
         .zip(&ending.taken)
         .map(|(activation, at)| {
@@ -976,8 +981,9 @@ async fn the_last_command_of_a_workflow_drops_each_call_with_no_result(#[case] d
     assert_eq!(command_types(&sent[0]), types, "{ending:?}");
     assert!(!sent[0].force_create_new_workflow_task, "{ending:?}");
 
-    // No Store call starts after the last command, and a call with no answer writes nothing.
-    // A call reaches the Store once, but for an append in an outage, which tries again.
+    // No Store call starts after the last command, and a call that had no answer writes
+    // nothing. Each call reaches the Store once, except an append in an outage, which tries
+    // again.
     let mut reached: Vec<String> = (ending.calls.iter())
         .filter(|call| call.reaches_the_store())
         .map(|call| call.stream.clone())
@@ -1003,7 +1009,7 @@ async fn the_last_command_of_a_workflow_drops_each_call_with_no_result(#[case] d
     assert_eq!(replayed, live, "{ending:?}");
 }
 
-/// Returns the Stream of each call that reached the Store, once for each call.
+/// Returns the Streams that the Store got a request for, in order, each one once.
 fn calls_at(store: &MemoryStore) -> Vec<String> {
     let mut calls: Vec<String> = (store.requests().into_iter())
         .map(|Request::Append(append, _)| append.stream_id)
@@ -1079,7 +1085,8 @@ async fn a_call_in_an_outage_fails_its_task_at_the_heartbeat(#[case] outage: Out
             message
         )]
     );
-    // The task that the outage failed sent no completion, so it forced no task.
+    // The Workflow Task that the outage failed sent no completion, so it asked for no new
+    // task.
     assert!(run.sent().is_empty());
     match outage {
         Outage::Panics => assert_eq!(store.requests().len(), 1),
@@ -1089,7 +1096,7 @@ async fn a_call_in_an_outage_fails_its_task_at_the_heartbeat(#[case] outage: Out
 }
 
 #[tokio::test]
-async fn the_answer_of_a_query_completes_a_task_that_a_call_holds() {
+async fn the_answer_of_a_query_completes_a_task_that_a_running_append_keeps_open() {
     let store = store(&["s"]).await;
     store.hold(Op::Append);
     let t = history(Duration::from_secs(60));
@@ -1103,7 +1110,8 @@ async fn the_answer_of_a_query_completes_a_task_that_a_call_holds() {
     task.queries.insert("q1".to_string(), question);
     opts.responses = vec![ResponseType::Raw(task)];
     let held = store.clone();
-    // The append answers once the server took the task, so its result needs the next one.
+    // The Store answers the append once the server has the completion of Workflow Task 1, so
+    // the result comes in the next task.
     opts.served = Some(Box::new(move |_, t| {
         held.release();
         Some(next_task(t))
@@ -1144,20 +1152,20 @@ async fn the_answer_of_a_query_completes_a_task_that_a_call_holds() {
 }
 
 #[tokio::test]
-async fn a_forced_completion_with_an_open_append_keeps_its_task_apart_on_replay() {
+async fn a_heartbeat_completion_while_appends_run_replays_as_the_first_run() {
     let store = store(&["s1", "s2"]).await;
     store.hold_stream("s1");
     store.hold_stream("s2");
     let mut opts = StartOpts::new(&store);
     opts.configure = long_try_deadline;
     let held = store.clone();
-    // Append 1 answers once the heartbeat completed task 1, and append 2 once Workflow code has the
-    // result of append 1. So task 2 gives them in two activations.
+    // The Store answers append 1 once the heartbeat completed Workflow Task 1, and append 2 once
+    // Workflow code has the result of append 1. So task 2 gives the results in two activations.
     opts.served = Some(Box::new(move |_, t| {
         held.release_stream("s1");
         Some(next_task(t))
     }));
-    // The heartbeat of task 2 must not come before append 2 has its result.
+    // The heartbeat of Workflow Task 2 must not come before append 2 has its result.
     let run = start(history(Duration::from_secs(1)), opts);
     let workflow = |activation: &WorkflowActivation| match &activation.jobs[0].variant {
         Some(Job::InitializeWorkflow(_)) => vec![append(1, "s1"), append(2, "s2")],
@@ -1192,7 +1200,7 @@ async fn a_forced_completion_with_an_open_append_keeps_its_task_apart_on_replay(
 }
 
 #[tokio::test]
-async fn an_eviction_completes_a_task_that_a_call_holds() {
+async fn an_eviction_completes_a_task_that_a_running_append_keeps_open() {
     let store = store(&["s"]).await;
     store.hold(Op::Append);
     let mut opts = StartOpts::new(&store);
@@ -1205,10 +1213,10 @@ async fn an_eviction_completes_a_task_that_a_call_holds() {
     let sent = run.sent();
     let last = sent.last().unwrap();
     assert!(last.force_create_new_workflow_task);
-    // With no result in the task, its marker has no entry.
+    // The marker has no result, only the Workflow Task in which the append started.
     let [marker]: [StreamAppendMarkerData; 1] = markers(last).try_into().unwrap();
     assert!(marker.appends.is_empty() && marker.pending_origin.is_some());
-    // The eviction stopped the call, so the Store writes nothing when it answers again.
+    // The eviction stopped the call, so the Store writes nothing after the release.
     store.release();
     tokio::task::yield_now().await;
     assert_eq!(store.records("s"), []);
@@ -1235,8 +1243,8 @@ fn writer(producer: Option<Producer>) -> (Vec<u8>, i64, i32) {
     (key, task.started_event_id, task.attempt)
 }
 
-// The Store fences an attempt below one that wrote, so the retry of a failed task must write as
-// a later attempt.
+// The Store fences an attempt below one that wrote, so the retry of a failed Workflow Task must
+// write as a later attempt.
 #[tokio::test]
 async fn the_retry_of_a_failed_task_writes_above_the_failed_attempt() {
     let store = store(&["s"]).await;
@@ -1248,7 +1256,7 @@ async fn the_retry_of_a_failed_task_writes_above_the_failed_attempt() {
     t.add_workflow_task_failed_with_failure(cause, Default::default());
     let mut retry = next_task(&mut t);
     retry.attempt = 2;
-    // The channel gives each task with the attempt that it has.
+    // Unlike `responses`, the channel keeps the attempt of each Workflow Task.
     let (tasks, receiver) = tokio::sync::mpsc::unbounded_channel();
     let mut opts = StartOpts::new(&store);
     opts.tasks = Some(receiver);
@@ -1288,7 +1296,7 @@ async fn the_retry_of_a_failed_task_writes_above_the_failed_attempt() {
     run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
-/// The task that a new Worker gets for a run with an open append.
+/// The Workflow Task that a new Worker gets for a run whose append has no result yet.
 #[derive(Clone, Copy, Debug)]
 enum TakenOverAt {
     ATask,
@@ -1296,23 +1304,25 @@ enum TakenOverAt {
     ARejectedUpdate,
 }
 
-// The first Worker completes task 1 at its heartbeat while the append runs. The Store then writes
-// the append, and that Worker goes away with no result in History. Only a resend with the same
-// Producer and request id keeps the Store from a second write. A task with only an Update starts
-// no call until Workflow code accepts the Update.
+// The first Worker completes Workflow Task 1 at its heartbeat while the append runs. The Store
+// then writes the append, and that Worker goes away before History has the result. Only a resend
+// with the same Producer and request id keeps the Store from a second write. A task with only an
+// Update starts no call until Workflow code accepts the Update.
 #[rstest::rstest]
 #[case(TakenOverAt::ATask)]
 #[case(TakenOverAt::AnAcceptedUpdate)]
 #[case(TakenOverAt::ARejectedUpdate)]
 #[tokio::test]
-async fn a_new_worker_resends_an_open_append_as_its_first_request(#[case] at: TakenOverAt) {
+async fn a_new_worker_resends_an_append_with_no_result_as_its_first_request(
+    #[case] at: TakenOverAt,
+) {
     let store = store(&["s"]).await;
     store.hold(Op::Append);
     let handover = Arc::new(Notify::new());
     let mut opts = StartOpts::new(&store);
     opts.configure = long_try_deadline;
     let (held, kept) = (store.clone(), handover.clone());
-    // The server keeps task 2 for the new Worker.
+    // The server keeps Workflow Task 2 for the new Worker.
     opts.eager = Some(Box::new(move |_, t| {
         t.add_workflow_task_scheduled_and_started();
         held.release();
@@ -1355,8 +1365,8 @@ async fn a_new_worker_resends_an_open_append_as_its_first_request(#[case] at: Ta
     let taken_over = start(history, opts);
     let second = taken_over.drive(workflow).await;
     taken_over.worker.drain_pollers_and_shutdown_ref().await;
-    // The append runs in the task of an accepted Update. After a rejected one it needs a forced
-    // task.
+    // The append runs in the Workflow Task of an accepted Update. After a rejected Update, the
+    // completion asks for a new task.
     let forced = (taken_over.sent().iter()).any(|sent| sent.force_create_new_workflow_task);
     assert_eq!(forced, matches!(at, TakenOverAt::ARejectedUpdate));
     // The resend got the offsets of the first write.
@@ -1368,13 +1378,14 @@ async fn a_new_worker_resends_an_open_append_as_its_first_request(#[case] at: Ta
     assert_eq!(store.records("s").len(), 1);
 }
 
-/// How a cached run gets a task after another attempt or Worker took over its task.
+/// How a cached run gets a Workflow Task after another attempt or Worker completed its task.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum OtherTask {
-    /// Task 1 completed with an append in flight, and another Worker completed task 2.
+    /// Workflow Task 1 completed while the append ran, and another Worker completed task 2.
     WithNoActivationOut,
-    /// Attempt 1 of task 1 failed. Another Worker completed a later attempt, which has the started
-    /// event id of attempt 2, while the first activation of attempt 2 was outstanding.
+    /// Attempt 1 of Workflow Task 1 failed. Another Worker completed a later attempt, which has
+    /// the started event id of attempt 2, while the first activation of attempt 2 was
+    /// outstanding.
     AtTheSameStartedEventId,
 }
 
@@ -1415,8 +1426,9 @@ async fn a_cached_run_that_meets_another_workers_task_replays_from_history(
     }
     let mut first = hist_to_poll_resp(&t, "fake_wf_id", ResponseType::AllHistory).resp;
     first.attempt = if retried { 2 } else { 1 };
-    // The other attempt or Worker completed its task, with the result of append 1 in its marker.
-    // The cached run completed task 1 with the origin of its open append.
+    // The other attempt or Worker completed its Workflow Task, with the result of append 1 in its
+    // marker. The cached run completed task 1 while the append ran, so its marker has the
+    // origin of the append.
     let mut other = t.clone();
     if !retried {
         other.add_workflow_task_completed();
@@ -1425,8 +1437,8 @@ async fn a_cached_run_that_meets_another_workers_task_replays_from_history(
         other.add_workflow_task_scheduled_and_started();
     }
     other.add_workflow_task_completed();
-    // The other Worker gave the result in the first activation of task 2, or in the one after the
-    // first activation of the retried task 1.
+    // The other Worker gave the result in the first activation of Workflow Task 2, or in the one
+    // after the first activation of the retried task 1.
     let appends = vec![appended(1, "s", vec![7], u64::from(retried))];
     let completed = other.current_event_id();
     add_stream_marker(
@@ -1449,7 +1461,7 @@ async fn a_cached_run_that_meets_another_workers_task_replays_from_history(
     opts.configure = long_try_deadline;
     opts.served = None;
     let run = if other_task == OtherTask::WithNoActivationOut {
-        // The answer of a query completes task 1 while the append runs.
+        // The answer of a query completes Workflow Task 1 while the append runs.
         let question = WorkflowQuery {
             query_type: "q".to_string(),
             ..Default::default()
@@ -1459,7 +1471,7 @@ async fn a_cached_run_that_meets_another_workers_task_replays_from_history(
         let run = start(t, opts);
         let init = run.worker.poll_workflow_activation().await.unwrap();
         respond(&run.worker, &init, workflow).await;
-        // The task of the other Worker stops an append that hasn't reached the Store yet.
+        // The append must reach the Store before the Workflow Task of the other Worker stops it.
         wait_until(|| store.requests().len() == 1).await;
         assert_eq!(run.drive(workflow).await.len(), 1);
         run
@@ -1474,7 +1486,8 @@ async fn a_cached_run_that_meets_another_workers_task_replays_from_history(
         run.all_taken.take().unwrap().await.unwrap();
         respond(&run.worker, &init, workflow).await;
         assert_eq!(run.drive(workflow).await.len(), 0);
-        // Workflow code sent the append after the run stopped its calls, so it holds no task.
+        // Workflow code sent the append after the run stopped its calls, so the append keeps no
+        // Workflow Task open.
         let stale = run.sent()[0].clone();
         assert!(stale.commands.is_empty() && !stale.force_create_new_workflow_task);
         run
@@ -1499,7 +1512,8 @@ async fn a_task_that_comes_while_core_reports_a_completion_keeps_the_run() {
     let mut opts = StartOpts::new(&store);
     opts.tasks = Some(receiver);
     opts.served = None;
-    // Core takes task 2, which has a Signal, before the server answers the completion of task 1.
+    // Core takes Workflow Task 2, which has a Signal, before the server answers the completion of
+    // task 1.
     opts.during_report = Some((
         tasks,
         Box::new(|number, t| {
@@ -1516,7 +1530,8 @@ async fn a_task_that_comes_while_core_reports_a_completion_keeps_the_run() {
         _ => vec![],
     };
     let jobs = run.drive(workflow).await;
-    // The cached run takes task 2 once the report is done, with no eviction and no replay.
+    // The cached run takes Workflow Task 2 once the report is done, with no eviction and no
+    // replay.
     assert_eq!(jobs.len(), 3, "{jobs:?}");
     assert!(
         matches!(jobs[1][..], [Job::ResolveStreamAppend(_)]),
@@ -1571,8 +1586,8 @@ async fn an_update_whose_append_has_its_result_in_its_task_replays_as_its_first_
     let store = store(&["s"]).await;
     let mut opts = StartOpts::new(&store);
     opts.chunking_off = !chunking;
-    // The server answers task 1 with the task of an Update. Task 1 has no command, so with chunking
-    // on only the rule for an accepted Update keeps it apart from task 2.
+    // The server answers Workflow Task 1 with the task of an Update. Task 1 has no command, so with
+    // chunking on, only the rule for an accepted Update stops a replay from joining it with task 2.
     opts.eager = Some(Box::new(|completion, t| {
         if !completion.commands.is_empty() {
             return None;
@@ -1600,7 +1615,7 @@ async fn an_update_whose_append_has_its_result_in_its_task_replays_as_its_first_
     let offset = store.records("s")[0].offset.clone();
     assert!(matches!(live[1][..], [Job::DoUpdate(_)]), "{live:?}");
     assert_eq!(live[2], [resolved(1, offset.clone())]);
-    // Task 2 accepts the Update, records the result of its append and completes it.
+    // Workflow Task 2 accepts the Update, records the result of its append and completes it.
     let sent = run.sent();
     assert_eq!(sent.len(), 2);
     let expected = StreamAppendMarkerData {
@@ -1661,7 +1676,8 @@ async fn a_stream_result_goes_before_a_local_activity_result_of_its_activation(
     live.push(variants(&init));
     respond(worker, &init, workflow).await;
     let local = worker.poll_activity_task().await.unwrap();
-    // Append 1 answers at once. The Local Activity and the held append have no result yet.
+    // The Store answers append 1 immediately. The Local Activity and the held append have no
+    // result yet.
     let first = worker.poll_workflow_activation().await.unwrap();
     live.push(variants(&first));
     // Both results arrive while that activation is outstanding. Each input reaches the run in the
@@ -1696,13 +1712,15 @@ enum Kind {
     LocalActivity,
 }
 
-/// A call of a first run whose task 2 gave its result. Its seq is its place in the list of calls.
+/// A call of a first run whose Workflow Task 2 gave its result. Its seq is its place in the list
+/// of calls.
 #[derive(Clone, Copy, Debug)]
 struct Call {
     kind: Kind,
-    /// The activation of task 2 that gave the result.
+    /// The activation of Workflow Task 2 that gave the result.
     activation: u64,
-    /// The seq of the call at whose result Workflow code made this one, or `None` for task 1.
+    /// The seq of the call at whose result Workflow code made this one, or `None` for Workflow
+    /// Task 1.
     after: Option<u32>,
 }
 
@@ -1736,7 +1754,8 @@ async fn replay_calls(
     if timer_in_task_1 {
         t.add_timer_started("1".to_string());
     }
-    // Task 1 leaves its appends open, so its completion has their origin.
+    // Workflow Task 1 completes while its appends still run, so its completion records their
+    // origin.
     let open = |call: &Call| call.kind == Kind::Append && call.after.is_none();
     if calls.iter().any(open) {
         add_origin_marker(&mut t, task_1);
@@ -1819,7 +1838,7 @@ async fn replay_calls(
 }
 
 // A replay gives the result of an append where it gives the result of a Local Activity at the
-// same place. A task with both gives its results in the order of the first run.
+// same place. A Workflow Task with both gives its results in the order of the first run.
 #[tokio::test]
 async fn stream_markers_preserve_recorded_result_groups() {
     let store = store(&[]).await;
@@ -1828,8 +1847,9 @@ async fn stream_markers_preserve_recorded_result_groups() {
     for seed in 0..200 {
         let _seed = SeedOnPanic(seed);
         let mut rng = StdRng::seed_from_u64(seed);
-        // A timer of task 1 keeps the two tasks apart in a replay with chunking on. A rejected
-        // Update at the start of task 2 left no event, so the first result has the index 1.
+        // A timer of Workflow Task 1 stops a replay with chunking on from joining the two tasks. A
+        // rejected Update at the start of task 2 left no event, so the first result has the
+        // index 1.
         let (timer_in_task_1, first, picked) = match seed {
             // Workflow code makes call 3 at the result of call 1, and the first run got the
             // result of call 3 before the one of call 2.
@@ -1866,8 +1886,8 @@ async fn stream_markers_preserve_recorded_result_groups() {
                     (append, 2, Some(1)),
                 ],
             ),
-            // No event keeps the two tasks apart, so a replay with chunking on takes them as one
-            // task. Each result still goes in its recorded activation.
+            // No event separates the two tasks, so a replay with chunking on joins them. Each
+            // result still goes in its recorded activation.
             5 => (
                 false,
                 0,
@@ -1899,8 +1919,8 @@ async fn stream_markers_preserve_recorded_result_groups() {
                 (rng.random_bool(0.5), rng.random_range(0..=1), picked)
             }
         };
-        // Each activation of task 2 after the first one is for a result, so the activations of the
-        // results are consecutive.
+        // Each activation of Workflow Task 2 after the first one is for a result, so the
+        // activations of the results are consecutive.
         let mut ranks: Vec<u64> = picked.iter().map(|call| call.1).collect();
         ranks.sort_unstable();
         ranks.dedup();
@@ -1955,8 +1975,8 @@ async fn stream_markers_preserve_recorded_result_groups() {
     );
 }
 
-/// Returns Workflow code that a generated test runs: the commands of each activation that has a
-/// job other than a query or an Update, in order. The last of them ends the Workflow.
+/// Returns Workflow code that a generated test runs, as the commands of each activation that has
+/// a job other than a query or an Update, in order. The last of them ends the Workflow.
 fn script(rng: &mut StdRng) -> Vec<Vec<Command>> {
     let (mut appends, mut locals, mut timers, mut activities) = (0, 0, 0, 0);
     let steps = rng.random_range(3..=10);
@@ -1995,8 +2015,9 @@ fn script(rng: &mut StdRng) -> Vec<Vec<Command>> {
             }
             if step == steps {
                 // A Local Activity that starts with the last command can resolve before the
-                // completion goes out, and its marker then follows the last command. A cancel
-                // with the last command would give an activation after it.
+                // completion goes out. Its marker then follows the last command, and a replay
+                // Worker never evicts the run. A cancel with the last command would give an
+                // activation after it.
                 commands.retain(|command| {
                     !matches!(
                         command,
@@ -2035,8 +2056,7 @@ struct Earlier {
 /// Returns the commands of `script` for `activation`. It answers each query, rejects each Update,
 /// and takes the next step for an activation with any other job.
 ///
-/// It keeps the last step while a Local Activity runs. A result that comes with the last command
-/// gets its marker after that command, and a replay Worker then never evicts the run.
+/// It takes the last step only after each Local Activity has its result. See [`script`] for why.
 ///
 /// On a Worker that took the run over, an activation that repeats activations of the `earlier`
 /// Worker takes the steps that they took.
@@ -2123,9 +2143,9 @@ fn joined(first: &[Vec<String>], at: usize, jobs: &[String]) -> usize {
     0
 }
 
-/// Returns the commands of a replay for an activation with the jobs `jobs`. With chunking on, a
-/// replay of tasks without Stream markers can combine activations of the first run. Workflow
-/// code then takes the steps of `script` that the first run took in each of them (`taken`).
+/// Returns the commands of a replay for an activation with the jobs `jobs`. For an activation
+/// that joins activations of the first run, Workflow code takes the steps of `script` that the
+/// first run took in each of them (`taken`).
 fn replayed(
     first: &[Vec<String>],
     script: &[Vec<Command>],
@@ -2203,9 +2223,9 @@ struct Reached {
     later: usize,
     queries: usize,
     updates: usize,
-    /// The activations that the cancel of an Activity that Core never sent gave.
+    /// The activations that came from the cancel of an Activity that Core never sent.
     cancels: usize,
-    /// The completions that asked for a new task.
+    /// The completions that asked for a new Workflow Task.
     forced: usize,
     /// The runs that a new Worker took over.
     taken_over: usize,
@@ -2226,9 +2246,9 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
         let script = script(&mut rng);
         let store = store(&ids).await;
         let chunking = seed % 2 == 0;
-        // Each task has a Signal, and some have a query or an Update. A forced task has no new
-        // event. Each completion lets the Store answer the calls that wait. Once in a run, the
-        // server keeps the next task for a new Worker.
+        // Each Workflow Task has a Signal, and some have a query or an Update. A task that a
+        // completion asked for has no new event. Each completion lets the Store answer the calls
+        // that wait. Once in a run, the server keeps the next task for a new Worker.
         let (handover, handed_over) = (Arc::new(Notify::new()), Arc::new(Mutex::new(false)));
         let server = {
             let (released, handover, handed_over) =
@@ -2330,7 +2350,7 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
                 break live;
             }
             reached.taken_over += 1;
-            // A new Worker with an empty cache gets the task that the server kept.
+            // A new Worker with an empty cache gets the Workflow Task that the server kept.
             let taken = std::mem::take(&mut progress.taken);
             earlier = Some(Earlier {
                 first: with_events(&live),
@@ -2342,8 +2362,8 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
             let history = run.history.lock().clone();
             run = start(history, opts(false));
         };
-        // The Store has each append once, in call order, also after a new Worker sent the open
-        // appends again. The body of a Record is the seq of its append.
+        // The Store has each append once, in call order, also after a new Worker sent again the
+        // appends that had no result. The body of a Record is the seq of its append.
         for id in ids {
             let seqs: Vec<u8> = (store.records(id).iter())
                 .map(|record| record.body.as_ref().unwrap().data[0])
@@ -2364,7 +2384,6 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
         };
         let replayed = with_events(&run.replay(workflow).await);
         if chunking {
-            // This run can also contain tasks without Stream markers, where chunking still applies.
             let mut at = 0;
             for jobs in &replayed {
                 let count = joined(&first, at, jobs);
