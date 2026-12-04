@@ -2,6 +2,8 @@
 //! gives out the Workflow Tasks, so these tests check the Producer and attempt rules against the
 //! attempts that a real server counts.
 
+mod reads;
+
 use crate::common::CoreWfStarter;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use temporalio_client::{NamespacedClient, grpc::WorkflowService};
