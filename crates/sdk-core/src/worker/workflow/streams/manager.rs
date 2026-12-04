@@ -1,4 +1,4 @@
-//! Runs the Stream calls of a Worker's runs, one task for each call.
+//! Runs the Store calls of a Worker. Each call is a separate tokio task.
 
 use super::{StreamRuntimes, StreamSettings};
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
@@ -55,7 +55,8 @@ pub(crate) struct Call {
 }
 
 impl Call {
-    // A late result from an evicted run must not match an append or read in its replacement.
+    /// Returns an id that no other call of the process has. A late result of an evicted run must
+    /// not match a call of the run that replaced it.
     pub(in crate::worker::workflow) fn next_id() -> u64 {
         static CALL_IDS: AtomicU64 = AtomicU64::new(0);
         CALL_IDS.fetch_add(1, Ordering::Relaxed)
@@ -68,6 +69,7 @@ pub(crate) enum Op {
     Append(AppendRecordsRequest, String),
 }
 
+/// The result of a call, for the run that started it.
 #[derive(Debug)]
 pub(crate) struct StreamResolution {
     pub(crate) call_id: u64,
@@ -91,8 +93,8 @@ struct Task {
     outage: Option<String>,
 }
 
-/// Runs a Worker's Stream calls on the Worker's runtime, so Store work never blocks the thread of
-/// the runs. Dropping it stops every call.
+/// Runs a Worker's Store calls on the Worker's tokio runtime, so a slow Store never blocks the
+/// thread that drives the runs. Dropping it stops every call.
 pub(crate) struct StreamManager {
     runtimes: StreamRuntimes,
     handle: Handle,
@@ -116,9 +118,10 @@ impl StreamManager {
         }
     }
 
+    /// Starts and stops calls of the run `run_id`.
     pub(crate) fn dispatch(&self, run_id: &str, requests: Vec<Request>) {
-        // The lock is held across each spawn, so a call's entry exists even if the call ends
-        // immediately.
+        // The lock stays held across each spawn, so the entry of a call is there even if the call
+        // ends immediately.
         let mut tasks = self.tasks.lock();
         for request in requests {
             match request {
@@ -162,7 +165,7 @@ impl StreamManager {
     pub(crate) fn outage(&self, run_id: &str) -> Option<String> {
         let tasks = self.tasks.lock();
         let run = tasks.get(run_id)?;
-        // A finished task still in the map never delivered a result or received a cancellation.
+        // A finished task that is still in the map gave no result, for example after a panic.
         run.iter()
             .filter(|(_, task)| task.outage.is_some() || task.abort.is_finished())
             .min_by_key(|(call_id, _)| *call_id)
@@ -235,8 +238,9 @@ async fn run(runtime: &StreamRuntime, op: Op, settings: StreamSettings, note: &N
     }
 }
 
-/// Resends the request while the Store is in an outage. The run fails its Workflow Task at the
-/// heartbeat, so the loop needs no time limit. The request id keeps a resend from a second write.
+/// Sends the request, and sends it again while the Store reports an outage or gives no answer.
+/// The loop has no time limit, because the run fails its Workflow Task at the heartbeat. The
+/// request id lets the Store recognize a resend.
 async fn tries<T, R, F>(
     settings: StreamSettings,
     note: &Note,

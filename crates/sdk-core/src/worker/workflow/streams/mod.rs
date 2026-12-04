@@ -1,5 +1,5 @@
-//! Runs the Stream calls of Workflow code. Their results arrive as local inputs, and each call
-//! writes with the attempt of a Workflow Task.
+//! Runs the Stream calls of Workflow code against a Stream Store. A call runs while its Workflow
+//! Task is open, as a Local Activity does, and its result comes back to the run as a local input.
 
 mod calls;
 pub(super) mod manager;
@@ -109,11 +109,11 @@ impl StreamRuntimes {
     }
 }
 
-/// The retry settings of a Worker's Stream calls. A call tries again after
-/// [`AnyReason::StoreUnavailable`](temporalio_streams::AnyReason::StoreUnavailable) or a try with
-/// no answer within `try_deadline`. If it still waits to try again at the heartbeat of its Workflow
-/// Task, the task fails. SDKs keep these defaults, and only tests change them. A Worker with a
-/// setting out of its bounds fails to start.
+/// The retry settings of a Worker's Stream calls. A call tries again when the Store reports
+/// [`AnyReason::StoreUnavailable`](temporalio_streams::AnyReason::StoreUnavailable), or gives no
+/// answer within `try_deadline`. If the call still waits to try again at the heartbeat of its
+/// Workflow Task, the task fails. SDKs keep the defaults, and only tests change them. A Worker
+/// with a setting that isn't valid fails to start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamSettings {
     /// The wait after the first failed try, 100 ms by default. Each later wait doubles, and the
@@ -169,8 +169,11 @@ impl StreamSettings {
     }
 }
 
+/// A Workflow Task attempt, as the Producer of an append identifies it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct WorkflowTask {
+    /// The started event id of the last completed Workflow Task. Each attempt of a task has the
+    /// same one.
     pub(super) workflow_task_id: i64,
     pub(super) attempt: WorkflowTaskAttempt,
 }
@@ -274,7 +277,7 @@ impl RunStreams {
 impl From<&WorkflowTaskInfo> for WorkflowTask {
     fn from(info: &WorkflowTaskInfo) -> Self {
         Self {
-            // A failed or timed-out attempt doesn't advance the last completed Workflow Task.
+            // An attempt that fails or times out doesn't change the last completed Workflow Task.
             workflow_task_id: info.previous_started_event_id,
             attempt: WorkflowTaskAttempt {
                 started_event_id: info.started_event_id,

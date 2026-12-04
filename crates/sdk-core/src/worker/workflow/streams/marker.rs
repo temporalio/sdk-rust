@@ -33,14 +33,15 @@ const MAX_MARKER_DATA_BYTES: usize = 1024 * 1024;
 /// from earlier releases.
 const MARKER_DATA_KEY: &str = "data";
 
-/// The data of a Stream marker in History.
+/// The data of a Stream marker. Core decodes it from a marker event, or builds it for a marker
+/// command.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum PeekedMarker {
     Append(StreamAppendMarkerData),
 }
 
-/// Returns the job for a marker entry. Live runs and replays both build the job from the entry, so
-/// Workflow code gets the same job either way.
+/// Returns the job that gives Workflow code the result in `entry`. A live run and a replay both
+/// build the job from the marker entry, so Workflow code gets the same job in both.
 pub(crate) fn append_job(entry: &StreamAppendResult) -> ResolveStreamAppend {
     let status = entry.result.as_ref().map(|result| match result {
         stream_append_result::Result::Appended(offsets) => {
@@ -161,8 +162,8 @@ fn check<'a>(entries: impl Iterator<Item = Entry<'a>> + Clone) -> Result<(), WFM
             entry.kind, entry.seq
         )));
     }
-    // Core builds the failure of a call from its reason, and a later version can have a reason
-    // that this one doesn't know.
+    // Core builds the failure of a call from its reason. A later Core can record a reason that
+    // this one doesn't know.
     let mut failures = entries.clone().filter_map(|entry| entry.failure);
     if let Some(failure) =
         failures.find(|failure| StreamErrorReason::from_str_name(&failure.reason).is_none())
@@ -172,8 +173,8 @@ fn check<'a>(entries: impl Iterator<Item = Entry<'a>> + Clone) -> Result<(), WFM
             failure.reason
         )));
     }
-    // Replay starts its activation index at an entry's activation and adds one for each later
-    // activation of the task.
+    // A replay starts its activation index at the index of an entry, and adds one for each
+    // later activation of the Workflow Task.
     let mut activations = entries.map(|entry| entry.activation);
     if let Some(activation) = activations.find(|at| *at > MAX_ACTIVATION) {
         return Err(bad(format!(
