@@ -2118,6 +2118,11 @@ mod tests {
                     )),
                 },
                 WorkflowActivationJob {
+                    variant: Some(workflow_activation_job::Variant::ResolveStreamRead(
+                        Default::default(),
+                    )),
+                },
+                WorkflowActivationJob {
                     variant: Some(workflow_activation_job::Variant::SignalWorkflow(
                         SignalWorkflow {
                             signal_name: "1".to_string(),
@@ -2178,6 +2183,7 @@ mod tests {
                 workflow_activation_job::Variant::FireTimer(_),
                 workflow_activation_job::Variant::ResolveActivity(_),
                 workflow_activation_job::Variant::ResolveStreamAppend(_),
+                workflow_activation_job::Variant::ResolveStreamRead(_),
             ] if s1.signal_name == "1" && s2.signal_name == "2"
         )
     }
