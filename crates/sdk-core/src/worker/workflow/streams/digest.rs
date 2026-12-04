@@ -4,7 +4,7 @@ use sha2::{Digest as _, Sha256};
 use temporalio_common::protos::temporal::api::common::v1::Payload;
 use temporalio_streams::proto::{StreamRecord, WorkflowTaskAttempt, producer::Kind};
 
-// History stores the version prefix separately from these hash bytes.
+// The hash bytes of a digest, which come after its version byte.
 const DIGEST_LEN: usize = 16;
 
 // Separate Record digests from other hashes of the same bytes.

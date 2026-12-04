@@ -1178,9 +1178,9 @@ fn job_names(jobs: &[Vec<Job>]) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// Runs the Workflow of `plan` until its read ends, and returns the jobs of each activation, and
-/// the History with the firing of timer 1. The Signal that a Workflow may wait for is in the
-/// History of its first poll.
+/// Runs the Workflow of `plan` until its read ends, with chunking on or off, and returns the jobs
+/// of each activation, and the History with the firing of timer 1. The Signal that a Workflow may
+/// wait for is in the History of its first poll.
 ///
 /// A page, the result of an append and the result of a Local Activity would race each other. So
 /// the run waits for the one result that can come next. It lets the Store answer a read, or
@@ -1189,8 +1189,10 @@ async fn first_run_with_peeked_results(
     plan: &Plan,
     store: &Arc<MemoryStore>,
     page_records: usize,
+    chunking: bool,
 ) -> (Vec<Vec<Job>>, TestHistoryBuilder) {
     let mut opts = StartOpts::new(store);
+    opts.chunking_off = !chunking;
     // Only the Store and the Local Activities end a wait, so that each page has a task.
     opts.configure = Box::new(|wc| wc.stream_runtimes.settings.read_time = None);
     // The server answers each completion with the next task, but the one that starts timer 1.
@@ -1298,30 +1300,6 @@ fn peeked_in(events: &[HistoryEvent], completed: i64) -> Vec<&'static str> {
         .collect()
 }
 
-/// Turns workflow task chunking on or off for the replay of `t`, by the flags of its first
-/// completion. The other flags of that completion stay.
-fn set_chunking(t: &mut TestHistoryBuilder, chunking: bool) {
-    let flag = CoreInternalFlags::DisableWorkflowTaskChunking as u32;
-    let first = (t.get_full_history_info().unwrap().into_events().iter())
-        .find_map(|event| match &event.attributes {
-            Some(history_event::Attributes::WorkflowTaskCompletedEventAttributes(a)) => {
-                a.sdk_metadata.clone()
-            }
-            _ => None,
-        })
-        .unwrap_or_default();
-    let core: Vec<CoreInternalFlags> = CoreInternalFlags::all_except_too_high()
-        .filter(|known| {
-            let known = *known as u32;
-            match known == flag {
-                true => !chunking,
-                false => first.core_used_flags.contains(&known),
-            }
-        })
-        .collect();
-    t.set_flags_first_wft(&core, &first.lang_used_flags);
-}
-
 /// Why a replay never joins a task to the next one.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum NeverJoined {
@@ -1347,7 +1325,9 @@ async fn a_forced_completion_records_pending_writes_even_when_replay_keeps_the_t
     let started = t.add_timer_started("1".to_string());
     t.add_timer_fired(started, "1".to_string());
     t.add_workflow_task_scheduled_and_started();
-    set_chunking(&mut t, case == NeverJoined::WithACommand);
+    if case == NeverJoined::ChunkingOff {
+        t.set_flags_first_wft(&[CoreInternalFlags::DisableWorkflowTaskChunking], &[]);
+    }
     let mut opts = StartOpts::new(&store);
     opts.served = None;
     let run = start(t, opts);
@@ -1502,9 +1482,9 @@ async fn a_replay_gives_the_jobs_of_the_first_run_in_both_chunking_modes() {
             waits_for_a_signal: seed % 2 == 1,
             at_pages,
         };
-        let (live, mut t) = first_run_with_peeked_results(&plan, &store, page_records).await;
         let chunking = (seed / 2) % 2 == 0;
-        set_chunking(&mut t, chunking);
+        let first_run = first_run_with_peeked_results(&plan, &store, page_records, chunking);
+        let (live, mut t) = first_run.await;
         let whole = next_task(&mut t);
         let events = whole.history.clone().unwrap().events;
         let markers = recorded_markers(&events);
