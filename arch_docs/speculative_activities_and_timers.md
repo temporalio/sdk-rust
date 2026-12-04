@@ -14,7 +14,7 @@ Workflow code opts in per Activity or Timer with `try_execute_locally`. This is 
 guarantee. Core checks the history format, the remaining speculative execution budget, and whether it
 can run the work. For example, an Activity on another task queue or one that disallows eager
 execution is sent to the Server. A
-[Workflow Task lease](https://github.com/temporalio/temporal/blob/klassenq/local-activity-handoff/docs/architecture/workflow-task-lease-renewal.md)
+[Workflow Task lease](https://github.com/temporalio/temporal/blob/klassenq/speculative-execution/docs/architecture/workflow-task-lease-renewal.md)
 can extend the time available for speculative execution. The worker requests leases with
 `use_workflow_task_lease`, but only uses a lease when the Server grants it on the current task.
 Without a lease, Core keeps the ordinary Workflow Task budget and heartbeating. The lease and
@@ -104,7 +104,7 @@ When push cancellation is enabled and the worker advertises a control queue, His
 adopted token on that queue. Core routes the cancel to the same local attempt, including when the
 command arrives before the handoff response. Activity heartbeats still report cancellation if push
 is unavailable. See the
-[Server development guide](https://github.com/temporalio/temporal/blob/klassenq/local-activity-handoff/docs/development/speculative-activities-and-timers.md)
+[Server development guide](https://github.com/temporalio/temporal/blob/klassenq/speculative-execution/docs/development/speculative-activities-and-timers.md)
 for setup and the test that verifies cancellation without Activity heartbeats.
 
 ### Retries before handoff
