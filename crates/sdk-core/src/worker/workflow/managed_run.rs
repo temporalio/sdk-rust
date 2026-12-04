@@ -12,10 +12,10 @@ use crate::{
             ActivationOrAuto, BufferedTasks, EvictionRequestResult, FailedActivationWFTReport,
             HeartbeatTimeoutMsg, HistoryUpdate, LocalActivityRequestSink, LocalInput, LocalInputs,
             LocalResolution, LocalTimerFiredMsg, LocalTimerFlushMsg, NextPageReq,
-            OutstandingActivation, OutstandingTask, PermittedWFT, RequestEvictMsg, RunBasics,
-            ServerCommandsWithWorkflowInfo, TaskStorageMetrics, WFCommand, WFCommandVariant,
-            WFMachinesError, WFT_HEARTBEAT_TIMEOUT_FRACTION, WFTReportStatus, WftFailureKind,
-            WorkflowTaskInfo,
+            OutstandingActivation, OutstandingTask, PermittedWFT, PrecommitActivityPhase,
+            RequestEvictMsg, RunBasics, ServerCommandsWithWorkflowInfo, SpeculativeCheckpoint,
+            TaskStorageMetrics, WFCommand, WFCommandVariant, WFMachinesError,
+            WFT_HEARTBEAT_TIMEOUT_FRACTION, WFTReportStatus, WftFailureKind, WorkflowTaskInfo,
             history_update::HistoryPaginator,
             local_execution,
             machines::{MachinesWFTResponseContent, WorkflowMachines},
@@ -25,7 +25,7 @@ use crate::{
 use futures_util::future::AbortHandle;
 use prost_types::Timestamp;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     mem,
     num::NonZero,
     ops::{Add, Sub},
@@ -48,7 +48,7 @@ use temporalio_common::protos::{
     },
     temporal::api::{
         command::v1::command,
-        common::v1::{ActivityType, WorkflowExecution, WorkflowType},
+        common::v1::{ActivityType, Payloads, WorkflowExecution, WorkflowType},
         enums::v1::{
             CommandType, EventType, RetryState, VersioningBehavior, WorkflowHistoryFormat,
             WorkflowTaskFailedCause,
@@ -62,7 +62,7 @@ use temporalio_common::protos::{
         },
         worker::v1::workflow_task_notification::Reason as TaskNotificationReason,
         workflowservice::v1::{
-            PollActivityTaskQueueResponse, WorkflowTaskCommandOrEvent,
+            PendingActivityHandoff, PollActivityTaskQueueResponse, WorkflowTaskCommandOrEvent,
             workflow_task_command_or_event,
         },
     },
@@ -72,6 +72,11 @@ use tracing::Span;
 
 type Result<T, E = WFMachinesError> = std::result::Result<T, E>;
 pub(super) type RunUpdateAct = Option<ActivationOrAuto>;
+
+enum SpeculativeResult {
+    Timer(LocalTimerFiredMsg),
+    Activity(Box<super::PrecommitActivityCompletedMsg>),
+}
 
 /// Manages access to a specific workflow run. Everything inside is entirely synchronous and should
 /// remain that way.
@@ -130,6 +135,7 @@ pub(super) struct ManagedRun {
     precommit_activities: super::PrecommitActivityRoutes,
     ordered_journal: Vec<WorkflowTaskCommandOrEvent>,
     local_timers: HashMap<i64, tokio_util::task::AbortOnDropHandle<()>>,
+    deferred_speculative_results: VecDeque<SpeculativeResult>,
     activation_offset: Duration,
     local_flush_pending: bool,
 }
@@ -166,6 +172,7 @@ impl ManagedRun {
             precommit_activities,
             ordered_journal: Vec::new(),
             local_timers: HashMap::new(),
+            deferred_speculative_results: VecDeque::new(),
             activation_offset: Duration::ZERO,
             local_flush_pending: false,
         };
@@ -187,8 +194,8 @@ impl ManagedRun {
         self.waiting_on_la.is_some()
     }
 
-    pub(super) fn waiting_on_local_timers(&self) -> bool {
-        !self.local_timers.is_empty()
+    pub(super) fn has_uncommitted_speculative_work(&self) -> bool {
+        self.wft.is_some() && !self.ordered_journal.is_empty()
     }
 
     pub(super) fn have_seen_terminal_event(&self) -> bool {
@@ -230,6 +237,7 @@ impl ManagedRun {
         let start_time = Instant::now();
         self.ordered_journal.clear();
         self.local_timers.clear();
+        self.deferred_speculative_results.clear();
         self.activation_offset = Duration::ZERO;
         self.local_flush_pending = false;
 
@@ -443,10 +451,35 @@ impl ManagedRun {
             return Ok(None);
         }
 
-        let Some(task) = self.wft.as_ref() else {
+        if self.wft.is_none() {
             // It doesn't make sense to do workflow work unless we have a WFT
             return Ok(None);
-        };
+        }
+
+        // Replay gives workflow code a turn between speculative results. Live
+        // execution must do the same, and cannot move a result ahead of an
+        // ordinary command that still needs to be sent to the server.
+        while !self.am_broken
+            && !self.local_flush_pending
+            && !self.wfm.machines.replaying
+            && !self.wfm.machines.activation_needed()
+            && !self.deferred_speculative_results.is_empty()
+            && self.wfm.machines.get_commands().next().is_none()
+        {
+            match self
+                .deferred_speculative_results
+                .pop_front()
+                .expect("checked above")
+            {
+                SpeculativeResult::Timer(fired) => self.apply_local_timer_fire(fired)?,
+                SpeculativeResult::Activity(completed) => {
+                    self.apply_precommit_activity_completion(*completed)?;
+                }
+            }
+            if self.workflow_task_lease_event_limit_reached() {
+                self.begin_local_flush();
+            }
+        }
 
         if self.wfm.machines.activation_needed() && !self.am_broken {
             Ok(Some(ActivationOrAuto::LangActivation(
@@ -476,11 +509,7 @@ impl ManagedRun {
                     )));
                 }
             }
-            if (self.local_flush_pending
-                && !self.precommit_activities.lock().values().any(|route| {
-                    route.workflow_task_token == task.info.task_token
-                        && matches!(route.phase, super::PrecommitActivityPhase::CompletedQueued)
-                }))
+            if self.local_flush_pending
                 || self
                     .waiting_on_la
                     .as_ref()
@@ -1032,6 +1061,7 @@ impl ManagedRun {
                     last_attempt_complete_offset: None,
                     next_attempt_schedule_offset: None,
                     phase: super::PrecommitActivityPhase::Running,
+                    retry_timer: None,
                     token_binding,
                     last_heartbeat: None,
                 },
@@ -1168,56 +1198,64 @@ impl ManagedRun {
             .wft
             .as_ref()
             .is_none_or(|task| task.info.task_token != fired.task_token)
-            || self.local_timers.remove(&fired.command_position).is_none()
+            || !self.local_timers.contains_key(&fired.command_position)
         {
             return None;
         }
-        let result = (|| -> Result<Option<ActivationOrAuto>> {
-            let task = self.wft.as_ref().expect("checked above");
-            let offset = task.start_time.elapsed();
-            let task_started = task
-                .info
-                .started_time
-                .expect("local timer requires task time");
-            let request_position = self.ordered_journal.len() as i64 + 1;
-            let event_time: Timestamp = (task_started + offset).into();
-            let attrs = TimerFiredEventAttributes {
-                timer_id: fired.timer_id,
-                started_event_id: fired.command_position,
-            };
-            self.ordered_journal.push(WorkflowTaskCommandOrEvent {
-                cancel_activity_scheduled_command_position: 0,
-                value: Some(workflow_task_command_or_event::Value::Event(HistoryEvent {
-                    event_id: request_position,
-                    event_type: EventType::TimerFired as i32,
-                    attributes: Some(history_event::Attributes::TimerFiredEventAttributes(
-                        attrs.clone(),
-                    )),
-                    ..Default::default()
-                })),
-                elapsed_since_task_delivery: Some(
-                    offset
-                        .try_into()
-                        .expect("Workflow Task elapsed time fits protobuf duration"),
-                ),
-            });
-            self.wfm.machines.apply_optimistic_event(HistoryEvent {
-                event_id: self.wfm.machines.last_processed_event + 1,
+        self.deferred_speculative_results
+            .push_back(SpeculativeResult::Timer(fired));
+        self.check_more_activations()
+    }
+
+    fn apply_local_timer_fire(&mut self, fired: LocalTimerFiredMsg) -> Result<()> {
+        if self.local_timers.remove(&fired.command_position).is_none() {
+            return Ok(());
+        }
+        let task = self
+            .wft
+            .as_ref()
+            .expect("speculative results require a Workflow Task");
+        let offset = task.start_time.elapsed();
+        let task_started = task
+            .info
+            .started_time
+            .expect("local timer requires task time");
+        let request_position = self.ordered_journal.len() as i64 + 1;
+        let event_time: Timestamp = (task_started + offset).into();
+        let attrs = TimerFiredEventAttributes {
+            timer_id: fired.timer_id,
+            started_event_id: fired.command_position,
+        };
+        self.ordered_journal.push(WorkflowTaskCommandOrEvent {
+            cancel_activity_scheduled_command_position: 0,
+            value: Some(workflow_task_command_or_event::Value::Event(HistoryEvent {
+                event_id: request_position,
                 event_type: EventType::TimerFired as i32,
-                event_time: Some(event_time),
                 attributes: Some(history_event::Attributes::TimerFiredEventAttributes(
-                    TimerFiredEventAttributes {
-                        started_event_id: fired.started_event_id,
-                        ..attrs
-                    },
+                    attrs.clone(),
                 )),
                 ..Default::default()
-            })?;
-            self.activation_offset = offset;
-            self.check_workflow_task_lease_event_limit();
-            Ok(None)
-        })();
-        self.update_to_acts(result.map(Into::into).map_err(Into::into))
+            })),
+            elapsed_since_task_delivery: Some(
+                offset
+                    .try_into()
+                    .expect("Workflow Task elapsed time fits protobuf duration"),
+            ),
+        });
+        self.wfm.machines.apply_optimistic_event(HistoryEvent {
+            event_id: self.wfm.machines.last_processed_event + 1,
+            event_type: EventType::TimerFired as i32,
+            event_time: Some(event_time),
+            attributes: Some(history_event::Attributes::TimerFiredEventAttributes(
+                TimerFiredEventAttributes {
+                    started_event_id: fired.started_event_id,
+                    ..attrs
+                },
+            )),
+            ..Default::default()
+        })?;
+        self.activation_offset = offset;
+        Ok(())
     }
 
     fn cancel_precommit_activities(&mut self) -> Result<()> {
@@ -1244,7 +1282,6 @@ impl ManagedRun {
                     && matches!(
                         route.phase,
                         super::PrecommitActivityPhase::Running
-                            | super::PrecommitActivityPhase::CompletedQueued
                             | super::PrecommitActivityPhase::Flushing
                     )
             }) else {
@@ -1333,13 +1370,12 @@ impl ManagedRun {
         };
         let run_id = route.run_id.clone();
         let workflow_task_token = route.workflow_task_token.clone();
-        drop(routes);
         if continue_locally {
             let routes = self.precommit_activities.clone();
             let handle = self.activity_tasks_handle.clone().expect("checked above");
             let tx = self.local_tx.clone();
             let local_token = completed.local_task_token.clone();
-            tokio::spawn(async move {
+            let retry = tokio::spawn(async move {
                 tokio::time::sleep(plan.delay).await;
                 let Some(permit) = handle.reserve_slot() else {
                     if let Some(route) = routes.lock().get_mut(&local_token)
@@ -1375,6 +1411,7 @@ impl ManagedRun {
                 };
                 handle.add_tasks([TrackedPermittedTqResp { permit, resp: task }]);
             });
+            route.retry_timer = Some(tokio_util::task::AbortOnDropHandle::new(retry));
         } else {
             let _ = self.local_tx.send(LocalInput {
                 input: LocalInputs::LocalTimerFlush(LocalTimerFlushMsg {
@@ -1391,219 +1428,220 @@ impl ManagedRun {
         &mut self,
         completed: super::PrecommitActivityCompletedMsg,
     ) -> RunUpdateAct {
-        if let aer::Status::Failed(failure) = &completed.status {
-            match self.retry_precommit_activity(&completed, failure) {
-                Ok(true) => return None,
-                Ok(false) => {}
-                Err(error) => return self.update_to_acts(Err(error.into())),
-            }
-        }
-        let task = self.wft.as_ref()?;
-        if task.info.task_token != completed.workflow_task_token {
+        if self
+            .wft
+            .as_ref()
+            .is_none_or(|task| task.info.task_token != completed.workflow_task_token)
+            || !self.activity_result_can_be_applied(&completed)
+        {
             return None;
         }
-        let result = (|| -> Result<Option<ActivationOrAuto>> {
-            let task_started = task
-                .info
-                .started_time
-                .expect("local activity requires task time");
-            // Starts are journaled at completion, so their observed offsets may predate
-            // results already in the journal (including the winner of an activity race).
-            let started_offset = completed.started_offset.max(self.activation_offset);
-            let completed_offset = completed.completed_offset.max(started_offset);
-            let started_position = self.ordered_journal.len() as i64 + 1;
-            let started_id = self.wfm.machines.last_processed_event + 1;
-            self.ordered_journal.push(WorkflowTaskCommandOrEvent {
-                cancel_activity_scheduled_command_position: 0,
-                value: Some(workflow_task_command_or_event::Value::Event(HistoryEvent {
-                    event_id: started_position,
-                    event_type: EventType::ActivityTaskStarted as i32,
-                    attributes: Some(
-                        history_event::Attributes::ActivityTaskStartedEventAttributes(
-                            ActivityTaskStartedEventAttributes {
-                                scheduled_event_id: completed.scheduled_command_position,
-                                attempt: completed.attempt,
-                                ..Default::default()
-                            },
-                        ),
-                    ),
-                    ..Default::default()
-                })),
-                elapsed_since_task_delivery: Some(
-                    started_offset
-                        .try_into()
-                        .expect("Workflow Task elapsed time fits protobuf duration"),
-                ),
-            });
-            self.wfm.machines.apply_optimistic_event(HistoryEvent {
-                event_id: started_id,
+        self.deferred_speculative_results
+            .push_back(SpeculativeResult::Activity(Box::new(completed)));
+        self.check_more_activations()
+    }
+
+    fn activity_result_can_be_applied(
+        &self,
+        completed: &super::PrecommitActivityCompletedMsg,
+    ) -> bool {
+        self.precommit_activities
+            .lock()
+            .get(&completed.local_task_token)
+            .is_some_and(|route| {
+                route.attempt == completed.attempt
+                    && matches!(route.phase, super::PrecommitActivityPhase::Running)
+            })
+    }
+
+    fn apply_precommit_activity_completion(
+        &mut self,
+        completed: super::PrecommitActivityCompletedMsg,
+    ) -> Result<()> {
+        if !self.activity_result_can_be_applied(&completed) {
+            return Ok(());
+        }
+        if let aer::Status::Failed(failure) = &completed.status
+            && self.retry_precommit_activity(&completed, failure)?
+        {
+            let _ = completed.applied.send(());
+            return Ok(());
+        }
+        let task = self
+            .wft
+            .as_ref()
+            .expect("speculative results require a Workflow Task");
+        let task_started = task
+            .info
+            .started_time
+            .expect("local activity requires task time");
+        // Starts are journaled at completion, so their observed offsets may predate
+        // results already in the journal (including the winner of an activity race).
+        let started_offset = completed.started_offset.max(self.activation_offset);
+        let completed_offset = completed.completed_offset.max(started_offset);
+        let started_position = self.ordered_journal.len() as i64 + 1;
+        let started_id = self.wfm.machines.last_processed_event + 1;
+        self.ordered_journal.push(WorkflowTaskCommandOrEvent {
+            cancel_activity_scheduled_command_position: 0,
+            value: Some(workflow_task_command_or_event::Value::Event(HistoryEvent {
+                event_id: started_position,
                 event_type: EventType::ActivityTaskStarted as i32,
-                event_time: Some((task_started + started_offset).into()),
                 attributes: Some(
                     history_event::Attributes::ActivityTaskStartedEventAttributes(
                         ActivityTaskStartedEventAttributes {
-                            scheduled_event_id: completed.optimistic_scheduled_event_id,
+                            scheduled_event_id: completed.scheduled_command_position,
                             attempt: completed.attempt,
                             ..Default::default()
                         },
                     ),
                 ),
                 ..Default::default()
-            })?;
-            let completed_position = self.ordered_journal.len() as i64 + 1;
-            let (event_type, journal_attributes, optimistic_attributes) = match completed.status {
-                aer::Status::Completed(success) => {
-                    let result = success.result.map(Into::into);
-                    (
-                        EventType::ActivityTaskCompleted,
-                        history_event::Attributes::ActivityTaskCompletedEventAttributes(
-                            ActivityTaskCompletedEventAttributes {
-                                scheduled_event_id: completed.scheduled_command_position,
-                                started_event_id: started_position,
-                                result: result.clone(),
-                                ..Default::default()
-                            },
-                        ),
-                        history_event::Attributes::ActivityTaskCompletedEventAttributes(
-                            ActivityTaskCompletedEventAttributes {
-                                scheduled_event_id: completed.optimistic_scheduled_event_id,
-                                started_event_id: started_id,
-                                result,
-                                ..Default::default()
-                            },
-                        ),
-                    )
-                }
-                aer::Status::Failed(failure) => {
-                    let retry_state = if failure.failure.as_ref().is_some_and(|failure| {
+            })),
+            elapsed_since_task_delivery: Some(
+                started_offset
+                    .try_into()
+                    .expect("Workflow Task elapsed time fits protobuf duration"),
+            ),
+        });
+        self.wfm.machines.apply_optimistic_event(HistoryEvent {
+            event_id: started_id,
+            event_type: EventType::ActivityTaskStarted as i32,
+            event_time: Some((task_started + started_offset).into()),
+            attributes: Some(
+                history_event::Attributes::ActivityTaskStartedEventAttributes(
+                    ActivityTaskStartedEventAttributes {
+                        scheduled_event_id: completed.optimistic_scheduled_event_id,
+                        attempt: completed.attempt,
+                        ..Default::default()
+                    },
+                ),
+            ),
+            ..Default::default()
+        })?;
+        let completed_position = self.ordered_journal.len() as i64 + 1;
+        let (event_type, journal_attributes, optimistic_attributes) = match completed.status {
+            aer::Status::Completed(success) => {
+                let result = success.result.map(Into::into);
+                (
+                    EventType::ActivityTaskCompleted,
+                    history_event::Attributes::ActivityTaskCompletedEventAttributes(
+                        ActivityTaskCompletedEventAttributes {
+                            scheduled_event_id: completed.scheduled_command_position,
+                            started_event_id: started_position,
+                            result: result.clone(),
+                            ..Default::default()
+                        },
+                    ),
+                    history_event::Attributes::ActivityTaskCompletedEventAttributes(
+                        ActivityTaskCompletedEventAttributes {
+                            scheduled_event_id: completed.optimistic_scheduled_event_id,
+                            started_event_id: started_id,
+                            result,
+                            ..Default::default()
+                        },
+                    ),
+                )
+            }
+            aer::Status::Failed(failure) => {
+                let retry_state = if failure.failure.as_ref().is_some_and(|failure| {
                         matches!(failure.failure_info.as_ref(), Some(FailureInfo::ApplicationFailureInfo(info)) if info.non_retryable)
                     }) {
                         RetryState::NonRetryableFailure
                     } else {
                         RetryState::MaximumAttemptsReached
                     };
-                    (
-                        EventType::ActivityTaskFailed,
-                        history_event::Attributes::ActivityTaskFailedEventAttributes(
-                            ActivityTaskFailedEventAttributes {
-                                scheduled_event_id: completed.scheduled_command_position,
-                                started_event_id: started_position,
-                                failure: failure.failure.clone(),
-                                retry_state: retry_state as i32,
-                                ..Default::default()
-                            },
-                        ),
-                        history_event::Attributes::ActivityTaskFailedEventAttributes(
-                            ActivityTaskFailedEventAttributes {
-                                scheduled_event_id: completed.optimistic_scheduled_event_id,
-                                started_event_id: started_id,
-                                failure: failure.failure,
-                                retry_state: retry_state as i32,
-                                ..Default::default()
-                            },
-                        ),
-                    )
-                }
-                aer::Status::Cancelled(cancelled) => {
-                    let (request_position, request_id) = self
-                        .precommit_activities
-                        .lock()
-                        .get(&completed.local_task_token)
-                        .and_then(|route| route.cancel_request)
-                        .ok_or_else(|| {
-                            WFMachinesError::Fatal(
-                                "Speculative activity has no cancel request".into(),
-                            )
-                        })?;
-                    let details =
-                        cancelled
-                            .failure
-                            .and_then(|failure| match failure.failure_info {
-                                Some(FailureInfo::CanceledFailureInfo(info)) => info.details,
-                                _ => None,
-                            });
-                    (
-                        EventType::ActivityTaskCanceled,
-                        history_event::Attributes::ActivityTaskCanceledEventAttributes(
-                            ActivityTaskCanceledEventAttributes {
-                                scheduled_event_id: completed.scheduled_command_position,
-                                started_event_id: started_position,
-                                latest_cancel_requested_event_id: request_position,
-                                details: details.clone(),
-                                ..Default::default()
-                            },
-                        ),
-                        history_event::Attributes::ActivityTaskCanceledEventAttributes(
-                            ActivityTaskCanceledEventAttributes {
-                                scheduled_event_id: completed.optimistic_scheduled_event_id,
-                                started_event_id: started_id,
-                                latest_cancel_requested_event_id: request_id,
-                                details,
-                                ..Default::default()
-                            },
-                        ),
-                    )
-                }
-                _ => {
-                    return Err(WFMachinesError::Fatal(
-                        "unsupported precommit activity completion".into(),
-                    ));
-                }
-            };
-            self.ordered_journal.push(WorkflowTaskCommandOrEvent {
-                cancel_activity_scheduled_command_position: 0,
-                value: Some(workflow_task_command_or_event::Value::Event(HistoryEvent {
-                    event_id: completed_position,
-                    event_type: event_type as i32,
-                    attributes: Some(journal_attributes),
-                    ..Default::default()
-                })),
-                elapsed_since_task_delivery: Some(
-                    completed_offset
-                        .try_into()
-                        .expect("Workflow Task elapsed time fits protobuf duration"),
-                ),
-            });
-            self.wfm.machines.apply_optimistic_event(HistoryEvent {
-                event_id: self.wfm.machines.last_processed_event + 1,
+                (
+                    EventType::ActivityTaskFailed,
+                    history_event::Attributes::ActivityTaskFailedEventAttributes(
+                        ActivityTaskFailedEventAttributes {
+                            scheduled_event_id: completed.scheduled_command_position,
+                            started_event_id: started_position,
+                            failure: failure.failure.clone(),
+                            retry_state: retry_state as i32,
+                            ..Default::default()
+                        },
+                    ),
+                    history_event::Attributes::ActivityTaskFailedEventAttributes(
+                        ActivityTaskFailedEventAttributes {
+                            scheduled_event_id: completed.optimistic_scheduled_event_id,
+                            started_event_id: started_id,
+                            failure: failure.failure,
+                            retry_state: retry_state as i32,
+                            ..Default::default()
+                        },
+                    ),
+                )
+            }
+            aer::Status::Cancelled(cancelled) => {
+                let (request_position, request_id) = self
+                    .precommit_activities
+                    .lock()
+                    .get(&completed.local_task_token)
+                    .and_then(|route| route.cancel_request)
+                    .ok_or_else(|| {
+                        WFMachinesError::Fatal("Speculative activity has no cancel request".into())
+                    })?;
+                let details = cancelled
+                    .failure
+                    .and_then(|failure| match failure.failure_info {
+                        Some(FailureInfo::CanceledFailureInfo(info)) => info.details,
+                        _ => None,
+                    });
+                (
+                    EventType::ActivityTaskCanceled,
+                    history_event::Attributes::ActivityTaskCanceledEventAttributes(
+                        ActivityTaskCanceledEventAttributes {
+                            scheduled_event_id: completed.scheduled_command_position,
+                            started_event_id: started_position,
+                            latest_cancel_requested_event_id: request_position,
+                            details: details.clone(),
+                            ..Default::default()
+                        },
+                    ),
+                    history_event::Attributes::ActivityTaskCanceledEventAttributes(
+                        ActivityTaskCanceledEventAttributes {
+                            scheduled_event_id: completed.optimistic_scheduled_event_id,
+                            started_event_id: started_id,
+                            latest_cancel_requested_event_id: request_id,
+                            details,
+                            ..Default::default()
+                        },
+                    ),
+                )
+            }
+            _ => {
+                return Err(WFMachinesError::Fatal(
+                    "unsupported precommit activity completion".into(),
+                ));
+            }
+        };
+        self.ordered_journal.push(WorkflowTaskCommandOrEvent {
+            cancel_activity_scheduled_command_position: 0,
+            value: Some(workflow_task_command_or_event::Value::Event(HistoryEvent {
+                event_id: completed_position,
                 event_type: event_type as i32,
-                event_time: Some((task_started + completed_offset).into()),
-                attributes: Some(optimistic_attributes),
+                attributes: Some(journal_attributes),
                 ..Default::default()
-            })?;
-            self.activation_offset = completed_offset;
-            self.precommit_activities
-                .lock()
-                .remove(&completed.local_task_token);
-            Ok(None)
-        })();
-        if result.is_ok() {
-            self.check_workflow_task_lease_event_limit();
-        }
-        let action = self.update_to_acts(result.map(Into::into).map_err(Into::into));
-        if self.local_flush_pending && action.is_none() && self.activation.is_none() {
-            self.update_to_acts(Ok(Some(ActivationOrAuto::Autocomplete {
-                run_id: self.run_id().to_owned(),
-            })
-            .into()))
-        } else {
-            action
-        }
-    }
-
-    fn check_workflow_task_lease_event_limit(&self) {
-        if let Some(task) = self.wft.as_ref()
-            && !self.local_flush_pending
-            && self.workflow_task_lease_event_limit_reached()
-        {
-            let _ = self.local_tx.send(LocalInput {
-                input: LocalInputs::LocalTimerFlush(LocalTimerFlushMsg {
-                    run_id: self.run_id().to_owned(),
-                    task_token: task.info.task_token.clone(),
-                }),
-                span: Span::current(),
-            });
-        }
+            })),
+            elapsed_since_task_delivery: Some(
+                completed_offset
+                    .try_into()
+                    .expect("Workflow Task elapsed time fits protobuf duration"),
+            ),
+        });
+        self.wfm.machines.apply_optimistic_event(HistoryEvent {
+            event_id: self.wfm.machines.last_processed_event + 1,
+            event_type: event_type as i32,
+            event_time: Some((task_started + completed_offset).into()),
+            attributes: Some(optimistic_attributes),
+            ..Default::default()
+        })?;
+        self.activation_offset = completed_offset;
+        self.precommit_activities
+            .lock()
+            .remove(&completed.local_task_token);
+        let _ = completed.applied.send(());
+        Ok(())
     }
 
     fn workflow_task_lease_event_limit_reached(&self) -> bool {
@@ -1629,30 +1667,16 @@ impl ManagedRun {
         {
             return None;
         }
-        if self.begin_local_flush(&flush.task_token) || self.activation.is_some() {
-            return None;
-        }
-        self.update_to_acts(Ok(Some(ActivationOrAuto::Autocomplete {
-            run_id: flush.run_id,
-        })
-        .into()))
+        self.begin_local_flush();
+        self.check_more_activations()
     }
 
-    fn begin_local_flush(&mut self, task_token: &TaskToken) -> bool {
+    fn begin_local_flush(&mut self) {
         self.local_flush_pending = true;
         if let Some(waiting) = self.waiting_on_la.as_mut() {
             waiting.hb_timeout_handle.abort();
             waiting.heartbeat_timeout_pending = true;
         }
-        let mut routes = self.precommit_activities.lock();
-        let mut queued_completion = false;
-        for route in routes
-            .values_mut()
-            .filter(|route| &route.workflow_task_token == task_token)
-        {
-            queued_completion |= local_execution::flush_route_phase(&mut route.phase);
-        }
-        queued_completion
     }
 
     pub(super) fn task_notification(&mut self, reason: TaskNotificationReason) -> RunUpdateAct {
@@ -1669,6 +1693,7 @@ impl ManagedRun {
                 self.wft.take();
                 self.ordered_journal.clear();
                 self.local_timers.clear();
+                self.deferred_speculative_results.clear();
                 self.precommit_activities.lock().retain(|token, route| {
                     let keep = route.run_id != self.wfm.machines.run_id
                         || matches!(route.phase, super::PrecommitActivityPhase::Bound(_));
@@ -1787,16 +1812,15 @@ impl ManagedRun {
                                     && matches!(
                                         route.phase,
                                         super::PrecommitActivityPhase::Running
-                                            | super::PrecommitActivityPhase::CompletedQueued
                                             | super::PrecommitActivityPhase::RetryDelay
                                     )
                             })
                     });
-                let wait = if self.workflow_task_lease_event_limit_reached() {
-                    self.begin_local_flush(&data.task_token)
-                } else {
-                    local_timers_started || local_activities_started || waiting_on_speculation
-                };
+                if self.workflow_task_lease_event_limit_reached() {
+                    self.begin_local_flush();
+                }
+                let wait = !self.local_flush_pending
+                    && (local_timers_started || local_activities_started || waiting_on_speculation);
                 if wait {
                     return Ok(Some(FulfillableActivationComplete {
                         result: ActivationCompleteResult {
@@ -2063,10 +2087,13 @@ impl ManagedRun {
                     ) => a,
                     None => {
                         if let Some(reason) = self.trying_to_evict.clone() {
+                            let waiting_for_checkpoint = reason.reason == EvictionReason::CacheFull
+                                && self.has_uncommitted_speculative_work();
                             // If we had nothing to do, but we're trying to evict, just do that now
                             // as long as there's no other outstanding work.
                             if self.activation.is_none()
-                                && (self.am_broken || !self.more_pending_work())
+                                && (self.am_broken
+                                    || (!self.more_pending_work() && !waiting_for_checkpoint))
                             {
                                 // Drain normal activations before cancellation so eviction-induced
                                 // results cannot be applied alongside legitimate workflow work.
@@ -2195,6 +2222,60 @@ impl ManagedRun {
         self.activation = Some(act_type);
     }
 
+    fn freeze_speculative_checkpoint(&mut self, task_token: &TaskToken) -> SpeculativeCheckpoint {
+        fn offset(duration: Duration) -> prost_types::Duration {
+            duration
+                .try_into()
+                .expect("Workflow Task elapsed time fits protobuf duration")
+        }
+
+        let pending_activities = self
+            .precommit_activities
+            .lock()
+            .values_mut()
+            .filter(|route| &route.workflow_task_token == task_token)
+            .filter_map(|route| {
+                let running_locally = match route.phase {
+                    PrecommitActivityPhase::Running | PrecommitActivityPhase::Flushing => {
+                        route.phase = PrecommitActivityPhase::Flushing;
+                        true
+                    }
+                    PrecommitActivityPhase::RetryDelay | PrecommitActivityPhase::IdleRetry => {
+                        route.retry_timer = None;
+                        route.phase = PrecommitActivityPhase::IdleRetry;
+                        false
+                    }
+                    PrecommitActivityPhase::Bound(_) => return None,
+                };
+                let (last_heartbeat_update_offset, last_heartbeat_details) = route
+                    .last_heartbeat
+                    .take()
+                    .map_or((None, None), |(time, payloads)| {
+                        (Some(offset(time)), Some(Payloads { payloads }))
+                    });
+                Some(PendingActivityHandoff {
+                    scheduled_command_position: route.scheduled_command_position,
+                    attempt: route.attempt,
+                    running_locally,
+                    started_offset: running_locally.then(|| offset(route.started_offset)),
+                    last_failure: route.last_failure.clone(),
+                    last_attempt_complete_offset: route.last_attempt_complete_offset.map(offset),
+                    next_attempt_schedule_offset: route.next_attempt_schedule_offset.map(offset),
+                    last_heartbeat_details,
+                    last_heartbeat_update_offset,
+                })
+            })
+            .collect();
+        self.local_timers.clear();
+        // These results never reached the machines. After the phase change,
+        // dropping their acknowledgments sends the Activity results to the server.
+        self.deferred_speculative_results.clear();
+        SpeculativeCheckpoint {
+            journal: std::mem::take(&mut self.ordered_journal),
+            pending_activities,
+        }
+    }
+
     fn prepare_complete_resp(
         &mut self,
         resp_chan: Option<oneshot::Sender<ActivationCompleteResult>>,
@@ -2236,6 +2317,7 @@ impl ManagedRun {
             force_new_wft = true;
         }
 
+        let replaying = machines_wft_response.replaying;
         let mut evict_after_report = false;
         let outcome = if should_respond || has_query_responses {
             // The server may discard a completion that only rejects updates, without persisting it
@@ -2283,28 +2365,31 @@ impl ManagedRun {
                 (commands, machines_wft_response.messages())
             };
 
+            let sdk_metadata = machines_wft_response.metadata_for_complete();
+            let workflow_history_format = self
+                .wft
+                .as_ref()
+                .map_or(WorkflowHistoryFormat::Legacy as i32, |task| {
+                    task.info.workflow_history_format
+                });
+            let checkpoint = (workflow_history_format
+                == WorkflowHistoryFormat::CommandsAndEvents as i32)
+                .then(|| Box::new(self.freeze_speculative_checkpoint(&data.task_token)));
             let attempt = self.wft.as_ref().map(|t| t.info.attempt).unwrap_or(1);
-            // A pending timer is server-owned once its start is in the submitted journal.
-            self.local_timers.clear();
             ActivationCompleteOutcome::ReportWFTSuccess(ServerCommandsWithWorkflowInfo {
                 task_token: data.task_token,
                 workflow_id,
                 action: ActivationAction::WftComplete {
                     force_new_wft,
                     commands,
-                    ordered_journal: std::mem::take(&mut self.ordered_journal),
+                    checkpoint,
                     activation_offset: self.activation_offset,
                     messages,
                     query_responses,
-                    sdk_metadata: machines_wft_response.metadata_for_complete(),
+                    sdk_metadata,
                     versioning_behavior: data.versioning_behavior,
                     attempt,
-                    workflow_history_format: self
-                        .wft
-                        .as_ref()
-                        .map_or(WorkflowHistoryFormat::Legacy as i32, |task| {
-                            task.info.workflow_history_format
-                        }),
+                    workflow_history_format,
                     task_started_at: self
                         .wft
                         .as_ref()
@@ -2315,7 +2400,6 @@ impl ManagedRun {
         } else {
             ActivationCompleteOutcome::DoNothing
         };
-        let replaying = machines_wft_response.replaying;
         if matches!(outcome, ActivationCompleteOutcome::ReportWFTSuccess(_)) {
             self.wfm.hold_local_resolutions_until_next_wft();
         }

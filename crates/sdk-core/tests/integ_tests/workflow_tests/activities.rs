@@ -2,7 +2,8 @@ use crate::{
     common::{
         ActivationAssertionsInterceptor, CLI_VERSION_OVERRIDE_ENV_VAR, CoreWfStarter,
         FailOnNondeterminismInterceptor, INTEG_CLIENT_IDENTITY, WorkflowHandleExt,
-        activity_functions::StdActivities, eventually, init_core_and_create_wf, init_integ_telem,
+        activity_functions::StdActivities, eventually, init_core_and_create_wf,
+        init_core_replay_preloaded, init_integ_telem,
     },
     shared_tests,
 };
@@ -38,6 +39,7 @@ use temporalio_common::{
             },
             workflow_commands::{
                 ActivityCancellationType, RequestCancelActivity, ScheduleActivity, StartTimer,
+                workflow_command,
             },
             workflow_completion::WorkflowActivationCompletion,
         },
@@ -64,7 +66,10 @@ use temporalio_sdk::{
 };
 use temporalio_sdk_core::{
     CoreRuntime, RuntimeOptions, prost_dur,
-    replay::{DEFAULT_ACTIVITY_TYPE, DEFAULT_WORKFLOW_TYPE, TestHistoryBuilder, canned_histories},
+    replay::{
+        DEFAULT_ACTIVITY_TYPE, DEFAULT_WORKFLOW_TYPE, HistoryForReplay, TestHistoryBuilder,
+        canned_histories,
+    },
     test_help::{
         MockPollCfg, ResponseType, WorkerExt, WorkerTestHelpers, mock_worker_client,
         schedule_activity_cmd,
@@ -132,15 +137,33 @@ impl TwoPrecommitActivities {
 
 #[tokio::test]
 async fn ordinary_activities_complete_before_one_workflow_task_commit() {
+    check_ordinary_activities_complete_before_one_workflow_task_commit(false).await;
+}
+
+#[tokio::test]
+async fn ordinary_activities_complete_before_one_workflow_task_commit_without_cache() {
+    tokio::time::timeout(
+        Duration::from_secs(12),
+        check_ordinary_activities_complete_before_one_workflow_task_commit(true),
+    )
+    .await
+    .unwrap();
+}
+
+async fn check_ordinary_activities_complete_before_one_workflow_task_commit(without_cache: bool) {
     let wf_name = "two_precommit_activities";
     let mut starter = CoreWfStarter::new(wf_name);
+    if without_cache {
+        starter.sdk_config.max_cached_workflows = 0;
+        starter.workflow_options.task_timeout = Some(Duration::from_secs(1));
+    }
     starter
         .sdk_config
         .register_activities(StdActivities)
         .register_workflow::<TwoPrecommitActivities>()
         .unwrap();
     let mut worker = starter.worker().await;
-    starter.start_with_worker(wf_name, &mut worker).await;
+    let handle = starter.start_with_worker(wf_name, &mut worker).await;
     worker.run_until_done().await.unwrap();
 
     let history = starter.get_history().await;
@@ -149,6 +172,10 @@ async fn ordinary_activities_complete_before_one_workflow_task_commit() {
         .iter()
         .map(|event| event.event_type())
         .collect();
+    assert!(!event_types.iter().any(|kind| matches!(
+        kind,
+        EventType::WorkflowTaskFailed | EventType::WorkflowTaskTimedOut
+    )));
     assert_eq!(
         event_types
             .iter()
@@ -176,6 +203,13 @@ async fn ordinary_activities_complete_before_one_workflow_task_commit() {
             .filter(|event| **event == EventType::ActivityTaskCompleted)
             .count(),
         2
+    );
+    assert!(
+        handle
+            .fetch_history_and_replay(&mut worker)
+            .await
+            .unwrap()
+            .is_some()
     );
 }
 
@@ -226,7 +260,7 @@ async fn activity_local_sleep_activity_use_one_workflow_task() {
         .register_workflow::<ActivityTimerActivityWorkflow>()
         .unwrap();
     let mut worker = starter.worker().await;
-    starter.start_with_worker(wf_name, &mut worker).await;
+    let handle = starter.start_with_worker(wf_name, &mut worker).await;
     worker.run_until_done().await.unwrap();
 
     let history = starter.get_history().await;
@@ -257,6 +291,13 @@ async fn activity_local_sleep_activity_use_one_workflow_task() {
     assert!(timer_fired[0] < scheduled[1]);
     assert!(scheduled[1] < completed[1]);
     assert_eq!(positions(EventType::WorkflowExecutionCompleted).len(), 1);
+    assert!(
+        handle
+            .fetch_history_and_replay(&mut worker)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 struct HeldPrecommitActivity {
@@ -287,12 +328,14 @@ impl HeldPrecommitActivity {
 
 #[workflow]
 #[derive(Default)]
-struct HandoffPrecommitActivity;
+struct HandoffPrecommitActivity {
+    signal_seen: bool,
+}
 
 #[workflow_methods]
 impl HandoffPrecommitActivity {
     #[run(name = "handoff_precommit_activity")]
-    async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
+    async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<bool> {
         ctx.execute_activity(
             HeldPrecommitActivity::held,
             (),
@@ -301,11 +344,13 @@ impl HandoffPrecommitActivity {
                 .build(),
         )
         .await?;
-        Ok(())
+        Ok(ctx.state(|state| state.signal_seen))
     }
 
     #[signal]
-    fn wake(&mut self, _ctx: &mut SyncWorkflowContext<Self>) {}
+    fn wake(&mut self, _ctx: &mut SyncWorkflowContext<Self>) {
+        self.signal_seen = true;
+    }
 
     #[query]
     fn ready(&self, _ctx: &WorkflowContextView) -> bool {
@@ -534,14 +579,30 @@ async fn check_workflow_task_lease(trigger: LeasedTaskTrigger) {
         .await
         .unwrap();
         release.notify_one();
-        handle
-            .get_result(WorkflowGetResultOptions::default())
-            .await
-            .unwrap();
+        assert_eq!(
+            handle
+                .get_result(WorkflowGetResultOptions::default())
+                .await
+                .unwrap(),
+            trigger == LeasedTaskTrigger::Signal
+        );
         shutdown();
     };
     let ((), result) = join!(driver, worker.inner_mut().run());
     result.unwrap();
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
+    let expected = match trigger {
+        LeasedTaskTrigger::Termination | LeasedTaskTrigger::WorkflowTimeout => None,
+        _ => Some(
+            (trigger == LeasedTaskTrigger::Signal)
+                .as_json_payload()
+                .unwrap(),
+        ),
+    };
+    assert_eq!(
+        handle.fetch_history_and_replay(&mut worker).await.unwrap(),
+        expected
+    );
     assert_eq!(executions.load(Ordering::SeqCst), 1);
 }
 
@@ -630,6 +691,14 @@ async fn running_precommit_activity_continues_after_workflow_task_flush() {
             .count(),
         1
     );
+    assert!(
+        handle
+            .fetch_history_and_replay(&mut worker)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
 }
 
 struct CancelAfterHandoffActivity {
@@ -776,6 +845,200 @@ async fn speculative_activity_can_be_canceled_on_a_later_workflow_task() {
             EventType::ActivityTaskCanceled,
         ]
     );
+    assert!(
+        handle
+            .fetch_history_and_replay(&mut worker)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn speculative_activity_result_waits_for_winner_commands() {
+    check_result_during_speculative_activation(false).await;
+}
+
+#[tokio::test]
+async fn speculative_activity_result_racing_checkpoint_is_reported_once() {
+    check_result_during_speculative_activation(true).await;
+}
+
+async fn check_result_during_speculative_activation(checkpoint: bool) {
+    let mut starter = init_core_and_create_wf("result_during_speculative_activation").await;
+    let core = starter.get_core_worker().await;
+    let first_activation = core.poll_workflow_activation().await.unwrap();
+    let run_id = first_activation.run_id;
+    let schedule = |seq: u32| {
+        ScheduleActivity {
+            seq,
+            activity_id: seq.to_string(),
+            activity_type: DEFAULT_ACTIVITY_TYPE.to_string(),
+            task_queue: starter.get_task_queue().to_string(),
+            start_to_close_timeout: Some(prost_dur!(from_secs(10))),
+            cancellation_type: ActivityCancellationType::WaitCancellationCompleted as i32,
+            try_execute_locally: true,
+            ..Default::default()
+        }
+        .into()
+    };
+    core.complete_workflow_activation(WorkflowActivationCompletion::from_cmds(
+        run_id.clone(),
+        vec![schedule(1), schedule(2)],
+    ))
+    .await
+    .unwrap();
+    let winner = core.poll_activity_task().await.unwrap();
+    let loser = core.poll_activity_task().await.unwrap();
+    assert!(
+        temporalio_common::protos::TaskToken::from(winner.task_token.clone())
+            .is_precommit_activity_task()
+    );
+    assert!(
+        temporalio_common::protos::TaskToken::from(loser.task_token.clone())
+            .is_precommit_activity_task()
+    );
+    let complete_activity = |task_token| ActivityTaskCompletion {
+        task_token,
+        result: Some(ActivityExecutionResult::ok(vec![1].into())),
+    };
+    core.complete_activity_task(complete_activity(winner.task_token))
+        .await
+        .unwrap();
+    let activation = core.poll_workflow_activation().await.unwrap();
+    assert_matches!(
+        activation.jobs.as_slice(),
+        [WorkflowActivationJob {
+            variant: Some(workflow_activation_job::Variant::ResolveActivity(
+                ResolveActivity { seq: 1, .. }
+            ))
+        }]
+    );
+
+    // Poll once to deliver the result before sending commands from the winner's activation.
+    let mut late_result =
+        std::pin::pin!(core.complete_activity_task(complete_activity(loser.task_token)));
+    assert!(futures_util::poll!(&mut late_result).is_pending());
+    let command: workflow_command::Variant = if checkpoint {
+        StartTimer {
+            seq: 0,
+            start_to_fire_timeout: Some(prost_dur!(from_secs(60))),
+            try_execute_locally: false,
+        }
+        .into()
+    } else {
+        RequestCancelActivity { seq: 2 }.into()
+    };
+    let (activation_result, activity_result) = join!(
+        core.complete_workflow_activation(WorkflowActivationCompletion::from_cmds(
+            run_id.clone(),
+            vec![command.clone()],
+        )),
+        late_result
+    );
+    activation_result.unwrap();
+    activity_result.unwrap();
+    let activation = core.poll_workflow_activation().await.unwrap();
+    assert_matches!(
+        activation.jobs.as_slice(),
+        [WorkflowActivationJob {
+            variant: Some(workflow_activation_job::Variant::ResolveActivity(
+                ResolveActivity {
+                    seq: 2,
+                    result: Some(ActivityResolution {
+                        status: Some(act_res::Status::Completed(_))
+                    }),
+                    ..
+                }
+            ))
+        }]
+    );
+    core.complete_execution(&run_id).await;
+    core.handle_eviction().await;
+    core.drain_pollers_and_shutdown_ref().await;
+
+    let history = starter.get_history().await;
+    let actual: Vec<_> = history
+        .events
+        .iter()
+        .map(|event| event.event_type())
+        .filter(|event| {
+            matches!(
+                event,
+                EventType::ActivityTaskCompleted
+                    | EventType::ActivityTaskCancelRequested
+                    | EventType::WorkflowTaskCompleted
+                    | EventType::WorkflowTaskFailed
+                    | EventType::WorkflowTaskTimedOut
+            )
+        })
+        .collect();
+    let mut expected = vec![EventType::ActivityTaskCompleted];
+    expected.push(if checkpoint {
+        EventType::WorkflowTaskCompleted
+    } else {
+        EventType::ActivityTaskCancelRequested
+    });
+    expected.extend([
+        EventType::ActivityTaskCompleted,
+        EventType::WorkflowTaskCompleted,
+    ]);
+    assert_eq!(actual, expected);
+
+    let replay = init_core_replay_preloaded(
+        starter.get_task_queue(),
+        [HistoryForReplay::new(
+            history.events,
+            starter.get_wf_id().to_owned(),
+        )],
+    );
+    let initial = replay.poll_workflow_activation().await.unwrap();
+    replay
+        .complete_workflow_activation(WorkflowActivationCompletion::from_cmds(
+            initial.run_id.clone(),
+            vec![schedule(1), schedule(2)],
+        ))
+        .await
+        .unwrap();
+    let winner = replay.poll_workflow_activation().await.unwrap();
+    assert_matches!(
+        winner.jobs.as_slice(),
+        [WorkflowActivationJob {
+            variant: Some(workflow_activation_job::Variant::ResolveActivity(
+                ResolveActivity { seq: 1, .. }
+            ))
+        }]
+    );
+    replay
+        .complete_workflow_activation(WorkflowActivationCompletion::from_cmds(
+            winner.run_id.clone(),
+            vec![command],
+        ))
+        .await
+        .unwrap();
+    let loser = replay.poll_workflow_activation().await.unwrap();
+    assert_matches!(
+        loser.jobs.as_slice(),
+        [WorkflowActivationJob {
+            variant: Some(workflow_activation_job::Variant::ResolveActivity(
+                ResolveActivity {
+                    seq: 2,
+                    result: Some(ActivityResolution {
+                        status: Some(act_res::Status::Completed(_))
+                    }),
+                    ..
+                }
+            ))
+        }]
+    );
+    replay.complete_execution(&loser.run_id).await;
+    let eviction = replay.poll_workflow_activation().await.unwrap();
+    assert_eq!(eviction.eviction_reason(), Some(temporalio_common::protos::coresdk::workflow_activation::remove_from_cache::EvictionReason::LangRequested));
+    replay
+        .complete_workflow_activation(WorkflowActivationCompletion::empty(eviction.run_id))
+        .await
+        .unwrap();
+    replay.drain_pollers_and_shutdown_ref().await;
 }
 
 struct SpeculativeActivityRace {
@@ -1032,7 +1295,7 @@ async fn run_retry_precommit_activity(retry_delay_ms: u64, task_timeout: Duratio
         .register_workflow::<HandoffRetryPrecommitActivity>()
         .unwrap();
     let mut worker = starter.worker().await;
-    starter.start_with_worker(wf_name, &mut worker).await;
+    let handle = starter.start_with_worker(wf_name, &mut worker).await;
     worker.run_until_done().await.unwrap();
     assert_eq!(executions.load(Ordering::SeqCst), 2);
     let history = starter.get_history().await;
@@ -1072,6 +1335,14 @@ async fn run_retry_precommit_activity(retry_delay_ms: u64, task_timeout: Duratio
             .count(),
         1
     );
+    assert!(
+        handle
+            .fetch_history_and_replay(&mut worker)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(executions.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -1218,6 +1489,14 @@ async fn locally_retried_activity_finishes_after_workflow_task_flush() {
         .unwrap();
     assert!(workflow_task_completed < activity_completed);
     assert!(types.contains(&EventType::WorkflowExecutionCompleted));
+    assert!(
+        handle
+            .fetch_history_and_replay(&mut worker)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(executions.load(Ordering::SeqCst), 2);
 }
 
 struct RejectPrecommitActivity;
@@ -1264,7 +1543,7 @@ async fn terminal_precommit_activity_failure_is_in_history() {
         .register_workflow::<TerminalPrecommitActivity>()
         .unwrap();
     let mut worker = starter.worker().await;
-    starter.start_with_worker(wf_name, &mut worker).await;
+    let handle = starter.start_with_worker(wf_name, &mut worker).await;
     worker.run_until_done().await.unwrap();
     let history = starter.get_history().await;
     assert!(
@@ -1286,6 +1565,13 @@ async fn terminal_precommit_activity_failure_is_in_history() {
             .events
             .iter()
             .any(|event| event.event_type() == EventType::WorkflowTaskFailed)
+    );
+    assert!(
+        handle
+            .fetch_history_and_replay(&mut worker)
+            .await
+            .unwrap()
+            .is_some()
     );
 }
 

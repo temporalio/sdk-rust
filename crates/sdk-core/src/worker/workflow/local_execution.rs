@@ -67,34 +67,16 @@ pub(super) fn route_activity_completion(
     completed_or_failed: bool,
 ) -> CompletionRouteDecision {
     match phase {
-        PrecommitActivityPhase::Running if completed_or_failed => {
-            *phase = PrecommitActivityPhase::CompletedQueued;
-            CompletionRouteDecision::Local
-        }
+        PrecommitActivityPhase::Running if completed_or_failed => CompletionRouteDecision::Local,
         PrecommitActivityPhase::Running => {
             *phase = PrecommitActivityPhase::Flushing;
             CompletionRouteDecision::Flush
         }
         PrecommitActivityPhase::Flushing => CompletionRouteDecision::Wait,
-        PrecommitActivityPhase::CompletedQueued
-        | PrecommitActivityPhase::RetryDelay
-        | PrecommitActivityPhase::IdleRetry => CompletionRouteDecision::Ignore,
+        PrecommitActivityPhase::RetryDelay | PrecommitActivityPhase::IdleRetry => {
+            CompletionRouteDecision::Ignore
+        }
         PrecommitActivityPhase::Bound(token) => CompletionRouteDecision::Server(token.clone()),
-    }
-}
-
-pub(super) fn flush_route_phase(phase: &mut PrecommitActivityPhase) -> bool {
-    match phase {
-        PrecommitActivityPhase::CompletedQueued => true,
-        PrecommitActivityPhase::Running => {
-            *phase = PrecommitActivityPhase::Flushing;
-            false
-        }
-        PrecommitActivityPhase::RetryDelay => {
-            *phase = PrecommitActivityPhase::IdleRetry;
-            false
-        }
-        _ => false,
     }
 }
 

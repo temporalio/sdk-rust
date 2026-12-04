@@ -42,6 +42,8 @@ relevant information.
 * Cancellation of a speculative Activity can be recorded in the same Workflow Task as the result that triggered it.
 * Core preserves the last heartbeat time and details when handing off a running speculative Activity, then uses the normal Activity heartbeat path with the adopted task token.
 * Pending speculative Timers hand off to the server when a Workflow Task checkpoints.
+* Core serializes speculative results with workflow activations and freezes Activity ownership before sending a Workflow Task checkpoint.
+* Core retains runs with uncommitted speculative work even when the worker is configured with a zero-sized workflow cache.
 
 ### Fixed
 * Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,

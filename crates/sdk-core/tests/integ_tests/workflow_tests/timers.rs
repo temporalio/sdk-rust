@@ -346,7 +346,7 @@ async fn sequential_local_timers_use_one_workflow_task() {
         .register_workflow::<SequentialLocalTimersWf>()
         .unwrap();
     let mut worker = starter.worker().await;
-    starter.start_with_worker(wf_name, &mut worker).await;
+    let handle = starter.start_with_worker(wf_name, &mut worker).await;
     worker.run_until_done().await.unwrap();
 
     let history = starter.get_history().await;
@@ -399,6 +399,13 @@ async fn sequential_local_timers_use_one_workflow_task() {
         second_start_time.seconds > first_start_time.seconds
             || (second_start_time.seconds == first_start_time.seconds
                 && second_start_time.nanos > first_start_time.nanos)
+    );
+    assert!(
+        handle
+            .fetch_history_and_replay(&mut worker)
+            .await
+            .unwrap()
+            .is_some()
     );
 }
 

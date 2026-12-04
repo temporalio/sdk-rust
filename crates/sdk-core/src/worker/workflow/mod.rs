@@ -87,10 +87,9 @@ use temporalio_common::{
                 Command as ProtoCommand, Command, CommandAttributesExt, command::Attributes,
             },
             common::v1::{
-                Memo, MeteringMetadata, Payload, Payloads, RetryPolicy, SearchAttributes,
-                WorkflowExecution,
+                Memo, MeteringMetadata, Payload, RetryPolicy, SearchAttributes, WorkflowExecution,
             },
-            enums::v1::{VersioningBehavior, WorkflowHistoryFormat, WorkflowTaskFailedCause},
+            enums::v1::{VersioningBehavior, WorkflowTaskFailedCause},
             failure::v1::{ApplicationFailureInfo, failure::FailureInfo},
             protocol::v1::Message as ProtocolMessage,
             query::v1::WorkflowQuery,
@@ -175,13 +174,13 @@ struct PrecommitActivityRoute {
     last_attempt_complete_offset: Option<Duration>,
     next_attempt_schedule_offset: Option<Duration>,
     phase: PrecommitActivityPhase,
+    retry_timer: Option<tokio_util::task::AbortOnDropHandle<()>>,
     token_binding: watch::Sender<Option<TaskToken>>,
     last_heartbeat: Option<(Duration, Vec<Payload>)>,
 }
 
 enum PrecommitActivityPhase {
     Running,
-    CompletedQueued,
     RetryDelay,
     IdleRetry,
     Flushing,
@@ -429,7 +428,7 @@ impl Workflows {
                 action:
                     ActivationAction::WftComplete {
                         mut commands,
-                        mut ordered_journal,
+                        checkpoint,
                         activation_offset,
                         messages,
                         query_responses,
@@ -459,83 +458,27 @@ impl Workflows {
                         0
                     };
                 let mut maybe_record_terminal_metric = detect_terminal_command(&commands);
-                let ordered =
-                    workflow_history_format == WorkflowHistoryFormat::CommandsAndEvents as i32;
-                let commands_and_events = if ordered {
-                    ordered_journal.extend(std::mem::take(&mut commands).into_iter().map(
-                        |command| WorkflowTaskCommandOrEvent {
+                let ordered = checkpoint.is_some();
+                let (commands_and_events, pending_activities) = if let Some(checkpoint) = checkpoint
+                {
+                    let SpeculativeCheckpoint {
+                        mut journal,
+                        pending_activities,
+                    } = *checkpoint;
+                    journal.extend(std::mem::take(&mut commands).into_iter().map(|command| {
+                        WorkflowTaskCommandOrEvent {
                             cancel_activity_scheduled_command_position: 0,
                             value: Some(workflow_task_command_or_event::Value::Command(command)),
-                            elapsed_since_task_delivery:
-                                Some(
-                                    activation_offset.try_into().expect(
-                                        "Workflow Task elapsed time fits protobuf duration",
-                                    ),
-                                ),
-                        },
-                    ));
-                    ordered_journal
+                            elapsed_since_task_delivery: Some(
+                                activation_offset
+                                    .try_into()
+                                    .expect("Workflow Task elapsed time fits protobuf duration"),
+                            ),
+                        }
+                    }));
+                    (journal, pending_activities)
                 } else {
-                    vec![]
-                };
-                let pending_activities = if ordered {
-                    self.precommit_activities
-                        .lock()
-                        .values_mut()
-                        .filter(|route| {
-                            route.run_id == run_id && route.workflow_task_token == task_token
-                        })
-                        .map(|route| {
-                            let running_locally = matches!(
-                                route.phase,
-                                PrecommitActivityPhase::Running | PrecommitActivityPhase::Flushing
-                            );
-                            if running_locally {
-                                route.phase = PrecommitActivityPhase::Flushing;
-                            }
-                            let (last_heartbeat_update_offset, last_heartbeat_details) = route
-                                .last_heartbeat
-                                .take()
-                                .map_or((None, None), |(offset, payloads)| {
-                                    (
-                                        Some(offset.try_into().expect(
-                                            "Workflow Task elapsed time fits protobuf duration",
-                                        )),
-                                        Some(Payloads { payloads }),
-                                    )
-                                });
-                            PendingActivityHandoff {
-                                scheduled_command_position: route.scheduled_command_position,
-                                attempt: route.attempt,
-                                running_locally,
-                                started_offset: running_locally.then(|| {
-                                    route
-                                        .started_offset
-                                        .try_into()
-                                        .expect("Workflow Task elapsed time fits protobuf duration")
-                                }),
-                                last_failure: route.last_failure.clone(),
-                                last_attempt_complete_offset: route
-                                    .last_attempt_complete_offset
-                                    .map(|offset| {
-                                        offset.try_into().expect(
-                                            "Workflow Task elapsed time fits protobuf duration",
-                                        )
-                                    }),
-                                next_attempt_schedule_offset: route
-                                    .next_attempt_schedule_offset
-                                    .map(|offset| {
-                                        offset.try_into().expect(
-                                            "Workflow Task elapsed time fits protobuf duration",
-                                        )
-                                    }),
-                                last_heartbeat_details,
-                                last_heartbeat_update_offset,
-                            }
-                        })
-                        .collect()
-                } else {
-                    vec![]
+                    (vec![], vec![])
                 };
                 let mut completion = WorkflowTaskCompletion {
                     task_token: task_token.clone(),
@@ -1047,7 +990,7 @@ impl Workflows {
         status: &aer::Status,
     ) -> Option<PrecommitActivityCompletionTarget> {
         enum Decision {
-            Local(Box<PrecommitActivityCompletedMsg>),
+            Local(Box<PrecommitActivityCompletedMsg>, oneshot::Receiver<()>),
             Flush(LocalTimerFlushMsg, watch::Receiver<Option<TaskToken>>),
             Wait(watch::Receiver<Option<TaskToken>>),
             Server(TaskToken),
@@ -1063,17 +1006,22 @@ impl Workflows {
                             && route.cancel_request.is_some()),
                 ) {
                     local_execution::CompletionRouteDecision::Local => {
-                        Decision::Local(Box::new(PrecommitActivityCompletedMsg {
-                            run_id: route.run_id.clone(),
-                            local_task_token: task_token.clone(),
-                            workflow_task_token: route.workflow_task_token.clone(),
-                            scheduled_command_position: route.scheduled_command_position,
-                            optimistic_scheduled_event_id: route.optimistic_scheduled_event_id,
-                            attempt: route.attempt,
-                            started_offset: route.started_offset,
-                            completed_offset: route.workflow_task_started.elapsed(),
-                            status: status.clone(),
-                        }))
+                        let (applied, applied_rx) = oneshot::channel();
+                        Decision::Local(
+                            Box::new(PrecommitActivityCompletedMsg {
+                                run_id: route.run_id.clone(),
+                                local_task_token: task_token.clone(),
+                                workflow_task_token: route.workflow_task_token.clone(),
+                                scheduled_command_position: route.scheduled_command_position,
+                                optimistic_scheduled_event_id: route.optimistic_scheduled_event_id,
+                                attempt: route.attempt,
+                                started_offset: route.started_offset,
+                                completed_offset: route.workflow_task_started.elapsed(),
+                                status: status.clone(),
+                                applied,
+                            }),
+                            applied_rx,
+                        )
                     }
                     local_execution::CompletionRouteDecision::Flush => Decision::Flush(
                         LocalTimerFlushMsg {
@@ -1093,12 +1041,29 @@ impl Workflows {
                 }
             };
             match decision {
-                Decision::Local(completed) => {
+                Decision::Local(completed, applied) => {
                     let _ = self.local_tx.send(LocalInput {
                         input: LocalInputs::PrecommitActivityCompleted(*completed),
                         span: Span::current(),
                     });
-                    return Some(PrecommitActivityCompletionTarget::Local);
+                    if applied.await.is_ok() {
+                        return Some(PrecommitActivityCompletionTarget::Local);
+                    }
+                    // A checkpoint won if the workflow thread froze this route before
+                    // accepting the result. Retry routing against the adopted attempt.
+                    if !self
+                        .precommit_activities
+                        .lock()
+                        .get(task_token)
+                        .is_some_and(|route| {
+                            matches!(
+                                route.phase,
+                                PrecommitActivityPhase::Flushing | PrecommitActivityPhase::Bound(_)
+                            )
+                        })
+                    {
+                        return None;
+                    }
                 }
                 Decision::Flush(flush, mut watcher) => {
                     let _ = self.local_tx.send(LocalInput {
@@ -1495,12 +1460,18 @@ impl Debug for ServerCommandsWithWorkflowInfo {
 }
 
 #[derive(Debug)]
+struct SpeculativeCheckpoint {
+    journal: Vec<WorkflowTaskCommandOrEvent>,
+    pending_activities: Vec<PendingActivityHandoff>,
+}
+
+#[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
-pub(crate) enum ActivationAction {
+enum ActivationAction {
     /// We should respond that the workflow task is complete
     WftComplete {
         commands: Vec<ProtoCommand>,
-        ordered_journal: Vec<WorkflowTaskCommandOrEvent>,
+        checkpoint: Option<Box<SpeculativeCheckpoint>>,
         activation_offset: Duration,
         messages: Vec<ProtocolMessage>,
         query_responses: Vec<QueryResult>,
@@ -1598,6 +1569,7 @@ struct PrecommitActivityCompletedMsg {
     started_offset: Duration,
     completed_offset: Duration,
     status: aer::Status,
+    applied: oneshot::Sender<()>,
 }
 #[derive(Debug)]
 struct LocalTimerFlushMsg {
