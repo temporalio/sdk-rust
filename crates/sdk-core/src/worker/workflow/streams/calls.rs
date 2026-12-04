@@ -507,8 +507,10 @@ mod tests {
     };
     use workflow_activation_job::Variant;
 
-    use crate::worker::workflow::machines::stream_append_state_machine::producer;
-    use crate::worker::workflow::streams::manager::{Call, Op};
+    use crate::worker::workflow::{
+        machines::stream_append_state_machine::producer,
+        streams::manager::{Call, Op},
+    };
     use temporalio_common::protos::temporal::api::common::v1::Payload;
     use temporalio_streams::proto::producer::Kind;
 
