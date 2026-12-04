@@ -1019,6 +1019,8 @@ mod tests {
         unresolved: BTreeSet<CallKey>,
         /// The state as of the last task in History, which a failed task goes back to.
         committed: (u32, BTreeSet<CallKey>),
+        /// True if the last completion asked for a new task, which can then have no event.
+        forced: bool,
     }
 
     impl<'a> FirstRun<'a> {
@@ -1041,6 +1043,7 @@ mod tests {
                 last_append: 0,
                 unresolved: BTreeSet::new(),
                 committed: Default::default(),
+                forced: false,
             }
         }
 
@@ -1085,7 +1088,7 @@ mod tests {
 
         /// Runs the current task until it completes, and returns an error if it fails.
         fn run_task(&mut self) -> Result<(), ()> {
-            self.task.has_events = self.history.is_empty() || self.rng.random_bool(0.6);
+            self.task.has_events = !self.forced || self.rng.random_bool(0.6);
             if self.task.has_events || self.run.calls.has_jobs(self.run.activation) {
                 self.activate()?;
             }
@@ -1245,6 +1248,7 @@ mod tests {
         /// Completes the current task, and checks that the run tracks exactly the calls whose
         /// result no marker has.
         fn complete(&mut self) {
+            self.forced = self.run.calls.needs_next_task();
             let open = self.run.calls.take_completion_marker();
             self.task.markers.extend(open);
             self.run.calls.set_task(TaskState::NoTask);

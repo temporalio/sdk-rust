@@ -538,20 +538,7 @@ impl Run {
         &self,
         workflow: impl FnMut(&WorkflowActivation) -> Vec<Command>,
     ) -> Vec<Vec<Job>> {
-        self.replay_with(true, workflow).await
-    }
-
-    /// Replays as [`Run::replay`] does, with chunking on or off. The mock server writes no flag,
-    /// so a History has chunking on unless this turns it off.
-    async fn replay_with(
-        &self,
-        chunking: bool,
-        workflow: impl FnMut(&WorkflowActivation) -> Vec<Command>,
-    ) -> Vec<Vec<Job>> {
-        let mut t = self.history.lock().clone();
-        if !chunking {
-            t.set_flags_first_wft(&[CoreInternalFlags::DisableWorkflowTaskChunking], &[]);
-        }
+        let t = self.history.lock().clone();
         let mut opts = StartOpts::new(&self.store);
         opts.replay = true;
         let replay = start(t, opts);
