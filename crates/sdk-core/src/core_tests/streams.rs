@@ -569,6 +569,17 @@ fn complete() -> Command {
     CompleteWorkflowExecution { result: None }.into()
 }
 
+/// Returns the job that gives Workflow code the result of append `seq`, one Record at `offset`.
+fn resolved(seq: u32, offset: Vec<u8>) -> Job {
+    Job::ResolveStreamAppend(ResolveStreamAppend {
+        seq,
+        status: Some(resolve_stream_append::Status::Appended(StreamAppended {
+            first_offset: offset.clone(),
+            last_offset: offset,
+        })),
+    })
+}
+
 /// Returns the data of each Stream marker of `completion`, in order.
 fn markers(completion: &WorkflowTaskCompletion) -> Vec<StreamAppendMarkerData> {
     (completion.commands.iter())
@@ -582,6 +593,16 @@ fn markers(completion: &WorkflowTaskCompletion) -> Vec<StreamAppendMarkerData> {
             _ => None,
         })
         .collect()
+}
+
+/// Returns the seq and the activation index of each result of each Stream marker of `completion`.
+fn entries(completion: &WorkflowTaskCompletion) -> Vec<Vec<(u32, u64)>> {
+    let entries = |marker: &StreamAppendMarkerData| {
+        (marker.appends.iter())
+            .map(|entry| (entry.seq, entry.activation_index))
+            .collect()
+    };
+    markers(completion).iter().map(entries).collect()
 }
 
 fn command_types(completion: &WorkflowTaskCompletion) -> Vec<CommandType> {
@@ -627,14 +648,7 @@ async fn an_append_writes_as_its_workflow_task_and_replays_from_its_marker() {
         .collect();
     assert_eq!(bodies, [[1]]);
     let offset = records[0].offset.clone();
-    let appended = ResolveStreamAppend {
-        seq: 1,
-        status: Some(resolve_stream_append::Status::Appended(StreamAppended {
-            first_offset: offset.clone(),
-            last_offset: offset.clone(),
-        })),
-    };
-    assert_eq!(live[1], [Job::ResolveStreamAppend(appended)]);
+    assert_eq!(live[1], [resolved(1, offset.clone())]);
     // The marker of the activation with the result goes before the commands of that activation.
     let expected = StreamAppendMarkerData {
         pending_origin: None,
@@ -801,8 +815,6 @@ struct Ending {
     in_history: usize,
     /// The indexes of the calls whose results Workflow code takes, in the order of their results.
     taken: Vec<usize>,
-    /// The number of calls before the last command in its completion.
-    ahead: usize,
 }
 
 impl Ending {
@@ -834,11 +846,11 @@ impl Ending {
             commands.extend(sent.map(EndingCall::command));
         }
         if number == 1 + self.taken.len() {
-            commands.extend(self.with(WithTheCommand).map(EndingCall::command));
-            commands.insert(
-                commands.len() - self.with(WithTheCommand).count() + self.ahead,
-                complete(),
-            );
+            // The last command goes between the calls that come with it.
+            let mut with_the_command = self.with(WithTheCommand).map(EndingCall::command);
+            commands.extend(with_the_command.next());
+            commands.push(complete());
+            commands.extend(with_the_command);
         }
         commands
     }
@@ -879,7 +891,6 @@ async fn the_last_command_of_a_workflow_drops_each_call_with_no_result(#[case] d
         calls,
         in_history: if down { 2 } else { 4 },
         taken: if down { vec![] } else { vec![4, 0] },
-        ahead: 1,
     };
     let ids: Vec<&str> = ending
         .calls
@@ -1008,6 +1019,11 @@ fn written(store: &MemoryStore, call: &EndingCall) -> bool {
     !store.records(&call.stream).is_empty()
 }
 
+/// An append that waits at a hold of the Store must not count as a try with no answer.
+fn long_try_deadline(wc: &mut WorkerConfig) {
+    wc.stream_runtimes.settings.try_deadline = Duration::from_secs(600);
+}
+
 fn fast_tries(wc: &mut WorkerConfig) {
     wc.stream_runtimes.settings = StreamSettings {
         retry_initial_interval: Duration::from_millis(10),
@@ -1080,8 +1096,7 @@ async fn the_answer_of_a_query_completes_a_task_that_a_call_holds() {
     store.hold(Op::Append);
     let t = history(Duration::from_secs(60));
     let mut opts = StartOpts::new(&store);
-    // An append that waits at the hold must not count as a try with no answer.
-    opts.configure = |wc| wc.stream_runtimes.settings.try_deadline = Duration::from_secs(600);
+    opts.configure = long_try_deadline;
     let mut task = hist_to_poll_resp(&t, "fake_wf_id", ResponseType::AllHistory).resp;
     let question = WorkflowQuery {
         query_type: "q".to_string(),
@@ -1136,8 +1151,7 @@ async fn a_forced_completion_with_an_open_append_keeps_its_task_apart_on_replay(
     store.hold_stream("s1");
     store.hold_stream("s2");
     let mut opts = StartOpts::new(&store);
-    // An append that waits at the hold must not count as a try with no answer.
-    opts.configure = |wc| wc.stream_runtimes.settings.try_deadline = Duration::from_secs(600);
+    opts.configure = long_try_deadline;
     let held = store.clone();
     // Append 1 answers once the heartbeat completed task 1, and append 2 once Workflow code has the
     // result of append 1. So task 2 gives them in two activations.
@@ -1165,15 +1179,7 @@ async fn a_forced_completion_with_an_open_append_keeps_its_task_apart_on_replay(
     );
     let sent = run.sent();
     assert!(sent[0].force_create_new_workflow_task);
-    let recorded: Vec<Vec<(u32, u64)>> = (markers(&sent[1]).iter())
-        .map(|marker| {
-            let entries = marker.appends.iter();
-            entries
-                .map(|entry| (entry.seq, entry.activation_index))
-                .collect()
-        })
-        .collect();
-    assert_eq!(recorded, [[(1, 0)], [(2, 1)]]);
+    assert_eq!(entries(&sent[1]), [[(1, 0)], [(2, 1)]]);
     assert_eq!(sent.len(), 2);
     // Each append goes to the Store once, as a request of its own.
     let request_ids: HashSet<String> = (store.requests().into_iter())
@@ -1195,13 +1201,8 @@ async fn an_eviction_completes_a_task_that_a_call_holds() {
     opts.served = None;
     let run = start(history(Duration::from_secs(60)), opts);
     let first = run.worker.poll_workflow_activation().await.unwrap();
-    let run_id = first.run_id.clone();
-    let completion = WorkflowActivationCompletion::from_cmd(run_id.clone(), append(1, "s"));
-    run.worker
-        .complete_workflow_activation(completion)
-        .await
-        .unwrap();
-    run.worker.request_workflow_eviction(&run_id);
+    respond(&run.worker, &first, |_| vec![append(1, "s")]).await;
+    run.worker.request_workflow_eviction(&first.run_id);
     assert_eq!(run.drive(|_| vec![]).await.len(), 0);
     let sent = run.sent();
     let last = sent.last().unwrap();
@@ -1234,13 +1235,6 @@ fn writer(producer: Option<Producer>) -> (Vec<u8>, i64, i32) {
     };
     let key = producer_key(&producer).unwrap();
     (key, task.started_event_id, task.attempt)
-}
-
-/// Returns the writer of each Record of the Stream `id`.
-fn writers(store: &MemoryStore, id: &str) -> Vec<(Vec<u8>, i64, i32)> {
-    (store.records(id).into_iter())
-        .map(|record| writer(record.producer))
-        .collect()
 }
 
 // The Store fences an attempt below one that wrote, so the retry of a failed task must write as
@@ -1279,16 +1273,13 @@ async fn the_retry_of_a_failed_task_writes_above_the_failed_attempt() {
     assert_eq!(run.drive(workflow).await.len(), 0);
     tasks.send(retry).unwrap();
     let jobs = run.drive(workflow).await;
-    let appended = ResolveStreamAppend {
-        seq: 1,
-        status: Some(resolve_stream_append::Status::Appended(StreamAppended {
-            first_offset: store.records("s")[1].offset.clone(),
-            last_offset: store.records("s")[1].offset.clone(),
-        })),
-    };
-    assert_eq!(jobs.last().unwrap(), &[Job::ResolveStreamAppend(appended)]);
+    let offset = store.records("s")[1].offset.clone();
+    assert_eq!(jobs.last().unwrap(), &[resolved(1, offset)]);
     let id = producer_key(&producer(&run_id, 0, Default::default())).unwrap();
-    assert_eq!(writers(&store, "s"), [(id.clone(), 3, 1), (id, 6, 2)]);
+    let writers: Vec<_> = (store.records("s").into_iter())
+        .map(|record| writer(record.producer))
+        .collect();
+    assert_eq!(writers, [(id.clone(), 3, 1), (id, 6, 2)]);
     // A request id is unique to one append call, and the append of a later attempt is another call.
     let mut attempts = HashMap::new();
     for Request::Append(append, request_id) in store.requests() {
@@ -1321,8 +1312,7 @@ async fn a_new_worker_resends_an_open_append_as_its_first_request(#[case] at: Ta
     store.hold(Op::Append);
     let handover = Arc::new(Notify::new());
     let mut opts = StartOpts::new(&store);
-    // An append that waits at the hold must not count as a try with no answer.
-    opts.configure = |wc| wc.stream_runtimes.settings.try_deadline = Duration::from_secs(600);
+    opts.configure = long_try_deadline;
     let (held, kept) = (store.clone(), handover.clone());
     // The server keeps task 2 for the new Worker.
     opts.eager = Some(Box::new(move |_, t| {
@@ -1373,17 +1363,7 @@ async fn a_new_worker_resends_an_open_append_as_its_first_request(#[case] at: Ta
     assert_eq!(forced, matches!(at, TakenOverAt::ARejectedUpdate));
     // The resend got the offsets of the first write.
     let offset = store.records("s")[0].offset.clone();
-    let appended = ResolveStreamAppend {
-        seq: 1,
-        status: Some(resolve_stream_append::Status::Appended(StreamAppended {
-            first_offset: offset.clone(),
-            last_offset: offset,
-        })),
-    };
-    assert_eq!(
-        second.last().unwrap(),
-        &[Job::ResolveStreamAppend(appended)]
-    );
+    assert_eq!(second.last().unwrap(), &[resolved(1, offset)]);
     let requests = store.requests();
     assert_eq!(requests.len(), 2, "{requests:?}");
     assert_eq!(requests[0], requests[1]);
@@ -1468,8 +1448,7 @@ async fn a_cached_run_that_meets_another_workers_task_replays_from_history(
         _ => vec![],
     };
     let mut opts = StartOpts::new(&store);
-    // An append that waits at the hold must not count as a try with no answer.
-    opts.configure = |wc| wc.stream_runtimes.settings.try_deadline = Duration::from_secs(600);
+    opts.configure = long_try_deadline;
     opts.served = None;
     let run = if other_task == OtherTask::WithNoActivationOut {
         // The answer of a query completes task 1 while the append runs.
@@ -1503,14 +1482,7 @@ async fn a_cached_run_that_meets_another_workers_task_replays_from_history(
         run
     };
     let replayed = run.drive(workflow).await;
-    let appended = ResolveStreamAppend {
-        seq: 1,
-        status: Some(resolve_stream_append::Status::Appended(StreamAppended {
-            first_offset: vec![7],
-            last_offset: vec![7],
-        })),
-    };
-    assert_eq!(replayed[1], [Job::ResolveStreamAppend(appended)]);
+    assert_eq!(replayed[1], [resolved(1, vec![7])]);
     assert!(matches!(replayed[2][..], [Job::SignalWorkflow(_)]));
     // The append of the cached run was in flight, or never started.
     let in_flight = other_task == OtherTask::WithNoActivationOut;
@@ -1628,15 +1600,8 @@ async fn an_update_whose_append_has_its_result_in_its_task_replays_as_its_first_
     };
     let live = run.drive(workflow).await;
     let offset = store.records("s")[0].offset.clone();
-    let appended = ResolveStreamAppend {
-        seq: 1,
-        status: Some(resolve_stream_append::Status::Appended(StreamAppended {
-            first_offset: offset.clone(),
-            last_offset: offset.clone(),
-        })),
-    };
     assert!(matches!(live[1][..], [Job::DoUpdate(_)]), "{live:?}");
-    assert_eq!(live[2], [Job::ResolveStreamAppend(appended)]);
+    assert_eq!(live[2], [resolved(1, offset.clone())]);
     // Task 2 accepts the Update, records the result of its append and completes it.
     let sent = run.sent();
     assert_eq!(sent.len(), 2);
@@ -1696,11 +1661,7 @@ async fn a_stream_result_goes_before_a_local_activity_result_of_its_activation(
     let mut live = vec![];
     let init = worker.poll_workflow_activation().await.unwrap();
     live.push(variants(&init));
-    let completion = WorkflowActivationCompletion::from_cmds(init.run_id.clone(), workflow(&init));
-    worker
-        .complete_workflow_activation(completion)
-        .await
-        .unwrap();
+    respond(worker, &init, workflow).await;
     let local = worker.poll_activity_task().await.unwrap();
     // Append 1 answers at once. The Local Activity and the held append have no result yet.
     let first = worker.poll_workflow_activation().await.unwrap();
@@ -1708,21 +1669,13 @@ async fn a_stream_result_goes_before_a_local_activity_result_of_its_activation(
     // Both results arrive while that activation is outstanding. Each input reaches the run in the
     // order that it was sent, and the Store sends its answer as soon as it writes.
     store.release_stream("b");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while store.records("b").is_empty() {
-        assert!(Instant::now() < deadline, "The Store never wrote append 2");
-        tokio::task::yield_now().await;
-    }
+    wait_until(|| !store.records("b").is_empty()).await;
     let result = ActivityTaskCompletion {
         task_token: local.task_token,
         result: Some(ActivityExecutionResult::ok(vec![1].into())),
     };
     worker.complete_activity_task(result).await.unwrap();
-    let completion = WorkflowActivationCompletion::from_cmds(first.run_id.clone(), vec![]);
-    worker
-        .complete_workflow_activation(completion)
-        .await
-        .unwrap();
+    respond(worker, &first, workflow).await;
     live.extend(run.drive(workflow).await);
     run.worker.drain_pollers_and_shutdown_ref().await;
 
@@ -1733,11 +1686,7 @@ async fn a_stream_result_goes_before_a_local_activity_result_of_its_activation(
         vec!["append 2".to_string(), "local 1".to_string()],
     ];
     assert_eq!(live, expected);
-    let sent = run.sent();
-    let indexes: Vec<Vec<u64>> = (markers(&sent[0]).iter())
-        .map(|marker| marker.appends.iter().map(|a| a.activation_index).collect())
-        .collect();
-    assert_eq!(indexes, [[1], [2]]);
+    assert_eq!(entries(&run.sent()[0]), [[(1, 1)], [(2, 2)]]);
     assert_eq!(with_events(&run.replay(workflow).await), live);
 }
 
