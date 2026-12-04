@@ -48,14 +48,6 @@ use tracing::Span;
 /// reads.
 const MAX_TASK_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
-/// The maximum size of a part of the Records that a replay reads again, by the bytes that History
-/// recorded. One marker over it still makes a separate part.
-const MAX_REPLAY_PART_BYTES: usize = MAX_TASK_RECORD_BYTES;
-
-// The first task of a replay peeks each marker of a completion, so a part smaller than the
-// Records of one task can leave a peeked marker with no Records.
-const _: () = assert!(MAX_REPLAY_PART_BYTES >= MAX_TASK_RECORD_BYTES);
-
 /// The maximum number of Records in the page of a read whose command has no `max_records`.
 const DEFAULT_PAGE_RECORDS: i32 = 256;
 
@@ -197,23 +189,19 @@ pub struct StreamSettings {
     /// read with a wait gives a page with no Record, and a read with no wait goes on, but holds the
     /// task no longer.
     pub read_time: Option<Duration>,
-    /// The bound that a test sets in place of [`MAX_TASK_RECORD_BYTES`].
-    #[cfg(test)]
+    /// [`MAX_TASK_RECORD_BYTES`], which only a test changes. A replay also reads the Records of
+    /// History in parts of this size. The first Workflow Task of a replay peeks each marker of a
+    /// completion, so a smaller part could leave a peeked marker with no Records.
     pub(crate) max_task_record_bytes: usize,
-    /// The bound that a test sets in place of [`READ_CHECK_DEADLINE`].
-    #[cfg(test)]
+    /// [`READ_CHECK_DEADLINE`], which only a test changes.
     pub(crate) read_check_deadline: Duration,
-    /// The bound that a test sets in place of [`MAX_TASK_READ_RESULTS`].
-    #[cfg(test)]
+    /// [`MAX_TASK_READ_RESULTS`], which only a test changes.
     pub(crate) max_task_read_results: usize,
-    /// The bound that a test sets in place of [`REPLAY_RETRY_BOUND`]. Zero is one try.
-    #[cfg(test)]
+    /// [`REPLAY_RETRY_BOUND`], which only a test changes. Zero is one try.
     pub(crate) replay_retry_bound: Duration,
-    /// The bound that a test sets in place of [`REPLAY_CONCURRENCY`].
-    #[cfg(test)]
+    /// [`REPLAY_CONCURRENCY`], which only a test changes.
     pub(crate) replay_concurrency: usize,
-    /// The bound that a test sets in place of [`REPLAY_READ_RUNS`].
-    #[cfg(test)]
+    /// [`REPLAY_READ_RUNS`], which only a test changes.
     pub(crate) replay_read_runs: usize,
 }
 
@@ -224,17 +212,11 @@ impl Default for StreamSettings {
             retry_max_interval: Duration::from_secs(2),
             try_deadline: Duration::from_secs(5),
             read_time: None,
-            #[cfg(test)]
             max_task_record_bytes: MAX_TASK_RECORD_BYTES,
-            #[cfg(test)]
             read_check_deadline: READ_CHECK_DEADLINE,
-            #[cfg(test)]
             max_task_read_results: MAX_TASK_READ_RESULTS,
-            #[cfg(test)]
             replay_retry_bound: REPLAY_RETRY_BOUND,
-            #[cfg(test)]
             replay_concurrency: REPLAY_CONCURRENCY,
-            #[cfg(test)]
             replay_read_runs: REPLAY_READ_RUNS,
         }
     }
@@ -265,62 +247,6 @@ impl StreamSettings {
             ));
         }
         Ok(())
-    }
-
-    pub(crate) fn max_task_record_bytes(&self) -> usize {
-        #[cfg(test)]
-        let max = self.max_task_record_bytes;
-        #[cfg(not(test))]
-        let max = MAX_TASK_RECORD_BYTES;
-        max
-    }
-
-    pub(crate) fn max_replay_part_bytes(&self) -> usize {
-        #[cfg(test)]
-        let max = self.max_task_record_bytes;
-        #[cfg(not(test))]
-        let max = MAX_REPLAY_PART_BYTES;
-        max
-    }
-
-    pub(crate) fn read_check_deadline(&self) -> Duration {
-        #[cfg(test)]
-        let deadline = self.read_check_deadline;
-        #[cfg(not(test))]
-        let deadline = READ_CHECK_DEADLINE;
-        deadline
-    }
-
-    pub(crate) fn max_task_read_results(&self) -> usize {
-        #[cfg(test)]
-        let max = self.max_task_read_results;
-        #[cfg(not(test))]
-        let max = MAX_TASK_READ_RESULTS;
-        max
-    }
-
-    pub(crate) fn replay_retry_bound(&self) -> Duration {
-        #[cfg(test)]
-        let bound = self.replay_retry_bound;
-        #[cfg(not(test))]
-        let bound = REPLAY_RETRY_BOUND;
-        bound
-    }
-
-    pub(crate) fn replay_concurrency(&self) -> usize {
-        #[cfg(test)]
-        let max = self.replay_concurrency;
-        #[cfg(not(test))]
-        let max = REPLAY_CONCURRENCY;
-        max
-    }
-
-    pub(crate) fn replay_read_runs(&self) -> usize {
-        #[cfg(test)]
-        let max = self.replay_read_runs;
-        #[cfg(not(test))]
-        let max = REPLAY_READ_RUNS;
-        max
     }
 }
 

@@ -252,9 +252,9 @@ impl ReplayReader {
     }
 
     /// Reads the Records of the next part of the queue. A part is the next markers while their
-    /// recorded bytes stay within `MAX_REPLAY_PART_BYTES`, and at least one marker.
+    /// recorded bytes stay within the Record bytes of one Workflow Task, and at least one marker.
     pub(crate) async fn read_next(&mut self) -> ReplayReads {
-        let max_bytes = self.runtimes.settings.max_replay_part_bytes();
+        let max_bytes = self.runtimes.settings.max_task_record_bytes;
         let mut reads = ReplayReads::default();
         // The read takes markers by their recorded bytes before any Store call, so that the
         // entries of all the markers that it takes can read at the same time.
@@ -284,7 +284,7 @@ impl ReplayReader {
                     reader.read_entry(&entry, deadline).await,
                 )
             })
-            .buffer_unordered(self.runtimes.settings.replay_concurrency());
+            .buffer_unordered(self.runtimes.settings.replay_concurrency);
         while let Some((event_id, index, result)) = read.next().await {
             let marker = (reads.reads.get_mut(&event_id)).expect("Each entry has its marker");
             marker[index] = Some(result);
@@ -381,7 +381,7 @@ impl ReplayReader {
             // Once the deadline passed, no try starts, and one in flight stops.
             let answer = match future::select(pin!(deadline.passed()), pin!(read)).await {
                 Either::Left((first_error, _)) => {
-                    let bound = settings.replay_retry_bound();
+                    let bound = settings.replay_retry_bound;
                     return Err(ReplayError::Unavailable(cut(format!(
                         "The Store is unavailable, so the replay can't read {} within {bound:?} \
                          of its first failed try: {first_error}",
@@ -433,7 +433,7 @@ impl ReplayReader {
                 Ok(Err(error)) => error.to_string(),
                 Err(_) => format!("The Store gave no answer in {:?}", settings.try_deadline),
             };
-            let left = deadline.start(settings.replay_retry_bound(), error);
+            let left = deadline.start(settings.replay_retry_bound, error);
             let wait = next_wait(&mut waits);
             tokio::time::sleep(wait.min(left)).await;
         }

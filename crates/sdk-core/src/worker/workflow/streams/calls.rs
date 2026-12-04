@@ -379,7 +379,7 @@ impl WorkflowStreamState {
                 WFMachinesError::Fatal(format!("Stream {call} is invalid: {}", error.message))
             })?;
         // A page must fit a task with no Records yet.
-        let room = self.runtimes.settings.max_task_record_bytes();
+        let room = self.runtimes.settings.max_task_record_bytes;
         let max_bytes = match max_bytes {
             0 => DEFAULT_PAGE_BYTES,
             max => max,
@@ -706,7 +706,7 @@ impl WorkflowStreamState {
     fn budget_holds(&self, read: &Read) -> bool {
         matches!(read.state, ReadState::Waiting)
             && !read.checked
-            && self.task_read_results >= self.runtimes.settings.max_task_read_results()
+            && self.task_read_results >= self.runtimes.settings.max_task_read_results
     }
 
     /// Stops each live read that Core knows no result for in the next task, before the task
@@ -976,7 +976,7 @@ impl WorkflowStreamState {
             return true;
         };
         let (max, used) = (
-            self.settings().max_task_record_bytes(),
+            self.settings().max_task_record_bytes,
             self.task_record_bytes,
         );
         done.bytes == 0 || used == 0 || (used <= max && done.bytes <= max - used)
