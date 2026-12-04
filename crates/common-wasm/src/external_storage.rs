@@ -325,9 +325,8 @@ pub trait StorageDriverSelector: Send + Sync {
 ///
 /// - Up to 8 of a message's payload fields are stored or retrieved at once. Storage requests are not
 ///   otherwise limited.
-/// - References are not passed through the payload codec, so the
-///   [`claim_data`](StorageDriverClaim::claim_data) they carry is written to history unencrypted,
-///   and a reference that another SDK encoded with a codec is not recognized.
+/// - References are written without passing through the payload codec, so the
+///   [`claim_data`](StorageDriverClaim::claim_data) they carry is written to history unencrypted.
 /// - Replaying a workflow stores its payloads again.
 #[derive(Clone)]
 pub struct ExternalStorage {
@@ -337,6 +336,7 @@ pub struct ExternalStorage {
     concurrency: ExternalStorageConcurrency,
     #[cfg(feature = "payload-cache")]
     payload_cache: Option<NamespacedPayloadCache>,
+    encode_references: bool,
 }
 
 impl fmt::Debug for ExternalStorage {
@@ -395,6 +395,7 @@ impl ExternalStorage {
             concurrency: ExternalStorageConcurrency::default(),
             #[cfg(feature = "payload-cache")]
             payload_cache: None,
+            encode_references: false,
         })
     }
 
@@ -413,6 +414,26 @@ impl ExternalStorage {
     pub(crate) fn with_concurrency(mut self, concurrency: ExternalStorageConcurrency) -> Self {
         self.concurrency = concurrency;
         self
+    }
+
+    /// Set whether the references that replace offloaded payloads are encoded with the payload
+    /// codec. Defaults to off.
+    ///
+    /// For testing only, and may be removed without notice. Workers running a release that cannot
+    /// read encoded references fail on any reference written this way.
+    // Writing stays off until releases that can read encoded references have been out long enough
+    // for workers to upgrade, since an older worker cannot find an encoded reference at all.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_encoded_references(mut self, encode_references: bool) -> Self {
+        self.encode_references = encode_references;
+        self
+    }
+
+    /// Whether the references that replace offloaded payloads are encoded with the payload codec.
+    #[doc(hidden)]
+    pub fn encodes_references(&self) -> bool {
+        self.encode_references
     }
 
     /// The limits on how many storage requests may be in flight at once.
