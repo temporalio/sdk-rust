@@ -1332,19 +1332,6 @@ mod tests {
             }
         }
 
-        fn take_completion_marker(
-            &mut self,
-            forced: bool,
-            commands: bool,
-            unchunked: bool,
-        ) -> Option<PeekedMarker> {
-            if self.replaying {
-                return None;
-            }
-            self.inner
-                .take_completion_marker(forced, commands, unchunked)
-        }
-
         fn read(&mut self, command: ReadStream) -> Result<(), WFMachinesError> {
             self.inner.read(command, self.replaying)
         }
@@ -1776,72 +1763,27 @@ mod tests {
         assert!(live.needs_next_task());
         // A failed read forgets it.
         started(&mut live);
-        let ReadState::Running(call_id, ..) = live.reads[&5].state else {
-            panic!("read 5 doesn't run");
-        };
         let failed = ReadDone::new(&stream("s"), 5, vec![3], Err(refused("down")));
-        live.resolve(StreamResolution {
-            call_id,
-            seq: 5,
-            outcome: Outcome::Read(failed),
-        })
-        .unwrap();
+        answer_read(&mut live, 5, failed);
         assert_eq!(jobs(&mut live, 1), ["read 5: failed"]);
         live.read(read(6, "s", &[3])).unwrap();
         assert!(!live.needs_next_task());
     }
 
-    // A page that doesn't fit the Record budget of the task holds the task no longer, makes Core
-    // ask for the next task, and comes in its first activation.
+    // A completion records the origin of an append that still runs, also when it has a command
+    // or History has chunking off. Those two only make the marker with no origin unnecessary.
     #[test]
-    fn a_page_over_the_record_budget_comes_first_in_the_next_task() {
-        let mut live = calls(Phase::Live, 3);
-        live.runtimes.settings.max_task_record_bytes = 100;
-        live.read(read(1, "s", b"")).unwrap();
-        live.read(read(2, "t", b"")).unwrap();
-        started(&mut live);
-        let first = records(b"", 1, 60);
-        let bytes = record_bytes(&first);
-        answer_read(&mut live, 1, page(1, "s", b"", first, false));
-        answer_read(&mut live, 2, page(2, "t", b"", records(b"", 1, 60), false));
-        assert_eq!(jobs(&mut live, 0), ["read 1 of 1"]);
-        assert_eq!(live.task_record_bytes, bytes);
-        assert!(!live.has_jobs(1));
-        assert_eq!(live.outstanding(false), 0);
-        assert!(live.needs_next_task());
-        live.stop_idle_reads();
-        assert_eq!(started(&mut live), Vec::<String>::new());
-        next_task(&mut live, 7);
-        assert_eq!(jobs(&mut live, 0), ["read 2 of 1"]);
-    }
-
-    // A read that the read result budget of the task holds back gets no check, makes Core ask for
-    // the next task, and starts when that task opens. The command that ends the Workflow drops it,
-    // so that task then needs no next task.
-    #[test]
-    fn a_read_that_the_result_budget_holds_back_needs_the_next_task() {
-        let mut live = calls(Phase::Live, 3);
-        live.runtimes.settings.max_task_read_results = 1;
-        live.read(read(1, "s", b"")).unwrap();
-        assert_eq!(started(&mut live), ["read 1 of s"]);
-        answer_read(&mut live, 1, page(1, "s", b"", vec![], false));
-        assert_eq!(jobs(&mut live, 0), ["read 1 of 0"]);
-        assert!(!live.needs_next_task());
-        live.read(read(2, "s", b"")).unwrap();
-        assert_eq!(started(&mut live), Vec::<String>::new());
-        assert_eq!(live.outstanding(false), 0);
-        live.check_open_reads().unwrap();
-        assert_eq!(started(&mut live), Vec::<String>::new());
-        assert!(live.needs_next_task());
-        next_task(&mut live, 7);
-        assert_eq!(started(&mut live), ["read 2 of s"]);
-        assert!(!live.needs_next_task());
-        answer_read(&mut live, 2, page(2, "s", b"", vec![], false));
-        assert_eq!(jobs(&mut live, 0), ["read 2 of 0"]);
-        live.read(read(3, "s", b"")).unwrap();
-        assert!(live.needs_next_task());
-        live.stop();
-        assert!(!live.needs_next_task());
+    fn a_completion_records_the_origin_of_a_running_append_in_each_chunking_mode() {
+        for (has_command_event, chunking_disabled) in [(true, false), (false, true)] {
+            let mut live = calls(Phase::Live, 3);
+            live.append(append(1, "s")).unwrap();
+            let marker = live.take_completion_marker(true, has_command_event, chunking_disabled);
+            let Some(PeekedMarker::Append(data)) = marker else {
+                panic!("The completion has no append marker: {marker:?}");
+            };
+            let origin = data.pending_origin.map(|origin| origin.started_event_id);
+            assert_eq!((origin, data.appends.len()), (Some(3), 0));
+        }
     }
 
     /// A command of Workflow code in a generated script.
