@@ -58,7 +58,7 @@ use temporalio_common::{
     protos::{
         VERSION_SEARCH_ATTR_KEY,
         coresdk::{
-            common::{NamespacedWorkflowExecution, VersioningIntent},
+            common::{LocalActivityOrigin, NamespacedWorkflowExecution, VersioningIntent},
             workflow_activation::{
                 self, NotifyHasPatch, UpdateRandomSeed, WorkflowActivation, workflow_activation_job,
             },
@@ -1548,7 +1548,7 @@ impl WorkflowMachines {
                 }
                 WFCommandVariant::AddLocalActivity(attrs) => {
                     let seq = attrs.seq;
-                    let attrs: ValidScheduleLA = ValidScheduleLA::from_schedule_la(
+                    let mut attrs: ValidScheduleLA = ValidScheduleLA::from_schedule_la(
                         attrs,
                         annotations.metadata,
                         annotations.event_group_markers,
@@ -1556,6 +1556,16 @@ impl WorkflowMachines {
                     .map_err(|e| {
                         fatal!("Invalid schedule local activity request (seq {seq}): {e}")
                     })?;
+                    // The first schedule gives a Local Activity its origin, also on replay. A
+                    // retry after a backoff timer has the origin that lang passed on.
+                    if attrs.local_activity_origin.is_none()
+                        && attrs.original_schedule_time.is_none()
+                    {
+                        attrs.local_activity_origin = Some(LocalActivityOrigin {
+                            seq,
+                            activity_id: attrs.activity_id.clone(),
+                        });
+                    }
                     let (la, mach_resp) = new_local_activity(
                         attrs,
                         self.replaying,
