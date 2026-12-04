@@ -558,9 +558,9 @@ mod tests {
     }
 
     impl TestCalls {
-        fn new(n: &str, w: &str, r: &str, runtimes: StreamRuntimes, phase: Phase) -> Self {
+        fn new(runtimes: StreamRuntimes, phase: Phase) -> Self {
             Self {
-                inner: super::WorkflowStreamState::new(n, w, r, runtimes),
+                inner: super::WorkflowStreamState::new("n", "w", "r", runtimes),
                 replaying: phase == Phase::Replaying,
             }
         }
@@ -586,8 +586,15 @@ mod tests {
     }
 
     fn calls(phase: Phase, task: i64) -> TestCalls {
-        let mut calls = TestCalls::new("n", "w", "r", runtimes(&["mem"]), phase);
+        let mut calls = TestCalls::new(runtimes(&["mem"]), phase);
         calls.set_task(TaskState::Open(task_attempt(task)));
+        calls
+    }
+
+    /// Returns calls with a runtime for each of `stores`, in an open Workflow Task.
+    fn calls_with(stores: &[&str], phase: Phase) -> TestCalls {
+        let mut calls = TestCalls::new(runtimes(stores), phase);
+        calls.set_task(TaskState::Open(task_attempt(3)));
         calls
     }
 
@@ -621,6 +628,13 @@ mod tests {
             stream: Some(stream(id)),
             bodies: vec![Payload::default()],
         }
+    }
+
+    /// Returns an append to the Stream `s` with no Store name.
+    fn nameless(seq: u32) -> AppendToStream {
+        let mut command = append(seq, "s");
+        command.stream.as_mut().unwrap().store.clear();
+        command
     }
 
     fn appended(seq: u32) -> stream_append_result::Result {
@@ -680,6 +694,16 @@ mod tests {
             .collect();
         started.sort();
         started
+    }
+
+    /// Returns the seq and the Store of each call that started since the last look.
+    fn stores_of(calls: &mut TestCalls) -> Vec<(u32, String)> {
+        (calls.take_requests().into_iter())
+            .map(|request| match request {
+                Request::Run(call) => (call.seq, call.store),
+                Request::Stop(_) => panic!("Nothing stops"),
+            })
+            .collect()
     }
 
     /// Gives a running call its result, a failure with `message` if there is one.
@@ -949,7 +973,7 @@ mod tests {
         history: &[Task],
         live: WorkflowTask,
     ) -> Result<Replayed, WFMachinesError> {
-        let calls = TestCalls::new("n", "w", "r", runtimes(&["mem"]), Phase::Replaying);
+        let calls = TestCalls::new(runtimes(&["mem"]), Phase::Replaying);
         let mut run = Run {
             calls,
             activation: 0,
@@ -1047,7 +1071,7 @@ mod tests {
     impl<'a> FirstRun<'a> {
         fn new(seed: u64, seen: &'a mut Seen) -> Self {
             let run = Run {
-                calls: TestCalls::new("n", "w", "r", runtimes(&["mem"]), Phase::Live),
+                calls: TestCalls::new(runtimes(&["mem"]), Phase::Live),
                 activation: 0,
                 ended: false,
             };
@@ -1588,144 +1612,53 @@ mod tests {
     }
 
     #[test]
-    fn a_call_with_no_store_name_uses_the_only_runtime() {
-        let nameless = |seq| {
-            let mut command = append(seq, "s");
-            command.stream.as_mut().unwrap().store.clear();
-            command
-        };
-        for stores in [&[][..], &["mem", "other"][..]] {
-            let mut live = TestCalls::new("n", "w", "r", runtimes(stores), Phase::Live);
-            live.set_task(TaskState::Open(task_attempt(3)));
-            let message = format!(
-                "A Stream call with no Store name needs a Stream runtime under the empty name or \
-                 exactly one Stream runtime, and this Worker has {}",
-                stores.len()
-            );
-            assert_eq!(
-                live.append(nameless(1)),
-                Err(WFMachinesError::Stream(message))
-            );
-            assert!(live.appends.is_empty());
-        }
-        for stores in [&[][..], &["other"][..], &["mem", "other"][..]] {
-            let mut replay = TestCalls::new("n", "w", "r", runtimes(stores), Phase::Replaying);
-            replay.append(nameless(1)).unwrap();
-            replay.peeked(marker(0, 1, "s")).unwrap();
-            assert_eq!(jobs(&mut replay, 0), ["append 1"]);
-            assert!(replay.take_requests().is_empty());
-        }
+    fn an_append_with_no_store_name_gets_its_store_when_it_goes_live() {
+        // A live append gets its Store with its command, and its marker entry records that Store.
         let mut live = calls(Phase::Live, 3);
         live.append(nameless(1)).unwrap();
-        let stores: Vec<String> = (live.take_requests().into_iter())
-            .map(|request| match request {
-                Request::Run(call) => call.store,
-                Request::Stop(_) => panic!("Nothing stops"),
-            })
-            .collect();
-        assert_eq!(stores, ["mem"]);
+        assert_eq!(stores_of(&mut live), [(1, "mem".to_string())]);
         finish(&mut live, CallKey::Append(1), None);
         assert_eq!(jobs(&mut live, 0), ["append 1"]);
         assert_eq!(live.take_marker().unwrap().appends[0].store, "mem");
 
-        // A replayed call goes live on the only Store, in the queue of the named calls.
+        // A replayed append gets its Store once the replay is over. It then waits in one queue
+        // with the named appends to the same Stream, in seq order.
         let mut replaying = calls(Phase::Replaying, 3);
         replaying.append(nameless(1)).unwrap();
         replaying.append(append(2, "s")).unwrap();
         replaying.append(nameless(3)).unwrap();
         replaying.start_unrecorded_operations().unwrap();
         for seq in 1..=3 {
-            let requests = replaying.take_requests();
-            let [Request::Run(call)] = requests.as_slice() else {
-                panic!("Expected only append {seq}, got {requests:?}");
-            };
-            assert_eq!((call.seq, call.store.as_str()), (seq, "mem"));
+            assert_eq!(stores_of(&mut replaying), [(seq, "mem".to_string())]);
             finish(&mut replaying, CallKey::Append(seq), None);
         }
     }
 
     #[test]
-    fn a_call_with_no_store_name_uses_the_runtime_under_the_empty_name() {
-        let nameless = |seq| {
-            let mut command = append(seq, "s");
-            command.stream.as_mut().unwrap().store.clear();
-            command
-        };
-        let with_default = |phase| {
-            let mut calls = TestCalls::new("n", "w", "r", runtimes(&["", "mem"]), phase);
-            calls.set_task(TaskState::Open(task_attempt(3)));
-            calls
-        };
-        let running = |calls: &mut TestCalls| -> Vec<(u32, String)> {
-            (calls.take_requests().into_iter())
-                .map(|request| match request {
-                    Request::Run(call) => (call.seq, call.store),
-                    Request::Stop(_) => panic!("Nothing stops"),
-                })
-                .collect()
-        };
-        let mut live = with_default(Phase::Live);
-        live.append(nameless(1)).unwrap();
-        live.append(append(2, "s")).unwrap();
-        assert_eq!(
-            running(&mut live),
-            [(1, String::new()), (2, "mem".to_string())]
-        );
-        finish(&mut live, CallKey::Append(1), None);
-        assert_eq!(jobs(&mut live, 0), ["append 1"]);
-        assert_eq!(live.take_marker().unwrap().appends[0].store, "");
-
-        let mut replaying = with_default(Phase::Replaying);
-        replaying.append(nameless(1)).unwrap();
-        replaying.start_unrecorded_operations().unwrap();
-        assert_eq!(running(&mut replaying), [(1, String::new())]);
-
-        let mut replay = with_default(Phase::Replaying);
-        replay.append(nameless(1)).unwrap();
-        let PeekedMarker::Append(mut entry) = marker(0, 1, "s");
-        entry.appends[0].store.clear();
-        replay.peeked(PeekedMarker::Append(entry)).unwrap();
-        assert_eq!(jobs(&mut replay, 0), ["append 1"]);
-        let mut recorded_in_mem = with_default(Phase::Replaying);
-        recorded_in_mem.append(nameless(1)).unwrap();
-        recorded_in_mem.peeked(marker(0, 1, "s")).unwrap();
-        assert_eq!(jobs(&mut recorded_in_mem, 0), ["append 1"]);
-    }
-
-    #[test]
-    fn a_named_append_needs_its_runtime_when_it_goes_live() {
-        let without_runtimes = |phase| {
-            let mut calls = TestCalls::new("n", "w", "r", runtimes(&[]), phase);
-            calls.set_task(TaskState::Open(task_attempt(3)));
-            calls
-        };
-        let missing = "This Worker has no Stream runtime for the Store `mem`";
-        let mut live = without_runtimes(Phase::Live);
-        assert_eq!(
-            live.append(append(1, "s")),
-            Err(WFMachinesError::Stream(missing.into()))
-        );
+    fn an_append_needs_its_runtime_only_when_it_goes_live() {
+        let missing = Err(WFMachinesError::Stream(
+            "This Worker has no Stream runtime for the Store `mem`".to_string(),
+        ));
+        let mut live = calls_with(&[], Phase::Live);
+        assert_eq!(live.append(append(1, "s")), missing);
         assert!(live.appends.is_empty());
         assert!(live.take_requests().is_empty());
 
-        let mut replaying = without_runtimes(Phase::Replaying);
+        let mut replaying = calls_with(&[], Phase::Replaying);
         replaying.append(append(1, "s")).unwrap();
-        let mut second = append(2, "t");
-        second.stream.as_mut().unwrap().store = "other".into();
-        replaying.append(second).unwrap();
-        assert_eq!(
-            replaying.start_unrecorded_operations(),
-            Err(WFMachinesError::Stream(missing.into()))
-        );
+        assert_eq!(replaying.start_unrecorded_operations(), missing);
         assert!(replaying.take_requests().is_empty());
 
-        let mut replay = without_runtimes(Phase::Replaying);
-        replay.append(append(1, "s")).unwrap();
-        replay.peeked(marker(0, 1, "s")).unwrap();
-        assert_eq!(jobs(&mut replay, 0), ["append 1"]);
-        replay.marker_recorded(&marker(0, 1, "s")).unwrap();
-        replay.append(append(2, "t")).unwrap();
-        assert!(replay.take_requests().is_empty());
+        // An append whose result is in History makes no Store call, so it needs no runtime.
+        for stores in [&[][..], &["other"][..], &["mem", "other"][..]] {
+            for command in [append(1, "s"), nameless(1)] {
+                let mut replay = calls_with(stores, Phase::Replaying);
+                replay.append(command).unwrap();
+                replay.peeked(marker(0, 1, "s")).unwrap();
+                assert_eq!(jobs(&mut replay, 0), ["append 1"]);
+                assert!(replay.take_requests().is_empty());
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1738,7 +1671,7 @@ mod tests {
             let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
             (name.to_string(), Arc::new(runtime))
         }));
-        let mut calls = TestCalls::new("n", "w", "r", runtimes.clone(), Phase::Live);
+        let mut calls = TestCalls::new(runtimes.clone(), Phase::Live);
         calls.set_task(TaskState::Open(task_attempt(3)));
         calls.append(append(1, "first")).unwrap();
         let mut second = append(2, "second");

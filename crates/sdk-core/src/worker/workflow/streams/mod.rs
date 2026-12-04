@@ -295,6 +295,42 @@ mod tests {
     use temporalio_streams::record::StoreLimits;
 
     #[test]
+    fn store_of_gives_the_store_that_serves_a_ref() {
+        let store_of = |names: &[&str], store: &str| {
+            let runtimes = StreamRuntimes::new(names.iter().map(|name| {
+                let store = Arc::new(MemoryStore::default());
+                let runtime = StreamRuntime::new(store, StoreLimits::default());
+                (name.to_string(), Arc::new(runtime))
+            }));
+            let stream = StreamRef {
+                id: "s".to_string(),
+                store: store.to_string(),
+            };
+            runtimes.store_of(&stream)
+        };
+        let no_default = |count: usize| {
+            Err(WFMachinesError::Stream(format!(
+                "A Stream call with no Store name needs a Stream runtime under the empty name or \
+                 exactly one Stream runtime, and this Worker has {count}"
+            )))
+        };
+        let missing = Err(WFMachinesError::Stream(
+            "This Worker has no Stream runtime for the Store `mem`".to_string(),
+        ));
+        let cases = [
+            (&[][..], "", no_default(0)),
+            (&["mem", "other"][..], "", no_default(2)),
+            (&["mem"][..], "", Ok("mem".to_string())),
+            (&["", "mem"][..], "", Ok(String::new())),
+            (&["mem", "other"][..], "mem", Ok("mem".to_string())),
+            (&["", "other"][..], "mem", missing),
+        ];
+        for (names, store, expected) in cases {
+            assert_eq!(store_of(names, store), expected, "{names:?}, {store:?}");
+        }
+    }
+
+    #[test]
     fn the_check_refuses_a_store_name_over_4096_bytes() {
         let check = |names: &[String]| {
             let runtimes = StreamRuntimes::new(names.iter().map(|name| {
