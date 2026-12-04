@@ -882,7 +882,6 @@ impl Worker {
                 config.clone(),
                 worker_instance_key,
                 hb_interval,
-                worker_telemetry.clone(),
                 hb_metrics,
                 capabilities.clone(),
                 heartbeat_options.environment_info,
@@ -1077,6 +1076,7 @@ impl Worker {
                         metrics.clone(),
                         config.graceful_shutdown_period,
                         shutdown_token.child_token(),
+                        shared_namespace_worker.then(|| Arc::from(config.task_queue.as_str())),
                     )
                 });
 
@@ -2280,7 +2280,6 @@ impl ClientWorker for ClientWorkerRegistrator {
                 self.client.read().clone(),
                 self.namespace().to_string(),
                 hb_mgr.heartbeat_interval,
-                hb_mgr.telemetry.clone(),
                 self.namespace_description.clone(),
             )?))
         } else {
@@ -2310,8 +2309,6 @@ struct HeartbeatMetrics {
 struct WorkerHeartbeatManager {
     /// Heartbeat interval, defaults to 60s
     heartbeat_interval: Duration,
-    /// Telemetry instance, needed to initialize [SharedNamespaceWorker] when replacing client
-    telemetry: Option<WorkerTelemetry>,
     /// Heartbeat callback
     heartbeat_callback: HeartbeatCallback,
     heartbeat_success_callback: HeartbeatSuccessCallback,
@@ -2323,7 +2320,6 @@ impl WorkerHeartbeatManager {
         config: WorkerConfig,
         worker_instance_key: Uuid,
         heartbeat_interval: Duration,
-        telemetry_instance: Option<WorkerTelemetry>,
         heartbeat_manager_metrics: HeartbeatMetrics,
         capabilities: Arc<NamespaceCapabilities>,
         environment_info: Option<Arc<EnvironmentInfo>>,
@@ -2510,7 +2506,6 @@ impl WorkerHeartbeatManager {
 
         WorkerHeartbeatManager {
             heartbeat_interval,
-            telemetry: telemetry_instance,
             heartbeat_callback: worker_heartbeat_callback,
             heartbeat_success_callback,
             start_time,
