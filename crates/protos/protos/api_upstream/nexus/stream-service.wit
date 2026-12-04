@@ -86,8 +86,8 @@ interface stream-service {
     namespace: string,
     workflow-id: string,
     run-id: string,
-    /// @nexus.doc "The original scheduling task's id. Retries retain it across Workflow timers."
-    workflow-task-id: s64,
+    /// @nexus.doc "The sequence number of the command that first scheduled the Local Activity. Retries retain it across Workflow timers."
+    seq: u32,
     activity-id: string,
     attempt: local-activity-attempt,
   }
