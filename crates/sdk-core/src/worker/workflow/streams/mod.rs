@@ -1,5 +1,32 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
-use temporalio_streams::StreamRuntime;
+//! Runs the Stream calls of Workflow code against a Stream Store. A call runs while its Workflow
+//! Task is open, as a Local Activity does, and its result comes back to the run as a local input.
+
+mod calls;
+pub(super) mod manager;
+pub(super) mod marker;
+
+pub(in crate::worker::workflow) use calls::WorkflowStreamState;
+pub(in crate::worker::workflow) use manager::Request as StreamRequest;
+pub(crate) use manager::{StreamManager, StreamResolution};
+pub(crate) use marker::{PeekedMarker, is_stream_marker, marker_details, peeked_marker};
+
+use crate::{
+    WorkerConfig,
+    worker::workflow::{
+        LocalResolution, LocalResolutionMsg, RunBasics, WFMachinesError, WorkflowTaskInfo,
+        workflow_stream::{LocalInput, LocalInputs},
+    },
+};
+use futures_util::future::{AbortRegistration, Abortable};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use temporalio_common::protos::temporal::api::stream::v1::WorkflowTaskAttempt;
+use temporalio_streams::{StreamRuntime, proto::sdk::StreamRef};
+use tokio::{runtime::Handle, sync::mpsc::UnboundedSender};
+use tracing::Span;
 
 /// A marker records the Store name of each call, so a longer name fails the Workflow Task, and a
 /// runtime with a longer name fails the start of its Worker.
@@ -22,6 +49,33 @@ impl StreamRuntimes {
             runtimes: Arc::new(runtimes.into_iter().collect()),
             settings: StreamSettings::default(),
         }
+    }
+
+    pub(crate) fn get(&self, store: &str) -> Option<&Arc<StreamRuntime>> {
+        self.runtimes.get(store)
+    }
+
+    /// Returns the name of the Store that serves `stream`. A ref with no Store name uses the
+    /// runtime under the empty name. If the Worker has none, it uses the only runtime.
+    pub(crate) fn store_of(&self, stream: &StreamRef) -> Result<String, WFMachinesError> {
+        let runtimes = &self.runtimes;
+        let store = if !stream.store.is_empty() || runtimes.contains_key("") {
+            &stream.store
+        } else if let (1, Some(only)) = (runtimes.len(), runtimes.keys().next()) {
+            only
+        } else {
+            return Err(WFMachinesError::Stream(format!(
+                "A Stream call with no Store name needs a Stream runtime under the empty name or \
+                 exactly one Stream runtime, and this Worker has {}",
+                runtimes.len()
+            )));
+        };
+        if !runtimes.contains_key(store) {
+            return Err(WFMachinesError::Stream(format!(
+                "This Worker has no Stream runtime for the Store `{store}`"
+            )));
+        }
+        Ok(store.clone())
     }
 
     /// Checks the Store names, that each runtime is under one name, and the settings.
@@ -55,11 +109,11 @@ impl StreamRuntimes {
     }
 }
 
-/// The retry settings of a Worker's Stream calls. A call tries again after
-/// [`AnyReason::StoreUnavailable`](temporalio_streams::AnyReason::StoreUnavailable) or a try with
-/// no answer within `try_deadline`. If it still waits to try again at the heartbeat of its Workflow
-/// Task, the task fails. SDKs keep these defaults, and only tests change them. A Worker with a
-/// setting out of its bounds fails to start.
+/// The retry settings of a Worker's Stream calls. A call tries again when the Store reports
+/// [`AnyReason::StoreUnavailable`](temporalio_streams::AnyReason::StoreUnavailable), or gives no
+/// answer within `try_deadline`. If the call still waits to try again at the heartbeat of its
+/// Workflow Task, the task fails. SDKs keep the defaults, and only tests change them. A Worker
+/// with a setting that isn't valid fails to start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamSettings {
     /// The wait after the first failed try, 100 ms by default. Each later wait doubles, and the
@@ -115,11 +169,166 @@ impl StreamSettings {
     }
 }
 
+/// A Workflow Task attempt, as the Producer of an append identifies it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WorkflowTask {
+    /// The started event id of the last completed Workflow Task. Each attempt of a task has the
+    /// same one.
+    pub(super) workflow_task_id: i64,
+    pub(super) attempt: WorkflowTaskAttempt,
+}
+
+/// The state of the run's current Workflow Task, as its Stream calls see it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) enum TaskState {
+    /// The run has no task, so no call starts and Workflow code gets no result.
+    #[default]
+    NoTask,
+    /// Calls start, and each new call writes with this task's attempt.
+    Open(WorkflowTask),
+}
+
+impl TaskState {
+    fn is_open(&self) -> bool {
+        matches!(self, TaskState::Open(_))
+    }
+
+    fn task(&self) -> Option<WorkflowTask> {
+        match self {
+            TaskState::Open(task) => Some(*task),
+            TaskState::NoTask => None,
+        }
+    }
+}
+
+/// A Worker's Stream manager, with the local input channel that it and the heartbeat timer send to.
+pub(super) struct Streams {
+    manager: StreamManager,
+    local_tx: UnboundedSender<LocalInput>,
+}
+
+impl Streams {
+    /// Creates the manager, which runs calls on the caller's (the Worker's) runtime.
+    pub(super) fn new(config: &WorkerConfig, local_tx: UnboundedSender<LocalInput>) -> Self {
+        let results = local_tx.clone();
+        let sink = move |run_id, resolution| {
+            let input = LocalInputs::LocalResolution(LocalResolutionMsg {
+                run_id,
+                res: LocalResolution::Stream(resolution),
+            });
+            let span = Span::current();
+            let _ = results.send(LocalInput { input, span });
+        };
+        Self {
+            manager: StreamManager::new(config.stream_runtimes.clone(), Handle::current(), sink),
+            local_tx,
+        }
+    }
+}
+
+/// A Worker's Stream manager, scoped to one run.
+pub(super) struct RunStreams {
+    streams: Arc<Streams>,
+    run_id: String,
+}
+
+impl RunStreams {
+    pub(super) fn new(streams: Arc<Streams>, basics: &RunBasics) -> Self {
+        Self {
+            streams,
+            run_id: basics.run_id.clone(),
+        }
+    }
+
+    /// Starts and stops the Stream calls that the machines decided on.
+    pub(super) fn dispatch(&self, requests: Vec<StreamRequest>) {
+        if !requests.is_empty() {
+            self.streams.manager.dispatch(&self.run_id, requests);
+        }
+    }
+
+    /// Stops the run's calls in the manager. The machines keep their state.
+    pub(super) fn cancel(&self) {
+        self.streams.manager.cancel_run(&self.run_id);
+    }
+
+    /// Returns the failure of the run's call that waits to retry after an outage.
+    pub(super) fn outage(&self) -> Option<String> {
+        self.streams.manager.outage(&self.run_id)
+    }
+
+    /// Sends the run a heartbeat timeout at `deadline`. A Worker with no Local Activity manager
+    /// uses this to run the timer. Call it on the thread of the runs.
+    pub(super) fn heartbeat_at(&self, deadline: Instant, abort: AbortRegistration) {
+        let run_id = self.run_id.clone();
+        let local_tx = self.streams.local_tx.clone();
+        let span = Span::current();
+        let timer = async move {
+            tokio::time::sleep_until(deadline.into()).await;
+            let input = LocalInputs::HeartbeatTimeout(run_id);
+            let _ = local_tx.send(LocalInput { input, span });
+        };
+        // The timer runs on the thread of the runs, so a timer that the run aborted sends nothing.
+        // A timeout that it sent before the abort arrives before the run's next task.
+        tokio::spawn(Abortable::new(timer, abort));
+    }
+}
+
+impl From<&WorkflowTaskInfo> for WorkflowTask {
+    fn from(info: &WorkflowTaskInfo) -> Self {
+        Self {
+            // An attempt that fails or times out doesn't change the last completed Workflow Task.
+            workflow_task_id: info.previous_started_event_id,
+            attempt: WorkflowTaskAttempt {
+                started_event_id: info.started_event_id,
+                attempt: i32::try_from(info.attempt).unwrap_or(i32::MAX),
+                started_time: info.started_time.map(Into::into),
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_help::stream_store::MemoryStore;
     use temporalio_streams::record::StoreLimits;
+
+    #[test]
+    fn store_of_gives_the_store_that_serves_a_ref() {
+        let store_of = |names: &[&str], store: &str| {
+            let runtimes = StreamRuntimes::new(names.iter().map(|name| {
+                let store = Arc::new(MemoryStore::default());
+                let runtime = StreamRuntime::new(store, StoreLimits::default());
+                (name.to_string(), Arc::new(runtime))
+            }));
+            let stream = StreamRef {
+                id: "s".to_string(),
+                store: store.to_string(),
+            };
+            runtimes.store_of(&stream)
+        };
+        let no_default = |count: usize| {
+            Err(WFMachinesError::Stream(format!(
+                "A Stream call with no Store name needs a Stream runtime under the empty name or \
+                 exactly one Stream runtime, and this Worker has {count}"
+            )))
+        };
+        let missing = Err(WFMachinesError::Stream(
+            "This Worker has no Stream runtime for the Store `mem`".to_string(),
+        ));
+        let cases = [
+            (&[][..], "", no_default(0)),
+            (&["mem", "other"][..], "", no_default(2)),
+            (&["mem"][..], "", Ok("mem".to_string())),
+            (&["", "mem"][..], "", Ok(String::new())),
+            (&["mem", "other"][..], "mem", Ok("mem".to_string())),
+            (&["", "other"][..], "mem", missing),
+        ];
+        for (names, store, expected) in cases {
+            assert_eq!(store_of(names, store), expected, "{names:?}, {store:?}");
+        }
+    }
 
     #[test]
     fn the_check_refuses_a_store_name_over_4096_bytes() {

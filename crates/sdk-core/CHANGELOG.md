@@ -37,6 +37,9 @@ relevant information.
 ## Unreleased
 
 ### Added
+* [lang-internal] `AppendToStream` dispatches through a Store in `WorkerConfig::stream_runtimes`.
+  Core records the result in a `core_stream_append` marker for replay.
+  An outage at the task heartbeat fails the Workflow Task with `StreamStoreUnavailable:`.
 * [lang-internal] The experimental `temporalio-streams` crate provides the `StreamStore` trait,
   a validating `StreamRuntime` and `StoreLimits` for checking batches before dispatch.
 * [lang-internal] Activity task `Start.scheduled_event_id` identifies the Workflow's
@@ -48,6 +51,8 @@ relevant information.
   task queue and how many workflow, activity, and local activity slots were still held.
 
 ### Fixed
+* A replay Worker no longer runs a Local Activity for a History that ends in an unfinished
+  Workflow Task. It reports the last completed Workflow Task as the started one.
 * A failed History fetch for an uncached legacy query no longer sends its token to the Workflow
   Task failure RPC, which the server rejects.
 * Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,

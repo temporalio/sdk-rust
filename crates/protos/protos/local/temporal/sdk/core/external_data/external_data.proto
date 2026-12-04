@@ -43,3 +43,59 @@ message PatchedMarkerData {
   // Whether or not the patch is marked deprecated.
   bool deprecated = 2;
 }
+
+// The JSON data of a `core_stream_append` marker. Core records one marker for each activation
+// that gives Workflow code the result of an append. A replay takes the results from the marker and
+// gives them in the same activation. The `bytes` fields are Base64 in the JSON.
+//
+// A marker can have no result. Core records one when a Workflow Task completes while an append is
+// still running. See `pending_origin`.
+message StreamAppendMarkerData {
+  // The results that Workflow code got in the activation.
+  repeated StreamAppendResult appends = 1;
+  // Set when the Workflow Task completed before Workflow code got the result of an append that
+  // started in it. If another Worker takes over the run, it sends that append again with the same
+  // Producer attempt and the same request id. The Store can then recognize a write that it
+  // already has.
+  StreamAppendOrigin pending_origin = 2;
+}
+
+// The Workflow Task attempt in which an append started. Its fields are the task fields of the
+// `WorkflowProducer` that writes the append.
+message StreamAppendOrigin {
+  int64 workflow_task_id = 1;
+  int64 started_event_id = 2;
+  int32 attempt = 3;
+  google.protobuf.Timestamp started_time = 4;
+}
+
+// The result of one append, as Workflow code got it.
+message StreamAppendResult {
+  // The `seq` of the `AppendToStream` command.
+  uint32 seq = 1;
+  string stream_id = 2;
+  // The name of the Store that the append used. For a command with no Store name, it's the name
+  // that Core chose (see `AppendToStream`).
+  string store = 3;
+  // The activation that gave Workflow code the result. Activations count from 0 in each Workflow
+  // Task.
+  uint64 activation_index = 4;
+  oneof result {
+    StreamAppendOffsets appended = 5;
+    StreamFailure failure = 6;
+  }
+}
+
+message StreamAppendOffsets {
+  bytes first_offset = 1;
+  bytes last_offset = 2;
+}
+
+// Why a Stream call failed. Core builds the failure that Workflow code gets from these two fields.
+message StreamFailure {
+  // The name of a `temporal.api.enums.v1.StreamErrorReason` value, such as
+  // `STREAM_ERROR_REASON_FENCED`. History keeps the name, so the enum can't rename a value.
+  string reason = 1;
+  // The failure message. Core cuts it to 4096 bytes.
+  string message = 2;
+}
