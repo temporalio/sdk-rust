@@ -4,7 +4,7 @@ use futures_util::future::BoxFuture;
 use prost::Message;
 use std::sync::Arc;
 use temporalio_common::{
-    data_converters::{DataConverter, PayloadCache, PayloadCacheError},
+    data_converters::{DataConverter, NamespacedPayloadCache, PayloadCache, PayloadCacheError},
     protos::temporal::api::common::v1::Payload,
     telemetry::metrics::{
         Counter, MetricAttributes, MetricKeyValue, MetricParameters, TemporalMeter,
@@ -17,9 +17,9 @@ const KEY_REASON: &str = "reason";
 const REASON_DECLINED: &str = "declined";
 const REASON_ERROR: &str = "error";
 
-/// Bind a payload cache to a data converter, replacing any bound before. The cache's lookups and
-/// writes are counted on `meter`, tagged with `namespace` and, if given, `task_queue`. `None`
-/// turns caching off. With no meter, nothing is counted.
+/// Bind a payload cache to a data converter, replacing any bound before. The cache's keys include
+/// `namespace`. Its lookups and writes are counted on `meter`, tagged with `namespace` and, if
+/// given, `task_queue`. `None` turns caching off. With no meter, nothing is counted.
 ///
 /// `meter` must be Core's Temporal meter, which applies the runtime's metric prefix.
 #[doc(hidden)]
@@ -30,7 +30,10 @@ pub fn bind_payload_cache(
     namespace: &str,
     task_queue: Option<&str>,
 ) -> DataConverter {
-    let cache = cache.map(|cache| with_metrics(cache, meter, namespace, task_queue));
+    let cache = cache.map(|cache| NamespacedPayloadCache {
+        cache: with_metrics(cache, meter, namespace, task_queue),
+        namespace: namespace.to_owned(),
+    });
     data_converter.with_payload_cache(cache)
 }
 
@@ -398,7 +401,7 @@ mod tests {
 
         let client = Client::new(connection, options).unwrap();
         let cache = client.data_converter().payload_cache().unwrap();
-        assert_eq!(cache.get("k").await.unwrap(), Some(stored.clone()));
+        assert_eq!(cache.cache.get("k").await.unwrap(), Some(stored.clone()));
 
         assert!(Arc::ptr_eq(
             client.options().payload_cache.as_ref().unwrap(),

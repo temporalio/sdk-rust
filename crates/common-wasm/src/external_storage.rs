@@ -8,7 +8,7 @@
 //! `temporalio-common`, alongside the payload visitor and the proto JSON support it needs.
 
 #[cfg(feature = "payload-cache")]
-use crate::data_converters::PayloadCache;
+use crate::data_converters::NamespacedPayloadCache;
 use crate::protos::temporal::api::common::v1::Payload;
 use futures::future::BoxFuture;
 use std::{
@@ -348,7 +348,7 @@ pub struct ExternalStorage {
     concurrency: ExternalStorageConcurrency,
     encode_references: bool,
     #[cfg(feature = "payload-cache")]
-    payload_cache: Option<Arc<dyn PayloadCache>>,
+    payload_cache: Option<NamespacedPayloadCache>,
 }
 
 impl fmt::Debug for ExternalStorage {
@@ -466,7 +466,7 @@ impl ExternalStorage {
     #[must_use]
     pub(crate) fn with_payload_cache(
         mut self,
-        payload_cache: Option<Arc<dyn PayloadCache>>,
+        payload_cache: Option<NamespacedPayloadCache>,
     ) -> Self {
         self.payload_cache = payload_cache;
         self
@@ -475,7 +475,7 @@ impl ExternalStorage {
     /// The payload cache the runner reads and writes, if one is bound.
     #[cfg(feature = "payload-cache")]
     #[doc(hidden)]
-    pub fn payload_cache(&self) -> Option<&Arc<dyn PayloadCache>> {
+    pub fn payload_cache(&self) -> Option<&NamespacedPayloadCache> {
         self.payload_cache.as_ref()
     }
 

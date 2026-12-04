@@ -43,9 +43,9 @@ where
 /// `ClientOptions::payload_cache`.
 ///
 /// External storage is currently the cache's only user. It writes each payload it stores or
-/// retrieves, and reads the cache before downloading. Its keys derive from a driver name and claim,
-/// and its values are payloads after the payload codec, so they are encrypted if the codec
-/// encrypts.
+/// retrieves, and reads the cache before downloading. Its keys derive from a namespace, driver
+/// name, and claim, and its values are payloads after the payload codec, so they are encrypted if
+/// the codec encrypts.
 ///
 /// Implementations are called concurrently and must be thread safe. They should not fail or panic:
 /// the SDK treats an error from [`Self::get`] as a miss and ignores an error from [`Self::set`].
@@ -64,6 +64,16 @@ pub trait PayloadCache: Send + Sync {
         key: &'a str,
         payload: &'a Payload,
     ) -> BoxFuture<'a, Result<bool, PayloadCacheError>>;
+}
+
+/// A payload cache and the namespace its cache keys are built for.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct NamespacedPayloadCache {
+    /// The cache to store and look up payloads in.
+    pub cache: Arc<dyn PayloadCache>,
+    /// The namespace included in every cache key.
+    pub namespace: String,
 }
 
 /// An in-memory [`PayloadCache`] that evicts the least recently used payloads to stay within a
