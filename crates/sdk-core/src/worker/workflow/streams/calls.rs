@@ -7,8 +7,7 @@ use super::{
     marker::PeekedMarker,
 };
 use crate::worker::workflow::{
-    WFMachinesError,
-    machines::stream_append_state_machine::{AppendPlacement, StreamAppendMachine},
+    WFMachinesError, machines::stream_append_state_machine::StreamAppendMachine,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
@@ -158,29 +157,18 @@ impl WorkflowStreamState {
             bodies,
         } = command;
         next_seq("append", seq, &mut self.last_append)?;
-        let stream = valid_stream(CallKey::Append(seq), stream)?;
-        let (append, placement) = StreamAppendMachine::schedule(
-            seq,
-            stream,
-            bodies,
-            replaying,
-            self.replay.unmatched_appends.remove(&seq),
-            self.task.task(),
-            &self.runtimes,
-        )?;
-        let queue = key(append.stream());
         let call = CallKey::Append(seq);
-        match placement {
-            AppendPlacement::Enqueue => self
-                .queues
-                .entry(queue.clone())
-                .or_default()
-                .push_back(call),
-            AppendPlacement::ReadyAt(index) => {
-                self.replay.ready.insert((index, call));
-            }
-            AppendPlacement::WaitForHistory => (),
+        let mut append = StreamAppendMachine::new(seq, valid_stream(call, stream)?, bodies);
+        if let Some(entry) = self.replay.unmatched_appends.remove(&seq) {
+            // Lookahead found the result before Workflow code issued the command.
+            let index = append.peek(entry)?;
+            self.replay.ready.insert((index, call));
+        } else if !replaying {
+            append.non_replay_task(self.task.task(), &self.runtimes)?;
+            let queue = self.queues.entry(key(append.stream())).or_default();
+            queue.push_back(call);
         }
+        let queue = key(append.stream());
         self.appends.insert(seq, append);
         self.start_head(&queue);
         Ok(())
