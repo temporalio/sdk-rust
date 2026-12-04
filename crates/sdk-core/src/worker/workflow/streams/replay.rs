@@ -1024,8 +1024,8 @@ mod tests {
         }
     }
 
-    // The Records of a Store can grow after the first run. A replay reads no more than a task can
-    // give Workflow code, so Records over that limit are gone.
+    // A Stream that was made again can have larger Records at the offsets of the first run. A
+    // replay reads no more than a task can give Workflow code, so Records over that limit are gone.
     #[tokio::test]
     async fn records_that_grew_past_the_byte_limit_of_a_task_are_gone() {
         let first = page(&page_entry(1, &[], &[record(&[1], 0, 10)])).clone();

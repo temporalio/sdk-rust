@@ -335,7 +335,7 @@ mod tests {
             reads: vec![
                 entry(5, offset(41), page),
                 entry(6, vec![], failed),
-                // Workflow code read on after the page of read 5, and the read limit cut it.
+                // Workflow code read on after the page of read 5, and Core cut that wait.
                 StreamReadResult {
                     activation_index: 3,
                     ..entry(7, offset(43), cut)
