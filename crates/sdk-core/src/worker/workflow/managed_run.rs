@@ -15,7 +15,11 @@ use crate::{
             WFTReportStatus, WftFailureKind, WorkflowTaskInfo,
             history_update::HistoryPaginator,
             machines::{MachinesWFTResponseContent, WorkflowMachines},
-            streams::{RunStreams, Streams, TaskState, is_stream_marker},
+            streams::{
+                ReadLimit, RunStreams, Streams, TaskState, is_stream_marker,
+                is_stream_replay_failure,
+            },
+            wft_extraction::FetchedPage,
         },
     },
 };
@@ -74,6 +78,8 @@ pub(super) struct ManagedRun {
     /// This field is `None` when `WorkerTaskTypes.enable_local_activities` is false.
     local_activity_request_sink: Option<Rc<dyn LocalActivityRequestSink>>,
     streams: RunStreams,
+    /// The end of the read time of the current Workflow Task.
+    read_limit: ReadLimit,
     /// Set if the run is currently waiting on the execution of some local activities.
     waiting_on_la: Option<WaitingOnLAs>,
     /// Is set to true if the machines encounter an error and the only subsequent thing we should
@@ -123,6 +129,7 @@ impl ManagedRun {
             wfm,
             local_activity_request_sink,
             streams,
+            read_limit: ReadLimit::default(),
             waiting_on_la: None,
             am_broken: false,
             wft: None,
@@ -237,6 +244,7 @@ impl ManagedRun {
         if !was_legacy_query {
             let task = TaskState::Open((&wft_info).into());
             self.wfm.machines.set_stream_task(task);
+            self.read_limit.reset();
         }
         self.wft = Some(OutstandingTask {
             info: wft_info,
@@ -279,8 +287,7 @@ impl ManagedRun {
             }
             r
         };
-        self.streams
-            .dispatch(self.wfm.machines.drain_stream_requests());
+        self.dispatch_stream_calls();
 
         if activation.jobs.is_empty() {
             if self.wfm.machines.outstanding_local_work() > 0 {
@@ -566,7 +573,7 @@ impl ManagedRun {
                 };
             }
 
-            Ok(self.process_completion(rac))
+            self.process_completion(rac)
         }
     }
 
@@ -608,15 +615,15 @@ impl ManagedRun {
     /// attached with another fetch request if needed.
     pub(super) fn fetched_page_completion(
         &mut self,
-        update: HistoryUpdate,
+        update: FetchedPage,
         paginator: HistoryPaginator,
-    ) -> RunUpdateAct {
+    ) -> Result<RunUpdateAct, Box<NextPageReq>> {
         let res = self._fetched_page_completion(update, paginator);
-        self.update_to_acts(res.map(Into::into))
+        self.finish_completion(res)
     }
     fn _fetched_page_completion(
         &mut self,
-        update: HistoryUpdate,
+        update: FetchedPage,
         paginator: HistoryPaginator,
     ) -> Result<Option<FulfillableActivationComplete>, RunUpdateErr> {
         self.paginator = Some(paginator);
@@ -687,18 +694,33 @@ impl ManagedRun {
             WftFailureKind::LegacyQuery
         };
 
+        // Only a failure that Core made is a Stream replay error. A failure from lang with the
+        // same type isn't one.
+        let error_type = if matches!(cause, WorkflowTaskFailedCause::NonDeterministicError) {
+            Some(WorkflowErrorType::Nondeterminism)
+        } else if is_auto_fail && is_stream_replay_failure(&failure) {
+            Some(WorkflowErrorType::StreamReplay)
+        } else {
+            None
+        };
         // Check if we should fail the workflow instead of the WFT because of user's preferences.
         // Only done on the first attempt: if that attempt's completion didn't reach the server,
         // later attempts fall through to the normal task failure path, which won't re-report.
         if kind == WftFailureKind::Task
             && attempt <= 1
-            && matches!(cause, WorkflowTaskFailedCause::NonDeterministicError)
-            && self.config.should_fail_workflow(
-                &self.wfm.machines.workflow_type,
-                &WorkflowErrorType::Nondeterminism,
-            )
+            && let Some(error_type) = error_type
+            && self
+                .config
+                .should_fail_workflow(&self.wfm.machines.workflow_type, &error_type)
         {
-            warn!(failure=?failure, "Failing workflow due to nondeterminism error");
+            match error_type {
+                WorkflowErrorType::Nondeterminism => {
+                    warn!(failure=?failure, "Failing workflow due to nondeterminism error")
+                }
+                WorkflowErrorType::StreamReplay => {
+                    warn!(failure=?failure, "Failing workflow due to a Stream replay error")
+                }
+            }
             return self
                 .successful_completion(
                     vec![WFCommand::new(WFCommandVariant::FailWorkflow(
@@ -781,15 +803,42 @@ impl ManagedRun {
         self.update_to_acts(res.map(Into::into))
     }
 
-    fn process_completion(&mut self, completion: RunActivationCompletion) -> RunUpdateAct {
+    fn process_completion(
+        &mut self,
+        completion: RunActivationCompletion,
+    ) -> Result<RunUpdateAct, Box<NextPageReq>> {
         let res = self._process_completion(completion, None);
-        self.update_to_acts(res.map(Into::into))
+        self.finish_completion(res)
+    }
+
+    /// Returns the request for the page that a completion stopped for, if it did. Otherwise turns
+    /// `res`, the result of the completion, into the next actions of the run.
+    fn finish_completion(
+        &mut self,
+        res: Result<Option<FulfillableActivationComplete>, RunUpdateErr>,
+    ) -> Result<RunUpdateAct, Box<NextPageReq>> {
+        if self.completion_waiting_on_page_fetch.is_some() {
+            let Some(paginator) = self.paginator.take() else {
+                let waiting = self.completion_waiting_on_page_fetch.take();
+                return Ok(self.update_to_acts(Err(RunUpdateErr {
+                    source: WFMachinesError::Fatal(
+                        "Run's paginator was absent when attempting to fetch next history \
+                            page. This is a Core SDK bug."
+                            .to_string(),
+                    ),
+                    complete_resp_chan: waiting.and_then(|completion| completion.resp_chan),
+                })));
+            };
+            let span = Span::current();
+            return Err(Box::new(NextPageReq { paginator, span }));
+        }
+        Ok(self.update_to_acts(res.map(Into::into)))
     }
 
     fn _process_completion(
         &mut self,
         completion: RunActivationCompletion,
-        update_from_new_page: Option<HistoryUpdate>,
+        update_from_new_page: Option<FetchedPage>,
     ) -> Result<Option<FulfillableActivationComplete>, RunUpdateErr> {
         let completing_heartbeat_autocomplete =
             matches!(self.activation, Some(OutstandingActivation::Autocomplete))
@@ -819,12 +868,20 @@ impl ManagedRun {
             )));
         }
 
+        let mut waits_for_page = false;
+        // A heartbeat asks for a new Workflow Task, and so does a query answer while local work
+        // runs. So these completions stop no read.
+        let forces_next_task = completing_la_heartbeat || !data.query_responses.is_empty();
         let outcome = (|| {
             // Send commands from lang into the machines then check if the workflow run needs
             // another activation and mark it if so
             self.wfm.push_commands_and_iterate(completion.commands)?;
-            if let Some(update) = update_from_new_page {
-                self.wfm.feed_history_from_new_page(update)?;
+            match update_from_new_page {
+                Some(FetchedPage::History(update)) => self.wfm.machines.add_history_page(update),
+                Some(FetchedPage::StreamRecords(reads)) => {
+                    self.wfm.machines.add_stream_reads(reads)
+                }
+                None => {}
             }
             // Don't bother applying the next task if we're evicting at the end of this activation
             // or are otherwise broken. After a forced failure, lang sent none of the commands the
@@ -834,20 +891,33 @@ impl ManagedRun {
                 && !completion.is_forced_failure
             {
                 self.wfm.apply_next_task_if_ready()?;
+                waits_for_page =
+                    !self.wfm.machines.activation_needed() && !self.wfm.ready_to_apply_next_wft();
+                if waits_for_page {
+                    return Ok(None);
+                }
             }
             let mut new_local_acts = self.wfm.drain_queued_local_activities();
             self.stamp_dispatching_task(&mut new_local_acts);
             self.sink_la_requests(new_local_acts)?;
-            self.streams
-                .dispatch(self.wfm.machines.drain_stream_requests());
 
+            self.check_read_tasks()?;
+            if !forces_next_task {
+                self.wfm.machines.prepare_stream_read_checks()?;
+            }
+            // The reads of a Workflow Task that completes now don't start. They start only if
+            // local work keeps the task open.
             if self.wfm.machines.outstanding_local_work() == 0 {
                 Ok(None)
             } else {
+                self.dispatch_stream_calls();
                 // Forcing a task while a call waits out a Store outage would only add events. So
                 // the task fails at its heartbeat and the server retries it.
-                if heartbeat_timeout_pending && let Some(outage) = self.streams.outage() {
-                    return Err(WFMachinesError::Stream(outage));
+                if heartbeat_timeout_pending {
+                    if let Some(outage) = self.streams.outage() {
+                        return Err(WFMachinesError::Stream(outage));
+                    }
+                    self.wfm.machines.check_stream_read_outage()?;
                 }
                 let wft_timeout: Duration = self
                     .wfm
@@ -863,6 +933,22 @@ impl ManagedRun {
                 Ok(Some((completion.start_time, wft_timeout)))
             }
         })();
+
+        if waits_for_page {
+            self.completion_waiting_on_page_fetch = Some(RunActivationCompletion {
+                task_token: data.task_token,
+                start_time: completion.start_time,
+                commands: vec![],
+                activation_was_eviction: false,
+                has_pending_query: data.has_pending_query,
+                query_responses: data.query_responses,
+                used_flags: vec![],
+                is_forced_failure: data.is_forced_failure,
+                resp_chan: completion.resp_chan,
+                versioning_behavior: data.versioning_behavior,
+            });
+            return Ok(None);
+        }
 
         match outcome {
             Ok(None) => {
@@ -951,13 +1037,68 @@ impl ManagedRun {
             return self._check_more_activations();
         }
         self.wfm.notify_of_local_result(res)?;
-        self.streams
-            .dispatch(self.wfm.machines.drain_stream_requests());
+        self.dispatch_stream_calls();
         if self.activation.is_none() {
             self._check_more_activations()
         } else {
             Ok(None)
         }
+    }
+
+    fn stop_streams(&mut self) {
+        self.wfm.machines.stop_streams();
+        self.streams.cancel();
+    }
+
+    fn check_read_tasks(&self) -> Result<()> {
+        if self.wfm.machines.has_running_stream_read() {
+            self.streams.check_read_tasks()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn read_limit_reached(&mut self, generation: u64) -> RunUpdateAct {
+        if !self.read_limit.expires(generation) {
+            return None;
+        }
+        if let Err(error) = self
+            .check_read_tasks()
+            .and_then(|()| self.wfm.machines.end_stream_read_wait())
+        {
+            return self.update_to_acts(Err(error.into()));
+        }
+        self.dispatch_stream_calls();
+        let res = if self.activation.is_none() {
+            self._check_more_activations()
+        } else {
+            Ok(None)
+        };
+        self.update_to_acts(res.map(Into::into))
+    }
+
+    fn sync_read_limit(&mut self) {
+        if self.wft.is_none() || self.am_broken || !self.wfm.machines.has_running_stream_read() {
+            return;
+        }
+        self.set_read_limit();
+        self.streams.read_limit_at(&mut self.read_limit);
+    }
+
+    fn set_read_limit(&mut self) {
+        if let Some(settings) = self.wfm.machines.live_stream_settings()
+            && let Some(wft) = self.wft.as_ref()
+            && let Some(timeout) =
+                (self.wfm.machines.get_started_info()).and_then(|attrs| attrs.workflow_task_timeout)
+        {
+            self.read_limit.set(settings, wft.start_time, timeout);
+        }
+    }
+
+    fn dispatch_stream_calls(&mut self) {
+        self.set_read_limit();
+        let time_left = self.read_limit.left();
+        self.streams
+            .dispatch(self.wfm.machines.drain_stream_requests(time_left));
     }
 
     pub(super) fn heartbeat_timeout(&mut self) -> RunUpdateAct {
@@ -975,6 +1116,7 @@ impl ManagedRun {
         if let Some(ref mut wait_dat) = self.waiting_on_la {
             wait_dat.hb_timeout_handle.abort();
             wait_dat.heartbeat_timeout_pending = true;
+            self.complete_stream_task();
             return self.activation.is_none();
         }
         false
@@ -1021,9 +1163,8 @@ impl ManagedRun {
         self.task_buffer.has_tasks()
     }
 
-    /// Returns true if `work` doesn't continue the History that the run has, and has a Stream
-    /// marker. The run must then replay from History, because a cached run can't take a result
-    /// that another Worker recorded.
+    /// Returns true if `work` doesn't continue the History that the run has, and the run waits
+    /// for a Stream call or `work` has a Stream marker. The run must then replay from History.
     pub(super) fn stream_work_is_stale_for(&self, work: &PreparedWFT) -> bool {
         let machines = &self.wfm.machines;
         let update = &work.update;
@@ -1045,12 +1186,8 @@ impl ManagedRun {
         // Another Worker completed a task if the events of `work` start after the run's last one.
         let after_other_tasks = update.is_real() && update.previous_wft_started_id > held;
         (replaces_held_task || after_other_tasks)
-            && update.get_events().iter().any(is_stream_marker)
-    }
-
-    fn stop_streams(&mut self) {
-        self.wfm.machines.stop_streams();
-        self.streams.cancel();
+            && (machines.streams_need_next_task()
+                || update.get_events().iter().any(is_stream_marker))
     }
 
     /// Stops the run's Stream calls and evicts it. The replacement run processes `work` and replays
@@ -1081,6 +1218,9 @@ impl ManagedRun {
         // then make sure we allow the completion to proceed, otherwise we're stuck waiting forever.
         if self.completion_waiting_on_page_fetch.is_some()
             && matches!(info.reason, EvictionReason::PaginationOrHistoryFetch)
+            // An eviction request with a task to fail is for the failed fetch of another task of
+            // the run, so the completion still waits for its own page.
+            && info.auto_reply_fail.is_none()
         {
             // We just checked it is some, unwrap OK.
             let c = self.completion_waiting_on_page_fetch.take().unwrap();
@@ -1240,7 +1380,7 @@ impl ManagedRun {
                     f.fulfill();
                 }
 
-                match r {
+                let act = match r {
                     // After each run update, check if it's ready to handle any buffered task
                     None | Some(ActivationOrAuto::Autocomplete { .. })
                         if !self.has_any_pending_work(true) =>
@@ -1256,7 +1396,9 @@ impl ManagedRun {
                         Some(r)
                     }
                     None => None,
-                }
+                };
+                self.sync_read_limit();
+                act
             }
             Err(fail) => {
                 self.am_broken = true;
@@ -1333,7 +1475,8 @@ impl ManagedRun {
         let can_report_eviction =
             data.activation_was_eviction && self.wft.is_some() && !self.am_broken;
         // An evicted run that waits for a Stream call completes its Workflow Task, so that the
-        // task doesn't time out.
+        // task doesn't time out. Any other run asks for a new task while it waits for an append,
+        // or when Core knows that a read has a result for the next task.
         let stream_calls_open = self.wfm.machines.streams_need_next_task();
         let mut machines_wft_response = self.wfm.prepare_for_wft_response();
         let eviction_has_output = can_report_eviction
@@ -1386,7 +1529,7 @@ impl ManagedRun {
                 dbg_panic!("Attempted to report a successful completion for a broken evicted run");
                 (vec![], vec![])
             } else {
-                machines_wft_response.end_stream_calls_of_task();
+                machines_wft_response.end_stream_calls_of_task(force_new_wft);
                 let mut commands: Vec<_> = machines_wft_response.commands().collect();
                 // The server already has the replayed task that lang's queued commands came from,
                 // so sending them again would repeat or contradict its history. Core pushes the
@@ -1424,6 +1567,9 @@ impl ManagedRun {
         if matches!(outcome, ActivationCompleteOutcome::ReportWFTSuccess(_)) {
             self.wfm.hold_local_resolutions_until_next_wft();
             self.wfm.machines.set_stream_task(TaskState::NoTask);
+            // The task is over, so a read that starts now asks the Store not to wait.
+            self.streams
+                .dispatch(self.wfm.machines.drain_stream_requests(Duration::ZERO));
         }
         if evict_after_report {
             // The activation is still outstanding, so the eviction is only issued once the
@@ -1444,6 +1590,15 @@ impl ManagedRun {
                 task_token: self.wft.as_ref().map(|t| t.info.task_token.clone()),
             },
             resp_chan,
+        }
+    }
+
+    /// Closes the task to the Stream calls, so that it can complete while results still arrive.
+    /// Until the next task, no call starts and Workflow code gets no live result.
+    fn complete_stream_task(&mut self) {
+        if let Some(wft) = self.wft.as_ref() {
+            let task = TaskState::Completing((&wft.info).into());
+            self.wfm.machines.set_stream_task(task);
         }
     }
 
@@ -1722,12 +1877,6 @@ impl WorkflowManager {
         self.get_next_activation()
     }
 
-    /// Update the machines with some events from fetching another page of history. Does *not*
-    /// attempt to pull the next activation, unlike [Self::new_work_from_server].
-    fn feed_history_from_new_page(&mut self, update: HistoryUpdate) -> Result<()> {
-        self.machines.new_history_from_server(update)
-    }
-
     /// Let this workflow know that something we've been waiting locally on has resolved, like a
     /// local activity or side effect
     fn notify_of_local_result(&mut self, resolved: LocalResolution) -> Result<()> {
@@ -1769,16 +1918,9 @@ impl WorkflowManager {
     /// If no activation is needed, apply the next workflow task and check again.
     /// Importantly, does not *drain* jobs.
     fn apply_next_task_if_ready(&mut self) -> Result<()> {
-        if self.machines.activation_needed() {
-            return Ok(());
-        }
-        loop {
+        while !self.machines.activation_needed() && self.machines.ready_to_apply_next_wft() {
             let consumed_events = self.machines.apply_next_wft_from_history()?;
-
-            if consumed_events == 0 || !self.machines.replaying || self.machines.activation_needed()
-            {
-                // Keep applying tasks while there are events, we are still replaying, and no
-                // activation is needed
+            if consumed_events == 0 || !self.machines.replaying {
                 break;
             }
         }
@@ -2407,15 +2549,26 @@ mod tests {
                 }),
                 bodies: vec![Payload::default()],
             };
+            let read = temporalio_common::protos::coresdk::workflow_commands::ReadStream {
+                seq: 1,
+                stream: append.stream.clone(),
+                ..Default::default()
+            };
             let local = FanoutWorkflow::default().schedule(Activity::Work(1));
             replay
                 .push_commands_and_iterate(vec![
                     local,
                     WFCommand::new(WFCommandVariant::AppendToStream(append)),
+                    WFCommand::new(WFCommandVariant::ReadStream(read)),
                 ])
                 .unwrap();
             assert!(replay.drain_queued_local_activities().is_empty());
-            assert!(replay.machines.drain_stream_requests().is_empty());
+            assert!(
+                replay
+                    .machines
+                    .drain_stream_requests(Duration::from_secs(10))
+                    .is_empty()
+            );
         }
 
         #[test]

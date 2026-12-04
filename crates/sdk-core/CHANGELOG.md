@@ -42,6 +42,9 @@ relevant information.
   An outage at the task heartbeat fails the Workflow Task with `StreamStoreUnavailable:`.
 * [lang-internal] The experimental `temporalio-streams` crate provides the `StreamStore` trait,
   a validating `StreamRuntime` and `StoreLimits` for checking batches before dispatch.
+* [lang-internal] `ReadStream` returns one Store page in a `ResolveStreamRead` job.
+  `StreamSettings::read_time` bounds the wait in one Workflow Task. Read markers store offsets,
+  the Record count and a digest. Replay reads those Records again and verifies the digest.
 * [lang-internal] Activity task `Start.scheduled_event_id` identifies the Workflow's
   `ActivityTaskScheduled` event. Local and standalone Activities report zero, as does a
   Workflow Activity whose task token has no valid event ID.
@@ -55,6 +58,7 @@ relevant information.
   Workflow Task. It reports the last completed Workflow Task as the started one.
 * A failed History fetch for an uncached legacy query no longer sends its token to the Workflow
   Task failure RPC, which the server rejects.
+* Workflow queries retain task results when replay needs another History page.
 * Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,
   matching live execution.
 * Canceling an external Workflow Signal whose delivery has already failed no longer fails the

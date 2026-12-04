@@ -1,6 +1,8 @@
 //! The Stream calls of Workflow code against a dev server, which writes the History and gives out
 //! the Workflow Tasks.
 
+mod reads;
+
 use crate::common::CoreWfStarter;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use temporalio_client::{NamespacedClient, grpc::WorkflowService};
