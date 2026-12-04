@@ -44,9 +44,9 @@ message PatchedMarkerData {
   bool deprecated = 2;
 }
 
-// The JSON data of a `core_stream_append` marker. Core records one marker for each activation
-// that gives Workflow code the result of an append. A replay takes the results from the marker and
-// gives them in the same activation. The `bytes` fields are Base64 in the JSON.
+// The JSON data of a `core_stream_append` marker. Core records one marker for each activation that
+// gives Workflow code append results, and one marker can hold the results of several appends. A
+// replay takes the results from the marker and gives them in the same activation.
 //
 // A marker can have no result. Core records one when a Workflow Task completes while an append is
 // still running. See `pending_origin`.
@@ -86,6 +86,8 @@ message StreamAppendResult {
   }
 }
 
+// The offsets of the first and the last Record that an append wrote. They're Base64 in the marker
+// JSON.
 message StreamAppendOffsets {
   bytes first_offset = 1;
   bytes last_offset = 2;
