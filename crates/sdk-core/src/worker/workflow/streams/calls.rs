@@ -25,7 +25,7 @@ use temporalio_common::protos::coresdk::{
 use temporalio_streams::{
     AnyError,
     ids::validate_stream_id,
-    proto::{WorkflowProducer, WorkflowTaskAttempt, sdk::StreamRef},
+    proto::{WorkflowProducer, sdk::StreamRef},
 };
 
 /// The kind and seq of a call. Core gives the results of one activation in this order.
@@ -269,14 +269,7 @@ impl WorkflowStreamState {
         self.replay.validate_consumed()?;
         let PeekedMarker::Append(data) = data;
         if let Some(origin) = data.pending_origin {
-            let task = WorkflowTask {
-                workflow_task_id: origin.workflow_task_id,
-                attempt: WorkflowTaskAttempt {
-                    started_event_id: origin.started_event_id,
-                    attempt: origin.attempt,
-                    started_time: origin.started_time,
-                },
-            };
+            let task = WorkflowTask::from(origin);
             // An append from an earlier Workflow Task has its origin already, and keeps it.
             for append in self.appends.values_mut() {
                 append.restore_origin(task);
@@ -374,15 +367,9 @@ impl WorkflowStreamState {
     /// result of an append that started in it.
     fn pending_origin(&self) -> Option<StreamAppendOrigin> {
         let task = self.task.task()?;
-        let mut appends = self.appends.values();
-        appends
+        (self.appends.values())
             .any(|append| append.origin() == Some(task))
-            .then_some(StreamAppendOrigin {
-                workflow_task_id: task.workflow_task_id,
-                started_event_id: task.attempt.started_event_id,
-                attempt: task.attempt.attempt,
-                started_time: task.attempt.started_time,
-            })
+            .then(|| task.into())
     }
 
     /// Returns the marker with no result that a completion of the Workflow Task needs while a
@@ -531,7 +518,7 @@ mod tests {
         streams::manager::{Call, Op},
     };
     use temporalio_common::protos::temporal::api::common::v1::Payload;
-    use temporalio_streams::proto::producer::Kind;
+    use temporalio_streams::proto::{WorkflowTaskAttempt, producer::Kind};
 
     #[derive(Clone, Copy, PartialEq)]
     enum Phase {
