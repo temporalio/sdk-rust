@@ -164,6 +164,21 @@ impl WFStream {
                                 .runs
                                 .get_mut(&flush.run_id)
                                 .and_then(|run| run.local_timer_flush(flush)),
+                            LocalInputs::WorkflowTaskNotification { notification, ack } => {
+                                let token = TaskToken::from(notification.task_token.clone());
+                                let run_id = state.runs.runs_lru_order().find_map(|(id, run)| {
+                                    run.wft()
+                                        .filter(|task| {
+                                            task.info.task_token == token
+                                                && task.info.workflow_task_lease_enabled
+                                        })
+                                        .map(|_| id.to_owned())
+                                });
+                                let _ = ack.send(run_id.is_some());
+                                run_id
+                                    .and_then(|id| state.runs.get_mut(&id))
+                                    .and_then(|run| run.task_notification(notification.reason()))
+                            }
                             LocalInputs::HeartbeatTimeout(hbt) => {
                                 state.process_heartbeat_timeout(hbt)
                             }
@@ -724,6 +739,10 @@ pub(super) enum LocalInputs {
     LocalTimerFired(LocalTimerFiredMsg),
     PrecommitActivityCompleted(PrecommitActivityCompletedMsg),
     LocalTimerFlush(LocalTimerFlushMsg),
+    WorkflowTaskNotification {
+        notification: WorkflowTaskNotification,
+        ack: oneshot::Sender<bool>,
+    },
     PostActivation(Box<PostActivationMsg>),
     RequestEviction(RequestEvictMsg),
     HeartbeatTimeout(String),
@@ -746,7 +765,9 @@ impl LocalInputs {
             LocalInputs::RequestEviction(re) => &re.run_id,
             LocalInputs::HeartbeatTimeout(run_id)
             | LocalInputs::LocalActivityCancelProcessed(run_id) => run_id,
-            LocalInputs::GetStateInfo(_) | LocalInputs::BumpStream => return None,
+            LocalInputs::GetStateInfo(_)
+            | LocalInputs::BumpStream
+            | LocalInputs::WorkflowTaskNotification { .. } => return None,
         })
     }
 }

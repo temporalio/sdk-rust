@@ -33,7 +33,7 @@ use std::{
     convert::TryInto,
     future,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant, SystemTime},
@@ -610,22 +610,17 @@ impl WorkerActivityTasks {
     pub(crate) fn record_heartbeat(
         &self,
         details: ActivityHeartbeat,
+        report_token: Option<TaskToken>,
     ) -> Result<(), ActivityHeartbeatError> {
         // TODO: Propagate these back as cancels. Silent fails is too nonobvious
-        let (heartbeat_timeout, timeout_resetter, resource_id) = {
-            let mut outstanding_activity_tasks = self.outstanding_activity_tasks.lock();
-            let task_token: TaskToken = details.task_token.clone().into();
-            let at_info = outstanding_activity_tasks
-                .get_mut(&task_token)
-                .ok_or(ActivityHeartbeatError::UnknownActivity)?;
-            at_info.last_heartbeat_details = Some(details.details.clone());
-            (
-                at_info.heartbeat_timeout,
-                at_info.timeout_resetter.clone(),
-                at_info.resource_id.clone(),
-            )
-        };
-        let heartbeat_timeout: Duration = heartbeat_timeout
+        let mut outstanding_activity_tasks = self.outstanding_activity_tasks.lock();
+        let task_token: TaskToken = details.task_token.clone().into();
+        let at_info = outstanding_activity_tasks
+            .get_mut(&task_token)
+            .ok_or(ActivityHeartbeatError::UnknownActivity)?;
+        at_info.last_heartbeat_details = Some(details.details.clone());
+        let heartbeat_timeout: Duration = at_info
+            .heartbeat_timeout
             // We treat None as 0 (even though heartbeat_timeout is never set to None by the server)
             .unwrap_or_default()
             .try_into()
@@ -643,15 +638,22 @@ impl WorkerActivityTasks {
         };
         let throttle_interval =
             std::cmp::min(throttle_interval, self.max_heartbeat_throttle_interval);
-        self.heartbeat_manager
-            .record(details, throttle_interval, timeout_resetter, resource_id)
+        self.heartbeat_manager.record(
+            details,
+            throttle_interval,
+            at_info.timeout_resetter.clone(),
+            at_info.resource_id.clone(),
+            report_token,
+        )
     }
 
     /// Returns a handle that the workflows management side can use to interact with this manager
-    pub(crate) fn get_handle_for_workflows(&self) -> ActivitiesFromWFTsHandle {
+    pub(crate) fn get_handle_for_workflows(self: &Arc<Self>) -> ActivitiesFromWFTsHandle {
         ActivitiesFromWFTsHandle {
             sem: self.eager_activities_semaphore.clone(),
             tx: self.eager_activities_tx.clone(),
+            cancels_tx: self.cancels_tx.clone(),
+            manager: Arc::downgrade(self),
         }
     }
 
@@ -899,9 +901,45 @@ where
 pub(crate) struct ActivitiesFromWFTsHandle {
     sem: Arc<ClosableMeteredPermitDealer<ActivitySlotKind>>,
     tx: UnboundedSender<TrackedPermittedTqResp<PollActivityTaskQueueResponse>>,
+    cancels_tx: UnboundedSender<PendingActivityCancel>,
+    manager: Weak<WorkerActivityTasks>,
 }
 
 impl ActivitiesFromWFTsHandle {
+    pub(crate) fn record_handoff_heartbeat(
+        &self,
+        local_token: TaskToken,
+        server_token: TaskToken,
+        details: Vec<Payload>,
+    ) {
+        if let Some(manager) = self.manager.upgrade() {
+            let _ = manager.record_heartbeat(
+                ActivityHeartbeat {
+                    task_token: local_token.into_inner(),
+                    details,
+                },
+                Some(server_token),
+            );
+        }
+    }
+
+    pub(crate) fn cancel_speculative_activity(&self, token: TaskToken, invalidated: bool) {
+        let reason = if invalidated {
+            ActivityCancelReason::NotFound
+        } else {
+            ActivityCancelReason::Cancelled
+        };
+        let _ = self.cancels_tx.send(PendingActivityCancel::new(
+            token,
+            reason,
+            ActivityCancellationDetails {
+                is_cancelled: !invalidated,
+                is_not_found: invalidated,
+                ..Default::default()
+            },
+        ));
+    }
+
     /// Returns a handle that can be used to reserve an activity slot. EX: When requesting eager
     /// dispatch of an activity to this worker upon workflow task completion
     pub(crate) fn reserve_slot(&self) -> Option<TrackedOwnedMeteredSemPermit<ActivitySlotKind>> {
@@ -1327,10 +1365,13 @@ mod tests {
             for _ in 1..=2 {
                 // Heartbeat twice within the timeout, but for a total time which would exceed it
                 tokio::time::sleep(Duration::from_millis(60)).await;
-                atm.record_heartbeat(ActivityHeartbeat {
-                    task_token: t.task_token.clone(),
-                    details: vec![],
-                })
+                atm.record_heartbeat(
+                    ActivityHeartbeat {
+                        task_token: t.task_token.clone(),
+                        details: vec![],
+                    },
+                    None,
+                )
                 .unwrap();
             }
         };
@@ -1393,10 +1434,13 @@ mod tests {
         // it can expire. start_to_close (300ms) must still fire.
         let heartbeater = async {
             loop {
-                let _ = atm.record_heartbeat(ActivityHeartbeat {
-                    task_token: tt.clone(),
-                    details: vec![],
-                });
+                let _ = atm.record_heartbeat(
+                    ActivityHeartbeat {
+                        task_token: tt.clone(),
+                        details: vec![],
+                    },
+                    None,
+                );
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         };

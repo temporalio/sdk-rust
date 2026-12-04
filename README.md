@@ -113,6 +113,17 @@ NOTE: Integration tests should pass locally, if running on MacOS and you see int
 with an error that mentions `Too many open files`, this is likely due to `ulimit -n` being too low. You can raise
 it temporarily (current shell) with `ulimit -n 65535`, or add it to your `~/.zshrc` file to apply to all shells.
 
+### Local execution and Workflow Task lease tests
+
+Run these tests against the [handoff server branch](https://github.com/temporalio/temporal/tree/klassenq/local-activity-handoff)
+built with the matching [API branch](https://github.com/temporalio/api/tree/klassenq/local-activity-handoff).
+Enable `frontend.WorkerHeartbeatsEnabled` and `frontend.WorkerCommandsEnabled` on that test server.
+
+```sh
+TEMPORAL_SERVICE_ADDRESS=http://127.0.0.1:7233 \
+  cargo integ-test --server-kind external workflow_task_lease speculative_activity_race
+```
+
 ## Formatting
 
 To format all code run:

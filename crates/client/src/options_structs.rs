@@ -516,6 +516,10 @@ pub struct WorkflowStartOptions {
     /// Optionally indicates the default task timeout for a workflow run
     pub task_timeout: Option<Duration>,
 
+    /// Experimental: allow compatible workers to keep workflow tasks open using worker heartbeats.
+    #[builder(default)]
+    pub use_workflow_task_lease: bool,
+
     /// Optionally set a cron schedule for the workflow
     pub cron_schedule: Option<String>,
 
@@ -729,6 +733,7 @@ impl WorkflowUpdateWithStartOptions {
                 execution_timeout,
                 run_timeout,
                 task_timeout,
+                use_workflow_task_lease: false,
                 cron_schedule: None,
                 search_attributes,
                 enable_eager_workflow_start: false,

@@ -494,6 +494,13 @@ impl WorkerClient for WorkerClientBag {
                 normal_name: "".to_string(),
             }
         };
+        let control_queue = self.worker_control_task_queue();
+        let supports_workflow_task_leases = !control_queue.is_empty()
+            && self
+                .connection
+                .inner_cow()
+                .workers()
+                .workflow_task_leases_ready(self.worker_instance_key);
         #[allow(deprecated)] // want to list all fields explicitly
         let mut request = PollWorkflowTaskQueueRequest {
             namespace: self.namespace.clone(),
@@ -503,12 +510,17 @@ impl WorkerClient for WorkerClientBag {
             worker_version_capabilities: self.worker_version_capabilities(),
             deployment_options: self.deployment_options(),
             worker_instance_key: self.worker_instance_key.to_string(),
-            worker_control_task_queue: self.worker_control_task_queue(),
+            worker_control_task_queue: control_queue,
             poller_group_id: Default::default(),
             poller_pool_info: poll_options
                 .target_pollers
                 .map(|target_pollers| PollerPoolInfo { target_pollers }),
-            capabilities: None,
+            capabilities: supports_workflow_task_leases.then(|| {
+                poll_workflow_task_queue_request::Capabilities {
+                    supports_workflow_task_leases,
+                    ..Default::default()
+                }
+            }),
         }
         .into_request();
         request.extensions_mut().insert(IsWorkerTaskLongPoll);

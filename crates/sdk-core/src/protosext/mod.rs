@@ -60,6 +60,7 @@ pub(crate) struct ValidPollWFTQResponse {
     /// When the server started the task. From the `started_time` field.
     pub(crate) started_time: Option<SystemTime>,
     pub(crate) workflow_history_format: i32,
+    pub(crate) workflow_task_lease_enabled: bool,
     /// If this is present, `history` will be empty. This is not a very "tight" design, but it's
     /// enforced at construction time. From the `query` field.
     pub(crate) legacy_query: Option<WorkflowQuery>,
@@ -111,6 +112,7 @@ impl TryFrom<PollWorkflowTaskQueueResponse> for ValidPollWFTQResponse {
                 started_event_id,
                 started_time,
                 workflow_history_format,
+                workflow_task_lease_enabled,
                 query,
                 queries,
                 messages,
@@ -137,6 +139,7 @@ impl TryFrom<PollWorkflowTaskQueueResponse> for ValidPollWFTQResponse {
                     started_event_id,
                     started_time: started_time.and_then(|t| t.try_into().ok()),
                     workflow_history_format,
+                    workflow_task_lease_enabled,
                     legacy_query: query,
                     query_requests,
                     messages,

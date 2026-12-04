@@ -27,7 +27,8 @@ use temporalio_common::{
             nexus,
             nexusservices::workerservice::v1::{ExecuteCommandsRequest, ExecuteCommandsResponse},
             worker::v1::{
-                WorkerCommandResult, worker_command::Type as WorkerCommandType,
+                WorkerCommandResult, WorkflowTaskNotificationResult,
+                worker_command::Type as WorkerCommandType,
                 worker_command_result::Type as WorkerCommandResultType,
             },
         },
@@ -316,6 +317,24 @@ async fn handle_worker_command_task(
                 }
                 Some(WorkerCommandResultType::CancelActivity(
                     temporalio_common::protos::temporal::api::worker::v1::CancelActivityResult {},
+                ))
+            }
+            Some(WorkerCommandType::WorkflowTaskNotification(notification)) => {
+                let callbacks: Vec<_> = callbacks_map
+                    .read()
+                    .values()
+                    .filter_map(|cb| cb.workflow_task_notification.clone())
+                    .collect();
+                let task_token_matched = futures_util::future::join_all(
+                    callbacks
+                        .iter()
+                        .filter_map(|callback| callback(notification.clone())),
+                )
+                .await
+                .into_iter()
+                .any(|result| result.unwrap_or(false));
+                Some(WorkerCommandResultType::WorkflowTaskNotification(
+                    WorkflowTaskNotificationResult { task_token_matched },
                 ))
             }
             None => {

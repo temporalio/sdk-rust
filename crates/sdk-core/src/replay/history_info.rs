@@ -3,7 +3,7 @@ use rand::random;
 use std::borrow::Cow;
 use temporalio_common::protos::temporal::api::{
     common::v1::WorkflowType,
-    enums::v1::{EventType, TaskQueueKind},
+    enums::v1::{EventType, TaskQueueKind, WorkflowHistoryFormat},
     history::v1::{History, HistoryEvent, WorkflowExecutionStartedEventAttributes, history_event},
     taskqueue::v1::TaskQueue,
     workflowservice::v1::{GetWorkflowExecutionHistoryResponse, PollWorkflowTaskQueueResponse},
@@ -19,6 +19,7 @@ pub struct HistoryInfo {
     events: Vec<HistoryEvent>,
     wf_task_count: usize,
     wf_type: String,
+    workflow_history_format: i32,
     wf_exe_started_attrs: WorkflowExecutionStartedEventAttributes,
 }
 
@@ -42,6 +43,15 @@ impl HistoryInfo {
 
         let is_all_hist = to_wf_task_num.is_none();
         let to_wf_task_num = to_wf_task_num.unwrap_or(usize::MAX);
+        let recorded_history_format = events.iter().find_map(|event| match &event.attributes {
+            Some(history_event::Attributes::WorkflowTaskCompletedEventAttributes(attrs))
+                if attrs.workflow_history_format != WorkflowHistoryFormat::Unspecified as i32 =>
+            {
+                Some(attrs.workflow_history_format)
+            }
+            _ => None,
+        });
+        let mut workflow_history_format = recorded_history_format.unwrap_or_default();
         let mut workflow_task_started_event_id = 0;
         let mut wf_task_count = 0;
         let mut history = events.iter().enumerate().peekable();
@@ -63,8 +73,33 @@ impl HistoryInfo {
             let next_event = history.peek().map(|(_, event)| *event);
 
             if event.event_type == EventType::WorkflowTaskStarted as i32 {
-                let next_is_completed = next_event
-                    .is_some_and(|ne| ne.event_type == EventType::WorkflowTaskCompleted as i32);
+                let next_is_completed = if next_event
+                    .is_some_and(|ne| ne.event_type() == EventType::WorkflowTaskCompleted)
+                {
+                    true
+                } else if recorded_history_format != Some(WorkflowHistoryFormat::Legacy as i32) {
+                    // Ordered tasks can record speculative commands and their results before completion.
+                    let completed = events[index + 1..].iter().find(|next| !matches!(next.event_type(),
+                        EventType::ActivityTaskScheduled
+                        | EventType::ActivityTaskStarted
+                        | EventType::ActivityTaskCompleted
+                        | EventType::ActivityTaskFailed
+                        | EventType::ActivityTaskTimedOut
+                        | EventType::ActivityTaskCancelRequested
+                        | EventType::ActivityTaskCanceled
+                        | EventType::TimerStarted
+                        | EventType::TimerFired
+                    )).is_some_and(|next| matches!(&next.attributes,
+                        Some(history_event::Attributes::WorkflowTaskCompletedEventAttributes(attrs))
+                            if attrs.started_event_id == event.event_id
+                    ));
+                    if completed {
+                        workflow_history_format = WorkflowHistoryFormat::CommandsAndEvents as i32;
+                    }
+                    completed
+                } else {
+                    false
+                };
                 let next_is_failed_or_timeout_or_term = next_event.is_some_and(|ne| {
                     matches!(
                         ne.event_type(),
@@ -117,6 +152,7 @@ impl HistoryInfo {
             events,
             wf_task_count,
             wf_type,
+            workflow_history_format,
             wf_exe_started_attrs: started_attrs,
         })
     }
@@ -191,6 +227,7 @@ impl HistoryInfo {
             }),
             previous_started_event_id: self.previous_started_event_id,
             started_event_id: self.workflow_task_started_event_id,
+            workflow_history_format: self.workflow_history_format,
             // The server sets this to the time of the task's started event.
             started_time: self
                 .events

@@ -237,6 +237,10 @@ message StartWorkflowExecutionRequest {
     // Used only when eager execution is accepted.
     Capabilities eager_worker_capabilities = 33;
 
+    // Experimental. Use the worker's heartbeat lease for Workflow Tasks processed by
+    // workers that support it. Other workers use the configured Workflow Task timeout.
+    bool use_workflow_task_lease = 34;
+
     message Capabilities {
         // Experimental. Whether this worker supports Workflow heartbeat notifications.
         bool supports_workflow_heartbeat_notification = 1;
@@ -328,6 +332,10 @@ message PollWorkflowTaskQueueRequest {
     message Capabilities {
         // Experimental. Whether this worker supports Workflow heartbeat notifications.
         bool supports_workflow_heartbeat_notification = 1;
+
+        // Experimental. Whether this worker supports renewing Workflow Task leases via
+        // RecordWorkerHeartbeat and receiving notifications for leased tasks.
+        bool supports_workflow_task_leases = 2;
     }
 
     // Deprecated. Use deployment_options instead.
@@ -425,6 +433,10 @@ message PollWorkflowTaskQueueResponse {
     // no format has been selected yet; an older completed task means LEGACY.
     // This lets workers using incremental history retain the established mode.
     temporal.api.enums.v1.WorkflowHistoryFormat workflow_history_format = 20;
+    // Experimental. Whether the worker's heartbeat lease applies to this attempt.
+    // RecordWorkerHeartbeat renews the lease for all attempts bound to the reporting worker.
+    // If false, the configured Workflow Task timeout applies.
+    bool workflow_task_lease_enabled = 21;
 }
 
 message RespondWorkflowTaskCompletedRequest {
@@ -499,9 +511,11 @@ message RespondWorkflowTaskCompletedRequest {
     // Ordered commands and worker-produced events when the worker selects
     // the COMMANDS_AND_EVENTS history format. Leave commands empty. Several
     // command/result cycles may occur within one polled Workflow Task. The
-    // server inserts its WorkflowTaskCompleted event after the last local
-    // result and before any trailing commands. Pagination and protocol
-    // messages are not supported on this path.
+    // server inserts WorkflowTaskCompleted after worker-produced events,
+    // schedules for pending_activities, positional Activity cancellations, and
+    // Timer starts that can be recorded before completion without reordering
+    // commands. The remaining commands follow WorkflowTaskCompleted. Pagination
+    // is not supported on this path.
     repeated WorkflowTaskCommandOrEvent commands_and_events = 23;
 
     // Snapshot of unfinished activities scheduled in commands_and_events.
@@ -514,8 +528,7 @@ message RespondWorkflowTaskCompletedRequest {
 
     // Monotonic elapsed time from worker receipt of the polled Workflow Task
     // to sending this completion. Required with commands_and_events, including
-    // an empty stream. The server uses it to calculate remaining timer and
-    // retry delays without relying on the worker's wall clock.
+    // an empty stream. The server uses it to validate observed offsets.
     google.protobuf.Duration elapsed_since_task_delivery_at_send = 25;
 
     // The worker's choice of history format for this execution. On its first
@@ -1023,6 +1036,10 @@ message SignalWithStartWorkflowExecutionRequest {
     // Experimental.
     // Time-skipping configuration. If not set, time skipping is disabled.
     temporal.api.common.v1.TimeSkippingConfig time_skipping_config = 27;
+
+    // Experimental. Use the worker's heartbeat lease for Workflow Tasks processed by
+    // workers that support it. Applies only when a new workflow execution is started.
+    bool use_workflow_task_lease = 28;
 }
 
 message SignalWithStartWorkflowExecutionResponse {
@@ -3846,6 +3863,12 @@ message WorkflowTaskCommandOrEvent {
     // Offsets in the stream must be nonnegative and nondecreasing; zero is a
     // valid offset and is represented by a present zero Duration.
     google.protobuf.Duration elapsed_since_task_delivery = 3;
+
+    // For a RequestCancelActivityTask command targeting an Activity started speculatively
+    // in this stream, use the one-based position of its preceding ScheduleActivityTask
+    // command and leave the command's scheduled_event_id unset. An Activity scheduled
+    // in a previous Workflow Task is addressed by its history event ID as usual.
+    int64 cancel_activity_scheduled_command_position = 4;
 }
 
 // An unfinished activity scheduled by a command in the same completion.
@@ -3861,6 +3884,8 @@ message PendingActivityHandoff {
     // A running attempt stays with the local worker until completion or timeout.
     // The server returns its task token via activity_tasks; Core attaches that
     // token to the already-running activity without starting it again.
+    // If cancellation was requested in the stream, it remains pending after handoff.
+    // An idle attempt cannot be handed off with cancellation pending.
     // Otherwise the server dispatches the next attempt according to its retry schedule.
     bool running_locally = 7;
     reserved 4, 6, 8, 9, 10;

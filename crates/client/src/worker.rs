@@ -18,7 +18,7 @@ use temporalio_common::{
     protos::{
         TaskToken,
         temporal::api::{
-            worker::v1::WorkerHeartbeat,
+            worker::v1::{WorkerHeartbeat, WorkflowTaskNotification},
             workflowservice::v1::{DescribeNamespaceResponse, PollWorkflowTaskQueueResponse},
         },
     },
@@ -234,7 +234,8 @@ impl ClientWorkerSetImpl {
                     heartbeat_callback,
                     worker.heartbeat_success_callback(),
                     worker.cancel_activity_callback(),
-                ),
+                )
+                .with_workflow_task_notification(worker.workflow_task_notification_callback()),
             );
         }
 
@@ -478,6 +479,15 @@ impl ClientWorkerSet {
             .worker_control_task_queue_enabled(namespace)
     }
 
+    /// Returns whether this worker has an acknowledged heartbeat and can hold task leases.
+    pub fn workflow_task_leases_ready(&self, worker_instance_key: Uuid) -> bool {
+        self.worker_manager
+            .read()
+            .all_workers
+            .get(&worker_instance_key)
+            .is_some_and(|worker| worker.workflow_task_leases_ready())
+    }
+
     #[cfg(test)]
     /// Returns (num_providers, num_buckets), where a bucket key is namespace+task_queue.
     /// There is only one provider per bucket so `num_providers` should be equal to `num_buckets`.
@@ -510,6 +520,11 @@ pub type HeartbeatSuccessCallback = Arc<dyn Fn() + Send + Sync>;
 /// Callback to cancel an activity by task token. Returns true if the activity was found.
 pub type CancelActivityCallback = Arc<dyn Fn(TaskToken) -> bool + Send + Sync>;
 
+/// Sends an attempt-scoped notification and returns a receiver for its acknowledgment.
+pub type WorkflowTaskNotificationCallback = Arc<
+    dyn Fn(WorkflowTaskNotification) -> Option<tokio::sync::oneshot::Receiver<bool>> + Send + Sync,
+>;
+
 /// Bundles all per-worker callbacks registered with the SharedNamespaceWorker.
 #[non_exhaustive]
 pub struct WorkerCallbacks {
@@ -519,6 +534,8 @@ pub struct WorkerCallbacks {
     pub heartbeat_success: Option<HeartbeatSuccessCallback>,
     /// Callback to cancel an activity by task token.
     pub cancel_activity: Option<CancelActivityCallback>,
+    /// Callback for notifications concerning a leased Workflow Task.
+    pub workflow_task_notification: Option<WorkflowTaskNotificationCallback>,
 }
 
 impl WorkerCallbacks {
@@ -532,7 +549,17 @@ impl WorkerCallbacks {
             heartbeat,
             heartbeat_success,
             cancel_activity,
+            workflow_task_notification: None,
         }
+    }
+
+    /// Sets the notification callback without changing the existing callback constructor.
+    pub fn with_workflow_task_notification(
+        mut self,
+        callback: Option<WorkflowTaskNotificationCallback>,
+    ) -> Self {
+        self.workflow_task_notification = callback;
+        self
     }
 }
 
@@ -573,6 +600,16 @@ pub trait ClientWorker: Send + Sync {
 
     /// Returns a callback that can cancel an activity by task token.
     fn cancel_activity_callback(&self) -> Option<CancelActivityCallback>;
+
+    /// Returns the callback for notifications about leased Workflow Tasks.
+    fn workflow_task_notification_callback(&self) -> Option<WorkflowTaskNotificationCallback> {
+        None
+    }
+
+    /// Indicates that this worker has successfully registered its heartbeat.
+    fn workflow_task_leases_ready(&self) -> bool {
+        false
+    }
 
     /// Creates a new worker that implements the [SharedNamespaceWorkerTrait]
     fn new_shared_namespace_worker(

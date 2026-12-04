@@ -82,7 +82,7 @@ use std::{
 };
 use temporalio_client::worker::{
     CancelActivityCallback, ClientWorker, HeartbeatCallback, HeartbeatSuccessCallback,
-    SharedNamespaceWorkerTrait, Slot as SlotTrait,
+    SharedNamespaceWorkerTrait, Slot as SlotTrait, WorkflowTaskNotificationCallback,
 };
 #[cfg(test)]
 use temporalio_common::protos::temporal::api::namespace::v1::NamespaceInfo as ApiNamespaceInfo;
@@ -141,6 +141,11 @@ pub struct WorkerConfig {
     /// and host name is a good default. If set, overrides the identity set (if any) on the client
     /// used by this worker.
     pub client_identity_override: Option<String>,
+    /// Experimental: finish a leased Workflow Task when it has been held this long.
+    pub max_workflow_task_lease_duration: Option<Duration>,
+    /// Experimental: finish a leased Workflow Task after recording this many speculative commands and events.
+    /// If both limits are set, the first one reached wins. If neither is set, leases are disabled.
+    pub max_workflow_task_lease_events: Option<usize>,
     /// If set nonzero, workflows will be cached and sticky task queues will be used, meaning that
     /// history updates are applied incrementally to suspended instances of workflow execution.
     /// Workflows are evicted according to a least-recently-used policy once the cache maximum is
@@ -328,6 +333,11 @@ impl<S: worker_config_builder::IsComplete> WorkerConfigBuilder<S> {
     /// Build and validate the worker configuration
     pub fn build(self) -> Result<WorkerConfig, String> {
         let config = self.build_internal();
+        if config.max_workflow_task_lease_events == Some(0)
+            || config.max_workflow_task_lease_duration == Some(Duration::ZERO)
+        {
+            return Err("Workflow Task lease limits must be positive".to_string());
+        }
         let task_types = &config.task_types;
         if task_types.is_empty() {
             return Err("At least one task type must be enabled in `task_types`".to_string());
@@ -561,7 +571,7 @@ pub(crate) fn resolve_effective_behavior(
 /// effective poller behavior can be resolved once (see [resolve_effective_behavior]).
 struct TaskSubsystems {
     workflows: Option<Workflows>,
-    at_task_mgr: Option<WorkerActivityTasks>,
+    at_task_mgr: Option<Arc<WorkerActivityTasks>>,
     nexus_mgr: Option<NexusManager>,
 }
 
@@ -848,6 +858,8 @@ impl Worker {
         // client-worker registrator can resolve it lazily (the activity task manager doesn't
         // exist until the pollers are built).
         let cancel_activity_slot: Arc<OnceLock<CancelActivityCallback>> = Arc::new(OnceLock::new());
+        let workflow_task_notification_slot: Arc<OnceLock<WorkflowTaskNotificationCallback>> =
+            Arc::new(OnceLock::new());
 
         let deployment_options = match &config.versioning_strategy {
             WorkerVersioningStrategy::WorkerDeploymentBased(opts) => Some(opts.clone()),
@@ -894,6 +906,7 @@ impl Worker {
             slot_provider: provider,
             heartbeat_manager: worker_heartbeat,
             cancel_activity_slot: cancel_activity_slot.clone(),
+            workflow_task_notification_slot: workflow_task_notification_slot.clone(),
             client: RwLock::new(client.clone()),
             namespace_description,
             shared_namespace_worker,
@@ -1055,7 +1068,7 @@ impl Worker {
                     );
                 }
                 let at_task_mgr = act_poller.map(|ap| {
-                    WorkerActivityTasks::new(
+                    Arc::new(WorkerActivityTasks::new(
                         act_slots.clone(),
                         ap,
                         client.clone(),
@@ -1064,7 +1077,7 @@ impl Worker {
                         config.default_heartbeat_throttle_interval,
                         config.graceful_shutdown_period,
                         config.local_timeout_buffer_for_activities,
-                    )
+                    ))
                 });
 
                 if let Some(mgr) = &at_task_mgr {
@@ -1081,7 +1094,7 @@ impl Worker {
                 });
 
                 let workflows = wft_stream.map(|stream| {
-                    Workflows::new(
+                    let workflows = Workflows::new(
                         WorkflowBasics {
                             worker_config: Arc::new(config.clone()),
                             shutdown_token: shutdown_token.child_token(),
@@ -1122,7 +1135,14 @@ impl Worker {
                         worker_telemetry
                             .as_ref()
                             .and_then(|telem| telem.trace_subscriber.clone()),
-                    )
+                    );
+                    if config.max_workflow_task_lease_duration.is_some()
+                        || config.max_workflow_task_lease_events.is_some()
+                    {
+                        let _ = workflow_task_notification_slot
+                            .set(workflows.task_notification_callback());
+                    }
+                    workflows
                 });
                 TaskSubsystems {
                     workflows,
@@ -1404,24 +1424,23 @@ impl Worker {
     pub fn record_activity_heartbeat(&self, details: ActivityHeartbeat) {
         if let Some(at_mgr) = self.task_subsystems.at_task_mgr.as_ref() {
             let tt: TaskToken = details.task_token.clone().into();
-            if tt.is_precommit_activity_task() {
-                at_mgr.record_precommit_heartbeat(&details);
-                if let Some(workflows) = self.task_subsystems.workflows.as_ref()
-                    && let Some((task, payloads)) =
-                        workflows.record_precommit_activity_heartbeat(&tt, details.details)
-                {
-                    let client = self.client.clone();
-                    tokio::spawn(async move {
-                        if let Err(error) =
-                            client.record_activity_heartbeat(task, Some(payloads)).await
-                        {
-                            warn!(?error, "Could not forward precommit activity heartbeat");
-                        }
-                    });
-                }
-                return;
-            }
-            if let Err(e) = at_mgr.record_heartbeat(details) {
+            let report_token = if tt.is_precommit_activity_task() {
+                let Some(token) = self
+                    .task_subsystems
+                    .workflows
+                    .as_ref()
+                    .and_then(|workflows| {
+                        workflows.record_precommit_activity_heartbeat(&tt, &details.details)
+                    })
+                else {
+                    at_mgr.record_precommit_heartbeat(&details);
+                    return;
+                };
+                Some(token)
+            } else {
+                None
+            };
+            if let Err(e) = at_mgr.record_heartbeat(details, report_token) {
                 warn!(task_token = %tt, details = ?e, "Activity heartbeat failed.");
             }
         }
@@ -2255,6 +2274,7 @@ struct ClientWorkerRegistrator {
     /// Slot filled by the deferred poller build with the activity cancellation callback. Shared
     /// with the worker so it can be resolved lazily once the activity task manager is constructed.
     cancel_activity_slot: Arc<OnceLock<CancelActivityCallback>>,
+    workflow_task_notification_slot: Arc<OnceLock<WorkflowTaskNotificationCallback>>,
     client: RwLock<Arc<dyn WorkerClient>>,
     namespace_description: Arc<NamespaceDescriptionSource>,
     shared_namespace_worker: bool,
@@ -2308,6 +2328,19 @@ impl ClientWorker for ClientWorkerRegistrator {
         }))
     }
 
+    fn workflow_task_notification_callback(&self) -> Option<WorkflowTaskNotificationCallback> {
+        let slot = self.workflow_task_notification_slot.clone();
+        Some(Arc::new(move |notification| slot.get()?(notification)))
+    }
+
+    fn workflow_task_leases_ready(&self) -> bool {
+        self.workflow_task_notification_slot.get().is_some()
+            && self
+                .heartbeat_manager
+                .as_ref()
+                .is_some_and(|manager| manager.heartbeat_accepted.load(Ordering::Relaxed))
+    }
+
     fn new_shared_namespace_worker(
         &self,
     ) -> Result<Box<dyn SharedNamespaceWorkerTrait + Send + Sync>, anyhow::Error> {
@@ -2351,6 +2384,7 @@ struct WorkerHeartbeatManager {
     /// Heartbeat callback
     heartbeat_callback: HeartbeatCallback,
     heartbeat_success_callback: HeartbeatSuccessCallback,
+    heartbeat_accepted: Arc<AtomicBool>,
     start_time: Arc<OnceLock<prost_types::Timestamp>>,
 }
 
@@ -2539,7 +2573,10 @@ impl WorkerHeartbeatManager {
             }
             Some(worker_heartbeat)
         });
+        let heartbeat_accepted = Arc::new(AtomicBool::new(false));
+        let accepted = heartbeat_accepted.clone();
         let heartbeat_success_callback: HeartbeatSuccessCallback = Arc::new(move || {
+            accepted.store(true, Ordering::Relaxed);
             // Take the env info because we only care about sending it one time
             environment_info.lock().take();
         });
@@ -2549,6 +2586,7 @@ impl WorkerHeartbeatManager {
             telemetry: telemetry_instance,
             heartbeat_callback: worker_heartbeat_callback,
             heartbeat_success_callback,
+            heartbeat_accepted,
             start_time,
         }
     }

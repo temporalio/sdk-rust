@@ -55,10 +55,12 @@ use temporalio_common::protos::{
         },
         failure::v1::{Failure, failure::FailureInfo},
         history::v1::{
+            ActivityTaskCancelRequestedEventAttributes, ActivityTaskCanceledEventAttributes,
             ActivityTaskCompletedEventAttributes, ActivityTaskFailedEventAttributes,
             ActivityTaskScheduledEventAttributes, ActivityTaskStartedEventAttributes, HistoryEvent,
             TimerFiredEventAttributes, TimerStartedEventAttributes, history_event,
         },
+        worker::v1::workflow_task_notification::Reason as TaskNotificationReason,
         workflowservice::v1::{
             PollActivityTaskQueueResponse, WorkflowTaskCommandOrEvent,
             workflow_task_command_or_event,
@@ -127,7 +129,7 @@ pub(super) struct ManagedRun {
     activity_tasks_handle: Option<crate::worker::activities::ActivitiesFromWFTsHandle>,
     precommit_activities: super::PrecommitActivityRoutes,
     ordered_journal: Vec<WorkflowTaskCommandOrEvent>,
-    local_timers: HashMap<i64, i64>,
+    local_timers: HashMap<i64, tokio_util::task::AbortOnDropHandle<()>>,
     activation_offset: Duration,
     local_flush_pending: bool,
 }
@@ -260,6 +262,7 @@ impl ManagedRun {
             started_event_id: work.update.wft_started_id,
             started_time: work.started_time,
             workflow_history_format,
+            workflow_task_lease_enabled: work.workflow_task_lease_enabled,
             previous_started_event_id: work.update.previous_wft_started_id,
             task_token: work.task_token,
             wf_id: work.execution.workflow_id.clone(),
@@ -287,11 +290,33 @@ impl ManagedRun {
             pending_queries.push(lq);
         }
 
+        let lease_timer = if work.workflow_task_lease_enabled
+            && let Some(duration) = self.config.max_workflow_task_lease_duration
+            && let Some(deadline) = start_time.checked_add(duration)
+        {
+            let tx = self.local_tx.clone();
+            let flush = LocalTimerFlushMsg {
+                run_id: self.run_id().to_owned(),
+                task_token: wft_info.task_token.clone(),
+            };
+            Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+                async move {
+                    tokio::time::sleep_until(deadline.into()).await;
+                    let _ = tx.send(LocalInput {
+                        input: LocalInputs::LocalTimerFlush(flush),
+                        span: Span::current(),
+                    });
+                },
+            )))
+        } else {
+            None
+        };
         self.paginator = Some(pwft.paginator);
         self.wft = Some(OutstandingTask {
             info: wft_info,
             pending_queries,
             start_time,
+            _lease_timer: lease_timer,
             permit: pwft.permit,
         });
         if let Some(waiting) = self.waiting_on_la.as_mut() {
@@ -338,7 +363,9 @@ impl ManagedRun {
                     lawait.hb_timeout_handle.abort();
                     lawait.hb_timeout_handle = sink_heartbeat_timeout_start(
                         self.wfm.machines.run_id.clone(),
-                        self.local_activity_request_sink.as_deref(),
+                        self.local_activity_request_sink
+                            .as_deref()
+                            .filter(|_| !work.workflow_task_lease_enabled),
                         start_time,
                         lawait.wft_timeout,
                     );
@@ -416,10 +443,10 @@ impl ManagedRun {
             return Ok(None);
         }
 
-        if self.wft.is_none() {
+        let Some(task) = self.wft.as_ref() else {
             // It doesn't make sense to do workflow work unless we have a WFT
             return Ok(None);
-        }
+        };
 
         if self.wfm.machines.activation_needed() && !self.am_broken {
             Ok(Some(ActivationOrAuto::LangActivation(
@@ -449,10 +476,15 @@ impl ManagedRun {
                     )));
                 }
             }
-            if self
-                .waiting_on_la
-                .as_ref()
-                .is_some_and(|waiting| waiting.heartbeat_timeout_pending)
+            if (self.local_flush_pending
+                && !self.precommit_activities.lock().values().any(|route| {
+                    route.workflow_task_token == task.info.task_token
+                        && matches!(route.phase, super::PrecommitActivityPhase::CompletedQueued)
+                }))
+                || self
+                    .waiting_on_la
+                    .as_ref()
+                    .is_some_and(|waiting| waiting.heartbeat_timeout_pending)
             {
                 Ok(Some(ActivationOrAuto::Autocomplete {
                     run_id: self.run_id().to_string(),
@@ -502,7 +534,7 @@ impl ManagedRun {
                 entry.start_time,
             )
         } else {
-            if !activation_was_only_eviction {
+            if !activation_was_only_eviction && !self.am_broken {
                 // Not an error if this was an eviction, since it's normal to issue eviction
                 // activations without an associated workflow task in that case.
                 dbg_panic!(
@@ -862,7 +894,13 @@ impl ManagedRun {
         else {
             return Ok(false);
         };
-        let budget = timeout.mul_f32(WFT_HEARTBEAT_TIMEOUT_FRACTION);
+        let budget = if task.info.workflow_task_lease_enabled {
+            self.config
+                .max_workflow_task_lease_duration
+                .unwrap_or(Duration::MAX)
+        } else {
+            timeout.mul_f32(WFT_HEARTBEAT_TIMEOUT_FRACTION)
+        };
         let Some(budget) =
             local_execution::local_activity_budget(budget, task.start_time.elapsed())
         else {
@@ -883,7 +921,7 @@ impl ManagedRun {
         let workflow_type = self.wfm.machines.workflow_type.clone();
         let task_token = task.info.task_token.clone();
         let start_time = task.start_time;
-        if self.ordered_journal.is_empty() {
+        if !task.info.workflow_task_lease_enabled && self.ordered_journal.is_empty() {
             let tx = self.local_tx.clone();
             let flush = LocalTimerFlushMsg {
                 run_id: run_id.clone(),
@@ -909,6 +947,7 @@ impl ManagedRun {
             let scheduled_id = self.wfm.machines.last_processed_event + 1;
             let event_time: Timestamp = (task_started + self.activation_offset).into();
             self.ordered_journal.push(WorkflowTaskCommandOrEvent {
+                cancel_activity_scheduled_command_position: 0,
                 value: Some(workflow_task_command_or_event::Value::Command(
                     command.clone(),
                 )),
@@ -943,6 +982,7 @@ impl ManagedRun {
                 ..Default::default()
             })?;
             let mut token_bytes = run_id.as_bytes().to_vec();
+            token_bytes.extend(task.info.task_token.clone().into_inner());
             token_bytes.extend(position.to_le_bytes());
             let local_token = TaskToken::new_precommit_activity_token(token_bytes);
             let (token_binding, _) = tokio::sync::watch::channel(None);
@@ -982,6 +1022,7 @@ impl ManagedRun {
                     workflow_task_token: task.info.task_token.clone(),
                     scheduled_command_position: position,
                     optimistic_scheduled_event_id: scheduled_id,
+                    cancel_request: None,
                     started_offset: start_time.elapsed(),
                     workflow_task_started: start_time,
                     workflow_task_budget: budget,
@@ -992,7 +1033,7 @@ impl ManagedRun {
                     next_attempt_schedule_offset: None,
                     phase: super::PrecommitActivityPhase::Running,
                     token_binding,
-                    last_heartbeat_details: None,
+                    last_heartbeat: None,
                 },
             );
             handle.add_tasks([TrackedPermittedTqResp {
@@ -1030,7 +1071,13 @@ impl ManagedRun {
         else {
             return Ok(false);
         };
-        let budget = timeout.mul_f32(WFT_HEARTBEAT_TIMEOUT_FRACTION);
+        let budget = if task.info.workflow_task_lease_enabled {
+            self.config
+                .max_workflow_task_lease_duration
+                .unwrap_or(Duration::MAX)
+        } else {
+            timeout.mul_f32(WFT_HEARTBEAT_TIMEOUT_FRACTION)
+        };
         let remaining = local_execution::local_timer_remaining(budget, task.start_time.elapsed());
         if commands
             .iter()
@@ -1043,7 +1090,7 @@ impl ManagedRun {
         let task_started = task.info.started_time.expect("checked above");
         let run_id = self.run_id().to_string();
         let start_time = task.start_time;
-        if self.ordered_journal.is_empty() {
+        if !task.info.workflow_task_lease_enabled && self.ordered_journal.is_empty() {
             let tx = self.local_tx.clone();
             let flush = LocalTimerFlushMsg {
                 run_id: run_id.clone(),
@@ -1070,6 +1117,7 @@ impl ManagedRun {
             let started_event_id = self.wfm.machines.last_processed_event + 1;
             let event_time: Timestamp = (task_started + self.activation_offset).into();
             self.ordered_journal.push(WorkflowTaskCommandOrEvent {
+                cancel_activity_scheduled_command_position: 0,
                 value: Some(workflow_task_command_or_event::Value::Command(
                     command.clone(),
                 )),
@@ -1092,7 +1140,6 @@ impl ManagedRun {
                 )),
                 ..Default::default()
             })?;
-            self.local_timers.insert(command_position, started_event_id);
             let tx = self.local_tx.clone();
             let fired = LocalTimerFiredMsg {
                 run_id: run_id.clone(),
@@ -1101,13 +1148,17 @@ impl ManagedRun {
                 started_event_id,
                 command_position,
             };
-            tokio::spawn(async move {
+            let timer = tokio::spawn(async move {
                 tokio::time::sleep(duration).await;
                 let _ = tx.send(LocalInput {
                     input: LocalInputs::LocalTimerFired(fired),
                     span: Span::current(),
                 });
             });
+            self.local_timers.insert(
+                command_position,
+                tokio_util::task::AbortOnDropHandle::new(timer),
+            );
         }
         Ok(true)
     }
@@ -1117,7 +1168,7 @@ impl ManagedRun {
             .wft
             .as_ref()
             .is_none_or(|task| task.info.task_token != fired.task_token)
-            || self.local_timers.remove(&fired.command_position) != Some(fired.started_event_id)
+            || self.local_timers.remove(&fired.command_position).is_none()
         {
             return None;
         }
@@ -1135,6 +1186,7 @@ impl ManagedRun {
                 started_event_id: fired.command_position,
             };
             self.ordered_journal.push(WorkflowTaskCommandOrEvent {
+                cancel_activity_scheduled_command_position: 0,
                 value: Some(workflow_task_command_or_event::Value::Event(HistoryEvent {
                     event_id: request_position,
                     event_type: EventType::TimerFired as i32,
@@ -1162,9 +1214,75 @@ impl ManagedRun {
                 ..Default::default()
             })?;
             self.activation_offset = offset;
+            self.check_workflow_task_lease_event_limit();
             Ok(None)
         })();
         self.update_to_acts(result.map(Into::into).map_err(Into::into))
+    }
+
+    fn cancel_precommit_activities(&mut self) -> Result<()> {
+        let Some(task) = self.wft.as_ref() else {
+            return Ok(());
+        };
+        let Some(task_started) = task.info.started_time else {
+            return Ok(());
+        };
+        let commands = self.wfm.machines.get_commands().collect::<Vec<_>>();
+        for mut command in commands {
+            let Some(command::Attributes::RequestCancelActivityTaskCommandAttributes(attrs)) =
+                command.attributes.as_mut()
+            else {
+                break;
+            };
+            let scheduled_event_id = attrs.scheduled_event_id;
+            let request_id = self.wfm.machines.last_processed_event + 1;
+            let request_position = self.ordered_journal.len() as i64 + 1;
+            let mut routes = self.precommit_activities.lock();
+            let Some((token, route)) = routes.iter_mut().find(|(_, route)| {
+                route.workflow_task_token == task.info.task_token
+                    && route.optimistic_scheduled_event_id == scheduled_event_id
+                    && matches!(
+                        route.phase,
+                        super::PrecommitActivityPhase::Running
+                            | super::PrecommitActivityPhase::CompletedQueued
+                            | super::PrecommitActivityPhase::Flushing
+                    )
+            }) else {
+                break;
+            };
+            route.cancel_request = Some((request_position, request_id));
+            let scheduled_position = route.scheduled_command_position;
+            let token = token.clone();
+            drop(routes);
+            attrs.scheduled_event_id = 0;
+            self.ordered_journal.push(WorkflowTaskCommandOrEvent {
+                value: Some(workflow_task_command_or_event::Value::Command(command)),
+                elapsed_since_task_delivery: Some(
+                    self.activation_offset
+                        .try_into()
+                        .expect("Workflow Task elapsed time fits protobuf duration"),
+                ),
+                cancel_activity_scheduled_command_position: scheduled_position,
+            });
+            self.wfm.machines.apply_optimistic_event(HistoryEvent {
+                event_id: request_id,
+                event_type: EventType::ActivityTaskCancelRequested as i32,
+                event_time: Some((task_started + self.activation_offset).into()),
+                attributes: Some(
+                    history_event::Attributes::ActivityTaskCancelRequestedEventAttributes(
+                        ActivityTaskCancelRequestedEventAttributes {
+                            scheduled_event_id,
+                            ..Default::default()
+                        },
+                    ),
+                ),
+                ..Default::default()
+            })?;
+            if let Some(handle) = self.activity_tasks_handle.as_ref() {
+                handle.cancel_speculative_activity(token, false);
+            }
+        }
+        Ok(())
     }
 
     fn retry_precommit_activity(
@@ -1176,6 +1294,9 @@ impl ManagedRun {
         let Some(route) = routes.get_mut(&completed.local_task_token) else {
             return Ok(false);
         };
+        if route.cancel_request.is_some() {
+            return Ok(false);
+        }
         let policy = ValidatedRetryPolicy::from_proto_with_defaults(
             route.task.retry_policy.clone().unwrap_or_default(),
         );
@@ -1286,9 +1407,14 @@ impl ManagedRun {
                 .info
                 .started_time
                 .expect("local activity requires task time");
+            // Starts are journaled at completion, so their observed offsets may predate
+            // results already in the journal (including the winner of an activity race).
+            let started_offset = completed.started_offset.max(self.activation_offset);
+            let completed_offset = completed.completed_offset.max(started_offset);
             let started_position = self.ordered_journal.len() as i64 + 1;
             let started_id = self.wfm.machines.last_processed_event + 1;
             self.ordered_journal.push(WorkflowTaskCommandOrEvent {
+                cancel_activity_scheduled_command_position: 0,
                 value: Some(workflow_task_command_or_event::Value::Event(HistoryEvent {
                     event_id: started_position,
                     event_type: EventType::ActivityTaskStarted as i32,
@@ -1304,8 +1430,7 @@ impl ManagedRun {
                     ..Default::default()
                 })),
                 elapsed_since_task_delivery: Some(
-                    completed
-                        .started_offset
+                    started_offset
                         .try_into()
                         .expect("Workflow Task elapsed time fits protobuf duration"),
                 ),
@@ -1313,7 +1438,7 @@ impl ManagedRun {
             self.wfm.machines.apply_optimistic_event(HistoryEvent {
                 event_id: started_id,
                 event_type: EventType::ActivityTaskStarted as i32,
-                event_time: Some((task_started + completed.started_offset).into()),
+                event_time: Some((task_started + started_offset).into()),
                 attributes: Some(
                     history_event::Attributes::ActivityTaskStartedEventAttributes(
                         ActivityTaskStartedEventAttributes {
@@ -1379,6 +1504,46 @@ impl ManagedRun {
                         ),
                     )
                 }
+                aer::Status::Cancelled(cancelled) => {
+                    let (request_position, request_id) = self
+                        .precommit_activities
+                        .lock()
+                        .get(&completed.local_task_token)
+                        .and_then(|route| route.cancel_request)
+                        .ok_or_else(|| {
+                            WFMachinesError::Fatal(
+                                "Speculative activity has no cancel request".into(),
+                            )
+                        })?;
+                    let details =
+                        cancelled
+                            .failure
+                            .and_then(|failure| match failure.failure_info {
+                                Some(FailureInfo::CanceledFailureInfo(info)) => info.details,
+                                _ => None,
+                            });
+                    (
+                        EventType::ActivityTaskCanceled,
+                        history_event::Attributes::ActivityTaskCanceledEventAttributes(
+                            ActivityTaskCanceledEventAttributes {
+                                scheduled_event_id: completed.scheduled_command_position,
+                                started_event_id: started_position,
+                                latest_cancel_requested_event_id: request_position,
+                                details: details.clone(),
+                                ..Default::default()
+                            },
+                        ),
+                        history_event::Attributes::ActivityTaskCanceledEventAttributes(
+                            ActivityTaskCanceledEventAttributes {
+                                scheduled_event_id: completed.optimistic_scheduled_event_id,
+                                started_event_id: started_id,
+                                latest_cancel_requested_event_id: request_id,
+                                details,
+                                ..Default::default()
+                            },
+                        ),
+                    )
+                }
                 _ => {
                     return Err(WFMachinesError::Fatal(
                         "unsupported precommit activity completion".into(),
@@ -1386,6 +1551,7 @@ impl ManagedRun {
                 }
             };
             self.ordered_journal.push(WorkflowTaskCommandOrEvent {
+                cancel_activity_scheduled_command_position: 0,
                 value: Some(workflow_task_command_or_event::Value::Event(HistoryEvent {
                     event_id: completed_position,
                     event_type: event_type as i32,
@@ -1393,8 +1559,7 @@ impl ManagedRun {
                     ..Default::default()
                 })),
                 elapsed_since_task_delivery: Some(
-                    completed
-                        .completed_offset
+                    completed_offset
                         .try_into()
                         .expect("Workflow Task elapsed time fits protobuf duration"),
                 ),
@@ -1402,16 +1567,19 @@ impl ManagedRun {
             self.wfm.machines.apply_optimistic_event(HistoryEvent {
                 event_id: self.wfm.machines.last_processed_event + 1,
                 event_type: event_type as i32,
-                event_time: Some((task_started + completed.completed_offset).into()),
+                event_time: Some((task_started + completed_offset).into()),
                 attributes: Some(optimistic_attributes),
                 ..Default::default()
             })?;
-            self.activation_offset = completed.completed_offset;
+            self.activation_offset = completed_offset;
             self.precommit_activities
                 .lock()
                 .remove(&completed.local_task_token);
             Ok(None)
         })();
+        if result.is_ok() {
+            self.check_workflow_task_lease_event_limit();
+        }
         let action = self.update_to_acts(result.map(Into::into).map_err(Into::into));
         if self.local_flush_pending && action.is_none() && self.activation.is_none() {
             self.update_to_acts(Ok(Some(ActivationOrAuto::Autocomplete {
@@ -1423,34 +1591,102 @@ impl ManagedRun {
         }
     }
 
+    fn check_workflow_task_lease_event_limit(&self) {
+        if let Some(task) = self.wft.as_ref()
+            && !self.local_flush_pending
+            && self.workflow_task_lease_event_limit_reached()
+        {
+            let _ = self.local_tx.send(LocalInput {
+                input: LocalInputs::LocalTimerFlush(LocalTimerFlushMsg {
+                    run_id: self.run_id().to_owned(),
+                    task_token: task.info.task_token.clone(),
+                }),
+                span: Span::current(),
+            });
+        }
+    }
+
+    fn workflow_task_lease_event_limit_reached(&self) -> bool {
+        self.wft
+            .as_ref()
+            .is_some_and(|task| task.info.workflow_task_lease_enabled)
+            && self
+                .config
+                .max_workflow_task_lease_events
+                .is_some_and(|limit| self.ordered_journal.len() >= limit)
+    }
+
     pub(super) fn local_timer_flush(&mut self, flush: LocalTimerFlushMsg) -> RunUpdateAct {
         if self
             .wft
             .as_ref()
             .is_none_or(|task| task.info.task_token != flush.task_token)
-            || self.ordered_journal.is_empty()
+            || (self.ordered_journal.is_empty()
+                && !self
+                    .wft
+                    .as_ref()
+                    .is_some_and(|task| task.info.workflow_task_lease_enabled))
         {
             return None;
         }
-        self.local_flush_pending = true;
-        let mut routes = self.precommit_activities.lock();
-        let mut queued_completion = false;
-        for route in routes.values_mut().filter(|route| {
-            route.run_id == flush.run_id && route.workflow_task_token == flush.task_token
-        }) {
-            queued_completion |= local_execution::flush_route_phase(&mut route.phase);
-        }
-        drop(routes);
-        if queued_completion {
-            return None;
-        }
-        if self.activation.is_some() {
+        if self.begin_local_flush(&flush.task_token) || self.activation.is_some() {
             return None;
         }
         self.update_to_acts(Ok(Some(ActivationOrAuto::Autocomplete {
             run_id: flush.run_id,
         })
         .into()))
+    }
+
+    fn begin_local_flush(&mut self, task_token: &TaskToken) -> bool {
+        self.local_flush_pending = true;
+        if let Some(waiting) = self.waiting_on_la.as_mut() {
+            waiting.hb_timeout_handle.abort();
+            waiting.heartbeat_timeout_pending = true;
+        }
+        let mut routes = self.precommit_activities.lock();
+        let mut queued_completion = false;
+        for route in routes
+            .values_mut()
+            .filter(|route| &route.workflow_task_token == task_token)
+        {
+            queued_completion |= local_execution::flush_route_phase(&mut route.phase);
+        }
+        queued_completion
+    }
+
+    pub(super) fn task_notification(&mut self, reason: TaskNotificationReason) -> RunUpdateAct {
+        let task = self.wft.as_ref()?;
+        match reason {
+            TaskNotificationReason::ExternalWorkPending => {
+                self.local_timer_flush(LocalTimerFlushMsg {
+                    run_id: self.run_id().to_owned(),
+                    task_token: task.info.task_token.clone(),
+                })
+            }
+            TaskNotificationReason::TaskInvalidated => {
+                self.am_broken = true;
+                self.wft.take();
+                self.ordered_journal.clear();
+                self.local_timers.clear();
+                self.precommit_activities.lock().retain(|token, route| {
+                    let keep = route.run_id != self.wfm.machines.run_id
+                        || matches!(route.phase, super::PrecommitActivityPhase::Bound(_));
+                    if !keep && let Some(handle) = self.activity_tasks_handle.as_ref() {
+                        handle.cancel_speculative_activity(token.clone(), true);
+                    }
+                    keep
+                });
+                self.request_eviction(RequestEvictMsg {
+                    run_id: self.run_id().to_owned(),
+                    message: "Server invalidated the leased Workflow Task".to_owned(),
+                    reason: EvictionReason::TaskNotFound,
+                    auto_reply_fail: None,
+                })
+                .into_run_update_resp()
+            }
+            TaskNotificationReason::Unspecified => None,
+        }
     }
 
     fn process_completion(&mut self, completion: RunActivationCompletion) -> RunUpdateAct {
@@ -1513,6 +1749,9 @@ impl ManagedRun {
             let mut new_local_acts = self.wfm.drain_queued_local_activities();
             self.stamp_dispatching_task(&mut new_local_acts);
             self.sink_la_requests(new_local_acts)?;
+            if !self.wfm.machines.replaying && !self.ordered_journal.is_empty() {
+                self.cancel_precommit_activities()?;
+            }
             local_activities_started = self.try_start_local_activities()?;
             local_timers_started = self.try_start_local_timers()?;
 
@@ -1539,7 +1778,26 @@ impl ManagedRun {
                 if let Some(waiting) = self.waiting_on_la.take() {
                     waiting.hb_timeout_handle.abort();
                 }
-                if local_timers_started || local_activities_started {
+                let waiting_on_speculation = !self.local_flush_pending
+                    && self.wfm.machines.get_commands().next().is_none()
+                    && self.wft.as_ref().is_some_and(|task| {
+                        !self.local_timers.is_empty()
+                            || self.precommit_activities.lock().values().any(|route| {
+                                route.workflow_task_token == task.info.task_token
+                                    && matches!(
+                                        route.phase,
+                                        super::PrecommitActivityPhase::Running
+                                            | super::PrecommitActivityPhase::CompletedQueued
+                                            | super::PrecommitActivityPhase::RetryDelay
+                                    )
+                            })
+                    });
+                let wait = if self.workflow_task_lease_event_limit_reached() {
+                    self.begin_local_flush(&data.task_token)
+                } else {
+                    local_timers_started || local_activities_started || waiting_on_speculation
+                };
+                if wait {
                     return Ok(Some(FulfillableActivationComplete {
                         result: ActivationCompleteResult {
                             outcome: ActivationCompleteOutcome::DoNothing,
@@ -1587,7 +1845,12 @@ impl ManagedRun {
                         wft_timeout,
                         hb_timeout_handle: sink_heartbeat_timeout_start(
                             self.run_id().to_string(),
-                            self.local_activity_request_sink.as_deref(),
+                            self.local_activity_request_sink.as_deref().filter(|_| {
+                                !self
+                                    .wft
+                                    .as_ref()
+                                    .is_some_and(|task| task.info.workflow_task_lease_enabled)
+                            }),
                             start_t,
                             wft_timeout,
                         ),
@@ -2021,6 +2284,8 @@ impl ManagedRun {
             };
 
             let attempt = self.wft.as_ref().map(|t| t.info.attempt).unwrap_or(1);
+            // A pending timer is server-owned once its start is in the submitted journal.
+            self.local_timers.clear();
             ActivationCompleteOutcome::ReportWFTSuccess(ServerCommandsWithWorkflowInfo {
                 task_token: data.task_token,
                 workflow_id,

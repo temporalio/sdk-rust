@@ -78,7 +78,7 @@ impl HistoryUpdate {
 
     pub(crate) fn skip_events_through(&mut self, event_id: i64) {
         let mut remaining = Vec::new();
-        while let Some(event) = self.events.next() {
+        for event in self.events.by_ref() {
             if event.event_id > event_id {
                 remaining.push(event);
             }
@@ -179,6 +179,7 @@ impl HistoryPaginator {
             attempt: wft.attempt,
             started_time: wft.started_time,
             workflow_history_format: wft.workflow_history_format,
+            workflow_task_lease_enabled: wft.workflow_task_lease_enabled,
             execution: wft.workflow_execution,
             workflow_type: wft.workflow_type,
             legacy_query: wft.legacy_query,

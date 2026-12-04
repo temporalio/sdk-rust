@@ -1,8 +1,8 @@
 use crate::{
     common::{
         ActivationAssertionsInterceptor, CLI_VERSION_OVERRIDE_ENV_VAR, CoreWfStarter,
-        INTEG_CLIENT_IDENTITY, WorkflowHandleExt, activity_functions::StdActivities, eventually,
-        init_core_and_create_wf, init_integ_telem,
+        FailOnNondeterminismInterceptor, INTEG_CLIENT_IDENTITY, WorkflowHandleExt,
+        activity_functions::StdActivities, eventually, init_core_and_create_wf, init_integ_telem,
     },
     shared_tests,
 };
@@ -18,8 +18,8 @@ use std::{
     time::Duration,
 };
 use temporalio_client::{
-    ActivityIdentifier, UntypedWorkflow, WorkflowExecuteUpdateOptions, WorkflowSignalOptions,
-    WorkflowStartOptions, WorkflowTerminateOptions,
+    ActivityIdentifier, UntypedWorkflow, WorkflowExecuteUpdateOptions, WorkflowGetResultOptions,
+    WorkflowSignalOptions, WorkflowStartOptions, WorkflowTerminateOptions,
 };
 
 use temporalio_common::{
@@ -53,7 +53,8 @@ use temporalio_common::{
 use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::{
     ActivityExecutionError, ActivityOptions, CancellableFuture, LocalActivityOptions, RetryState,
-    SyncWorkflowContext, TimeoutType, TimerOptions, WorkflowContext, WorkflowResult,
+    SyncWorkflowContext, TimeoutType, TimerOptions, WorkflowContext, WorkflowContextView,
+    WorkflowResult,
     activities::{ActivityContext, ActivityError},
     interceptors::{
         ActivityInboundInterceptor, ExecuteActivityInput, ExecuteActivityOutput,
@@ -62,7 +63,7 @@ use temporalio_sdk::{
     runtime::{AutoscalingOptions, PollerBehavior},
 };
 use temporalio_sdk_core::{
-    prost_dur,
+    CoreRuntime, RuntimeOptions, prost_dur,
     replay::{DEFAULT_ACTIVITY_TYPE, DEFAULT_WORKFLOW_TYPE, TestHistoryBuilder, canned_histories},
     test_help::{
         MockPollCfg, ResponseType, WorkerExt, WorkerTestHelpers, mock_worker_client,
@@ -261,6 +262,7 @@ async fn activity_local_sleep_activity_use_one_workflow_task() {
 struct HeldPrecommitActivity {
     started: Arc<Notify>,
     release: Arc<Notify>,
+    cancelled: Arc<Notify>,
     executions: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -271,7 +273,13 @@ impl HeldPrecommitActivity {
         self.executions.fetch_add(1, Ordering::SeqCst);
         ctx.record_heartbeat("before handoff").await?;
         self.started.notify_one();
-        self.release.notified().await;
+        tokio::select! {
+            _ = self.release.notified() => {}
+            _ = ctx.cancelled() => {
+                self.cancelled.notify_one();
+                return Err(ActivityError::cancelled());
+            }
+        }
         ctx.record_heartbeat("after handoff").await?;
         Ok(())
     }
@@ -295,6 +303,246 @@ impl HandoffPrecommitActivity {
         .await?;
         Ok(())
     }
+
+    #[signal]
+    fn wake(&mut self, _ctx: &mut SyncWorkflowContext<Self>) {}
+
+    #[query]
+    fn ready(&self, _ctx: &WorkflowContextView) -> bool {
+        true
+    }
+
+    #[update]
+    fn update_ready(&mut self, _ctx: &mut SyncWorkflowContext<Self>) -> bool {
+        true
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeasedTaskTrigger {
+    Duration,
+    Events,
+    Signal,
+    Query,
+    Update,
+    Termination,
+    WorkflowTimeout,
+    NoOptIn,
+}
+
+#[tokio::test]
+async fn workflow_task_lease_duration_extends_original_timeout() {
+    check_workflow_task_lease(LeasedTaskTrigger::Duration).await;
+}
+
+#[tokio::test]
+async fn workflow_task_lease_event_limit_wins_over_duration() {
+    check_workflow_task_lease(LeasedTaskTrigger::Events).await;
+}
+
+#[tokio::test]
+async fn workflow_task_lease_signal_requests_commit() {
+    check_workflow_task_lease(LeasedTaskTrigger::Signal).await;
+}
+
+#[tokio::test]
+async fn workflow_task_lease_query_requests_commit() {
+    check_workflow_task_lease(LeasedTaskTrigger::Query).await;
+}
+
+#[tokio::test]
+async fn workflow_task_lease_update_requests_commit() {
+    check_workflow_task_lease(LeasedTaskTrigger::Update).await;
+}
+
+#[tokio::test]
+async fn workflow_task_lease_termination_discards_speculative_work() {
+    check_workflow_task_lease(LeasedTaskTrigger::Termination).await;
+}
+
+#[tokio::test]
+async fn workflow_task_lease_workflow_timeout_discards_speculative_work() {
+    check_workflow_task_lease(LeasedTaskTrigger::WorkflowTimeout).await;
+}
+
+#[tokio::test]
+async fn workflow_task_lease_preserves_timeout_for_workflows_without_opt_in() {
+    check_workflow_task_lease(LeasedTaskTrigger::NoOptIn).await;
+}
+
+async fn check_workflow_task_lease(trigger: LeasedTaskTrigger) {
+    let runtime = CoreRuntime::new_assume_tokio(
+        RuntimeOptions::builder()
+            .heartbeat_interval(Some(Duration::from_secs(1)))
+            .build()
+            .unwrap(),
+    )
+    .unwrap();
+    let mut starter = CoreWfStarter::new_with_runtime("workflow_task_lease", runtime);
+    starter.workflow_options.task_timeout = Some(Duration::from_secs(1));
+    starter.workflow_options.use_workflow_task_lease = trigger != LeasedTaskTrigger::NoOptIn;
+    if trigger == LeasedTaskTrigger::WorkflowTimeout {
+        starter.workflow_options.run_timeout = Some(Duration::from_secs(4));
+    }
+    starter.sdk_config.max_workflow_task_lease_duration =
+        Some(if trigger == LeasedTaskTrigger::Duration {
+            Duration::from_secs(4)
+        } else {
+            Duration::from_secs(30)
+        });
+    starter.sdk_config.max_workflow_task_lease_events = match trigger {
+        LeasedTaskTrigger::Duration => Some(100),
+        LeasedTaskTrigger::Events => Some(1),
+        _ => None,
+    };
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let cancelled = Arc::new(Notify::new());
+    let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    starter
+        .sdk_config
+        .register_activities(HeldPrecommitActivity {
+            started: started.clone(),
+            release: release.clone(),
+            cancelled: cancelled.clone(),
+            executions: executions.clone(),
+        })
+        .register_workflow::<HandoffPrecommitActivity>()
+        .unwrap();
+    let mut worker = starter.worker().await;
+    let core = worker.core_worker();
+    let client = starter.get_core_client().await;
+    let workers = client.connection().workers();
+    // Start heartbeats without issuing a Workflow Task poll that could land before registration.
+    tokio::select! {
+        task = core.poll_activity_task() => panic!("unexpected activity task: {task:?}"),
+        ready = eventually(|| async {
+            if workers.workflow_task_leases_ready(core.worker_instance_key())
+                && workers.worker_control_task_queue_enabled(&temporalio_client::NamespacedClient::namespace(&client))
+            {
+                Ok(())
+            } else {
+                Err(anyhow!("worker is not ready to receive leased Workflow Tasks"))
+            }
+        }, Duration::from_secs(10)) => ready.unwrap(),
+    }
+    let handle = client
+        .start_workflow(
+            HandoffPrecommitActivity::run,
+            (),
+            starter.workflow_options.clone(),
+        )
+        .await
+        .unwrap();
+    let shutdown = worker.inner_mut().shutdown_handle();
+    let driver = async {
+        started.notified().await;
+        match trigger {
+            LeasedTaskTrigger::Duration => {
+                // Observe the still-open task after the original server timeout would have fired.
+                sleep(Duration::from_secs(2)).await;
+                let events = handle
+                    .fetch_history(Default::default())
+                    .into_events()
+                    .await
+                    .unwrap();
+                assert!(!events.iter().any(|event| matches!(
+                    event.event_type(),
+                    EventType::WorkflowTaskCompleted | EventType::WorkflowTaskTimedOut
+                )));
+            }
+            LeasedTaskTrigger::Events | LeasedTaskTrigger::NoOptIn => {}
+            LeasedTaskTrigger::Signal => {
+                handle
+                    .signal(HandoffPrecommitActivity::wake, (), Default::default())
+                    .await
+                    .unwrap();
+            }
+            LeasedTaskTrigger::Query => {
+                assert!(
+                    tokio::time::timeout(
+                        Duration::from_secs(8),
+                        handle.query(HandoffPrecommitActivity::ready, (), Default::default())
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap()
+                );
+            }
+            LeasedTaskTrigger::Update => {
+                assert!(
+                    tokio::time::timeout(
+                        Duration::from_secs(8),
+                        handle.execute_update(
+                            HandoffPrecommitActivity::update_ready,
+                            (),
+                            WorkflowExecuteUpdateOptions::default(),
+                        ),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap()
+                );
+            }
+            LeasedTaskTrigger::Termination | LeasedTaskTrigger::WorkflowTimeout => {
+                if trigger == LeasedTaskTrigger::Termination {
+                    handle
+                        .terminate(WorkflowTerminateOptions::default())
+                        .await
+                        .unwrap();
+                }
+                tokio::time::timeout(Duration::from_secs(8), cancelled.notified())
+                    .await
+                    .unwrap();
+                let events = handle
+                    .fetch_history(Default::default())
+                    .into_events()
+                    .await
+                    .unwrap();
+                assert!(
+                    !events
+                        .iter()
+                        .any(|event| event.event_type() == EventType::ActivityTaskScheduled)
+                );
+                let expected = if trigger == LeasedTaskTrigger::Termination {
+                    EventType::WorkflowExecutionTerminated
+                } else {
+                    EventType::WorkflowExecutionTimedOut
+                };
+                assert_eq!(events.last().unwrap().event_type(), expected);
+                shutdown();
+                return;
+            }
+        }
+        eventually(
+            || async {
+                let events = handle
+                    .fetch_history(Default::default())
+                    .into_events()
+                    .await?;
+                if events
+                    .iter()
+                    .any(|event| event.event_type() == EventType::WorkflowTaskCompleted)
+                {
+                    Ok(())
+                } else {
+                    Err(anyhow!("leased task has not committed"))
+                }
+            },
+            Duration::from_secs(8),
+        )
+        .await
+        .unwrap();
+        release.notify_one();
+        handle
+            .get_result(WorkflowGetResultOptions::default())
+            .await
+            .unwrap();
+        shutdown();
+    };
+    let ((), result) = join!(driver, worker.inner_mut().run());
+    result.unwrap();
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -310,6 +558,7 @@ async fn running_precommit_activity_continues_after_workflow_task_flush() {
         .register_activities(HeldPrecommitActivity {
             started: started.clone(),
             release: release.clone(),
+            cancelled: Arc::new(Notify::new()),
             executions: executions.clone(),
         })
         .register_workflow::<HandoffPrecommitActivity>()
@@ -380,6 +629,327 @@ async fn running_precommit_activity_continues_after_workflow_task_flush() {
             .filter(|event| event.event_type() == EventType::ActivityTaskCompleted)
             .count(),
         1
+    );
+}
+
+struct CancelAfterHandoffActivity {
+    started: Arc<Notify>,
+    cancel_committed: Arc<Notify>,
+}
+
+#[activities]
+impl CancelAfterHandoffActivity {
+    #[activity]
+    async fn held(self: Arc<Self>, ctx: ActivityContext) -> Result<(), ActivityError> {
+        ctx.record_heartbeat("before handoff").await?;
+        self.started.notify_one();
+        self.cancel_committed.notified().await;
+        ctx.record_heartbeat("after cancel request").await?;
+        ctx.cancelled().await;
+        Err(ActivityError::cancelled())
+    }
+}
+
+#[workflow]
+#[derive(Default)]
+struct CancelAfterHandoff {
+    cancel: bool,
+}
+
+#[workflow_methods]
+impl CancelAfterHandoff {
+    #[run]
+    async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
+        let activity = ctx.execute_activity(
+            CancelAfterHandoffActivity::held,
+            (),
+            ActivityOptions::with_start_to_close_timeout(Duration::from_secs(20))
+                .try_execute_locally(true)
+                .cancellation_type(ActivityCancellationType::WaitCancellationCompleted)
+                .build(),
+        );
+        ctx.wait_condition(|state| state.cancel).await?;
+        activity.cancel();
+        assert_matches!(activity.await, Err(ActivityExecutionError::Cancelled(_)));
+        Ok(())
+    }
+
+    #[signal]
+    fn stop(&mut self, _ctx: &mut SyncWorkflowContext<Self>) {
+        self.cancel = true;
+    }
+}
+
+#[tokio::test]
+async fn speculative_activity_can_be_canceled_on_a_later_workflow_task() {
+    let mut starter = CoreWfStarter::new("cancel_after_activity_handoff");
+    starter.workflow_options.task_timeout = Some(Duration::from_secs(1));
+    let started = Arc::new(Notify::new());
+    let cancel_committed = Arc::new(Notify::new());
+    starter
+        .sdk_config
+        .register_activities(CancelAfterHandoffActivity {
+            started: started.clone(),
+            cancel_committed: cancel_committed.clone(),
+        })
+        .register_workflow::<CancelAfterHandoff>()
+        .unwrap();
+    let mut worker = starter.worker().await;
+    let handle = worker
+        .submit_workflow(
+            CancelAfterHandoff::run,
+            (),
+            starter.workflow_options.clone(),
+        )
+        .await
+        .unwrap();
+    let driver = async {
+        started.notified().await;
+        for expected in [
+            EventType::WorkflowTaskCompleted,
+            EventType::ActivityTaskCancelRequested,
+        ] {
+            eventually(
+                || async {
+                    let events = handle
+                        .fetch_history(Default::default())
+                        .into_events()
+                        .await?;
+                    if events.iter().any(|event| event.event_type() == expected) {
+                        Ok(())
+                    } else {
+                        Err(anyhow!("waiting for {expected:?}"))
+                    }
+                },
+                Duration::from_secs(5),
+            )
+            .await?;
+            if expected == EventType::WorkflowTaskCompleted {
+                let description = handle.describe(Default::default()).await?;
+                let [pending] = description.raw_description.pending_activities.as_slice() else {
+                    panic!("expected one adopted activity");
+                };
+                assert!(pending.last_heartbeat_time.is_some());
+                assert!(pending.heartbeat_details.is_some());
+                handle
+                    .signal(CancelAfterHandoff::stop, (), Default::default())
+                    .await?;
+            }
+        }
+        // This heartbeat should deliver the server's cancel request to the running activity.
+        cancel_committed.notify_one();
+        Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::try_join!(
+            driver,
+            worker.run_until_done_intercepted(Some(FailOnNondeterminismInterceptor {}))
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    handle.get_result(Default::default()).await.unwrap();
+    let events = handle
+        .fetch_history(Default::default())
+        .into_events()
+        .await
+        .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.event_type())
+            .filter(|kind| matches!(
+                kind,
+                EventType::WorkflowTaskFailed
+                    | EventType::WorkflowTaskTimedOut
+                    | EventType::ActivityTaskScheduled
+                    | EventType::ActivityTaskStarted
+                    | EventType::ActivityTaskCancelRequested
+                    | EventType::ActivityTaskCanceled
+            ))
+            .collect::<Vec<_>>(),
+        [
+            EventType::ActivityTaskScheduled,
+            EventType::ActivityTaskCancelRequested,
+            EventType::ActivityTaskStarted,
+            EventType::ActivityTaskCanceled,
+        ]
+    );
+}
+
+struct SpeculativeActivityRace {
+    loser_started: Notify,
+    loser_may_finish: Option<Arc<Notify>>,
+    loser_completes: bool,
+    executions: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[activities]
+impl SpeculativeActivityRace {
+    #[activity]
+    async fn race(self: Arc<Self>, ctx: ActivityContext, wins: bool) -> Result<(), ActivityError> {
+        self.executions.fetch_add(1, Ordering::SeqCst);
+        if wins {
+            self.loser_started.notified().await;
+            Ok(())
+        } else {
+            self.loser_started.notify_one();
+            ctx.cancelled().await;
+            if let Some(gate) = &self.loser_may_finish {
+                gate.notified().await;
+            }
+            if self.loser_completes {
+                Ok(())
+            } else {
+                Err(ActivityError::cancelled())
+            }
+        }
+    }
+}
+
+#[workflow]
+#[derive(Default)]
+struct CancelSpeculativeLoser;
+
+#[workflow_methods]
+impl CancelSpeculativeLoser {
+    #[run]
+    async fn run(ctx: &mut WorkflowContext<Self>, loser_completes: bool) -> WorkflowResult<()> {
+        let options = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(10))
+            .try_execute_locally(true)
+            .cancellation_type(ActivityCancellationType::WaitCancellationCompleted)
+            .build();
+        let winner = ctx.execute_activity(SpeculativeActivityRace::race, true, options.clone());
+        let loser = ctx.execute_activity(SpeculativeActivityRace::race, false, options);
+        winner.await?;
+        loser.cancel();
+        assert_eq!(loser.await.is_ok(), loser_completes);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn speculative_activity_race_cancels_loser_in_same_workflow_task() {
+    check_speculative_activity_race(false, false).await;
+}
+
+#[tokio::test]
+async fn speculative_activity_race_records_a_late_success_instead_of_cancellation() {
+    check_speculative_activity_race(false, true).await;
+}
+
+#[tokio::test]
+async fn speculative_activity_race_hands_off_loser_with_cancellation_pending() {
+    check_speculative_activity_race(true, false).await;
+}
+
+async fn check_speculative_activity_race(handoff: bool, loser_completes: bool) {
+    let wf_name = "speculative_activity_race";
+    let mut starter = CoreWfStarter::new(wf_name);
+    starter.workflow_options.task_timeout = Some(Duration::from_secs(3));
+    let loser_may_finish = handoff.then(|| Arc::new(Notify::new()));
+    let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    starter
+        .sdk_config
+        .register_activities(SpeculativeActivityRace {
+            loser_started: Notify::new(),
+            loser_may_finish: loser_may_finish.clone(),
+            loser_completes,
+            executions: executions.clone(),
+        })
+        .register_workflow::<CancelSpeculativeLoser>()
+        .unwrap();
+    let mut worker = starter.worker().await;
+    let handle = worker
+        .submit_workflow(
+            CancelSpeculativeLoser::run,
+            loser_completes,
+            starter.workflow_options.clone(),
+        )
+        .await
+        .unwrap();
+    let driver = async {
+        if let Some(gate) = loser_may_finish {
+            eventually(
+                || async {
+                    let events = handle
+                        .fetch_history(Default::default())
+                        .into_events()
+                        .await?;
+                    if events
+                        .iter()
+                        .any(|event| event.event_type() == EventType::ActivityTaskCancelRequested)
+                    {
+                        Ok(())
+                    } else {
+                        Err(anyhow!("cancel request has not been committed"))
+                    }
+                },
+                Duration::from_secs(8),
+            )
+            .await
+            .unwrap();
+            gate.notify_one();
+        }
+    };
+    tokio::try_join!(
+        async {
+            driver.await;
+            Ok(())
+        },
+        worker.run_until_done_intercepted(Some(FailOnNondeterminismInterceptor {})),
+    )
+    .unwrap();
+    handle.get_result(Default::default()).await.unwrap();
+    let events = handle
+        .fetch_history(Default::default())
+        .into_events()
+        .await
+        .unwrap();
+    let recorded: Vec<_> = events
+        .iter()
+        .map(|event| event.event_type())
+        .filter(|event| {
+            matches!(
+                event,
+                EventType::ActivityTaskCompleted
+                    | EventType::ActivityTaskCancelRequested
+                    | EventType::ActivityTaskCanceled
+                    | EventType::WorkflowTaskCompleted
+                    | EventType::WorkflowTaskFailed
+            )
+        })
+        .collect();
+    let expected = if handoff {
+        vec![
+            EventType::ActivityTaskCompleted,
+            EventType::ActivityTaskCancelRequested,
+            EventType::WorkflowTaskCompleted,
+            EventType::ActivityTaskCanceled,
+            EventType::WorkflowTaskCompleted,
+        ]
+    } else {
+        vec![
+            EventType::ActivityTaskCompleted,
+            EventType::ActivityTaskCancelRequested,
+            if loser_completes {
+                EventType::ActivityTaskCompleted
+            } else {
+                EventType::ActivityTaskCanceled
+            },
+            EventType::WorkflowTaskCompleted,
+        ]
+    };
+    assert_eq!(recorded, expected);
+    assert_eq!(executions.load(Ordering::SeqCst), 2);
+    assert!(
+        handle
+            .fetch_history_and_replay(&mut worker)
+            .await
+            .unwrap()
+            .is_some(),
+        "replay did not reach workflow completion"
     );
 }
 

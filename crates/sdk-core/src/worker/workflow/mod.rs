@@ -65,7 +65,7 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime},
 };
-use temporalio_client::MESSAGE_TOO_LARGE_KEY;
+use temporalio_client::{MESSAGE_TOO_LARGE_KEY, worker::WorkflowTaskNotificationCallback};
 use temporalio_common::{
     payload_limits::PayloadLimitViolation,
     protos::{
@@ -87,7 +87,8 @@ use temporalio_common::{
                 Command as ProtoCommand, Command, CommandAttributesExt, command::Attributes,
             },
             common::v1::{
-                Memo, MeteringMetadata, RetryPolicy, SearchAttributes, WorkflowExecution,
+                Memo, MeteringMetadata, Payload, Payloads, RetryPolicy, SearchAttributes,
+                WorkflowExecution,
             },
             enums::v1::{VersioningBehavior, WorkflowHistoryFormat, WorkflowTaskFailedCause},
             failure::v1::{ApplicationFailureInfo, failure::FailureInfo},
@@ -95,6 +96,7 @@ use temporalio_common::{
             query::v1::WorkflowQuery,
             sdk::v1::{EventGroupMarker, UserMetadata, WorkflowTaskCompletedMetadata},
             taskqueue::v1::StickyExecutionAttributes,
+            worker::v1::WorkflowTaskNotification,
             workflowservice::v1::{
                 PendingActivityHandoff, PollActivityTaskQueueResponse, WorkflowTaskCommandOrEvent,
                 get_system_info_response, workflow_task_command_or_event,
@@ -163,6 +165,7 @@ struct PrecommitActivityRoute {
     workflow_task_token: TaskToken,
     scheduled_command_position: i64,
     optimistic_scheduled_event_id: i64,
+    cancel_request: Option<(i64, i64)>,
     started_offset: Duration,
     workflow_task_started: Instant,
     workflow_task_budget: Duration,
@@ -173,8 +176,7 @@ struct PrecommitActivityRoute {
     next_attempt_schedule_offset: Option<Duration>,
     phase: PrecommitActivityPhase,
     token_binding: watch::Sender<Option<TaskToken>>,
-    last_heartbeat_details:
-        Option<Vec<temporalio_common::protos::temporal::api::common::v1::Payload>>,
+    last_heartbeat: Option<(Duration, Vec<Payload>)>,
 }
 
 enum PrecommitActivityPhase {
@@ -462,6 +464,7 @@ impl Workflows {
                 let commands_and_events = if ordered {
                     ordered_journal.extend(std::mem::take(&mut commands).into_iter().map(
                         |command| WorkflowTaskCommandOrEvent {
+                            cancel_activity_scheduled_command_position: 0,
                             value: Some(workflow_task_command_or_event::Value::Command(command)),
                             elapsed_since_task_delivery:
                                 Some(
@@ -479,22 +482,55 @@ impl Workflows {
                     self.precommit_activities
                         .lock()
                         .values_mut()
-                        .filter(|route| route.run_id == run_id && route.workflow_task_token == task_token)
+                        .filter(|route| {
+                            route.run_id == run_id && route.workflow_task_token == task_token
+                        })
                         .map(|route| {
-                            let running_locally = matches!(route.phase, PrecommitActivityPhase::Running | PrecommitActivityPhase::Flushing);
+                            let running_locally = matches!(
+                                route.phase,
+                                PrecommitActivityPhase::Running | PrecommitActivityPhase::Flushing
+                            );
                             if running_locally {
                                 route.phase = PrecommitActivityPhase::Flushing;
                             }
+                            let (last_heartbeat_update_offset, last_heartbeat_details) = route
+                                .last_heartbeat
+                                .take()
+                                .map_or((None, None), |(offset, payloads)| {
+                                    (
+                                        Some(offset.try_into().expect(
+                                            "Workflow Task elapsed time fits protobuf duration",
+                                        )),
+                                        Some(Payloads { payloads }),
+                                    )
+                                });
                             PendingActivityHandoff {
                                 scheduled_command_position: route.scheduled_command_position,
                                 attempt: route.attempt,
                                 running_locally,
-                                started_offset: running_locally.then(|| route.started_offset.try_into().expect("Workflow Task elapsed time fits protobuf duration")),
+                                started_offset: running_locally.then(|| {
+                                    route
+                                        .started_offset
+                                        .try_into()
+                                        .expect("Workflow Task elapsed time fits protobuf duration")
+                                }),
                                 last_failure: route.last_failure.clone(),
-                                last_attempt_complete_offset: route.last_attempt_complete_offset.map(|offset| offset.try_into().expect("Workflow Task elapsed time fits protobuf duration")),
-                                next_attempt_schedule_offset: route.next_attempt_schedule_offset.map(|offset| offset.try_into().expect("Workflow Task elapsed time fits protobuf duration")),
-                                last_heartbeat_details: route.last_heartbeat_details.clone().map(|payloads| temporalio_common::protos::temporal::api::common::v1::Payloads { payloads }),
-                                ..Default::default()
+                                last_attempt_complete_offset: route
+                                    .last_attempt_complete_offset
+                                    .map(|offset| {
+                                        offset.try_into().expect(
+                                            "Workflow Task elapsed time fits protobuf duration",
+                                        )
+                                    }),
+                                next_attempt_schedule_offset: route
+                                    .next_attempt_schedule_offset
+                                    .map(|offset| {
+                                        offset.try_into().expect(
+                                            "Workflow Task elapsed time fits protobuf duration",
+                                        )
+                                    }),
+                                last_heartbeat_details,
+                                last_heartbeat_update_offset,
                             }
                         })
                         .collect()
@@ -557,33 +593,47 @@ impl Workflows {
                                 *wft_from_complete = Some(validate_wft(wft)?);
                             }
                             let mut eager_activities = Vec::new();
-                            let mut adopted_heartbeats = Vec::new();
                             for activity in response.activity_tasks {
-                                let adopted = self.precommit_activities.lock().values_mut().find(|route| {
-                                    route.run_id == run_id && route.activity_id == activity.activity_id
-                                        && matches!(route.phase, PrecommitActivityPhase::Flushing)
-                                }).map(|route| {
-                                    let server_token = TaskToken::from(activity.task_token.clone());
-                                    route.phase = PrecommitActivityPhase::Bound(server_token.clone());
-                                    route.token_binding.send_replace(Some(server_token));
-                                    if let Some(details) = route.last_heartbeat_details.clone() {
-                                        adopted_heartbeats.push((TaskInfo {
-                                            task_token: TaskToken::from(activity.task_token.clone()),
-                                            resource_id: format!("activity:{}", route.activity_id),
-                                        }, temporalio_common::protos::temporal::api::common::v1::Payloads { payloads: details }));
-                                    }
-                                }).is_some();
+                                let adopted = self
+                                    .precommit_activities
+                                    .lock()
+                                    .iter_mut()
+                                    .find(|(_, route)| {
+                                        route.run_id == run_id
+                                            && route.workflow_task_token == task_token
+                                            && route.activity_id == activity.activity_id
+                                            && matches!(
+                                                route.phase,
+                                                PrecommitActivityPhase::Flushing
+                                            )
+                                    })
+                                    .map(|(token, route)| {
+                                        let server_token =
+                                            TaskToken::from(activity.task_token.clone());
+                                        route.phase =
+                                            PrecommitActivityPhase::Bound(server_token.clone());
+                                        // Heartbeats already in the snapshot were applied by History.
+                                        // Only forward one that arrived while completion was in flight.
+                                        if let Some((_, details)) = route.last_heartbeat.take()
+                                            && let Some(handle) =
+                                                self.activity_tasks_handle.as_ref()
+                                        {
+                                            handle.record_handoff_heartbeat(
+                                                token.clone(),
+                                                server_token.clone(),
+                                                details,
+                                            );
+                                        }
+                                        route.token_binding.send_replace(Some(server_token));
+                                    })
+                                    .is_some();
                                 if !adopted {
                                     eager_activities.push(activity);
                                 }
                             }
-                            for (task, details) in adopted_heartbeats {
-                                if let Err(error) = self.client.record_activity_heartbeat(task, Some(details)).await {
-                                    tracing::warn!(?error, "Could not forward precommit activity heartbeat after handoff");
-                                }
-                            }
                             self.precommit_activities.lock().retain(|_, route| {
-                                route.run_id != run_id || route.workflow_task_token != task_token
+                                route.run_id != run_id
+                                    || route.workflow_task_token != task_token
                                     || !matches!(route.phase, PrecommitActivityPhase::IdleRetry)
                             });
                             self.handle_eager_activities(reserved_act_permits, eager_activities);
@@ -977,6 +1027,20 @@ impl Workflows {
         }
     }
 
+    pub(super) fn task_notification_callback(&self) -> WorkflowTaskNotificationCallback {
+        let local_tx = self.local_tx.clone();
+        Arc::new(move |notification| {
+            let (ack, receiver) = oneshot::channel();
+            local_tx
+                .send(LocalInput {
+                    input: LocalInputs::WorkflowTaskNotification { notification, ack },
+                    span: Span::current(),
+                })
+                .ok()?;
+            Some(receiver)
+        })
+    }
+
     pub(super) async fn route_precommit_activity_completion(
         &self,
         task_token: &TaskToken,
@@ -994,7 +1058,9 @@ impl Workflows {
                 let route = routes.get_mut(task_token)?;
                 match local_execution::route_activity_completion(
                     &mut route.phase,
-                    matches!(status, aer::Status::Completed(_) | aer::Status::Failed(_)),
+                    matches!(status, aer::Status::Completed(_) | aer::Status::Failed(_))
+                        || (matches!(status, aer::Status::Cancelled(_))
+                            && route.cancel_request.is_some()),
                 ) {
                     local_execution::CompletionRouteDecision::Local => {
                         Decision::Local(Box::new(PrecommitActivityCompletedMsg {
@@ -1058,22 +1124,15 @@ impl Workflows {
     pub(super) fn record_precommit_activity_heartbeat(
         &self,
         task_token: &TaskToken,
-        details: Vec<temporalio_common::protos::temporal::api::common::v1::Payload>,
-    ) -> Option<(
-        TaskInfo,
-        temporalio_common::protos::temporal::api::common::v1::Payloads,
-    )> {
+        details: &[Payload],
+    ) -> Option<TaskToken> {
         let mut routes = self.precommit_activities.lock();
         let route = routes.get_mut(task_token)?;
-        route.last_heartbeat_details = Some(details.clone());
-        let server_token = local_execution::heartbeat_server_token(&route.phase)?;
-        Some((
-            TaskInfo {
-                task_token: server_token,
-                resource_id: format!("activity:{}", route.activity_id),
-            },
-            temporalio_common::protos::temporal::api::common::v1::Payloads { payloads: details },
-        ))
+        let server_token = local_execution::heartbeat_server_token(&route.phase);
+        if server_token.is_none() {
+            route.last_heartbeat = Some((route.workflow_task_started.elapsed(), details.to_vec()));
+        }
+        server_token
     }
 
     /// Process eagerly returned activities from WFT completion
@@ -1270,6 +1329,7 @@ struct PreparedWFT {
     attempt: u32,
     started_time: Option<SystemTime>,
     workflow_history_format: i32,
+    workflow_task_lease_enabled: bool,
     execution: WorkflowExecution,
     workflow_type: String,
     legacy_query: Option<WorkflowQuery>,
@@ -1311,6 +1371,7 @@ struct OutstandingTask {
     /// Set if the outstanding task has quer(ies) which must be fulfilled upon finishing replay
     pending_queries: Vec<QueryWorkflow>,
     start_time: Instant,
+    _lease_timer: Option<tokio_util::task::AbortOnDropHandle<()>>,
     /// The WFT permit owned by this task, ensures we don't exceed max concurrent WFT, and makes
     /// sure the permit is automatically freed when we delete the task.
     permit: UsedMeteredSemPermit<WorkflowSlotKind>,
@@ -1348,6 +1409,7 @@ struct WorkflowTaskInfo {
     started_event_id: i64,
     started_time: Option<SystemTime>,
     workflow_history_format: i32,
+    workflow_task_lease_enabled: bool,
     /// The started event id of the run's last completed task, from the poll response.
     previous_started_event_id: i64,
     /// Exists to allow easy tagging of spans with workflow ids. Is duplicative of info inside the

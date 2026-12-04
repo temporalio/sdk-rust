@@ -1,4 +1,8 @@
-use crate::common::{CoreWfStarter, init_core_and_create_wf};
+use crate::common::{
+    CoreWfStarter, FailOnNondeterminismInterceptor, WorkflowHandleExt,
+    activity_functions::StdActivities, eventually, init_core_and_create_wf,
+};
+use anyhow::anyhow;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{future::Future, pin::Pin, time::Duration};
 use temporalio_client::WorkflowStartOptions;
@@ -13,9 +17,11 @@ use temporalio_common::protos::{
     },
 };
 use temporalio_macros::{workflow, workflow_methods};
-use temporalio_sdk::{CancellableFuture, TimerOptions, WorkflowContext, WorkflowResult};
+use temporalio_sdk::{
+    CancellableFuture, SyncWorkflowContext, TimerOptions, WorkflowContext, WorkflowResult,
+};
 use temporalio_sdk_core::{
-    prost_dur,
+    CoreRuntime, RuntimeOptions, prost_dur,
     replay::{DEFAULT_WORKFLOW_TYPE, TestHistoryBuilder, canned_histories},
     test_help::{MockPollCfg, WorkerExt, WorkerTestHelpers, start_timer_cmd},
 };
@@ -143,6 +149,171 @@ async fn timer_executes_locally_with_one_workflow_task() {
     assert!(
         fired_time.seconds > start_time.seconds
             || (fired_time.seconds == start_time.seconds && fired_time.nanos >= start_time.nanos)
+    );
+}
+
+#[workflow]
+#[derive(Default)]
+struct HandoffSpeculativeTimer {
+    cancel: bool,
+}
+
+#[workflow_methods]
+impl HandoffSpeculativeTimer {
+    #[run]
+    async fn run(
+        ctx: &mut WorkflowContext<Self>,
+        cancel_after_checkpoint: bool,
+    ) -> WorkflowResult<()> {
+        let timer = ctx.timer(
+            TimerOptions::builder(Duration::from_secs(if cancel_after_checkpoint {
+                30
+            } else {
+                1
+            }))
+            .try_execute_locally(true)
+            .build(),
+        );
+        if cancel_after_checkpoint {
+            ctx.wait_condition(|state| state.cancel).await?;
+            timer.cancel();
+        }
+        timer.await;
+        Ok(())
+    }
+
+    #[signal]
+    fn stop(&mut self, _ctx: &mut SyncWorkflowContext<Self>) {
+        self.cancel = true;
+    }
+}
+
+#[tokio::test]
+async fn workflow_task_lease_hands_pending_timer_to_server() {
+    check_pending_timer_handoff(false).await;
+}
+
+#[tokio::test]
+async fn workflow_task_lease_can_cancel_timer_after_handoff() {
+    check_pending_timer_handoff(true).await;
+}
+
+async fn check_pending_timer_handoff(cancel_after_checkpoint: bool) {
+    let runtime = CoreRuntime::new_assume_tokio(
+        RuntimeOptions::builder()
+            .heartbeat_interval(Some(Duration::from_secs(1)))
+            .build()
+            .unwrap(),
+    )
+    .unwrap();
+    let mut starter = CoreWfStarter::new_with_runtime("handoff_speculative_timer", runtime);
+    starter.workflow_options.use_workflow_task_lease = true;
+    starter.workflow_options.task_timeout = Some(Duration::from_secs(3));
+    starter.sdk_config.max_workflow_task_lease_events = Some(1);
+    starter.sdk_config.max_cached_workflows = 10;
+    starter
+        .sdk_config
+        .register_activities(StdActivities)
+        .register_workflow::<HandoffSpeculativeTimer>()
+        .unwrap();
+    let mut worker = starter.worker().await;
+    let core = worker.core_worker();
+    let client = starter.get_core_client().await;
+    let workers = client.connection().workers();
+    // Register the heartbeat before the first Workflow Task poll.
+    tokio::select! {
+        task = core.poll_activity_task() => panic!("unexpected activity task: {task:?}"),
+        ready = eventually(|| async {
+            if workers.workflow_task_leases_ready(core.worker_instance_key())
+                && workers.worker_control_task_queue_enabled(&temporalio_client::NamespacedClient::namespace(&client))
+            {
+                Ok(())
+            } else {
+                Err(anyhow!("worker is not ready to receive leased Workflow Tasks"))
+            }
+        }, Duration::from_secs(10)) => ready.unwrap(),
+    }
+    let handle = worker
+        .submit_workflow(
+            HandoffSpeculativeTimer::run,
+            cancel_after_checkpoint,
+            starter.workflow_options.clone(),
+        )
+        .await
+        .unwrap();
+    let driver = async {
+        if cancel_after_checkpoint {
+            eventually(
+                || async {
+                    let events = handle
+                        .fetch_history(Default::default())
+                        .into_events()
+                        .await?;
+                    if events
+                        .iter()
+                        .any(|event| event.event_type() == EventType::WorkflowTaskCompleted)
+                    {
+                        Ok(())
+                    } else {
+                        Err(anyhow!("timer's Workflow Task has not checkpointed"))
+                    }
+                },
+                Duration::from_secs(5),
+            )
+            .await?;
+            handle
+                .signal(HandoffSpeculativeTimer::stop, (), Default::default())
+                .await?;
+        }
+        Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::try_join!(
+            driver,
+            worker.run_until_done_intercepted(Some(FailOnNondeterminismInterceptor {}))
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    handle.get_result(Default::default()).await.unwrap();
+    let events = handle
+        .fetch_history(Default::default())
+        .into_events()
+        .await
+        .unwrap();
+    let mut expected = vec![
+        EventType::WorkflowExecutionStarted,
+        EventType::WorkflowTaskScheduled,
+        EventType::WorkflowTaskStarted,
+        EventType::TimerStarted,
+        EventType::WorkflowTaskCompleted,
+        if cancel_after_checkpoint {
+            EventType::WorkflowExecutionSignaled
+        } else {
+            EventType::TimerFired
+        },
+        EventType::WorkflowTaskScheduled,
+        EventType::WorkflowTaskStarted,
+        EventType::WorkflowTaskCompleted,
+    ];
+    if cancel_after_checkpoint {
+        expected.push(EventType::TimerCanceled);
+    }
+    expected.push(EventType::WorkflowExecutionCompleted);
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.event_type())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert!(
+        handle
+            .fetch_history_and_replay(&mut worker)
+            .await
+            .unwrap()
+            .is_some()
     );
 }
 

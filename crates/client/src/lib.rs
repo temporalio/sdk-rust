@@ -1895,6 +1895,7 @@ fn build_start_workflow_request(
         workflow_task_timeout: options
             .task_timeout
             .and_then(|duration| duration.try_into().ok()),
+        use_workflow_task_lease: options.use_workflow_task_lease,
         search_attributes: options
             .search_attributes
             .map(|attributes| attributes.into_proto()),
@@ -2099,6 +2100,7 @@ where
                             workflow_execution_timeout: start_request.workflow_execution_timeout,
                             workflow_run_timeout: start_request.workflow_run_timeout,
                             workflow_task_timeout: start_request.workflow_task_timeout,
+                            use_workflow_task_lease: start_request.use_workflow_task_lease,
                             identity: start_request.identity,
                             request_id: start_request.request_id,
                             workflow_id_reuse_policy: start_request.workflow_id_reuse_policy,

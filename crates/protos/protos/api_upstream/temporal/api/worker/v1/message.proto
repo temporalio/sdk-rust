@@ -323,6 +323,7 @@ message EnvironmentInfo {
 message WorkerCommand {
   oneof type {
     CancelActivityCommand cancel_activity = 1;
+    WorkflowTaskNotification workflow_task_notification = 3;
   }
 }
 
@@ -335,10 +336,38 @@ message CancelActivityCommand {
 message WorkerCommandResult {
   oneof type {
     CancelActivityResult cancel_activity = 1;
+    WorkflowTaskNotificationResult workflow_task_notification = 3;
   }
 }
 
 // Result of a CancelActivityCommand.
 // Treat both successful cancellation and no-op (activity is no longer running) as success.
 message CancelActivityResult {
+}
+
+// Experimental. Notifies the worker of a change affecting a leased Workflow Task attempt.
+// A worker ignores notifications for attempts it no longer holds.
+message WorkflowTaskNotification {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    // External input is waiting. Complete the current task at a safe point with its
+    // ordered commands and events and any pending Activity handoffs. The server can then
+    // deliver the input on a subsequent task.
+    REASON_EXTERNAL_WORK_PENDING = 1;
+    // The attempt is no longer valid, for example because the workflow was terminated or
+    // timed out. Stop local work where possible and discard uncommitted events.
+    REASON_TASK_INVALIDATED = 2;
+  }
+
+  // The original task token identifying the attempt affected by the notification.
+  bytes task_token = 1;
+  // The reason for the notification.
+  Reason reason = 2;
+}
+
+// Experimental. Acknowledges receipt of a Workflow Task notification, not completion
+// of the action requested by it.
+message WorkflowTaskNotificationResult {
+  // Whether the worker still held the attempt identified by the notification.
+  bool task_token_matched = 1;
 }

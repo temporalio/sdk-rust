@@ -548,11 +548,18 @@ impl WorkflowMachines {
         self.commands
             .iter()
             .filter(|command| !self.machine(command.machine).is_final_state())
-            .map(|command| match self.machine(command.machine) {
-                Machines::TimerMachine(timer) => timer
-                    .local_schedule()
-                    .map(|(seq, duration)| (seq, duration, command.command.clone())),
-                _ => None,
+            .map(|command| {
+                if let Machines::TimerMachine(timer) = self.machine(command.machine)
+                    && matches!(
+                        command.command.attributes,
+                        Some(ProtoCmdAttrs::StartTimerCommandAttributes(_))
+                    )
+                {
+                    return timer
+                        .local_schedule()
+                        .map(|(seq, duration)| (seq, duration, command.command.clone()));
+                }
+                None
             })
             .collect()
     }
@@ -561,13 +568,18 @@ impl WorkflowMachines {
         self.commands
             .iter()
             .filter(|command| !self.machine(command.machine).is_final_state())
-            .map(|command| match self.machine(command.machine) {
-                Machines::ActivityMachine(activity) => activity
-                    .local_schedule()
-                    .cloned()
-                    .map(|attrs| (attrs, command.command.clone())),
-                _ => None,
-            })
+            .map(
+                |command| match (self.machine(command.machine), &command.command.attributes) {
+                    (
+                        Machines::ActivityMachine(activity),
+                        Some(ProtoCmdAttrs::ScheduleActivityTaskCommandAttributes(_)),
+                    ) => activity
+                        .local_schedule()
+                        .cloned()
+                        .map(|attrs| (attrs, command.command.clone())),
+                    _ => None,
+                },
+            )
             .collect()
     }
 

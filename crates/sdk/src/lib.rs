@@ -245,6 +245,11 @@ pub struct WorkerOptions {
     /// the client used by this worker. If unset and the client has no identity, defaults to
     /// `{pid}@{hostname}`.
     pub client_identity_override: Option<String>,
+    /// Experimental: finish a leased Workflow Task when it has been held this long.
+    pub max_workflow_task_lease_duration: Option<Duration>,
+    /// Experimental: finish a leased Workflow Task after recording this many speculative commands and events.
+    /// If both limits are set, the first one reached wins. If neither is set, leases are disabled.
+    pub max_workflow_task_lease_events: Option<usize>,
     /// If set nonzero, workflows will be cached and sticky task queues will be used, meaning that
     /// history updates are applied incrementally to suspended instances of workflow execution.
     /// Workflows are evicted according to a least-recently-used policy once the cache maximum is
@@ -796,6 +801,8 @@ impl WorkerOptions {
                 })
             }))
             .max_cached_workflows(self.max_cached_workflows)
+            .maybe_max_workflow_task_lease_duration(self.max_workflow_task_lease_duration)
+            .maybe_max_workflow_task_lease_events(self.max_workflow_task_lease_events)
             .tuner(tuner)
             .maybe_workflow_task_poller_behavior(
                 self.workflow_task_poller_behavior
