@@ -36,14 +36,12 @@ use crate::{
                 child_workflow_state_machine::ChildWorkflowMachine,
                 modify_workflow_properties_state_machine::modify_workflow_properties,
                 nexus_operation_state_machine::NexusOperationMachine,
+                stream_marker_state_machine::stream_marker,
                 update_state_machine::{REJECTION_TYPE_URL, UpdateMachine},
                 upsert_search_attributes_state_machine::upsert_search_attrs_internal,
             },
             nondeterminism,
-            streams::{
-                PeekedMarker, StreamRequest, TaskState, WorkflowStreamState, marker_details,
-                peeked_marker,
-            },
+            streams::{PeekedMarker, StreamRequest, TaskState, WorkflowStreamState, peeked_marker},
         },
     },
 };
@@ -63,7 +61,6 @@ use std::{
 use temporalio_common::{
     protos::{
         VERSION_SEARCH_ATTR_KEY,
-        constants::STREAM_APPEND_MARKER_NAME,
         coresdk::{
             common::{LocalActivityOrigin, NamespacedWorkflowExecution, VersioningIntent},
             workflow_activation::{
@@ -72,10 +69,7 @@ use temporalio_common::{
             workflow_commands::{ContinueAsNewWorkflowExecution, update_response},
         },
         temporal::api::{
-            command::v1::{
-                Command as ProtoCommand, RecordMarkerCommandAttributes,
-                command::Attributes as ProtoCmdAttrs,
-            },
+            command::v1::{Command as ProtoCommand, command::Attributes as ProtoCmdAttrs},
             common::v1::SearchAttributes,
             enums::v1::EventType,
             history::v1::{HistoryEvent, history_event},
@@ -219,45 +213,7 @@ pub(crate) struct WorkflowMachines {
 #[display("Cmd&Machine({command})")]
 struct CommandAndMachine {
     command: ProtoCommand,
-    owner: CommandOwner,
-}
-
-/// The owner of a command that Core sends to the server. The History event of the command goes
-/// to the same owner.
-#[derive(Debug)]
-enum CommandOwner {
-    /// One state machine. Every command has this owner, except a Stream marker.
-    Machine(MachineKey),
-    /// A Stream marker. One marker records the results of all the Stream calls that gave a result
-    /// in one activation, so it has several owners. The command and its event go to the state
-    /// machine of each of those calls.
-    StreamBatch(PeekedMarker),
-}
-
-impl CommandOwner {
-    fn machine(&self) -> Option<MachineKey> {
-        match self {
-            Self::Machine(key) => Some(*key),
-            Self::StreamBatch(_) => None,
-        }
-    }
-}
-
-impl CommandAndMachine {
-    fn stream_batch(data: PeekedMarker) -> Result<Self> {
-        let (name, details) = match &data {
-            PeekedMarker::Append(data) => (STREAM_APPEND_MARKER_NAME, marker_details(data)?),
-        };
-        let attrs = RecordMarkerCommandAttributes {
-            marker_name: name.to_owned(),
-            details,
-            ..Default::default()
-        };
-        Ok(Self {
-            command: ProtoCommand::new(attrs.into(), Default::default()),
-            owner: CommandOwner::StreamBatch(data),
-        })
-    }
+    machine: MachineKey,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -310,6 +266,13 @@ pub(super) enum MachineResponse {
     /// Set the workflow time to the provided time
     #[display("UpdateWFTime({_0:?})")]
     UpdateWFTime(Option<SystemTime>),
+
+    /// A Stream marker command was issued. The appends that the marker records take it.
+    #[display("StreamMarkerIssued")]
+    StreamMarkerIssued(PeekedMarker),
+    /// History has a Stream marker that this run sent, so the appends that it records are done.
+    #[display("StreamMarkerRecorded")]
+    StreamMarkerRecorded(PeekedMarker),
 }
 
 impl<T> From<T> for MachineResponse
@@ -539,13 +502,17 @@ impl WorkflowMachines {
         self.streams.needs_next_task()
     }
 
-    fn end_stream_calls_of_task(&mut self) {
+    fn end_stream_calls_of_task(&mut self) -> Result<()> {
         let Some(data) = self.streams.take_completion_marker() else {
-            return;
+            return Ok(());
         };
-        let marker =
-            CommandAndMachine::stream_batch(data).expect("An origin fits in a Stream marker");
+        let marker = self.add_new_command_machine(stream_marker(data)?, Default::default());
+        let responses = self
+            .machine_mut(marker.machine)
+            .handle_command(marker.command.command_type())?;
+        self.process_machine_responses(marker.machine, responses)?;
         self.commands.push_back(marker);
+        Ok(())
     }
 
     /// Returns start info for the workflow if it has started
@@ -648,11 +615,7 @@ impl WorkflowMachines {
             .write_all_known();
         self.commands
             .iter()
-            .filter(|c| {
-                c.owner
-                    .machine()
-                    .is_none_or(|key| !self.machine(key).is_final_state())
-            })
+            .filter(|c| !self.machine(c.machine).is_final_state())
             .map(|c| c.command.clone())
     }
 
@@ -674,8 +637,11 @@ impl WorkflowMachines {
             // The marker command goes before the commands that Workflow code issues in this
             // activation, so that a replay finds the results before those commands.
             if let Some(data) = self.streams.take_marker().map(PeekedMarker::Append) {
-                self.current_wf_task_commands
-                    .push_back(CommandAndMachine::stream_batch(data)?);
+                self.add_cmd_to_wf_task(
+                    stream_marker(data)?,
+                    Default::default(),
+                    CommandIdKind::CoreInternal,
+                );
             }
             jobs
         } else {
@@ -1297,12 +1263,8 @@ impl WorkflowMachines {
             return Ok(EventHandlingOutcome::Normal);
         }
 
-        loop {
-            let maybe_machine = self
-                .commands
-                .front()
-                .and_then(|c| c.owner.machine())
-                .map(|key| self.machine(key));
+        let consumed_cmd = loop {
+            let maybe_machine = self.commands.front().map(|mk| self.machine(mk.machine));
             match patch_marker_handling(event, maybe_machine, next_event)? {
                 EventHandlingOutcome::SkipCommand => {
                     self.commands.pop_front();
@@ -1311,39 +1273,31 @@ impl WorkflowMachines {
                 eho @ EventHandlingOutcome::SkipEvent { .. } => return Ok(eho),
                 EventHandlingOutcome::Normal => {}
             }
-            let command = self
-                .commands
-                .pop_front()
-                .ok_or_else(|| nondeterminism!("No command scheduled for event {event}"))?;
-            match command.owner {
-                CommandOwner::Machine(key) => {
-                    if self.machine(key).was_cancelled_before_sent_to_server() {
-                        continue;
-                    }
-                    self.submachine_handle_event(key, event_dat)?;
-                    if !self.machine(key).is_final_state() {
-                        self.machines_by_event_id.insert(event_id, key);
-                    }
-                }
-                CommandOwner::StreamBatch(data) => self.acknowledge_stream_marker(data, event)?,
-            }
-            return Ok(EventHandlingOutcome::Normal);
-        }
-    }
 
-    /// Checks that `event` records the marker that this run sent, and gives it to the appends.
-    fn acknowledge_stream_marker(
-        &mut self,
-        sent: PeekedMarker,
-        event: &HistoryEvent,
-    ) -> Result<()> {
-        if peeked_marker(event).transpose()?.as_ref() != Some(&sent) {
-            return Err(nondeterminism!(
-                "History event {} does not match the expected Stream marker",
-                event.event_id
-            ));
+            let maybe_command = self.commands.pop_front();
+            let command = if let Some(c) = maybe_command {
+                c
+            } else {
+                return Err(nondeterminism!("No command scheduled for event {event}"));
+            };
+
+            let canceled_before_sent = self
+                .machine(command.machine)
+                .was_cancelled_before_sent_to_server();
+
+            if !canceled_before_sent {
+                // Feed the machine the event
+                self.submachine_handle_event(command.machine, event_dat)?;
+                break command;
+            }
+        };
+
+        if !self.machine(consumed_cmd.machine).is_final_state() {
+            self.machines_by_event_id
+                .insert(event_id, consumed_cmd.machine);
         }
-        self.streams.marker_recorded(&sent)
+
+        Ok(EventHandlingOutcome::Normal)
     }
 
     fn handle_non_stateful_event(&mut self, event_dat: HistEventData) -> Result<()> {
@@ -1475,30 +1429,24 @@ impl WorkflowMachines {
         // of local activities, of course). Some commands might have since been cancelled that we
         // already prepared. Rip them out of the outgoing command list if so.
         self.commands.retain(|c| {
-            c.owner.machine().is_none_or(|key| {
-                !self
-                    .all_machines
-                    .get(key)
-                    .expect("Machine must exist")
-                    .was_cancelled_before_sent_to_server()
-            })
+            !self
+                .all_machines
+                .get(c.machine)
+                .expect("Machine must exist")
+                .was_cancelled_before_sent_to_server()
         });
 
         while let Some(c) = self.current_wf_task_commands.pop_front() {
-            match &c.owner {
-                CommandOwner::Machine(key) => {
-                    if self.machine(*key).was_cancelled_before_sent_to_server() {
-                        continue;
-                    }
-                    let responses = self
-                        .machine_mut(*key)
-                        .handle_command(c.command.command_type())?;
-                    self.process_machine_responses(*key, responses)?;
-                }
-                // The call of each result in the marker takes the command.
-                CommandOwner::StreamBatch(data) => self.streams.command_record_marker(data)?,
+            if !self
+                .machine(c.machine)
+                .was_cancelled_before_sent_to_server()
+            {
+                let machine_responses = self
+                    .machine_mut(c.machine)
+                    .handle_command(c.command.command_type())?;
+                self.process_machine_responses(c.machine, machine_responses)?;
+                self.commands.push_back(c);
             }
-            self.commands.push_back(c);
         }
         debug!(commands = %self.commands.display(), "prepared commands");
         Ok(())
@@ -1541,7 +1489,7 @@ impl WorkflowMachines {
                 MachineResponse::IssueNewCommand(c) => {
                     self.current_wf_task_commands.push_back(CommandAndMachine {
                         command: c,
-                        owner: CommandOwner::Machine(smk),
+                        machine: smk,
                     })
                 }
                 MachineResponse::IssueNewMessage(pm) => {
@@ -1646,6 +1594,12 @@ impl WorkflowMachines {
                     if let Some(t) = t {
                         self.set_current_time(t);
                     }
+                }
+                MachineResponse::StreamMarkerIssued(data) => {
+                    self.streams.command_record_marker(&data)?
+                }
+                MachineResponse::StreamMarkerRecorded(data) => {
+                    self.streams.marker_recorded(&data)?
                 }
             }
         }
@@ -1969,7 +1923,7 @@ impl WorkflowMachines {
         machine: NewMachineWithCommand,
         annotations: CommandAnnotations,
     ) {
-        let (_, cwfm) = self.add_new_command_machine(machine, annotations);
+        let cwfm = self.add_new_command_machine(machine, annotations);
         self.workflow_end_time = Some(SystemTime::now());
         self.current_wf_task_commands.push_back(cwfm);
         // Wipe out any pending / executing local activity data since we're about to terminate
@@ -1985,7 +1939,8 @@ impl WorkflowMachines {
         annotations: CommandAnnotations,
         id: CommandIdKind,
     ) -> MachineKey {
-        let (key, mach) = self.add_new_command_machine(machine, annotations);
+        let mach = self.add_new_command_machine(machine, annotations);
+        let key = mach.machine;
         if let CommandIdKind::LangIssued(id) = id {
             self.id_to_machine.insert(id, key);
         }
@@ -2000,15 +1955,12 @@ impl WorkflowMachines {
         &mut self,
         machine: NewMachineWithCommand,
         annotations: CommandAnnotations,
-    ) -> (MachineKey, CommandAndMachine) {
+    ) -> CommandAndMachine {
         let k = self.all_machines.insert(machine.machine);
-        (
-            k,
-            CommandAndMachine {
-                command: ProtoCommand::new(machine.command, annotations),
-                owner: CommandOwner::Machine(k),
-            },
-        )
+        CommandAndMachine {
+            command: ProtoCommand::new(machine.command, annotations),
+            machine: k,
+        }
     }
 
     fn add_new_protocol_machine(&mut self, machine: Machines, instance_id: String) -> MachineKey {
@@ -2174,7 +2126,10 @@ impl MachinesWFTResponseContent<'_> {
     /// Call it only for a completion that goes to the server. `prepare_commands` already ran for
     /// the Workflow Task, so the command goes straight to the command queue.
     pub(crate) fn end_stream_calls_of_task(&mut self) {
-        self.me.end_stream_calls_of_task();
+        // The marker has no result, so it's small and gives the command to no append.
+        self.me
+            .end_stream_calls_of_task()
+            .expect("A Stream marker with no result takes its command");
     }
 }
 
