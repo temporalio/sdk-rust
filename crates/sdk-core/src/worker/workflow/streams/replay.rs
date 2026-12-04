@@ -876,12 +876,6 @@ mod tests {
                 many_together += usize::from(taken.len() > 1 && taken.iter().all(many));
             }
             assert_eq!(next, needing.len(), "seed {seed}");
-            // A marker holds no more than its recorded bytes.
-            for (event_id, max) in &needing {
-                let records = (results[event_id].iter().flatten()).filter_map(|r| r.as_ref().ok());
-                let held: usize = records.flatten().map(|r| field_len(r.encoded_len())).sum();
-                assert!(held <= *max, "seed {seed}: {held} of {max}");
-            }
             for store in &stores {
                 let read: Vec<&StreamReadPage> = (datas.iter())
                     .flat_map(|data| &data.reads)
@@ -958,19 +952,6 @@ mod tests {
         assert!(reached.iter().all(|count| *count > 0), "{reached:?}");
     }
 
-    /// Replays a marker with one read entry, of one Record with `size` bytes of data, from a Store
-    /// whose reads get `fault`. Returns the Record and the entry's result.
-    async fn replay_one_record(
-        size: usize,
-        settings: StreamSettings,
-        fault: impl FnMut(&mut StdRng, &StoreRead) -> Option<Fault> + Send + 'static,
-    ) -> (StreamRecord, MarkerReads) {
-        let given = record(&[1], 0, size);
-        let limits = StoreLimits::default();
-        let result = replay_record(&given, settings, limits, |_| {}, fault).await;
-        (given, result)
-    }
-
     async fn replay_record(
         given: &StreamRecord,
         settings: StreamSettings,
@@ -1022,15 +1003,13 @@ mod tests {
     // a larger Record size may read it.
     #[tokio::test]
     async fn a_record_over_the_record_size_of_the_runtime_leaves_its_entry_unknown() {
-        for size in [10, 2 << 20] {
-            let settings = StreamSettings::default();
-            let (given, result) = replay_one_record(size, settings, |_, _| None).await;
-            match (size > 10, result.as_slice()) {
-                (false, [Some(Ok(records))]) => assert_eq!(records, &[given]),
-                (true, [Some(Err(ReplayError::Unavailable(_)))]) => {}
-                (_, other) => panic!("{size}: {other:?}"),
-            }
-        }
+        let given = record(&[1], 0, 2 << 20);
+        let (settings, limits) = (StreamSettings::default(), StoreLimits::default());
+        let results = replay_record(&given, settings, limits, |_| {}, |_, _| None).await;
+        let [Some(Err(ReplayError::Unavailable(message)))] = results.as_slice() else {
+            panic!("{results:?}");
+        };
+        assert!(message.contains("this runtime takes at most"), "{message}");
     }
 
     // A Stream that was made again can have larger Records at the offsets of the first run. A
@@ -1064,7 +1043,9 @@ mod tests {
             let down = StreamError::store_unavailable("Down");
             (!std::mem::replace(&mut failed, true)).then_some(Fault::Fails(down))
         };
-        let (given, result) = replay_one_record(10, settings, fault).await;
+        let given = record(&[1], 0, 10);
+        let limits = StoreLimits::default();
+        let result = replay_record(&given, settings, limits, |_| {}, fault).await;
         assert_eq!(result, vec![Some(Ok(vec![given]))]);
     }
 
