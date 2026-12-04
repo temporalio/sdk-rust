@@ -402,7 +402,7 @@ async fn a_read_marker_over_1_mib_fails_its_task() {
 // is sent. `a_read_outage_after_a_cut_page_fails_the_task_and_forces_no_task` checks an outage at
 // a check, the Store call with no wait that a read gets before its task completes.
 #[tokio::test]
-async fn a_read_outage_at_a_decision_point_fails_the_task() {
+async fn a_read_outage_at_the_read_limit_fails_the_task() {
     let store = store(&["s"]).await;
     fill(&store, "s", 1).await;
     let down = StreamError::store_unavailable("The Store is down");
@@ -433,6 +433,53 @@ async fn a_read_outage_at_a_decision_point_fails_the_task() {
     );
     assert_eq!(*message, expected, "{sequence}");
     assert!(run.sent().is_empty(), "{sequence}");
+    run.worker.drain_pollers_and_shutdown_ref().await;
+}
+
+// A read outage also fails the Workflow Task at the task heartbeat, which is due at 80 % of the
+// Workflow Task timeout (1.6 s here). A Local Activity that never completes keeps the task open
+// until then. The read has no wait, so the read limit (`read_time`, 250 ms) doesn't end it. The
+// Store holds the first try of the read past that limit, so the outage check at the limit finds no
+// failed try. After that, the Store fails each try.
+#[tokio::test]
+async fn a_read_outage_at_the_heartbeat_fails_the_task() {
+    let store = store(&["s"]).await;
+    store.hold(Op::Read);
+    let mut opts = StartOpts::new(&store);
+    opts.fails = 1;
+    let run = start(history(Duration::from_secs(2)), opts);
+    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
+        match &activation.jobs[0].variant {
+            Some(Job::InitializeWorkflow(_)) => {
+                vec![local_activity(1), read(1, "s", &[], Duration::ZERO).into()]
+            }
+            _ => vec![],
+        }
+    };
+    let outage = async {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let down = StreamError::store_unavailable("The Store is down");
+        store.fail(Op::Read, down, usize::MAX);
+        store.release();
+    };
+    let drive = tokio::time::timeout(Duration::from_secs(10), run.drive(workflow));
+    let (driven, ()) = tokio::join!(drive, outage);
+    driven.expect("The outage never failed the task");
+    let expected = format!(
+        "StreamStoreUnavailable: read of Stream \"s\" on Store \"{STORE}\": \
+         stream_store_unavailable: The Store is down"
+    );
+    let failed = run.failed.lock().clone();
+    assert_eq!(
+        failed,
+        [(
+            WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure,
+            expected
+        )]
+    );
+    // A heartbeat that let the task go on would send a completion, and the next task would fail at
+    // its read limit with the same message.
+    assert!(run.sent().is_empty(), "{:?}", run.sent());
     run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
@@ -2387,7 +2434,7 @@ fn read_entries(completion: &WorkflowTaskCompletion) -> (usize, bool) {
 
 // Workflow code drains a Stream one Record at a time. The runtime cut the first page while the
 // Store had more Records, and then the Store gives no answer. The outage fails the Workflow Task,
-// as in `a_read_outage_at_a_decision_point_fails_the_task`. Core must not complete a task with an
+// as in `a_read_outage_at_the_read_limit_fails_the_task`. Core must not complete a task with an
 // empty marker and ask for a new one each time the read time (`read_time`) of a task runs out while
 // the read tries again.
 #[tokio::test]
