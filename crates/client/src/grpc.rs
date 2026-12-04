@@ -8,6 +8,7 @@ use crate::{
     Client, Connection, LONG_POLL_TIMEOUT, PayloadErrorLimits, RequestExt, SharedReplaceableClient,
     TEMPORAL_NAMESPACE_HEADER_KEY, TemporalServiceClient,
     metrics::namespace_kv,
+    request_extensions::WorkerCommandRpc,
     retry::make_future_retry,
     worker::{ClientWorkerSet, Slot},
 };
@@ -21,6 +22,7 @@ use temporalio_common::{
         grpc::health::v1::{health_client::HealthClient, *},
         temporal::api::{
             cloud::cloudservice::{v1 as cloudreq, v1::cloud_service_client::CloudServiceClient},
+            enums::v1::TaskQueueKind,
             operatorservice::v1::{operator_service_client::OperatorServiceClient, *},
             taskqueue::v1::TaskQueue,
             testservice::v1::{test_service_client::TestServiceClient, *},
@@ -162,12 +164,16 @@ impl RawGrpcCaller for Connection {
             req.set_default_timeout(LONG_POLL_TIMEOUT);
         }
 
+        let worker_command_queue = req
+            .extensions()
+            .get::<WorkerCommandRpc>()
+            .map(|rpc| rpc.0.clone());
         let fact = || {
             let req_clone = req_cloner(&req);
             callfn(req_clone)
         };
 
-        let res = make_future_retry(info, fact);
+        let res = make_future_retry(info, worker_command_queue, fact);
         res.map_err(|(e, _attempt)| e).map_ok(|x| x.0).await
     }
 }
@@ -1404,7 +1410,16 @@ proxier! {
         PollNexusTaskQueueResponse,
         |r| {
             let mut labels = namespaced_request!(r);
-            labels.task_q(r.get_ref().task_queue.clone());
+            let task_queue = &r.get_ref().task_queue;
+            if let Some(queue) = task_queue
+                .as_ref()
+                .filter(|queue| queue.kind() == TaskQueueKind::WorkerCommands)
+            {
+                let command = WorkerCommandRpc(Arc::from(queue.name.as_str()));
+                r.extensions_mut().insert(command);
+            } else {
+                labels.task_q(task_queue.clone());
+            }
             r.extensions_mut().insert(labels);
         }
     );

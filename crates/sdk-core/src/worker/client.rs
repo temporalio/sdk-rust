@@ -18,7 +18,9 @@ use std::{
 use temporalio_client::{
     Connection, NamespacedClient, PayloadErrorLimits, RetryOptions, SharedReplaceableClient,
     grpc::{PayloadLimitsClient, WorkflowService},
-    request_extensions::{IsWorkerTaskLongPoll, NoRetryOnMatching, RetryConfigForCall},
+    request_extensions::{
+        IsWorkerTaskLongPoll, NoRetryOnMatching, RetryConfigForCall, WorkerCommandRpc,
+    },
     worker::ClientWorkerSet,
 };
 use temporalio_common::protos::{
@@ -296,6 +298,63 @@ impl WorkerClientBag {
             String::new()
         }
     }
+
+    async fn send_nexus_task_completion(
+        &self,
+        task_token: TaskToken,
+        response: nexus::v1::Response,
+        control_queue: Option<Arc<str>>,
+    ) -> Result<RespondNexusTaskCompletedResponse> {
+        let mut request = RespondNexusTaskCompletedRequest {
+            namespace: self.namespace.clone(),
+            identity: self.identity(),
+            task_token: task_token.into_inner(),
+            response: Some(response),
+            poller_group_id: Default::default(),
+        }
+        .into_request();
+        if let Some(queue) = control_queue {
+            request.extensions_mut().insert(WorkerCommandRpc(queue));
+        }
+        Ok(self
+            .client
+            .clone()
+            .respond_nexus_task_completed(request)
+            .await?
+            .into_inner())
+    }
+
+    async fn send_nexus_task_failure(
+        &self,
+        task_token: TaskToken,
+        error: NexusTaskFailure,
+        control_queue: Option<Arc<str>>,
+    ) -> Result<RespondNexusTaskFailedResponse> {
+        let (error, failure) = match error {
+            NexusTaskFailure::Legacy(handler_err) => (Some(handler_err), None),
+            NexusTaskFailure::Temporal(failure) => (None, Some(failure)),
+        };
+        #[allow(deprecated)]
+        let mut request = RespondNexusTaskFailedRequest {
+            namespace: self.namespace.clone(),
+            identity: self.identity(),
+            task_token: task_token.into_inner(),
+            failure,
+            error,
+            poller_group_id: Default::default(),
+        }
+        .into_request();
+        if let Some(queue) = control_queue {
+            request.extensions_mut().insert(WorkerCommandRpc(queue));
+        }
+
+        Ok(self
+            .client
+            .clone()
+            .respond_nexus_task_failed(request)
+            .await?
+            .into_inner())
+    }
 }
 
 /// This trait contains everything workers need to interact with Temporal, and hence provides a
@@ -372,6 +431,22 @@ pub trait WorkerClient: Sync + Send {
         task_token: TaskToken,
         error: NexusTaskFailure,
     ) -> Result<RespondNexusTaskFailedResponse>;
+    /// Reply to an internal worker command.
+    #[doc(hidden)]
+    async fn respond_to_worker_command(
+        &self,
+        task_token: TaskToken,
+        reply: std::result::Result<nexus::v1::Response, NexusTaskFailure>,
+        _control_queue: Arc<str>,
+    ) -> Result<()> {
+        match reply {
+            Ok(response) => self
+                .complete_nexus_task(task_token, response)
+                .await
+                .map(drop),
+            Err(error) => self.fail_nexus_task(task_token, error).await.map(drop),
+        }
+    }
     /// Get the workflow execution history
     async fn get_workflow_execution_history(
         &self,
@@ -802,21 +877,8 @@ impl WorkerClient for WorkerClientBag {
         task_token: TaskToken,
         response: nexus::v1::Response,
     ) -> Result<RespondNexusTaskCompletedResponse> {
-        Ok(self
-            .client
-            .clone()
-            .respond_nexus_task_completed(
-                RespondNexusTaskCompletedRequest {
-                    namespace: self.namespace.clone(),
-                    identity: self.identity(),
-                    task_token: task_token.into_inner(),
-                    response: Some(response),
-                    poller_group_id: Default::default(),
-                }
-                .into_request(),
-            )
-            .await?
-            .into_inner())
+        self.send_nexus_task_completion(task_token, response, None)
+            .await
     }
 
     async fn record_activity_heartbeat(
@@ -933,28 +995,25 @@ impl WorkerClient for WorkerClientBag {
         task_token: TaskToken,
         error: NexusTaskFailure,
     ) -> Result<RespondNexusTaskFailedResponse> {
-        let (error, failure) = match error {
-            NexusTaskFailure::Legacy(handler_err) => (Some(handler_err), None),
-            NexusTaskFailure::Temporal(failure) => (None, Some(failure)),
-        };
+        self.send_nexus_task_failure(task_token, error, None).await
+    }
 
-        Ok(self
-            .client
-            .clone()
-            .respond_nexus_task_failed(
-                #[allow(deprecated)]
-                RespondNexusTaskFailedRequest {
-                    namespace: self.namespace.clone(),
-                    identity: self.identity(),
-                    task_token: task_token.into_inner(),
-                    failure,
-                    error,
-                    poller_group_id: Default::default(),
-                }
-                .into_request(),
-            )
-            .await?
-            .into_inner())
+    async fn respond_to_worker_command(
+        &self,
+        task_token: TaskToken,
+        reply: std::result::Result<nexus::v1::Response, NexusTaskFailure>,
+        control_queue: Arc<str>,
+    ) -> Result<()> {
+        match reply {
+            Ok(response) => self
+                .send_nexus_task_completion(task_token, response, Some(control_queue))
+                .await
+                .map(drop),
+            Err(error) => self
+                .send_nexus_task_failure(task_token, error, Some(control_queue))
+                .await
+                .map(drop),
+        }
     }
 
     async fn get_workflow_execution_history(

@@ -45,6 +45,9 @@ relevant information.
   task queue and how many workflow, activity, and local activity slots were still held.
 
 ### Fixed
+* The internal worker-command worker no longer exports application worker, poller, or Nexus task
+  metrics. Its poll and reply RPC metrics use `worker_commands=true` instead of the per-worker
+  control queue label. Poll and reply retry logs and terminal warnings include the full control queue.
 * A failed History fetch for an uncached legacy query no longer sends its token to the Workflow
   Task failure RPC, which the server rejects.
 * Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,
