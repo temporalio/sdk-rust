@@ -62,7 +62,7 @@ use temporalio_common::{
             enums::v1::{CommandType, EventType, WorkflowTaskFailedCause},
             failure::v1::Failure,
             history::v1::{
-                History, HistoryEvent, MarkerRecordedEventAttributes, TimerCanceledEventAttributes,
+                History, HistoryEvent, MarkerRecordedEventAttributes,
                 UpsertWorkflowSearchAttributesEventAttributes,
                 WorkflowExecutionUpdateAcceptedEventAttributes,
                 WorkflowExecutionUpdateCompletedEventAttributes, history_event,
@@ -549,23 +549,6 @@ fn write(history: &mut TestHistoryBuilder, completion: &WorkflowTaskCompletion) 
             }
             Some(Attributes::StartTimerCommandAttributes(timer)) => {
                 history.add_timer_started(timer.timer_id.clone());
-            }
-            Some(Attributes::CancelTimerCommandAttributes(cancel)) => {
-                let events = history.get_full_history_info().unwrap().into_events();
-                let started = (events.iter().rev()).find_map(|event| match &event.attributes {
-                    Some(history_event::Attributes::TimerStartedEventAttributes(timer))
-                        if timer.timer_id == cancel.timer_id =>
-                    {
-                        Some(event.event_id)
-                    }
-                    _ => None,
-                });
-                history.add(TimerCanceledEventAttributes {
-                    timer_id: cancel.timer_id.clone(),
-                    started_event_id: started.expect("A canceled timer has its started event"),
-                    workflow_task_completed_event_id: completed,
-                    ..Default::default()
-                });
             }
             Some(Attributes::UpsertWorkflowSearchAttributesCommandAttributes(upsert)) => {
                 history.add(UpsertWorkflowSearchAttributesEventAttributes {
