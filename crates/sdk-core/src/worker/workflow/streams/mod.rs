@@ -1,8 +1,9 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use temporalio_streams::StreamRuntime;
 
-/// A marker records the Store name of each call, so a longer name fails the Workflow Task, and a
-/// runtime with a longer name fails the start of its Worker.
+/// The maximum length of a Store name, in bytes. A marker records the Store name of each call, so
+/// a call with a longer name fails its Workflow Task, and a Worker with a longer runtime name
+/// doesn't start.
 const MAX_STORE_NAME_BYTES: usize = 4096;
 
 /// The Stream runtimes of a Worker, identified by the name of the Store that each one serves,
@@ -55,11 +56,11 @@ impl StreamRuntimes {
     }
 }
 
-/// The retry settings of a Worker's Stream calls. A call tries again after
-/// [`AnyReason::StoreUnavailable`](temporalio_streams::AnyReason::StoreUnavailable) or a try with
-/// no answer within `try_deadline`. If it still waits to try again at the heartbeat of its Workflow
-/// Task, the task fails. SDKs keep these defaults, and only tests change them. A Worker with a
-/// setting out of its bounds fails to start.
+/// The retry settings of a Worker's Stream calls. A call tries again when the Store reports
+/// [`AnyReason::StoreUnavailable`](temporalio_streams::AnyReason::StoreUnavailable), or gives no
+/// answer within `try_deadline`. If the call still waits to try again at the heartbeat of its
+/// Workflow Task, the task fails. SDKs keep the defaults, and only tests change them. A Worker
+/// with a setting that isn't valid fails to start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamSettings {
     /// The wait after the first failed try, 100 ms by default. Each later wait doubles, and the

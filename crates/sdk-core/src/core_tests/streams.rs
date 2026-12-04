@@ -33,7 +33,8 @@ fn start_worker(config: WorkerConfig, replay: bool) -> Result<(), String> {
     started.map_err(|error| error.to_string())
 }
 
-// The settings are public fields, so a config can change them after the check of its builder.
+// A test can change the settings after the builder checked the config, because they're public
+// fields. The Worker checks them again when it starts.
 #[rstest::rstest]
 #[case::worker(false)]
 #[case::replay_worker(true)]
@@ -97,7 +98,8 @@ const ONE_RUNTIME_UNDER_TWO_NAMES: &str = "The Stream runtime for Store `mem` is
                                            under the empty name. Register each runtime under one \
                                            name.";
 
-// `stream_runtimes` is a public field, so a config can change it after the check of its builder.
+// A test can change `stream_runtimes` after the builder checked the config, because it's a public
+// field. The Worker checks it again when it starts.
 #[rstest::rstest]
 #[case::worker(false)]
 #[case::replay_worker(true)]

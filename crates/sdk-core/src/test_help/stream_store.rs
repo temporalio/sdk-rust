@@ -1,5 +1,5 @@
-//! The Stream Store of Core's tests. It implements [`StreamStore`], and each test sets its
-//! faults.
+//! A Stream Store in memory for Core's tests. A test can make its calls wait, fail, panic or lose
+//! their answers.
 
 use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
@@ -16,20 +16,23 @@ use temporalio_streams::{
 };
 use tokio::sync::watch;
 
-/// A kind of write that a test can set a fault on.
+/// The kinds of Store call. A test gives one to `hold`, `fail`, `panic_once` or `lose_answers` to
+/// choose the calls that get that fault.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Op {
     Append,
 }
 
-/// A write that the Store got, in the order that it arrived.
+/// A call that the Store got. `requests` returns them in the order that they arrived, so a test can
+/// check what Core sent.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     /// An append, with the request id of its call.
     Append(AppendRecordsRequest, String),
 }
 
-/// A batch that the Store remembers, with the key of its attempt.
+/// A batch that the Store wrote. A resend with the same attempt key and request ID gets these
+/// offsets back, and the Store doesn't write the batch again.
 struct Written {
     key: [u8; ATTEMPT_KEY_LEN],
     request_id: String,
@@ -37,11 +40,11 @@ struct Written {
 }
 
 struct Stream {
-    /// Each Stream has its own offsets, 16 apart, so an offset doesn't tell how many Records came
-    /// before it.
+    /// The Record at index `i` has the offset `base + 16 * (i + 1)`. Each Stream gets its own base
+    /// when it's created, so no two Streams share an offset.
     base: u64,
     records: Vec<StreamRecord>,
-    /// The last batches of each Producer, by its key, oldest first.
+    /// The last `WINDOW` batches of each Producer, oldest first, by Producer key.
     producers: HashMap<Vec<u8>, VecDeque<Written>>,
 }
 
@@ -62,11 +65,12 @@ struct State {
     lost_answers: HashMap<Op, usize>,
 }
 
-/// The number of the last batches of each Producer of a Stream that the Store remembers.
+/// How many of a Producer's last batches the Store remembers for each Stream. The Store writes a
+/// resend of an older batch again.
 const WINDOW: usize = 4;
 
-/// A Store in memory. It fences an earlier attempt of a Producer, and writes nothing for a resend
-/// of one of the last `WINDOW` batches of a Producer of a Stream.
+/// A Store in memory. It fences an earlier attempt of a Producer, and doesn't write anything for a
+/// resend of one of the last `WINDOW` batches of a Producer of a Stream.
 #[derive(Default)]
 pub struct MemoryStore {
     state: Mutex<State>,
@@ -85,23 +89,23 @@ impl MemoryStore {
         self.released.send_modify(|count| *count += 1);
     }
 
-    /// Makes each write to the Stream `id` wait for [`Self::release_stream`].
+    /// Makes each call on the Stream `id` wait for [`Self::release_stream`].
     pub fn hold_stream(&self, id: &str) {
         self.state.lock().held_streams.insert(id.to_string());
     }
 
-    /// Lets each held write to the Stream `id` go on.
+    /// Lets each held call on the Stream `id` go on.
     pub fn release_stream(&self, id: &str) {
         self.state.lock().held_streams.remove(id);
         self.released.send_modify(|count| *count += 1);
     }
 
-    /// Makes the next call panic before writing.
+    /// Makes the next call of `op` panic as soon as the Store gets it.
     pub fn panic_once(&self, op: Op) {
         self.state.lock().panic_once.insert(op);
     }
 
-    /// Makes the next `times` calls of `op` fail with `error` before they write.
+    /// Makes the next `times` calls of `op` fail with `error` instead of doing the call.
     pub fn fail(&self, op: Op, error: AnyError, times: usize) {
         self.state.lock().failures.insert(op, (error, times));
     }
@@ -115,11 +119,13 @@ impl MemoryStore {
             .map_or(0, |(_, times)| *times)
     }
 
-    /// Makes the next `times` calls of `op` write, and then fail with `StoreUnavailable`.
+    /// Makes the next `times` calls of `op` succeed in the Store but return `StoreUnavailable`, as
+    /// if the answer got lost on the way back.
     pub fn lose_answers(&self, op: Op, times: usize) {
         self.state.lock().lost_answers.insert(op, times);
     }
 
+    /// Returns each call that the Store got, oldest first.
     pub fn requests(&self) -> Vec<Request> {
         self.state.lock().requests.clone()
     }
@@ -134,7 +140,8 @@ impl MemoryStore {
             .unwrap_or_default()
     }
 
-    /// Takes the request, and then holds or fails it as the faults say.
+    /// Records the call. Then it panics, waits or fails, as the test asked with `panic_once`,
+    /// `hold`, `hold_stream` or `fail`.
     async fn arrive(&self, op: Op, request: Request) -> Result<(), AnyError> {
         let Request::Append(append, _) = &request;
         let id = append.stream_id.clone();
