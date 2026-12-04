@@ -142,12 +142,19 @@ fn records_of(jobs: &[Vec<Job>]) -> Vec<StreamRecord> {
 // A read result and a Local Activity result that arrive while one activation is outstanding go in
 // the next activation with one index. The read result goes first, as an append result does, and a
 // replay with chunking on or off gives the same activations.
+#[rstest::rstest]
+#[case::with_chunking(true)]
+#[case::with_no_chunking(false)]
 #[tokio::test]
-async fn a_read_result_goes_before_a_local_activity_result_of_its_activation() {
+async fn a_read_result_goes_before_a_local_activity_result_of_its_activation(
+    #[case] chunking: bool,
+) {
     let store = store(&["a", "s"]).await;
     fill(&store, "s", 1).await;
     store.gate_reads(true);
-    let run = start(history(Duration::from_secs(60)), StartOpts::new(&store));
+    let mut opts = StartOpts::new(&store);
+    opts.chunking_off = !chunking;
+    let run = start(history(Duration::from_secs(60)), opts);
     let worker = &run.worker;
     let workflow: Workflow = |activation| match &activation.jobs[0].variant {
         Some(Job::InitializeWorkflow(_)) => vec![
@@ -683,6 +690,12 @@ async fn the_replay_rule_holds_on_each_history_path(#[case] path: Path, #[case] 
             t.add_workflow_task_scheduled_and_started();
         }
     }
+    // A server gives a second attempt after the failure of the first one.
+    if matches!(replay, Replay::GoneOnALaterAttempt) {
+        t.add_workflow_task_scheduled_and_started();
+        let cause = WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure;
+        t.add_workflow_task_failed_with_failure(cause, Default::default());
+    }
     let mut whole = next_task(&mut t);
     let mut opts = StartOpts::new(&store);
     match replay {
@@ -779,8 +792,8 @@ async fn the_replay_rule_holds_on_each_history_path(#[case] path: Path, #[case] 
 }
 
 /// Answers a forced completion with the next task. Answers one that starts a timer other than
-/// timer 1 with the firing of that timer and the next task, since Core asks for no new task for a
-/// read that it knows of no Record for.
+/// timer 1 with a Signal and the next task, since Core asks for no new task for a read that it
+/// knows of no Record for.
 fn page_server() -> Eager {
     Box::new(|completion, t| {
         if completion.force_create_new_workflow_task {
@@ -793,9 +806,9 @@ fn page_server() -> Eager {
             })
             .collect();
         // A completion that also starts timer 1 ends the reads, and the test fires timer 1.
-        let fires = timers.iter().any(|id| *id != "1") && !timers.contains(&"1");
-        fires.then(|| {
-            fire_last_timer(t);
+        let signals = timers.iter().any(|id| *id != "1") && !timers.contains(&"1");
+        signals.then(|| {
+            t.add_we_signaled("page", vec![]);
             next_task(t)
         })
     })
@@ -806,6 +819,16 @@ fn page_server() -> Eager {
 fn fires_a_last_timer(activation: &WorkflowActivation) -> bool {
     (activation.jobs.iter())
         .any(|job| matches!(&job.variant, Some(Job::FireTimer(fired)) if fired.seq < 1 << 20))
+}
+
+/// Returns the timer of the page whose last Record has the offset `seq`. It's longer than the
+/// timers that a test fires, since a server fires timers of one length in the order they started.
+fn page_timer(seq: u32) -> Command {
+    let timer = StartTimer {
+        seq,
+        start_to_fire_timeout: Some(Duration::from_secs(3600).try_into().unwrap()),
+    };
+    timer.into()
 }
 
 /// Returns Workflow code that reads Stream `s` in pages of `page_records` Records. At each page it
@@ -830,7 +853,7 @@ fn read_with_a_timer_at_each_page(
         _ if fires_a_last_timer(activation) => vec![complete()],
         _ => (results(activation))
             .flat_map(|result| match next_read(result, Duration::ZERO) {
-                Some(next) => vec![timer(seq(&next.after_offset) as u32), page(next)],
+                Some(next) => vec![page_timer(seq(&next.after_offset) as u32), page(next)],
                 None => vec![timer(1)],
             })
             .collect(),
@@ -1093,7 +1116,7 @@ fn reads_with_peeked_results(
                 Some(Job::ResolveActivity(_)) => {
                     if let Some(next) = deferred.take() {
                         let seq = u64::from_be_bytes(next.after_offset[..].try_into().unwrap());
-                        commands.push(timer(seq as u32));
+                        commands.push(page_timer(seq as u32));
                         commands.push(page(next));
                     }
                 }
@@ -1108,7 +1131,7 @@ fn reads_with_peeked_results(
                     match at_page {
                         AtAPage::LocalActivity => deferred = Some(next),
                         _ => {
-                            commands.push(timer(seq));
+                            commands.push(page_timer(seq));
                             commands.push(page(next));
                         }
                     }
@@ -1729,6 +1752,7 @@ async fn a_replay_goes_on_after_a_task_with_no_job_before_the_next_part(#[case] 
     fill(&store, "s", 2).await;
     store.hold(Op::Append);
     let mut opts = StartOpts::new(&store);
+    opts.chunking_off = matches!(no_job, NoJob::EmptyUnchunked);
     let held = store.clone();
     opts.served = Some(Box::new(move |number, t| {
         if number == 1 && matches!(no_job, NoJob::Upsert) {
@@ -1756,16 +1780,18 @@ async fn a_replay_goes_on_after_a_task_with_no_job_before_the_next_part(#[case] 
     }
     run.worker.drain_pollers_and_shutdown_ref().await;
     let sent = run.sent.lock().clone();
-    // Each heartbeat leaves the append open, so its completion has an append marker with no
-    // entry, unless the upsert keeps a replay from joining it to the next task.
-    let no_job_commands = match no_job {
-        NoJob::Upsert => vec![CommandType::UpsertWorkflowSearchAttributes],
-        NoJob::EmptyUnchunked => vec![CommandType::RecordMarker],
+    // Each heartbeat leaves the append open. With chunking on its completion has an append marker
+    // with no entry, unless the upsert keeps a replay from joining it to the next task.
+    let (task_2, task_3) = match no_job {
+        NoJob::Upsert => (
+            vec![CommandType::UpsertWorkflowSearchAttributes],
+            vec![CommandType::RecordMarker],
+        ),
+        NoJob::EmptyUnchunked => (vec![], vec![]),
     };
-    assert_eq!(command_types(&sent[1]), no_job_commands);
-    assert_eq!(command_types(&sent[2]), [CommandType::RecordMarker]);
+    assert_eq!(command_types(&sent[1]), task_2);
+    assert_eq!(command_types(&sent[2]), task_3);
     let mut t = run.history.lock().clone();
-    set_chunking(&mut t, matches!(no_job, NoJob::Upsert));
     fire_last_timer(&mut t);
     let whole = next_task(&mut t);
     // The first marker is a part, and the next one comes after the two tasks with no page.

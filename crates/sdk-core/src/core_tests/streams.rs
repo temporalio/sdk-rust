@@ -453,7 +453,10 @@ fn query_before(
     history
         .events
         .retain(|event| event.event_id <= last_event_id);
-    let started = (history.events.iter().rev())
+    // The server gives the started event of the last completed task.
+    let completed = (history.events.iter())
+        .rposition(|event| event.event_type() == EventType::WorkflowTaskCompleted);
+    let started = (history.events[..completed.unwrap_or(0)].iter().rev())
         .find(|event| event.event_type() == EventType::WorkflowTaskStarted);
     query.previous_started_event_id = started.map_or(0, |event| event.event_id);
     query.query = Some(WorkflowQuery {
@@ -859,6 +862,7 @@ async fn a_stream_marker_with_no_call_fails_the_workflow_with_one_command() {
             ..Default::default()
         },
     );
+    t.add_we_signaled("go", vec![]);
     t.add_workflow_task_scheduled_and_started();
     let mut opts = StartOpts::new(&store);
     opts.served = None;

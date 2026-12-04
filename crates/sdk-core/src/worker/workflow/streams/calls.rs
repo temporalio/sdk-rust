@@ -1701,13 +1701,15 @@ mod tests {
         assert!(live.needs_next_task());
         live.stop_idle_reads();
         assert_eq!(started(&mut live), ["stop"]);
-        // A forced completion with no marker in its task leaves a marker of the read kind.
-        live.set_task(TaskState::NoTask);
+        // A forced completion leaves a marker of the read kind only if its task gave no result.
+        assert_eq!(live.take_completion_marker(true, false, false), None);
+        next_task(&mut live, 11);
+        started(&mut live);
         assert_eq!(
             live.take_completion_marker(true, false, false),
             Some(PeekedMarker::Read(Default::default()))
         );
-        live.set_task(TaskState::Open(task_attempt(11)));
+        next_task(&mut live, 15);
         started(&mut live);
         // An empty page that Core made at the read limit keeps what the Stream had.
         live.read_limit().unwrap();
@@ -2038,11 +2040,11 @@ mod tests {
         committed: (u32, u32, BTreeSet<CallKey>),
         /// True if the current Workflow Task has a command for the server.
         has_work: bool,
-        /// The reads that the result budget of the last Workflow Task kept back.
-        held_back: Vec<u32>,
         /// True if the last completion asked for a new Workflow Task, which can then have no
         /// event.
         forced: bool,
+        /// The reads that the read result budget of the last task held back.
+        held_back: Vec<u32>,
     }
 
     impl<'a> FirstRun<'a> {
@@ -2076,8 +2078,8 @@ mod tests {
                 given: Given::new(),
                 unresolved: BTreeSet::new(),
                 committed: Default::default(),
-                forced: false,
                 has_work: false,
+                forced: false,
                 held_back: vec![],
             }
         }
@@ -2461,11 +2463,17 @@ mod tests {
                 None => {
                     let count = self.rng.random_range(0..=request.max_records.min(3) as u8);
                     let size = self.rng.random_range(0..100);
-                    let page_records = records(&request.after_offset, count, size);
+                    let mut page_records = records(&request.after_offset, count, size);
+                    // The runtime cuts a page to the bytes of its read, and keeps one Record.
+                    let max = usize::try_from(request.max_bytes).unwrap_or(usize::MAX);
+                    let fits = |n: &usize| *n == 1 || record_bytes(&page_records[..*n]) <= max;
+                    let kept = (1..=page_records.len()).take_while(fits).count();
+                    let cut = kept < page_records.len();
+                    page_records.truncate(kept);
                     if let Some(last) = page_records.last() {
                         self.offsets.insert(id.clone(), last.offset[0]);
                     }
-                    let more = count > 0 && self.rng.random_bool(0.4);
+                    let more = (count > 0 && self.rng.random_bool(0.4)) || cut;
                     page(call.seq, &id, &request.after_offset, page_records, more)
                 }
             };
@@ -2508,7 +2516,7 @@ mod tests {
                 self.run.calls.stop_idle_reads();
                 self.dispatch();
             }
-            let open = self.run.calls.take_completion_marker(forced, false, false);
+            let open = (self.run.calls).take_completion_marker(forced, self.has_work, false);
             self.task.markers.extend(open);
             // Workflow code never gets the outage of a Store from a live read.
             let outage = |marker: &PeekedMarker| match marker {

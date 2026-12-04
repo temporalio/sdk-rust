@@ -4,7 +4,7 @@
 
 use super::{
     StreamRuntimes,
-    digest::DigestFormat,
+    digest::{digest, is_known_format},
     manager::{cut, is_outage, next_wait, retry_waits},
     marker::{is_read_marker, peeked_read_marker},
 };
@@ -353,12 +353,12 @@ impl ReplayReader {
         let gone = |why: String| {
             ReplayError::Gone(cut(format!("The Store doesn't have {}: {why}", range())))
         };
-        let format = DigestFormat::from_marker(&entry.digest).ok_or_else(|| {
-            ReplayError::Unavailable(cut(format!(
+        if !is_known_format(&entry.digest) {
+            return Err(ReplayError::Unavailable(cut(format!(
                 "This Worker doesn't know the digest format for {}",
                 range()
-            )))
-        })?;
+            ))));
+        }
         let settings = self.runtimes.settings;
         let recorded = usize::try_from(entry.record_bytes).unwrap_or(usize::MAX);
         let mut records: Vec<StreamRecord> = vec![];
@@ -401,13 +401,7 @@ impl ReplayReader {
                         .iter()
                         .map(|record| field_len(record.encoded_len()));
                     bytes = bytes.saturating_add(page_bytes.sum::<usize>());
-                    // Old Workers could deliver one oversized Record. Its original marker is
-                    // the only reason to allow more than the Workflow budget on replay.
-                    let limit = match format {
-                        DigestFormat::Legacy => recorded.max(super::MAX_TASK_RECORD_BYTES),
-                        DigestFormat::V1 => super::MAX_TASK_RECORD_BYTES,
-                    };
-                    if bytes > limit {
+                    if bytes > super::MAX_TASK_RECORD_BYTES {
                         return Err(gone(
                             "its Records exceed the Workflow read byte limit".to_string(),
                         ));
@@ -443,7 +437,7 @@ impl ReplayReader {
             let wait = next_wait(&mut waits);
             tokio::time::sleep(wait.min(left)).await;
         }
-        if format.hash(&records) != entry.digest {
+        if digest(&records) != entry.digest {
             return Err(gone("it has other Records".to_string()));
         }
         Ok(records)
@@ -760,13 +754,17 @@ mod tests {
             };
             let stores = ["mem", "disk"].map(|name| replayed(&mut rng, seed, name, settings));
             // The markers of the first run, each with read entries over the two Streams. An entry
-            // of few Records lets a part take several markers.
+            // of few Records lets a part take several markers. Events 1 to 4 start the Workflow
+            // and complete its first task.
             let (mut events, mut datas) = (vec![], vec![]);
             let mut expected = vec![];
             let markers = rng.random_range(1..=4);
-            for event_id in 1..=markers {
+            let ids = 5..5 + markers;
+            let mut seq = 0;
+            for event_id in ids.clone() {
                 let mut marker = StreamReadMarkerData::default();
-                for seq in 1..=rng.random_range(1..=4) {
+                for index in 0..rng.random_range(1..=4) {
+                    seq += 1;
                     let of = rng.random_range(0..2);
                     let records = &stores[of].records;
                     let from = rng.random_range(0..=records.len());
@@ -782,7 +780,7 @@ mod tests {
                     let entry = page_entry(seq, &after_offset, &given);
                     marker.reads.push(with_stream(entry, &stores[of].stream));
                     let read = (count > 0).then_some(given);
-                    expected.push((event_id, seq as usize - 1, of, after_offset, read));
+                    expected.push((event_id, index, of, after_offset, read));
                 }
                 events.push(marker_event(event_id, &marker));
                 datas.push(marker);
@@ -796,7 +794,8 @@ mod tests {
             let mut runtimes = StreamRuntimes::new(served);
             runtimes.settings = settings;
             // The markers with an entry that needs Records, each with its recorded bytes.
-            let needing: Vec<(i64, usize)> = (1..=markers)
+            let needing: Vec<(i64, usize)> = ids
+                .clone()
                 .zip(&datas)
                 .filter(|(_, data)| data.reads.iter().any(needs_records))
                 .map(|(event_id, data)| {
@@ -855,14 +854,14 @@ mod tests {
                 );
                 let passes = |(_, bytes): &(i64, usize)| taken_bytes + bytes > max_bytes;
                 assert!(unread.is_none_or(passes), "seed {seed}");
-                for event_id in 1..=markers {
+                for event_id in ids.clone() {
                     assert!(part.take(event_id).is_empty(), "seed {seed}: {event_id}");
                 }
                 stopped += usize::from(unread.is_some());
                 markers_together += usize::from(taken.len() > 1);
                 // Markers of more than 10 small Records each fit the bound together.
                 let many = |(event_id, _): &&(i64, usize)| {
-                    let entries = datas[*event_id as usize - 1].reads.iter();
+                    let entries = datas[(*event_id - ids.start) as usize].reads.iter();
                     entries.map(|entry| page(entry).record_count).sum::<u32>() > 10
                 };
                 many_together += usize::from(taken.len() > 1 && taken.iter().all(many));
@@ -950,26 +949,16 @@ mod tests {
         assert!(reached.iter().all(|count| *count > 0), "{reached:?}");
     }
 
-    /// Replays a marker with one read entry, of one Record with `size` bytes of data that the
-    /// entry recorded `less` bytes short of, from a Store whose reads get `fault`. Returns the
-    /// Record and the entry's result.
+    /// Replays a marker with one read entry, of one Record with `size` bytes of data, from a Store
+    /// whose reads get `fault`. Returns the Record and the entry's result.
     async fn replay_one_record(
-        less: u64,
         size: usize,
         settings: StreamSettings,
         fault: impl FnMut(&mut StdRng, &StoreRead) -> Option<Fault> + Send + 'static,
     ) -> (StreamRecord, MarkerReads) {
         let given = record(&[1], 0, size);
-        let result = replay_record(
-            &given,
-            settings,
-            StoreLimits::default(),
-            |page| {
-                page.record_bytes -= less;
-            },
-            fault,
-        )
-        .await;
+        let limits = StoreLimits::default();
+        let result = replay_record(&given, settings, limits, |_| {}, fault).await;
         (given, result)
     }
 
@@ -991,7 +980,8 @@ mod tests {
         let data = StreamReadMarkerData {
             reads: vec![with_stream(entry, &stream)],
         };
-        let event = marker_event(1, &data);
+        // Events 1 to 4 start the Workflow and complete its first task.
+        let event = marker_event(5, &data);
         let entry = Entry {
             at: Duration::ZERO,
             record: given.clone(),
@@ -1002,50 +992,52 @@ mod tests {
         runtimes.settings = settings;
         let mut reader = ReplayReader::new(runtimes);
         reader.queue([event].iter());
-        reader.read_next().await.take(1)
+        reader.read_next().await.take(5)
     }
 
+    // A newer Core may write a digest in a format that this Worker doesn't know. That leaves the
+    // entry unknown, since a newer Worker may read it.
     #[tokio::test]
-    async fn an_oversized_legacy_record_replays_and_unknown_formats_fail_the_task() {
-        let given = record(&[1], 0, super::super::MAX_TASK_RECORD_BYTES + 1);
-        for format in [Some(DigestFormat::Legacy), Some(DigestFormat::V1), None] {
-            let results = replay_record(
-                &given,
-                StreamSettings::default(),
-                StoreLimits::UNBOUNDED,
-                |page| match format {
-                    Some(f) => page.digest = f.hash(std::slice::from_ref(&given)),
-                    None => page.digest[0] = 2,
-                },
-                |_, _| None,
-            )
-            .await;
-            match (format, results.as_slice()) {
-                (Some(DigestFormat::Legacy), [Some(Ok(records))]) => {
-                    assert_eq!(records, std::slice::from_ref(&given))
-                }
-                (Some(DigestFormat::V1), [Some(Err(ReplayError::Gone(_)))]) => {}
-                (None, [Some(Err(ReplayError::Unavailable(message)))]) => {
-                    assert!(message.contains("digest format"))
-                }
-                _ => panic!("unexpected replay result"),
-            }
-        }
+    async fn a_digest_in_an_unknown_format_leaves_its_entry_unknown() {
+        let given = record(&[1], 0, 10);
+        let (settings, limits) = (StreamSettings::default(), StoreLimits::default());
+        let newer = |page: &mut StreamReadPage| page.digest[0] = 2;
+        let results = replay_record(&given, settings, limits, newer, |_, _| None).await;
+        let [Some(Err(ReplayError::Unavailable(message)))] = results.as_slice() else {
+            panic!("{results:?}");
+        };
+        assert!(message.contains("digest format"), "{message}");
     }
 
     // A Record over the Record size of the runtime leaves its entry unknown, since a runtime with
     // a larger Record size may read it.
     #[tokio::test]
-    async fn only_the_count_and_the_digest_of_an_entry_tell_that_its_records_are_gone() {
+    async fn a_record_over_the_record_size_of_the_runtime_leaves_its_entry_unknown() {
         for size in [10, 2 << 20] {
             let settings = StreamSettings::default();
-            let (given, result) = replay_one_record(1, size, settings, |_, _| None).await;
+            let (given, result) = replay_one_record(size, settings, |_, _| None).await;
             match (size > 10, result.as_slice()) {
                 (false, [Some(Ok(records))]) => assert_eq!(records, &[given]),
                 (true, [Some(Err(ReplayError::Unavailable(_)))]) => {}
                 (_, other) => panic!("{size}: {other:?}"),
             }
         }
+    }
+
+    // The Records of a Store can grow after the first run. A replay reads no more than a task can
+    // give Workflow code, so Records over that limit are gone.
+    #[tokio::test]
+    async fn records_that_grew_past_the_byte_limit_of_a_task_are_gone() {
+        let first = page(&page_entry(1, &[], &[record(&[1], 0, 10)])).clone();
+        let grown = record(&[1], 0, super::super::MAX_TASK_RECORD_BYTES + 1);
+        let (settings, limits) = (StreamSettings::default(), StoreLimits::UNBOUNDED);
+        let recorded = |entry: &mut StreamReadPage| *entry = first;
+        let results = replay_record(&grown, settings, limits, recorded, |_, _| None).await;
+        let [Some(Err(ReplayError::Gone(message)))] = results.as_slice() else {
+            panic!("{results:?}");
+        };
+        let limit = "exceed the Workflow read byte limit";
+        assert!(message.contains(limit), "{message}");
     }
 
     // A replay with no bound in time on its tries, or on the wait between them, tries again after
@@ -1063,7 +1055,7 @@ mod tests {
             let down = StreamError::store_unavailable("Down");
             (!std::mem::replace(&mut failed, true)).then_some(Fault::Fails(down))
         };
-        let (given, result) = replay_one_record(0, 10, settings, fault).await;
+        let (given, result) = replay_one_record(10, settings, fault).await;
         assert_eq!(result, vec![Some(Ok(vec![given]))]);
     }
 

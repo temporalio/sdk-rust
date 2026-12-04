@@ -940,7 +940,10 @@ mod tests {
     use crate::{
         replay::{HistoryInfo, TestHistoryBuilder, canned_histories},
         test_help::{ResponseType, hist_to_poll_resp},
-        worker::{client::mocks::mock_worker_client, workflow::streams::marker_details},
+        worker::{
+            client::mocks::mock_worker_client,
+            workflow::streams::{digest, marker_details, record_bytes},
+        },
     };
     use futures_util::TryStreamExt;
     use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -955,6 +958,7 @@ mod tests {
             workflowservice::v1::GetWorkflowExecutionHistoryResponse,
         },
     };
+    use temporalio_streams::proto::StreamRecord;
 
     impl From<HistoryInfo> for HistoryUpdate {
         fn from(v: HistoryInfo) -> Self {
@@ -1972,19 +1976,28 @@ mod tests {
         assert_eq!(seq.len(), 3);
     }
 
-    fn read_marker(completed: i64) -> MarkerRecordedEventAttributes {
+    fn read_marker(
+        completed: i64,
+        seq: u32,
+        activation_index: u64,
+    ) -> MarkerRecordedEventAttributes {
+        let records = [StreamRecord {
+            offset: seq.to_be_bytes().to_vec(),
+            ..Default::default()
+        }];
         let page = StreamReadPage {
             record_count: 1,
-            digest: vec![0; 16],
-            record_bytes: 1,
+            digest: digest(&records),
+            record_bytes: record_bytes(&records) as u64,
             ..Default::default()
         };
         let read = StreamReadResult {
-            seq: 1,
+            seq,
             stream_id: "s".to_string(),
             store: "mem".to_string(),
+            activation_index,
+            after_offset: (seq - 1).to_be_bytes().to_vec(),
             result: Some(stream_read_result::Result::Page(page)),
-            ..Default::default()
         };
         let data = StreamReadMarkerData { reads: vec![read] };
         MarkerRecordedEventAttributes {
@@ -2007,8 +2020,13 @@ mod tests {
             t.add_by_type(EventType::WorkflowExecutionStarted);
             t.add_workflow_task_scheduled_and_started();
             let mut markers = vec![];
+            // A server writes no failure of a later attempt, so a completed task follows a failed
+            // one.
+            let (mut failed, mut completions) = (false, 0);
             for task in 0..rng.random_range(3..12) {
-                match rng.random_range(0..8) {
+                let kind = rng.random_range(if failed { 2..8 } else { 0..8 });
+                failed = kind < 2;
+                match kind {
                     0 => t.add_workflow_task_failed_with_failure(
                         WorkflowTaskFailedCause::Unspecified,
                         Default::default(),
@@ -2017,6 +2035,7 @@ mod tests {
                     kind => {
                         t.add_workflow_task_completed();
                         let completed = t.current_event_id();
+                        completions += 1;
                         match kind {
                             // A task with no command, before a heartbeat or a Signal.
                             2 => {}
@@ -2025,7 +2044,10 @@ mod tests {
                                 t.add_update_accepted(format!("u{task}"), "update");
                             }
                             _ => {
-                                markers.push(t.add(read_marker(completed)));
+                                // The first task gives a read result after its first activation.
+                                let at = u64::from(completions == 1);
+                                let seq = markers.len() as u32 + 1;
+                                markers.push(t.add(read_marker(completed, seq, at)));
                             }
                         }
                     }

@@ -2,10 +2,7 @@
 
 use sha2::{Digest as _, Sha256};
 use temporalio_common::protos::temporal::api::common::v1::Payload;
-use temporalio_streams::{
-    attempt::{attempt_key, producer_key},
-    proto::{StreamRecord, WorkflowTaskAttempt, producer::Kind},
-};
+use temporalio_streams::proto::{StreamRecord, WorkflowTaskAttempt, producer::Kind};
 
 // History stores the version prefix separately from these hash bytes.
 const DIGEST_LEN: usize = 16;
@@ -14,55 +11,31 @@ const DIGEST_LEN: usize = 16;
 const RECORDS_TAG: u8 = b'R';
 
 // The version keeps changes to attempt encoding from breaking existing History.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum DigestFormat {
-    Legacy,
-    V1,
+const VERSION: u8 = 1;
+
+/// Returns true if `digest` has the format that this Core writes.
+pub(super) fn is_known_format(digest: &[u8]) -> bool {
+    digest.len() == DIGEST_LEN + 1 && digest[0] == VERSION
 }
 
-impl DigestFormat {
-    pub(super) fn from_marker(bytes: &[u8]) -> Option<Self> {
-        match bytes.len() {
-            DIGEST_LEN => Some(Self::Legacy),
-            n if n == DIGEST_LEN + 1 && bytes[0] == 1 => Some(Self::V1),
-            _ => None,
-        }
-    }
-}
-
+// Fencing keys normalize attempt fields. Replay must detect changes to their original values.
 pub(crate) fn digest(records: &[StreamRecord]) -> Vec<u8> {
-    DigestFormat::V1.hash(records)
-}
-
-impl DigestFormat {
-    // Fencing keys normalize attempt fields. Replay must detect changes to their original values.
-    pub(super) fn hash(self, records: &[StreamRecord]) -> Vec<u8> {
-        let mut hasher = Sha256::new();
-        hasher.update([RECORDS_TAG]);
-        for record in records {
-            part(&mut hasher, &record.offset);
-            match &record.producer {
-                Some(producer) => {
-                    hasher.update([1]);
-                    match self {
-                        Self::Legacy => {
-                            part(&mut hasher, &producer_key(producer).unwrap_or_default());
-                            hasher.update(attempt_key(producer.kind.as_ref()));
-                        }
-                        Self::V1 => producer_fields(&mut hasher, producer.kind.as_ref()),
-                    }
-                }
-                None => hasher.update([0]),
+    let mut hasher = Sha256::new();
+    hasher.update([RECORDS_TAG]);
+    for record in records {
+        part(&mut hasher, &record.offset);
+        match &record.producer {
+            Some(producer) => {
+                hasher.update([1]);
+                producer_fields(&mut hasher, producer.kind.as_ref());
             }
-            body(&mut hasher, record.body.as_ref());
+            None => hasher.update([0]),
         }
-        let mut digest = match self {
-            Self::Legacy => vec![],
-            Self::V1 => vec![1],
-        };
-        digest.extend_from_slice(&hasher.finalize()[..DIGEST_LEN]);
-        digest
+        body(&mut hasher, record.body.as_ref());
     }
+    let mut digest = vec![VERSION];
+    digest.extend_from_slice(&hasher.finalize()[..DIGEST_LEN]);
+    digest
 }
 
 fn optional<T>(hasher: &mut Sha256, value: Option<T>, write: impl FnOnce(&mut Sha256, T)) {
@@ -301,40 +274,35 @@ mod tests {
             ..record(2, None, None)
         };
         let cases = [
-            (vec![], "8c2574892063f995fdf756bce07f46c1"),
+            (vec![], "018c2574892063f995fdf756bce07f46c1"),
             (
                 vec![record(1, Some(3), hello.clone())],
-                "be35f9dec796c27c68cec61f9abbf852",
+                "01e21cf00897d90d2475d9576c483dcce8",
             ),
             (
                 vec![record(2, Some(3), hello.clone())],
-                "dd314e28380a3dbc59021f72d8646492",
+                "0169c49e567e54505e0a92b0b10b5f25d4",
             ),
             (
                 vec![record(1, Some(9), hello.clone())],
-                "6ac264199287a750b05b5b3a8eddc0b9",
+                "018a8957bd62086c9bbe7fca924b11b005",
             ),
             (
                 vec![record(2, None, None)],
-                "fdc49188bf705cbb99846b2b09d1d243",
+                "01fdc49188bf705cbb99846b2b09d1d243",
             ),
-            (vec![no_kind], "72e5fac1ea4ba4577bc9d8033cbda804"),
+            (vec![no_kind], "014ef72764e488ceabfa3a4b0c2ac26ec8"),
             (
                 vec![record(1, Some(3), six_keys.clone())],
-                "33a450d0ad3319ccc536d780df98f4ac",
+                "015bb417bdf0ecea93395aaf0df1a2b122",
             ),
             (
                 vec![record(1, Some(3), hello), record(9, Some(3), six_keys)],
-                "16061477ce965bff8ae75ea148910446",
+                "01c6efe025c2ca71fbabd194e0cc9af745",
             ),
         ];
-        let versioned: Vec<u8> = vec![
-            1, 0xe2, 0x1c, 0xf0, 0x8, 0x97, 0xd9, 0xd, 0x24, 0x75, 0xd9, 0x57, 0x6c, 0x48, 0x3d,
-            0xcc, 0xe8,
-        ];
-        assert_eq!(digest(&cases[1].0), versioned);
         for (records, expected) in cases {
-            let hex: String = (DigestFormat::Legacy.hash(&records).iter())
+            let hex: String = (digest(&records).iter())
                 .map(|byte| format!("{byte:02x}"))
                 .collect();
             assert_eq!(hex, expected, "{records:?}");
