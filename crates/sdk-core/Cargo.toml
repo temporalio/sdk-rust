@@ -16,16 +16,11 @@ rust-version = "1.88.0"
 [lib]
 
 [features]
-default = ["envconfig", "prometheus", "tls-aws-lc"]
+default = ["envconfig", "prometheus"]
+# Preserve existing feature selections now that AWS-LC is unconditional.
+tls-aws-lc = []
 # Only controls adoption; recorded history must replay consistently in every build.
 disable_workflow_task_chunking = []
-tls-aws-lc = [
-  "temporalio-client/tls-aws-lc",
-  "temporalio-common/tls-aws-lc",
-  "opentelemetry-otlp?/tls-aws-lc",
-  "reqwest?/rustls",
-  "tonic/tls-native-roots",
-]
 envconfig = ["temporalio-client/envconfig", "temporalio-common/envconfig"]
 prometheus = ["temporalio-common/prometheus"]
 otel = [
@@ -71,6 +66,8 @@ opentelemetry_sdk = { version = "0.32", default-features = false, features = [
   "spec_unstable_metrics_views",
 ], optional = true }
 opentelemetry-otlp = { version = "0.32", default-features = false, features = [
+  "tls-aws-lc",
+  "tls-roots",
   "tokio",
   "metrics",
   "http-proto",
@@ -84,6 +81,7 @@ prost = { workspace = true }
 prost-types = { workspace = true }
 rand = "0.10"
 reqwest = { version = "0.13", features = [
+  "rustls",
   "json",
   "stream",
   "query",
@@ -107,6 +105,7 @@ tokio = { version = "1.47", default-features = false, features = [
 tokio-util = { version = "0.7", features = ["io", "io-util"] }
 tokio-stream = { version = "0.1", default-features = false }
 tonic = { workspace = true, default-features = false, features = [
+  "tls-aws-lc",
   "tls-native-roots",
   "transport",
   "codegen",

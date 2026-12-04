@@ -4584,6 +4584,7 @@ dependencies = [
  "rand 0.10.3",
  "rcgen",
  "rstest",
+ "rustls",
  "rustls-native-certs",
  "serde_json",
  "tempfile",

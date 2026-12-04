@@ -601,20 +601,6 @@ pub fn telemetry_init_fallback() -> Result<(), anyhow::Error> {
     Ok(())
 }
 
-/// Ensure a process-wide default rustls `CryptoProvider` is installed.
-///
-/// HTTP clients may resolve their provider from the process default. Leave an explicitly
-/// installed application provider alone, rather than overriding the application's TLS policy.
-pub fn ensure_default_crypto_provider() {
-    #[cfg(feature = "tls-aws-lc")]
-    {
-        static INIT: std::sync::Once = std::sync::Once::new();
-        INIT.call_once(|| {
-            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
