@@ -1716,20 +1716,21 @@ mod tests {
         let mut live = calls(Phase::Live, 3);
         live.read(read(1, "s", b"")).unwrap();
         assert_eq!(started(&mut live), ["read 1 of s"]);
-        // A full page with nothing after it says nothing of the Stream.
+        // The Store reported no Record after this page, so a read from its end doesn't need the
+        // next Workflow Task.
         answer_read(&mut live, 1, page(1, "s", b"", records(b"", 2, 1), false));
         assert_eq!(jobs(&mut live, 0), ["read 1 of 2"]);
         live.read(read(2, "s", &[2])).unwrap();
         assert_eq!(started(&mut live), ["read 2 of s"]);
         assert!(!live.needs_next_task());
-        // The completion stops the read, and the next task starts it again.
+        // The completion stops the read. The next Workflow Task starts it again.
         live.stop_idle_reads();
         assert_eq!(started(&mut live), ["stop"]);
         assert_eq!(live.take_completion_marker(false, false, false), None);
         next_task(&mut live, 7);
         assert_eq!(started(&mut live), ["read 2 of s"]);
-        // A page that the runtime cut while the Store had more makes a read from its end need the
-        // next task, and a read from elsewhere not.
+        // The Store has more Records after this page. A read from the end of the page needs the
+        // next Workflow Task. A read from another offset doesn't.
         answer_read(&mut live, 2, page(2, "s", &[2], records(&[2], 1, 1), true));
         assert_eq!(jobs(&mut live, 0), ["read 2 of 1"]);
         live.read(read(3, "s", &[9])).unwrap();
@@ -1744,7 +1745,8 @@ mod tests {
         assert!(live.needs_next_task());
         live.stop_idle_reads();
         assert_eq!(started(&mut live), ["stop"]);
-        // A forced completion leaves a marker of the read kind only if its task gave no result.
+        // A completion that asks for a new Workflow Task records an empty read marker only if its
+        // task gave Workflow code no result.
         assert_eq!(live.take_completion_marker(true, false, false), None);
         next_task(&mut live, 11);
         started(&mut live);
@@ -1754,14 +1756,15 @@ mod tests {
         );
         next_task(&mut live, 15);
         started(&mut live);
-        // An empty page that Core made at the read limit keeps what the Stream had.
+        // At the read limit, Core ends read 4 with an empty page. Core still knows that the Stream
+        // has Records after that offset, so the next read from it needs the next Workflow Task.
         live.read_limit().unwrap();
         live.reads.remove(&3);
         let empty = jobs(&mut live, 0);
         assert_eq!(empty, ["read 4 of 0"]);
         live.read(read(5, "s", &[3])).unwrap();
         assert!(live.needs_next_task());
-        // A failed read forgets it.
+        // After a failed read, Core no longer knows that.
         started(&mut live);
         let failed = ReadDone::new(&stream("s"), 5, vec![3], Err(refused("down")));
         answer_read(&mut live, 5, failed);
@@ -1840,7 +1843,7 @@ mod tests {
         }
     }
 
-    /// The calls of the entries of `marker`.
+    /// Returns the call of each entry of `marker`.
     fn calls_of(marker: &PeekedMarker) -> Vec<CallKey> {
         match marker {
             PeekedMarker::Append(data) => (data.appends.iter())
@@ -1999,16 +2002,17 @@ mod tests {
         invalid: usize,
         bad_seqs: usize,
         read_limits: usize,
-        /// Completions that stopped a read, and ones that asked for a new task for one.
+        /// Completions that stopped a read, and completions that asked for a new Workflow Task
+        /// because of a read.
         stopped_reads: usize,
         forced_by_reads: usize,
         held_pages: usize,
-        /// Checks before a completion, the reads that a check parked, and tasks that a read in an
-        /// outage failed.
+        /// Checks before a completion, reads that a check parked, and Workflow Tasks that failed
+        /// because a read met a Store outage.
         checks: usize,
         parked: usize,
         outages: usize,
-        /// Tasks that held back a read since they gave all the read results that they can.
+        /// Workflow Tasks that held back a read because they reached the read result budget.
         full_budgets: usize,
     }
 
@@ -2109,7 +2113,7 @@ mod tests {
 
         fn start_task(&mut self) {
             self.run.calls.set_task(TaskState::Open(self.task_attempt));
-            // A read that the budget held back starts as soon as the task that it forced opens.
+            // A read that the budget held back starts when the next Workflow Task begins.
             for seq in std::mem::take(&mut self.held_back) {
                 let state = self.run.calls.reads.get(&seq).map(|read| &read.state);
                 let runs = matches!(state, Some(ReadState::Running(..)));
@@ -2147,7 +2151,7 @@ mod tests {
                     continue;
                 }
                 if self.run.calls.outstanding(self.has_work) == 0 {
-                    // Core checks the reads that the completion would stop once per completion.
+                    // Before a completion, Core checks once each read that it would stop.
                     if !checked {
                         checked = true;
                         self.check_open_reads()?;
@@ -2171,9 +2175,9 @@ mod tests {
                         checked = false;
                     }
                     36..=38 => {
-                        // The heartbeat completes the Workflow Task, and fails it for a read in
-                        // an outage. Results that arrive before the completion wait for the next
-                        // task.
+                        // The heartbeat completes the Workflow Task, or fails it if a read met
+                        // a Store outage. A result that arrives before the completion waits for
+                        // the next Workflow Task.
                         self.seen.heartbeats += 1;
                         self.check_outage(|calls| calls.check_read_outage())?;
                         self.run
@@ -2199,10 +2203,11 @@ mod tests {
             }
         }
 
-        /// Readies the reads for a completion, as Core does when nothing else holds the task.
+        /// Prepares the reads for a completion, as Core does when nothing else keeps the Workflow
+        /// Task open.
         fn check_open_reads(&mut self) -> Result<(), ()> {
             self.run.calls.hold_check_pages(self.has_work);
-            // Only a read that runs gets a check, so a read that the budget holds back gets none.
+            // Core checks only running reads. A read that the budget holds back gets no check.
             let waiting: BTreeSet<u32> = (self.run.calls.reads.iter())
                 .filter(|(_, read)| matches!(read.state, ReadState::Waiting))
                 .map(|(seq, _)| *seq)
@@ -2228,8 +2233,8 @@ mod tests {
             Ok(())
         }
 
-        /// Runs a step that fails the task for a read in an outage, and checks that it does so
-        /// only for such a read.
+        /// Runs a step that fails the Workflow Task if a read met a Store outage. Checks that the
+        /// step fails the task only in that case.
         fn check_outage(
             &mut self,
             step: impl FnOnce(&mut TestCalls) -> Result<(), WFMachinesError>,
@@ -2258,8 +2263,8 @@ mod tests {
             }
         }
 
-        /// Fails the last try of a read that runs, as the Store in an outage does, while the read
-        /// waits to try again.
+        /// Fails the last try of a running read, as a Store outage does. The read then waits for
+        /// its next try.
         fn fail_a_try(&mut self) {
             let running: Vec<&Read> = (self.run.calls.reads.values())
                 .filter(|read| matches!(read.state, ReadState::Running(_, _, false)))
@@ -2278,7 +2283,7 @@ mod tests {
             }
         }
 
-        /// Handles an answer as Core does. A check that meets an outage fails the task.
+        /// Handles an answer as Core does. A check that met a Store outage fails the Workflow Task.
         fn resolve(&mut self, resolution: StreamResolution) -> Result<(), ()> {
             let parks = (self.run.calls.reads.get(&resolution.seq)).is_some_and(|read| {
                 matches!(read.state, ReadState::Running(id, _, true) if id == resolution.call_id)
@@ -2372,8 +2377,8 @@ mod tests {
                         };
                         let mut command = read(self.last_read, &id, &after_offset);
                         command.max_records = self.rng.random_range(0..4);
-                        // A check with no Record parks a read with a wait, so the completion
-                        // stops it and forces no task.
+                        // A check that finds no Record parks a read that has a wait. The
+                        // completion then stops the read and asks for no new Workflow Task.
                         command.wait = self.rng.random_bool(0.3).then_some(prost_types::Duration {
                             seconds: 1,
                             nanos: 0,
@@ -2442,7 +2447,7 @@ mod tests {
             let Op::Read(read) = &call.op else {
                 return answer(&call, failure);
             };
-            // A check has one try, so it returns the outage of the Store.
+            // A check has one try, so it can return a Store outage.
             if read.check && self.rng.random_bool(0.1) {
                 failure = Some(StreamFailure {
                     reason: StreamErrorReason::StoreUnavailable
@@ -2462,7 +2467,8 @@ mod tests {
                     let count = self.rng.random_range(0..=request.max_records.min(3) as u8);
                     let size = self.rng.random_range(0..100);
                     let mut page_records = records(&request.after_offset, count, size);
-                    // The runtime cuts a page to the bytes of its read, and keeps one Record.
+                    // The runtime cuts a page to the byte limit of its read, and keeps at least
+                    // one Record.
                     let max = usize::try_from(request.max_bytes).unwrap_or(usize::MAX);
                     let fits = |n: &usize| *n == 1 || record_bytes(&page_records[..*n]) <= max;
                     let kept = (1..=page_records.len()).take_while(fits).count();
@@ -2486,13 +2492,14 @@ mod tests {
             dispatch(&mut self.run.calls, &mut self.in_flight);
         }
 
-        /// Completes the task in hand as Core does, with a new task if a heartbeat forces it or a
-        /// call needs it. Checks that the run tracks exactly the calls whose result no marker has.
+        /// Completes the current Workflow Task as Core does. The completion asks for a new task at
+        /// a heartbeat, or if a call needs one. Checks that the run tracks exactly the calls whose
+        /// result no marker has.
         fn complete(&mut self, heartbeat: bool) {
             let needs_next_task = self.run.calls.needs_next_task();
             let forced = heartbeat || needs_next_task;
             self.forced = forced;
-            // A read that the budget holds back forces the next task, and gets no check first.
+            // A read that the budget holds back needs the next Workflow Task, and gets no check.
             let calls = &self.run.calls;
             let budget = calls.runtimes.settings.max_task_read_results;
             let held_back: Vec<u32> = (calls.reads.iter())
@@ -2516,7 +2523,7 @@ mod tests {
             }
             let open = (self.run.calls).take_completion_marker(forced, self.has_work, false);
             self.task.markers.extend(open);
-            // Workflow code never gets the outage of a Store from a live read.
+            // A live read never gives Workflow code a Store outage as its result.
             let outage = |marker: &PeekedMarker| match marker {
                 PeekedMarker::Read(data) => (data.reads.iter()).any(|read| {
                     matches!(&read.result,
@@ -2542,7 +2549,7 @@ mod tests {
                 !self.run.ended || in_flight.is_empty(),
                 "seed {seed}: {in_flight:?}"
             );
-            // A completion that asks for no new task leaves no read running.
+            // A completion that asks for no new Workflow Task leaves no read running.
             let running = |call: &Call| matches!(call.op, Op::Read(_));
             assert!(forced || !in_flight.iter().any(running), "seed {seed}");
             assert!(self.run.calls.replay.ready.is_empty(), "seed {seed}");
@@ -2763,7 +2770,7 @@ mod tests {
         Seq,
         /// History has an entry at another activation.
         Activation,
-        /// A read starts at another offset than History has.
+        /// A read starts at an offset that differs from the one in History.
         AfterOffset,
     }
 
