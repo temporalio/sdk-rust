@@ -508,6 +508,9 @@ impl WorkerClient for WorkerClientBag {
             poller_pool_info: poll_options
                 .target_pollers
                 .map(|target_pollers| PollerPoolInfo { target_pollers }),
+            // Core does not support workflow heartbeat notifications.
+            capabilities: None,
+            session_options: None,
         }
         .into_request();
         request.extensions_mut().insert(IsWorkerTaskLongPoll);
@@ -551,6 +554,7 @@ impl WorkerClient for WorkerClientBag {
             poller_pool_info: poll_options
                 .target_pollers
                 .map(|target_pollers| PollerPoolInfo { target_pollers }),
+            session_options: None,
         }
         .into_request();
         request.extensions_mut().insert(IsWorkerTaskLongPoll);
@@ -639,6 +643,7 @@ impl WorkerClient for WorkerClientBag {
             sticky_attributes: request.sticky_attributes,
             return_new_workflow_task: request.return_new_workflow_task,
             force_create_new_workflow_task: request.force_create_new_workflow_task,
+            notification_triggered_heartbeat: false,
             worker_version_stamp: self.worker_version_stamp(),
             binary_checksum: self.binary_checksum(),
             query_results: request
