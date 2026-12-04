@@ -464,24 +464,25 @@ message StreamAppended {
     bytes last_offset = 2;
 }
 
-// Each `ReadStream` gets one result unless Core drops it (see `ReadStream`).
-// Results use the ordering guarantees of `WorkflowActivation`.
+// The result of a `ReadStream` command. Each command gets one result, unless the command that ends
+// the Workflow drops the read. The ordering rule for these jobs is in `WorkflowActivation`.
 message ResolveStreamRead {
-    // The `seq` of the `ReadStream`.
+    // The `seq` of the `ReadStream` command.
     uint32 seq = 1;
     oneof status {
         StreamPage page = 2;
-        // The failure of the read. It has the parts of the `failed` of a `ResolveStreamAppend`.
+        // Why the read failed. It has the same form as the `failed` of a `ResolveStreamAppend`.
         temporal.api.failure.v1.Failure failed = 3;
     }
 }
 
+// One page of Records.
 message StreamPage {
-    // The Records of the page, in the order of the Stream. It's empty if no Record came while the
-    // read waited.
+    // The Records of the page, in the order of the Stream. The page has no Record if none came
+    // while the read waited.
     repeated temporal.api.stream.v1.StreamRecord records = 1;
-    // True if the page has no Record because the read time of the Workflow Task ended the wait
-    // before the `wait` of the read. A reader that waits for a Record can read again from
-    // the same `after_offset`. It's false for a page that ends a whole wait.
+    // True if the page has no Record because the read time of the Workflow Task ended the wait of
+    // the read early. A reader that still wants a Record reads again from the same `after_offset`.
+    // It's false for a page that comes at the end of the whole `wait`.
     bool wait_cut = 3;
 }

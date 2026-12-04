@@ -94,7 +94,9 @@ impl HistoryUpdate {
         }
     }
 
-    // The machines peek the next task's markers, so its Records must be available too.
+    /// Returns true if the machines would look ahead at a read marker whose Records the replay
+    /// hasn't read yet. When the machines take the events up to `end`, they also look at the
+    /// markers of the Workflow Task after it.
     fn peeks_unread_stream_records(&self, end: usize) -> bool {
         let unread = self.stream_reads.as_ref().and_then(ReplayReads::unread);
         let (Some(unread), Some(taken)) = (unread, self.get_events().get(end)) else {
@@ -706,7 +708,7 @@ impl HistoryUpdate {
             self.has_last_wft || self.ends_at_known_boundary(),
             self.chunking_disabled,
         );
-        // Results for the last started task can be in the next physical History page.
+        // The results of the last started Workflow Task can be in the next page of History.
         if !self.has_last_wft
             && (matches!(next_wft_ix, NextWFTSeqEndIndex::Incomplete(_))
                 || next_wft_ix.index() + 1 == self.get_events().len())

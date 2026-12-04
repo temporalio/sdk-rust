@@ -52,8 +52,8 @@ const MAX_FAILURE_MESSAGE_BYTES: usize = 4096;
 /// value.
 const RETRY_RANDOMIZATION: f64 = 0.2;
 
-/// The shortest time between two asks of a read whose Store answers with no Record before the
-/// wait is up.
+/// The shortest time between two Store calls of a read, when the Store answers with no Record
+/// before the wait of the read is over.
 pub(super) const MIN_ASK_AGAIN: Duration = Duration::from_millis(100);
 
 /// A request to start or stop a call of a run.
@@ -103,8 +103,9 @@ pub(crate) struct ReadCall {
     pub(crate) last_try: LastTry,
 }
 
-/// The failure of the last try of a read, while the read waits to try again. The run fails its task
-/// if a read has one at the read limit, at the completion or at the heartbeat.
+/// The failure of the last try of a read, while the read waits to try again. The run fails its
+/// Workflow Task if a read has one when the read time is over, at the completion or at the
+/// heartbeat.
 pub(crate) type LastTry = Arc<Mutex<Option<StreamFailure>>>;
 
 #[derive(Debug)]
@@ -220,7 +221,8 @@ impl StreamManager {
     }
 
     pub(super) fn check_read_tasks(&self, run_id: &str) -> Result<(), WFMachinesError> {
-        // A read that ended without delivering a result must not become an empty page at cutoff.
+        // A read whose task ended with no result must not turn into a page with no Record when the
+        // read time is over.
         if self.tasks.lock().get(run_id).is_some_and(|run| {
             run.values()
                 .any(|task| task.is_read && task.abort.is_finished())
@@ -304,8 +306,8 @@ async fn run(
             let page = read_page(runtime, read, settings).await;
             let page = page
                 .and_then(|page| {
-                    // The Store runtime returns one Record even if it exceeds the request's soft
-                    // byte limit. A Record over the Workflow limit cannot fit in any future task.
+                    // The runtime gives one Record also when it's over the `max_bytes` of the
+                    // request. A Record over the limit of a Workflow Task fits in no task.
                     if super::read::record_bytes(&page.response.records)
                         > super::MAX_TASK_RECORD_BYTES
                     {
@@ -325,8 +327,10 @@ async fn run(
     }
 }
 
-// Back off after early empty pages to avoid repeated Store calls while no Records are available.
-// The run checks the last failure when the task ends, so read outages stay with the call.
+/// Reads one page for a live read. A check makes one Store call with no wait. Any other read
+/// asks the Store again, no sooner than [`MIN_ASK_AGAIN`] after the last call, until a Record
+/// comes or the wait is over. It also tries again after an outage, and keeps the failure of that
+/// try in `last_try`, where the run checks it.
 async fn read_page(
     runtime: &StreamRuntime,
     read: ReadCall,

@@ -1,8 +1,8 @@
 //! The Stream calls of one run.
 //!
-//! [`WorkflowStreamState`] owns the state machine of each append. It decides which append to a
-//! Stream starts next, which activation gets each result, and what the marker of an activation
-//! records. It does no I/O, so a test can drive it step by step. The Worker's
+//! [`WorkflowStreamState`] owns the state machine of each append and the state of each read. It
+//! decides which call starts next, which activation gets each result, and what the markers of an
+//! activation record. It does no I/O, so a test can drive it step by step. The Worker's
 //! [`StreamManager`](super::StreamManager) runs the Store calls that it asks for.
 //!
 //! # Order
@@ -29,6 +29,30 @@
 //! for the answers of their own Store calls, and only a replaying append takes a result from
 //! History. So when a new Workflow Task brings a marker that this run didn't write, Core evicts the
 //! run, and the run that replaces it replays from History.
+//!
+//! # How a live read runs
+//!
+//! A read asks the Store for one page. A read can wait a long time, because its Stream may get no
+//! new Record. So a read must not keep its Workflow Task open for as long as it waits, and it
+//! must not make new Workflow Tasks while its Stream has nothing new. These rules do that.
+//!
+//! - Read time. The reads of a Workflow Task keep it open only until its read time is over
+//!   (`ReadLimit`). A read that waits for a Record then ends with a page that has no Record and
+//!   has `wait_cut` set. A read with no wait goes on, and keeps the task open no longer.
+//! - Check. A check is one Store call with no wait and a short deadline. A read with no answer
+//!   gets a check when its Workflow Task is about to complete. Each read that starts after the
+//!   read time is a check too. A check always keeps the task open, because it's short.
+//! - Parked read. A read with a wait whose check finds no Record stops until the next Workflow
+//!   Task opens. It asks for no task, so a Stream with no new Record costs no Workflow Task.
+//! - More Records. The completion asks the server for a new Workflow Task immediately if Core
+//!   knows that a read has a result for it. That's when a page with Records waits, or when the
+//!   read starts at the end of a page that the Store had more Records after.
+//! - Budgets. One Workflow Task gives at most `MAX_TASK_RECORD_BYTES` of Records and
+//!   `MAX_TASK_READ_RESULTS` read results. A page or a read over a budget waits for the next
+//!   Workflow Task.
+//! - Outage. A read that waits to try again after a failed try fails its Workflow Task at the
+//!   read time, at the completion and at the heartbeat. Workflow code never gets an outage as a
+//!   result.
 
 use super::{
     DEFAULT_PAGE_BYTES, DEFAULT_PAGE_RECORDS, MAX_STORE_NAME_BYTES, MarkerReads, StreamRuntimes,
@@ -78,8 +102,8 @@ impl From<ReplayError> for WFMachinesError {
     }
 }
 
-/// The type of the failure of a [`WFMachinesError::StreamReplay`], which can fail the Workflow.
-/// It's a fact of the format of that failure, which History keeps.
+/// The failure type of a [`WFMachinesError::StreamReplay`]. A Worker can fail the Workflow for a
+/// failure of this type. History keeps the type, so it never changes.
 const STREAM_REPLAY_ERROR_TYPE: &str = "StreamReplayError";
 
 pub(crate) fn set_replay_failure_type(failure: &mut workflow_completion::Failure) {
@@ -130,29 +154,35 @@ pub(in crate::worker::workflow) enum Place {
     Recorded(Option<u32>),
 }
 
+/// One `ReadStream` command and the state of its read.
 struct Read {
     stream: StreamRef,
-    /// The request of each start of the read, with the page size of the read.
+    /// The request that each Store call of the read sends. It has the page size of the read.
     request: ReadRecordsRequest,
     /// How long the read waits for a Record, as its command asks.
     wait: Duration,
-    /// How long the call that runs asks the Store to wait, which the read limit can cut.
+    /// How long the running Store call waits. The read time of the Workflow Task can make it
+    /// shorter than `wait`.
     sent_wait: Duration,
-    /// True once the read had a check in the task in hand. A read that its check parked doesn't
-    /// start again in that task.
+    /// True once the read had a check in the current Workflow Task. A read whose check found no
+    /// Record doesn't start again in the same task.
     checked: bool,
     state: ReadState,
 }
 
+/// The state of a read. A live read goes from `Waiting` to `Running` to `Done`. It goes back to
+/// `Waiting` when a completion stops it, and when its check finds no Record.
 enum ReadState {
+    /// Core doesn't know yet if History has a result for the read.
     WaitingForHistory,
+    /// A live read with no Store call. It starts when a Workflow Task opens.
     Waiting,
-    /// The read runs, and has the failure of its last try while it waits to try again. A check
-    /// (true) is one Store call with no wait.
+    /// The Store call with this id runs. The second value is the failure of its last try, while
+    /// it waits to try again. The third value is true for a check.
     Running(u64, LastTry, bool),
-    /// The result waits for an activation.
+    /// The Store answered, and the result waits for an activation.
     Done(ReadDone),
-    /// History has the result, which waits for its activation.
+    /// History has the result, which waits for the activation that the marker records.
     Replayed,
 }
 
@@ -274,23 +304,26 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     /// The seq of the last append command. `next_seq` refuses a seq that isn't above it.
     last_append: u32,
     last_read: u32,
-    /// True once the task in hand passed its read limit, so its reads hold it no longer.
+    /// True once the read time of the current Workflow Task is over. Its reads then keep it open
+    /// no longer.
     read_limit_passed: bool,
-    /// The bytes of the Records that the task in hand gave Workflow code.
+    /// The bytes of the Records that Workflow code got in the current Workflow Task.
     task_record_bytes: usize,
-    /// The number of read results that the task in hand gave Workflow code.
+    /// The number of read results that Workflow code got in the current Workflow Task.
     task_read_results: usize,
-    /// True if the task in hand completes with a command. A page with Records from a check then
-    /// waits for the next task, so that the command goes at once.
+    /// True if the current Workflow Task completes with a command for the server. A page with
+    /// Records that a check gives then waits for the next task, so that the command goes
+    /// immediately.
     hold_checks: bool,
-    /// The reads whose page waits for the next task.
+    /// The reads whose page waits for the next Workflow Task.
     held_pages: BTreeSet<u32>,
-    /// A read from the last delivered Record can skip the wait if the Store had another Record.
+    /// The offset of the last Record that Workflow code got from each Stream, if the Store had
+    /// more Records after it. A read from that offset has a result for certain.
     more_after: HashMap<(String, String), Vec<u8>>,
     /// The live calls whose result waits for an activation.
     done: BTreeSet<CallKey>,
     replay: ReplayResults,
-    /// The live results of the activation in hand, which its markers record.
+    /// The live results of the current activation, which its markers record.
     marker: StreamAppendMarkerData,
     read_marker: StreamReadMarkerData,
     /// True once the current Workflow Task has a Stream marker.
@@ -338,8 +371,8 @@ impl WorkflowStreamState {
         }
     }
 
-    /// When the task opens, the head of each queue and each waiting read start. A page that waits
-    /// for this task comes first.
+    /// Sets the Workflow Task of the run. When a task opens, the first append of each queue and
+    /// each waiting read start. A page that waited for this task comes first.
     pub(crate) fn set_task(&mut self, state: TaskState) {
         if state == TaskState::NoTask {
             self.marked = false;
@@ -405,6 +438,8 @@ impl WorkflowStreamState {
         Ok(())
     }
 
+    /// Takes a new `ReadStream` command. With `replaying`, the run can't start a Store call now,
+    /// so the read waits for History.
     pub(crate) fn read(
         &mut self,
         command: ReadStream,
@@ -468,11 +503,12 @@ impl WorkflowStreamState {
         Ok(())
     }
 
-    /// Handles the result of a running call, and starts the next call of its Stream. It ignores the
-    /// result of a call that was stopped. A check of the task in hand that meets an outage fails
-    /// the task, as an append that meets one does at the heartbeat. A check of an earlier task that
-    /// met an outage, or a check with no Record of a read that waits, parks the read, which starts
-    /// again when a task opens.
+    /// Takes the result of a Store call. For an append, it starts the next append to the same
+    /// Stream. Returns false for a result that no call waits for.
+    ///
+    /// A check has three special results. A check of the current Workflow Task that meets an
+    /// outage fails the task. A check of an earlier task that meets an outage starts again when a
+    /// task opens. So does a check that finds no Record for a read with a wait.
     pub(crate) fn resolve(
         &mut self,
         resolution: StreamResolution,
@@ -582,8 +618,10 @@ impl WorkflowStreamState {
         jobs
     }
 
-    /// Holds the entries of a marker from History, each for its call. `records` has the Records
-    /// that the replay read for the read entries of a read marker, by the index of each entry.
+    /// Takes the results of a marker that Core found when it looked ahead in History. Each result
+    /// goes to its call. If Workflow code hasn't issued the command yet, the result waits for it.
+    /// `records` has the Records that the replay read for the entries of a read marker, by the
+    /// index of each entry.
     pub(crate) fn peeked(
         &mut self,
         data: PeekedMarker,
@@ -729,16 +767,17 @@ impl WorkflowStreamState {
         self.done.clear();
     }
 
-    /// Returns true while the run needs another task at once: an append has no result in a
-    /// marker, Core knows that the Stream of an open read has more Records for it, or the read
-    /// result budget of the task holds back a read.
+    /// Returns true if the run needs another Workflow Task immediately. That's when Workflow code
+    /// waits for the result of an append, and when Core knows that a read has a result for the
+    /// next task (see `knows_more`).
     pub(crate) fn needs_next_task(&self) -> bool {
         !self.appends.is_empty() || (self.reads.values()).any(|read| self.knows_more(read))
     }
 
-    /// Returns true if Core knows for certain that `read` has a result for the next task. Core then
-    /// holds a page of it with Records, the read starts where a page ended that the Store had
-    /// Records after, or the read result budget of the task holds the read back.
+    /// Returns true if Core knows that `read` has a result for the next Workflow Task. One of
+    /// three things is then true. A page of the read with Records waits for the next task. The
+    /// read starts at the end of a page that the Store had more Records after. The result budget
+    /// of the task keeps the read back.
     fn knows_more(&self, read: &Read) -> bool {
         match &read.state {
             ReadState::Done(done) => !done.records.is_empty(),
@@ -751,18 +790,19 @@ impl WorkflowStreamState {
         }
     }
 
-    /// Returns true if `read` waits only because the task in hand gave all the read results that
-    /// it can. A read that its check parked in the task got no Record, so it waits for another
-    /// reason. The next task counts from zero, so a held read forces at most one task per budget.
+    /// Returns true if `read` waits only because the current Workflow Task gave all the read
+    /// results that it can. A read whose check found no Record waits for a Record, and not for
+    /// the budget. The next task counts its results from zero, so a read that the budget keeps
+    /// back asks for one new task at most.
     fn budget_holds(&self, read: &Read) -> bool {
         matches!(read.state, ReadState::Waiting)
             && !read.checked
             && self.task_read_results >= self.runtimes.settings.max_task_read_results
     }
 
-    /// Stops each live read that Core knows no result for in the next task, before the task
-    /// completes. It starts again when the next task opens, so a read on an idle Stream makes no
-    /// new task.
+    /// Stops each live read that has no result for the next Workflow Task, before the current
+    /// task completes. The read starts again when the next task opens. So a read of a Stream with
+    /// no new Record asks the server for no task.
     pub(crate) fn stop_idle_reads(&mut self) {
         let idle: Vec<u32> = (self.reads.iter())
             .filter(|(_, read)| !self.knows_more(read))
@@ -784,16 +824,17 @@ impl WorkflowStreamState {
         }
     }
 
-    /// Notes that the task in hand completes with a command for the server if `hold`, so that the
-    /// Records of its checks wait for the next task and the command goes at once.
+    /// Records, if `hold`, that the current Workflow Task completes with a command for the
+    /// server. The Records that a check gives then wait for the next task, so that the command
+    /// goes immediately.
     pub(crate) fn hold_check_pages(&mut self, hold: bool) {
         self.hold_checks |= hold;
     }
 
-    /// Readies the live reads for a completion of the task in hand. A read that had no answer in
-    /// this task gets a check first, so that the completion stops no read that the Store has
-    /// Records for, and forces no task for a Store in an outage. A read that waits to try again
-    /// after a failed try fails the task.
+    /// Gets the live reads ready for a completion of the current Workflow Task. A read with no
+    /// answer in this task gets a check first. So the completion stops no read that the Store has
+    /// Records for, and asks for no new task while a Store is in an outage. A read that waits to
+    /// try again after a failed try fails the task.
     pub(crate) fn check_open_reads(&mut self) -> Result<(), WFMachinesError> {
         if !self.task.is_open() {
             return Ok(());
@@ -816,8 +857,8 @@ impl WorkflowStreamState {
         Ok(())
     }
 
-    /// Fails the task if a live read waits to try again after a try that failed. A failure of the
-    /// Store is no answer, so Workflow code never gets it as a page or as a failure.
+    /// Fails the Workflow Task if a live read waits to try again after a failed try. A Store
+    /// outage is no answer to a read, so Workflow code never gets it as a page or as a failure.
     pub(crate) fn check_read_outage(&self) -> Result<(), WFMachinesError> {
         let mut reads: Vec<(&u32, &Read)> = self.reads.iter().collect();
         reads.sort_unstable_by_key(|(seq, _)| **seq);
@@ -831,10 +872,11 @@ impl WorkflowStreamState {
         Ok(())
     }
 
-    /// Returns the number of live calls that hold the task open, as a Local Activity does. A read
-    /// holds it only before its read limit and while the task has no work for the server
-    /// (`has_work_for_server`), so a command waits for no more than one check. A check always holds
-    /// it. A page that the task holds back for its Record budget holds it no longer.
+    /// Returns the number of live calls that keep the Workflow Task open, as a running Local
+    /// Activity does. A read keeps it open only until the read time is over, and only while the
+    /// task has no command or message for the server (`has_work_for_server`). A check always
+    /// keeps it open, so a command waits for one check at most. A page that waits for the next
+    /// task keeps nothing open.
     pub(crate) fn outstanding(&self, has_work_for_server: bool) -> usize {
         let appends = self.appends.values().filter(|a| a.holds_task()).count();
         let reads_hold = !has_work_for_server && !self.read_limit_passed;
@@ -856,9 +898,9 @@ impl WorkflowStreamState {
             && (self.reads.values()).any(|read| matches!(read.state, ReadState::Running(..)))
     }
 
-    /// Ends the task's reads that wait and have no answer, at its read limit. A read that waits to
-    /// try again after a failed try fails the task. From the limit on only a check holds the task,
-    /// and each later read of the task is a check.
+    /// Ends the waiting reads of the Workflow Task when its read time is over. A read that waits
+    /// to try again after a failed try fails the task. From then on only a check keeps the task
+    /// open, and each new read of the task is a check.
     pub(crate) fn read_limit(&mut self) -> Result<(), WFMachinesError> {
         if !self.task.is_open() {
             return Ok(());
@@ -892,6 +934,8 @@ impl WorkflowStreamState {
         (!self.marker.appends.is_empty()).then(|| mem::take(&mut self.marker))
     }
 
+    /// Returns the read marker of the live results that the last [`Self::take_jobs`] gave, if it
+    /// gave any.
     pub(crate) fn take_read_marker(&mut self) -> Option<StreamReadMarkerData> {
         (!self.read_marker.reads.is_empty()).then(|| mem::take(&mut self.read_marker))
     }
@@ -905,7 +949,17 @@ impl WorkflowStreamState {
             .then(|| task.into())
     }
 
-    // An empty marker preserves the task boundary so replay keeps activation indexes intact.
+    /// Returns the marker with no result that a completion of the Workflow Task needs, if it
+    /// needs one. There are two cases.
+    ///
+    /// Workflow code waits for an append that started in this task. The marker then records the
+    /// task as the origin of that append, so that another Worker can send it again as the same
+    /// request.
+    ///
+    /// The completion is `forced`, has no event of its own, and Workflow code waits for a Stream
+    /// call. A replay joins a completion with no event to the next Workflow Task, and would then
+    /// count the activations of that task from the wrong start. The marker gives the completion
+    /// an event. A History with chunking off joins no tasks, so it needs no such marker.
     pub(crate) fn take_completion_marker(
         &mut self,
         forced: bool,
@@ -933,6 +987,8 @@ impl WorkflowStreamState {
         Some(marker)
     }
 
+    /// Cuts the wait of each read that is about to start to `max_wait`, which is the time that
+    /// is left of the read time.
     pub(crate) fn limit_read_waits(&mut self, max_wait: Duration) {
         for request in &mut self.requests {
             let Request::Run(Call {
@@ -954,8 +1010,9 @@ impl WorkflowStreamState {
         mem::take(&mut self.requests)
     }
 
-    /// Gives a replayed read the result that History has for it. An entry of another read is a
-    /// nondeterminism error, and so is an entry whose Records the replay doesn't have.
+    /// Gives a replayed read the result that History has for it. Fails with a nondeterminism
+    /// error if History has another Stream, Store or offset for the read. Fails with the error of
+    /// the replay if it couldn't read the Records of the entry.
     fn match_read(&mut self, seq: u32) -> Result<(), WFMachinesError> {
         let Some(read) = self.reads.get_mut(&seq) else {
             return Ok(());
@@ -997,9 +1054,9 @@ impl WorkflowStreamState {
         self.requests.push(Request::Run(call));
     }
 
-    /// Ends read `seq` if it waits for a Record and has no answer, with a page with no Record. A
-    /// read that doesn't wait goes on, since only the Store can say that the Stream has no Record
-    /// after its offset.
+    /// Ends the read `seq` with a page that has no Record, if the read waits for a Record and has
+    /// no answer. A read with no wait goes on, because only the Store can say that the Stream has
+    /// no Record after its offset.
     fn end_read(&mut self, seq: u32) {
         let Some(read) = self.reads.get_mut(&seq) else {
             return;
@@ -1016,8 +1073,8 @@ impl WorkflowStreamState {
         self.done.insert(CallKey::Read(seq));
     }
 
-    /// Returns true if the task has room for the live result of `call`. A task with no Records yet
-    /// can take any accepted page. The manager rejects a Record larger than the Workflow limit.
+    /// Returns true if the current Workflow Task has room for the live result of `call`. A task
+    /// that gave no Records yet takes a page of any size that the manager accepted.
     fn fits(&self, call: CallKey) -> bool {
         let CallKey::Read(seq) = call else {
             return true;
@@ -1078,8 +1135,8 @@ impl WorkflowStreamState {
         Some(job)
     }
 
-    /// Starts the head of each queue and each read that waits, when the task opens and when the
-    /// run goes live. Any other change starts its own calls.
+    /// Starts the first append of each queue and each read that waits. The run does this when a
+    /// Workflow Task opens and when the replay is over.
     fn start_heads(&mut self) {
         if !self.task.is_open() {
             return;
@@ -1106,8 +1163,7 @@ impl WorkflowStreamState {
         }
     }
 
-    /// Starts `call` if it waits with an attempt. A call that already runs, or that has no attempt
-    /// yet, stays as it is.
+    /// Starts the append `call` if it's `Queued`. An append in another state stays as it is.
     fn start(&mut self, call: CallKey) {
         if let CallKey::Append(seq) = call
             && let Some(call) = self

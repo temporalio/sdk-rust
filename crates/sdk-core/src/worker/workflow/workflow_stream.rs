@@ -290,7 +290,8 @@ impl WFStream {
         // If the run already exists, possibly buffer the work and return early if we can't handle
         // it yet.
         let mut pwft = if let Some(rh) = self.runs.get_mut(&pwft.work.execution.run_id) {
-            // The task read Records for a new run, if no run existed when it came.
+            // The task read Records for a new run if the cache had no run when it came. A cached
+            // run needs none.
             ReplayReader::forget(&mut pwft.paginator, &mut pwft.work.update);
             if rh.stream_work_is_stale_for(&pwft.work) {
                 return Ok(rh.evict_for_stale_stream_work(pwft));

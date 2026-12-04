@@ -560,8 +560,8 @@ impl WorkflowMachines {
             .then(|| self.streams.settings())
     }
 
-    /// Returns true if the task has a command or a message for the server. A marker asks the server
-    /// for nothing.
+    /// Returns true if the Workflow Task has a command or a message for the server. A marker
+    /// command doesn't count, because the server only records it.
     pub(crate) fn has_work_for_server(&self) -> bool {
         let has_command = (self.commands.iter()).any(|c| {
             !self.machine(c.machine).is_final_state()
@@ -570,10 +570,11 @@ impl WorkflowMachines {
         has_command || !self.message_outbox.is_empty()
     }
 
-    /// Readies the Stream calls of a completion, which asks for a new task if `forced`. With no new
-    /// task coming, an idle read stops until the next task. The completion records a marker with
-    /// no entry if it leaves a live call open with no marker in its task. The task's last
-    /// `prepare_commands` already ran, so the command goes in directly.
+    /// Gets the Stream calls ready for a completion of the Workflow Task. `forced` says that the
+    /// completion asks the server for a new task. Without one, each read with no result for the
+    /// next task stops until that task opens. The completion also gets a marker with no result if
+    /// it needs one (see `take_completion_marker`). `prepare_commands` already ran for the task,
+    /// so the marker command goes straight to the command queue.
     fn end_stream_calls_of_task(&mut self, forced: bool) -> Result<()> {
         if !self.can_execute_local_work() {
             return Ok(());
@@ -2249,8 +2250,9 @@ impl MachinesWFTResponseContent<'_> {
         self.me.get_metadata_for_wft_complete()
     }
 
-    /// Readies the Stream calls of a completion, which asks for a new task if `forced`. Call it
-    /// only for a completion that goes to the server.
+    /// Gets the Stream calls ready for a completion of the Workflow Task. `forced` says that the
+    /// completion asks the server for a new task. Call it only for a completion that goes to the
+    /// server.
     pub(crate) fn end_stream_calls_of_task(&mut self, forced: bool) {
         // The marker has no result, so it's small and gives the command to no call.
         self.me

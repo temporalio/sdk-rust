@@ -78,7 +78,7 @@ pub(super) struct ManagedRun {
     /// This field is `None` when `WorkerTaskTypes.enable_local_activities` is false.
     local_activity_request_sink: Option<Rc<dyn LocalActivityRequestSink>>,
     streams: RunStreams,
-    /// The read limit of the task in hand.
+    /// The end of the read time of the current Workflow Task.
     read_limit: ReadLimit,
     /// Set if the run is currently waiting on the execution of some local activities.
     waiting_on_la: Option<WaitingOnLAs>,
@@ -694,7 +694,8 @@ impl ManagedRun {
             WftFailureKind::LegacyQuery
         };
 
-        // A lang failure of the type of a Stream replay error doesn't count as one.
+        // Only a failure that Core made is a Stream replay error. A failure from lang with the
+        // same type isn't one.
         let error_type = if matches!(cause, WorkflowTaskFailedCause::NonDeterministicError) {
             Some(WorkflowErrorType::Nondeterminism)
         } else if is_auto_fail && is_stream_replay_failure(&failure) {
@@ -868,8 +869,8 @@ impl ManagedRun {
         }
 
         let mut waits_for_page = false;
-        // A heartbeat, and a query answer while work is open, force the next task, so they stop no
-        // read.
+        // A heartbeat asks for a new Workflow Task, and so does a query answer while local work
+        // runs. So these completions stop no read.
         let forces_next_task = completing_la_heartbeat || !data.query_responses.is_empty();
         let outcome = (|| {
             // Send commands from lang into the machines then check if the workflow run needs
@@ -904,7 +905,8 @@ impl ManagedRun {
             if !forces_next_task {
                 self.wfm.machines.prepare_stream_read_checks()?;
             }
-            // A read of a task that completes now starts only if the completion lets it go on.
+            // The reads of a Workflow Task that completes now don't start. They start only if
+            // local work keeps the task open.
             if self.wfm.machines.outstanding_local_work() == 0 {
                 Ok(None)
             } else {
@@ -1162,9 +1164,9 @@ impl ManagedRun {
         self.task_buffer.has_tasks()
     }
 
-    /// Returns true if `work` doesn't continue the History that the run has, and the run has an open
-    /// Stream call or `work` has a Stream marker. The run must then replay from History. The docs
-    /// of `streams::calls` say why.
+    /// Returns true if `work` doesn't continue the History that the run has, and the run waits
+    /// for a Stream call or `work` has a Stream marker. The run must then replay from History. The
+    /// docs of `streams::calls` say why.
     pub(super) fn stream_work_is_stale_for(&self, work: &PreparedWFT) -> bool {
         let machines = &self.wfm.machines;
         let update = &work.update;
@@ -1474,9 +1476,9 @@ impl ManagedRun {
         let workflow_id = self.wfm.machines.workflow_id.clone();
         let can_report_eviction =
             data.activation_was_eviction && self.wft.is_some() && !self.am_broken;
-        // An evicted run with an open Stream call completes its task rather than let it time out.
-        // Other runs ask for a new task for an open append, and for a read only if its Stream has
-        // more Records for it or the read result budget of the task holds it back.
+        // An evicted run that waits for a Stream call completes its Workflow Task, so that the
+        // task doesn't time out. Any other run asks for a new task while it waits for an append,
+        // or when Core knows that a read has a result for the next task.
         let stream_calls_open = self.wfm.machines.streams_need_next_task();
         let mut machines_wft_response = self.wfm.prepare_for_wft_response();
         let eviction_has_output = can_report_eviction
