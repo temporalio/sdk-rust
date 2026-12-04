@@ -706,12 +706,11 @@ mod tests {
             .collect()
     }
 
-    /// Gives a running call its result, a failure with `message` if there is one.
-    fn finish(calls: &mut TestCalls, call: CallKey, message: Option<&str>) {
+    /// Gives a running append its result, a failure with `message` if there is one.
+    fn finish(calls: &mut TestCalls, seq: u32, message: Option<&str>) {
         let failed = message.map(refused);
-        let CallKey::Append(seq) = call;
         let Some(call_id) = calls.appends[&seq].call_id() else {
-            panic!("{call} doesn't run");
+            panic!("append {seq} doesn't run");
         };
         let result = match failed {
             Some(failure) => stream_append_result::Result::Failure(failure),
@@ -779,9 +778,9 @@ mod tests {
         // Append 2 waits behind append 1 past the end of the Workflow Task in which it started.
         next_task(&mut calls, 7);
         calls.append(append(3, "s")).unwrap();
-        finish(&mut calls, CallKey::Append(1), None);
+        finish(&mut calls, 1, None);
         assert_eq!(started(&mut calls), ["append 2 of s at 3"]);
-        finish(&mut calls, CallKey::Append(2), None);
+        finish(&mut calls, 2, None);
         assert_eq!(started(&mut calls), ["append 3 of s at 7"]);
     }
 
@@ -848,8 +847,8 @@ mod tests {
         live.append(append(1, "s")).unwrap();
         live.append(append(2, "t")).unwrap();
         started(&mut live);
-        finish(&mut live, CallKey::Append(2), None);
-        finish(&mut live, CallKey::Append(1), None);
+        finish(&mut live, 2, None);
+        finish(&mut live, 1, None);
         live.set_task(TaskState::NoTask);
         assert!(!live.has_jobs(4));
         assert_eq!(jobs(&mut live, 4), Vec::<String>::new());
@@ -860,7 +859,7 @@ mod tests {
         assert_eq!(entries(live.take_marker()), [(1, 0), (2, 0)]);
         live.append(append(3, "s")).unwrap();
         started(&mut live);
-        finish(&mut live, CallKey::Append(3), None);
+        finish(&mut live, 3, None);
         assert_eq!(jobs(&mut live, 2), ["append 3"]);
         assert_eq!(entries(live.take_marker()), [(3, 2)]);
     }
@@ -1617,7 +1616,7 @@ mod tests {
         let mut live = calls(Phase::Live, 3);
         live.append(nameless(1)).unwrap();
         assert_eq!(stores_of(&mut live), [(1, "mem".to_string())]);
-        finish(&mut live, CallKey::Append(1), None);
+        finish(&mut live, 1, None);
         assert_eq!(jobs(&mut live, 0), ["append 1"]);
         assert_eq!(live.take_marker().unwrap().appends[0].store, "mem");
 
@@ -1630,7 +1629,7 @@ mod tests {
         replaying.start_unrecorded_operations().unwrap();
         for seq in 1..=3 {
             assert_eq!(stores_of(&mut replaying), [(seq, "mem".to_string())]);
-            finish(&mut replaying, CallKey::Append(seq), None);
+            finish(&mut replaying, seq, None);
         }
     }
 
