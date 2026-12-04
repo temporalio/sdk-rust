@@ -37,7 +37,13 @@ default-features = false
 features = ["experimental"]
 
 [dev-dependencies]
-aws-config = { version = "1", features = ["behavior-version-latest"] }
+# SSO's token cache uses ring; examples can use exported credentials or credential_process instead.
+aws-config = { version = "1", default-features = false, features = [
+  "behavior-version-latest",
+  "credentials-process",
+  "default-https-client",
+  "rt-tokio",
+] }
 # The examples need an HTTP client to reach S3, unlike the tests, which replay canned responses.
 aws-sdk-s3 = { version = "1", default-features = false, features = [
   "default-https-client",

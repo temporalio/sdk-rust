@@ -17,7 +17,7 @@ use opentelemetry::{
     self, Key, KeyValue,
     metrics::{Meter, MeterProvider as MeterProviderT},
 };
-#[cfg(any(feature = "tls-ring", feature = "tls-aws-lc"))]
+#[cfg(feature = "tls-aws-lc")]
 use opentelemetry_otlp::tonic_types::transport::ClientTlsConfig;
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig, WithTonicConfig};
 use opentelemetry_sdk::{
@@ -173,7 +173,7 @@ pub fn build_otlp_metric_exporter(
                 Some(timeout) => exporter.with_timeout(timeout),
                 None => exporter,
             };
-            #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc"))]
+            #[cfg(feature = "tls-aws-lc")]
             let exporter = if opts.url.scheme() == "https" || opts.url.scheme() == "grpcs" {
                 exporter.with_tls_config(ClientTlsConfig::new().with_native_roots())
             } else {

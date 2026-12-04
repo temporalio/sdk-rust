@@ -39,6 +39,8 @@ mod rpc_options;
 pub mod schedules;
 #[cfg(test)]
 mod test_helpers;
+#[cfg(all(test, feature = "tls-aws-lc"))]
+mod tls_tests;
 pub mod worker;
 mod workflow_handle;
 mod workflow_status;
@@ -753,13 +755,7 @@ fn build_custom_rustls_config(
     let provider = crypto::CryptoProvider::get_default()
         .cloned()
         .or_else(|| {
-            // Try ring first, then aws-lc, matching tonic's behavior
-            #[cfg(feature = "tls-ring")]
-            {
-                return Some(Arc::new(crypto::ring::default_provider()));
-            }
             #[cfg(feature = "tls-aws-lc")]
-            #[allow(unreachable_code)]
             {
                 return Some(Arc::new(crypto::aws_lc_rs::default_provider()));
             }
@@ -768,8 +764,7 @@ fn build_custom_rustls_config(
         })
         .ok_or_else(|| {
             ClientConnectError::InvalidConfig(
-                "No TLS crypto provider available. Enable the `tls-ring` or `tls-aws-lc` feature."
-                    .to_owned(),
+                "No TLS crypto provider available. Enable the `tls-aws-lc` feature.".to_owned(),
             )
         })?;
 
