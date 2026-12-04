@@ -847,7 +847,8 @@ impl Ending {
             commands.extend(sent.map(EndingCall::command));
         }
         if number == 1 + self.taken.len() {
-            // The last command goes between the calls that come with it.
+            // In the last activation, Workflow code sends one append before its completion command
+            // and one after it. Neither append has a result yet, so the completion drops both.
             let mut with_the_command = self.with(WithTheCommand).map(EndingCall::command);
             commands.extend(with_the_command.next());
             commands.push(complete());
