@@ -1110,7 +1110,7 @@ mod tests {
         let data = StreamReadMarkerData {
             reads: vec![with_stream(entry, &stream)],
         };
-        let event = marker_event(1, &data);
+        let event = marker_event(5, &data);
         let entry = Entry {
             at: Duration::ZERO,
             record: changed,
@@ -1120,7 +1120,7 @@ mod tests {
         let runtimes = StreamRuntimes::new([(stream.store, Arc::new(runtime))]);
         let mut reader = ReplayReader::new(runtimes);
         reader.queue([event].iter());
-        let result = reader.read_next().await.take(1);
+        let result = reader.read_next().await.take(5);
         assert!(
             matches!(result.as_slice(), [Some(Err(ReplayError::Gone(_)))]),
             "Replay accepted a changed Producer: {result:?}"
