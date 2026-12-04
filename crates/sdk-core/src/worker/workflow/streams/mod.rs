@@ -23,7 +23,9 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use temporalio_common::protos::temporal::api::stream::v1::WorkflowTaskAttempt;
+use temporalio_common::protos::{
+    coresdk::external_data::StreamAppendOrigin, temporal::api::stream::v1::WorkflowTaskAttempt,
+};
 use temporalio_streams::{StreamRuntime, proto::sdk::StreamRef};
 use tokio::{runtime::Handle, sync::mpsc::UnboundedSender};
 use tracing::Span;
@@ -290,6 +292,30 @@ impl From<&WorkflowTaskInfo> for WorkflowTask {
                 attempt: i32::try_from(info.attempt).unwrap_or(i32::MAX),
                 started_time: info.started_time.map(Into::into),
             },
+        }
+    }
+}
+
+impl From<StreamAppendOrigin> for WorkflowTask {
+    fn from(origin: StreamAppendOrigin) -> Self {
+        Self {
+            workflow_task_id: origin.workflow_task_id,
+            attempt: WorkflowTaskAttempt {
+                started_event_id: origin.started_event_id,
+                attempt: origin.attempt,
+                started_time: origin.started_time,
+            },
+        }
+    }
+}
+
+impl From<WorkflowTask> for StreamAppendOrigin {
+    fn from(task: WorkflowTask) -> Self {
+        Self {
+            workflow_task_id: task.workflow_task_id,
+            started_event_id: task.attempt.started_event_id,
+            attempt: task.attempt.attempt,
+            started_time: task.attempt.started_time,
         }
     }
 }
