@@ -552,12 +552,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn dropping_read_limit_cancels_its_timer() {
         let (run, mut inputs) = timer_run();
-        let mut limit = ReadLimit {
-            at: Some((tokio::time::Instant::now() + Duration::from_secs(1)).into_std()),
-            generation: 0,
-            timer: None,
-            passed: false,
-        };
+        let mut limit = ReadLimit::default();
+        limit.at = Some((tokio::time::Instant::now() + Duration::from_secs(1)).into_std());
         run.read_limit_at(&mut limit);
         tokio::task::yield_now().await;
         drop(limit);
@@ -569,12 +565,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn queued_read_limit_does_not_expire_a_replacement_run() {
         let (old_run, mut inputs) = timer_run();
-        let mut old_limit = ReadLimit {
-            at: Some(tokio::time::Instant::now().into_std()),
-            generation: 0,
-            timer: None,
-            passed: false,
-        };
+        let mut old_limit = ReadLimit::default();
+        old_limit.at = Some(tokio::time::Instant::now().into_std());
         old_run.read_limit_at(&mut old_limit);
         let queued = inputs.recv().await.unwrap();
         let replacement = RunStreams {
@@ -583,12 +575,8 @@ mod tests {
         };
         drop(old_limit);
         drop(old_run);
-        let mut limit = ReadLimit {
-            at: Some((tokio::time::Instant::now() + Duration::from_secs(1)).into_std()),
-            generation: 0,
-            timer: None,
-            passed: false,
-        };
+        let mut limit = ReadLimit::default();
+        limit.at = Some((tokio::time::Instant::now() + Duration::from_secs(1)).into_std());
         replacement.read_limit_at(&mut limit);
         let LocalInputs::ReadLimit(run_id, generation) = queued.input else {
             panic!("Expected a read limit");
