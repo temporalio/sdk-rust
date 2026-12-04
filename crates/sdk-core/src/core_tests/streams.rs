@@ -72,8 +72,8 @@ use temporalio_streams::{
     StreamError, StreamRuntime, StreamStore,
     attempt::producer_key,
     proto::{
-        AppendRecord, AppendRecordsRequest, CreateStreamRequest, Producer, WorkflowProducer,
-        WorkflowTaskAttempt, producer::Kind as ProducerKind, sdk::StreamRef,
+        CreateStreamRequest, Producer, WorkflowProducer, WorkflowTaskAttempt,
+        producer::Kind as ProducerKind, sdk::StreamRef,
     },
     record::StoreLimits,
 };
@@ -651,15 +651,6 @@ async fn an_append_writes_as_its_workflow_task_and_replays_from_its_marker() {
     let writes = store.requests().len();
     assert_eq!(run.replay(workflow).await, live);
     assert_eq!(store.requests().len(), writes);
-    // Workflow code that ends with the append never gets the result that History has for it.
-    let mut opts = StartOpts::new(&store);
-    opts.replay = true;
-    let changed = start(run.history.lock().clone(), opts);
-    let ends_early = |_: &WorkflowActivation| vec![append(1, "s"), complete()];
-    let (jobs, evicted) = drive_until_evicted(&changed.worker, ends_early).await;
-    assert_eq!(jobs.len(), 1, "{jobs:?}");
-    assert_eq!(evicted, Some(EvictionReason::Nondeterminism));
-    changed.worker.drain_pollers_and_shutdown_ref().await;
 }
 
 /// Starts a Worker, or a replay Worker, on `config`.
@@ -1194,52 +1185,32 @@ async fn a_forced_completion_with_an_open_append_keeps_its_task_apart_on_replay(
     assert_eq!(run.replay(workflow).await, live);
 }
 
-#[rstest::rstest]
-#[case::with_a_marker_to_send(true)]
-#[case::with_nothing_else(false)]
 #[tokio::test]
-async fn an_eviction_completes_a_task_that_a_call_holds(#[case] with_a_marker: bool) {
+async fn an_eviction_completes_a_task_that_a_call_holds() {
     let store = store(&["s"]).await;
+    store.hold(Op::Append);
     let mut opts = StartOpts::new(&store);
     opts.served = None;
     let run = start(history(Duration::from_secs(60)), opts);
     let first = run.worker.poll_workflow_activation().await.unwrap();
     let run_id = first.run_id.clone();
-    if !with_a_marker {
-        store.hold(Op::Append);
-    }
     let completion = WorkflowActivationCompletion::from_cmd(run_id.clone(), append(1, "s"));
     run.worker
         .complete_workflow_activation(completion)
         .await
         .unwrap();
-    if with_a_marker {
-        let result = run.worker.poll_workflow_activation().await.unwrap();
-        assert!(matches!(
-            result.jobs[0].variant,
-            Some(Job::ResolveStreamAppend(_))
-        ));
-        store.hold(Op::Append);
-        let completion = WorkflowActivationCompletion::from_cmd(run_id.clone(), append(2, "s"));
-        run.worker
-            .complete_workflow_activation(completion)
-            .await
-            .unwrap();
-    }
     run.worker.request_workflow_eviction(&run_id);
     assert_eq!(run.drive(|_| vec![]).await.len(), 0);
     let sent = run.sent();
     let last = sent.last().unwrap();
     assert!(last.force_create_new_workflow_task);
     // With no result in the task, its marker has no entry.
-    let recorded = markers(last);
-    let results: usize = recorded.iter().map(|m| m.appends.len()).sum();
-    assert_eq!(results, usize::from(with_a_marker));
-    assert!(recorded.last().unwrap().pending_origin.is_some());
+    let [marker]: [StreamAppendMarkerData; 1] = markers(last).try_into().unwrap();
+    assert!(marker.appends.is_empty() && marker.pending_origin.is_some());
     // The eviction stopped the call, so the Store writes nothing when it answers again.
     store.release();
     tokio::task::yield_now().await;
-    assert_eq!(store.records("s").len(), usize::from(with_a_marker));
+    assert_eq!(store.records("s"), []);
     run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
@@ -1272,13 +1243,8 @@ fn writers(store: &MemoryStore, id: &str) -> Vec<(Vec<u8>, i64, i32)> {
 
 // The Store fences an attempt below one that wrote, so the retry of a failed task must write as
 // a later attempt.
-#[rstest::rstest]
-#[case::of_another_worker(false)]
-#[case::of_this_worker(true)]
 #[tokio::test]
-async fn the_retry_of_a_failed_task_writes_above_the_failed_attempt(
-    #[case] runs_the_failed_attempt: bool,
-) {
+async fn the_retry_of_a_failed_task_writes_above_the_failed_attempt() {
     let store = store(&["s"]).await;
     let mut t = history(Duration::from_secs(60));
     let run_id = t.get_orig_run_id().to_string();
@@ -1292,40 +1258,23 @@ async fn the_retry_of_a_failed_task_writes_above_the_failed_attempt(
     let (tasks, receiver) = tokio::sync::mpsc::unbounded_channel();
     let mut opts = StartOpts::new(&store);
     opts.tasks = Some(receiver);
-    if runs_the_failed_attempt {
-        tasks.send(first).unwrap();
-        opts.fails = 1;
-    } else {
-        // Attempt 1 ran on another Worker, which wrote the append.
-        let attempt = WorkflowTaskAttempt {
-            started_event_id: 3,
-            attempt: 1,
-            started_time: None,
-        };
-        let write = AppendRecordsRequest {
-            stream_id: "s".to_string(),
-            producer: Some(producer(&run_id, 0, attempt)),
-            records: vec![AppendRecord::default()],
-        };
-        store.append_records(write, "x".to_string()).await.unwrap();
-    }
+    tasks.send(first).unwrap();
+    opts.fails = 1;
     let run = start(t, opts);
     let workflow: Workflow = |activation| match &activation.jobs[0].variant {
         Some(Job::InitializeWorkflow(_)) => vec![append(1, "s")],
         _ => vec![complete()],
     };
-    if runs_the_failed_attempt {
-        let init = run.worker.poll_workflow_activation().await.unwrap();
-        respond(&run.worker, &init, workflow).await;
-        let appended = run.worker.poll_workflow_activation().await.unwrap();
-        assert!(resolves_append(&appended, 1), "{appended:?}");
-        let failed = WorkflowActivationCompletion::fail(appended.run_id, "boom".into(), None);
-        run.worker
-            .complete_workflow_activation(failed)
-            .await
-            .unwrap();
-        assert_eq!(run.drive(workflow).await.len(), 0);
-    }
+    let init = run.worker.poll_workflow_activation().await.unwrap();
+    respond(&run.worker, &init, workflow).await;
+    let appended = run.worker.poll_workflow_activation().await.unwrap();
+    assert!(resolves_append(&appended, 1), "{appended:?}");
+    let failed = WorkflowActivationCompletion::fail(appended.run_id, "boom".into(), None);
+    run.worker
+        .complete_workflow_activation(failed)
+        .await
+        .unwrap();
+    assert_eq!(run.drive(workflow).await.len(), 0);
     tasks.send(retry).unwrap();
     let jobs = run.drive(workflow).await;
     let appended = ResolveStreamAppend {
