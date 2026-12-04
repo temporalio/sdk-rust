@@ -1021,8 +1021,9 @@ impl ManagedRun {
         self.task_buffer.has_tasks()
     }
 
-    /// Returns true if `work` doesn't continue the run's History and has a Stream marker. The run
-    /// must then replay from History, because it can't take a result that another Worker recorded.
+    /// Returns true if `work` doesn't continue the History that the run has, and has a Stream
+    /// marker. The run must then replay from History, because a cached run can't take a result
+    /// that another Worker recorded.
     pub(super) fn stream_work_is_stale_for(&self, work: &PreparedWFT) -> bool {
         let machines = &self.wfm.machines;
         let update = &work.update;
@@ -1331,7 +1332,8 @@ impl ManagedRun {
         let workflow_id = self.wfm.machines.workflow_id.clone();
         let can_report_eviction =
             data.activation_was_eviction && self.wft.is_some() && !self.am_broken;
-        // An evicted run with an open Stream call completes its task rather than let it time out.
+        // An evicted run that waits for a Stream call completes its Workflow Task, so that the
+        // task doesn't time out.
         let stream_calls_open = self.wfm.machines.streams_need_next_task();
         let mut machines_wft_response = self.wfm.prepare_for_wft_response();
         let eviction_has_output = can_report_eviction

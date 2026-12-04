@@ -44,18 +44,24 @@ message PatchedMarkerData {
   bool deprecated = 2;
 }
 
-// JSON data of a `core_stream_append` marker. Its `bytes` fields are Base64. A marker with no
-// result keeps a task that has an open append apart from the next task in a replay with chunking
-// on.
+// The JSON data of a `core_stream_append` marker. Core records one marker for each activation
+// that gives Workflow code the result of an append. A replay takes the results from the marker and
+// gives them in the same activation. The `bytes` fields are Base64 in the JSON.
+//
+// A marker can have no result. Core records one when a Workflow Task completes while an append is
+// still running. See `pending_origin`.
 message StreamAppendMarkerData {
+  // The results that Workflow code got in the activation.
   repeated StreamAppendResult appends = 1;
-  // Set if the task completed with an open append that it issued. A new Worker resends each of
-  // them with this Producer attempt and the same request id.
+  // Set when the Workflow Task completed before Workflow code got the result of an append that
+  // started in it. If another Worker takes over the run, it sends that append again with the same
+  // Producer attempt and the same request id. The Store can then recognize a write that it
+  // already has.
   StreamAppendOrigin pending_origin = 2;
 }
 
-// The Workflow Task that issued the appends that had no result when it completed. They are the
-// open appends that have no origin from an earlier task.
+// The Workflow Task attempt in which an append started. Its fields are the task fields of the
+// `WorkflowProducer` that writes the append.
 message StreamAppendOrigin {
   int64 workflow_task_id = 1;
   int64 started_event_id = 2;
@@ -63,13 +69,16 @@ message StreamAppendOrigin {
   google.protobuf.Timestamp started_time = 4;
 }
 
+// The result of one append, as Workflow code got it.
 message StreamAppendResult {
+  // The `seq` of the `AppendToStream` command.
   uint32 seq = 1;
   string stream_id = 2;
-  // The Store that the append used. A ref with no Store name uses the runtime under the empty name,
-  // else the only runtime.
+  // The name of the Store that the append used. For a command with no Store name, it's the name
+  // that Core chose (see `AppendToStream`).
   string store = 3;
-  // The activation, counted within its Workflow Task, that delivered the result.
+  // The activation that gave Workflow code the result. Activations count from 0 in each Workflow
+  // Task.
   uint64 activation_index = 4;
   oneof result {
     StreamAppendOffsets appended = 5;
@@ -82,11 +91,11 @@ message StreamAppendOffsets {
   bytes last_offset = 2;
 }
 
-// Why a Stream call failed. Core builds the failure for Workflow code from these two fields.
+// Why a Stream call failed. Core builds the failure that Workflow code gets from these two fields.
 message StreamFailure {
-  // A `temporal.api.enums.v1.StreamErrorReason` name, such as `STREAM_ERROR_REASON_FENCED`. History
-  // stores it, so a reason can never be renamed.
+  // The name of a `temporal.api.enums.v1.StreamErrorReason` value, such as
+  // `STREAM_ERROR_REASON_FENCED`. History keeps the name, so the enum can't rename a value.
   string reason = 1;
-  // The failure message, at most 4096 bytes.
+  // The failure message. Core cuts it to 4096 bytes.
   string message = 2;
 }
