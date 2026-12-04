@@ -389,6 +389,9 @@ pub trait SharedNamespaceWorkerTrait {
     fn worker_control_task_queue_enabled(&self) -> bool {
         false
     }
+
+    /// Requests a heartbeat before the next scheduled tick.
+    fn request_heartbeat(&self) {}
 }
 
 /// Enables local workers to make themselves visible to a shared client instance.
@@ -477,6 +480,13 @@ impl ClientWorkerSet {
         self.worker_manager
             .read()
             .worker_control_task_queue_enabled(namespace)
+    }
+
+    /// Wakes the shared heartbeat sender when a worker starts polling.
+    pub fn request_heartbeat(&self, namespace: &str) {
+        if let Some(worker) = self.worker_manager.read().shared_worker.get(namespace) {
+            worker.request_heartbeat();
+        }
     }
 
     /// Returns whether this worker has an acknowledged heartbeat and can hold task leases.

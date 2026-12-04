@@ -47,6 +47,7 @@ pub(crate) struct SharedNamespaceWorker {
     namespace: String,
     cancel: CancellationToken,
     worker_control_task_queue_enabled: Arc<AtomicBool>,
+    heartbeat_requested: Arc<Notify>,
 }
 
 impl SharedNamespaceWorker {
@@ -57,7 +58,7 @@ impl SharedNamespaceWorker {
         telemetry: Option<WorkerTelemetry>,
         namespace_description: Arc<NamespaceDescriptionSource>,
     ) -> Result<Self, anyhow::Error> {
-        let reset_notify = Arc::new(Notify::new());
+        let heartbeat_requested = Arc::new(Notify::new());
         let cancel = CancellationToken::new();
         let callbacks_map = Arc::new(RwLock::new(HashMap::<Uuid, WorkerCallbacks>::new()));
         let worker_control_task_queue_enabled = Arc::new(AtomicBool::new(false));
@@ -68,6 +69,7 @@ impl SharedNamespaceWorker {
             let callbacks_map = callbacks_map.clone();
             let cancel = cancel.clone();
             let worker_control_task_queue_enabled = worker_control_task_queue_enabled.clone();
+            let heartbeat_requested = heartbeat_requested.clone();
             async move {
                 let worker_commands_supported = match namespace_description
                     .resolve(|| client.describe_namespace())
@@ -214,13 +216,13 @@ impl SharedNamespaceWorker {
                 let mut ticker = tokio::time::interval(heartbeat_interval);
                 loop {
                     tokio::select! {
-                        _ = ticker.tick() => {
-                            if tick_heartbeat(&client, &namespace, &callbacks_map).await {
-                                break;
-                            }
-                        }
-                        _ = reset_notify.notified() => ticker.reset(),
+                        biased;
                         _ = cancel.cancelled() => break,
+                        _ = heartbeat_requested.notified() => ticker.reset(),
+                        _ = ticker.tick() => {}
+                    }
+                    if tick_heartbeat(&client, &namespace, &callbacks_map).await {
+                        break;
                     }
                 }
             }
@@ -231,6 +233,7 @@ impl SharedNamespaceWorker {
             namespace,
             cancel,
             worker_control_task_queue_enabled,
+            heartbeat_requested,
         })
     }
 }
@@ -262,6 +265,10 @@ impl SharedNamespaceWorkerTrait for SharedNamespaceWorker {
     fn worker_control_task_queue_enabled(&self) -> bool {
         self.worker_control_task_queue_enabled
             .load(Ordering::Relaxed)
+    }
+
+    fn request_heartbeat(&self) {
+        self.heartbeat_requested.notify_one();
     }
 }
 
@@ -413,6 +420,70 @@ mod tests {
         worker::WorkerTaskTypes,
     };
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn workflow_poll_waits_for_acknowledged_worker_heartbeat() {
+        let mut mock = mock_worker_client();
+        let config = test_worker_cfg()
+            .use_workflow_task_lease(true)
+            .build()
+            .unwrap();
+        let namespace = config.namespace.clone();
+        let workers = mock.workers();
+        let acknowledged = Arc::new(AtomicBool::new(false));
+        let (polled_tx, polled_rx) = tokio::sync::oneshot::channel();
+        let polled_tx = Mutex::new(Some(polled_tx));
+        let ack_for_poll = acknowledged.clone();
+        mock.expect_poll_workflow_task().returning(move |_, _| {
+            assert!(ack_for_poll.load(Ordering::Acquire));
+            assert!(workers.worker_control_task_queue_enabled(&namespace));
+            if let Some(tx) = polled_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            Ok(Default::default())
+        });
+        mock.expect_poll_nexus_task()
+            .returning(|_, _| Ok(Default::default()));
+        let first = AtomicBool::new(true);
+        mock.expect_record_worker_heartbeat()
+            .returning(move |_, _| {
+                if first.swap(false, Ordering::Relaxed) {
+                    return Err(tonic::Status::unavailable("first heartbeat failed"));
+                }
+                acknowledged.store(true, Ordering::Release);
+                Ok(RecordWorkerHeartbeatResponse {})
+            });
+        mock.expect_describe_namespace().returning(|| {
+            Ok(DescribeNamespaceResponse {
+                namespace_info: Some(NamespaceInfo {
+                    capabilities: Some(Capabilities {
+                        worker_heartbeats: true,
+                        worker_commands: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        });
+        let worker = worker::Worker::new(
+            config,
+            None,
+            Arc::new(mock),
+            None,
+            Some(Duration::from_millis(100)),
+            None,
+        )
+        .unwrap();
+
+        tokio::select! {
+            result = worker.poll_workflow_activation() => panic!("Unexpected activation: {result:?}"),
+            polled = tokio::time::timeout(Duration::from_secs(3), polled_rx) => {
+                polled.expect("workflow poll did not start").unwrap();
+            }
+        }
+        worker.drain_pollers_and_shutdown().await;
+    }
 
     #[tokio::test]
     async fn heartbeat_only_includes_started_workers() {

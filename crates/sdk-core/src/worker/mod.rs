@@ -110,7 +110,7 @@ use temporalio_common::{
     telemetry::metrics::TemporalMeter,
     worker::WorkerTaskTypes,
 };
-use tokio::sync::{mpsc::unbounded_channel, watch};
+use tokio::sync::{Notify, OnceCell, mpsc::unbounded_channel, watch};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tracing::Subscriber;
@@ -466,6 +466,8 @@ pub struct Worker {
     status: Arc<RwLock<WorkerStatus>>,
     /// Capabilities from the namespace description shared by workers on this connection.
     capabilities: Arc<NamespaceCapabilities>,
+    /// Startup coordination only; the poll request still checks the current control queue.
+    workflow_task_lease_startup: OnceCell<()>,
     /// Handle for the spawned ShutdownWorker RPC task, awaited during shutdown.
     shutdown_rpc_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -1184,6 +1186,7 @@ impl Worker {
             client_worker_registrator,
             status: worker_status,
             capabilities: worker_capabilities,
+            workflow_task_lease_startup: OnceCell::new(),
             shutdown_rpc_handle: Mutex::new(None),
         })
     }
@@ -1192,9 +1195,54 @@ impl Worker {
         if self.shutdown_token.is_cancelled() {
             return;
         }
-        if let Some(heartbeat_manager) = self.client_worker_registrator.heartbeat_manager.as_ref() {
-            heartbeat_manager.mark_started();
+        if let Some(heartbeat_manager) = self.client_worker_registrator.heartbeat_manager.as_ref()
+            && heartbeat_manager.mark_started()
+            && self.config.use_workflow_task_lease
+        {
+            self.client
+                .workers()
+                .request_heartbeat(&self.config.namespace);
         }
+    }
+
+    async fn wait_for_workflow_task_lease_startup(&self) {
+        if !self.config.use_workflow_task_lease || !self.config.task_types.enable_workflows {
+            return;
+        }
+        let Some(heartbeats) = self.client_worker_registrator.heartbeat_manager.as_ref() else {
+            return;
+        };
+        self.workflow_task_lease_startup
+            .get_or_init(|| async {
+                let startup = async {
+                    if self
+                        .capabilities
+                        .description
+                        .resolve(|| self.client.describe_namespace())
+                        .await
+                        .is_ok()
+                        && self
+                            .capabilities
+                            .capabilities()
+                            .is_some_and(|capabilities| {
+                                capabilities.worker_heartbeats && capabilities.worker_commands
+                            })
+                    {
+                        // The shared heartbeat sender starts the control poller before sending
+                        // heartbeats. If control setup failed, the poll proceeds without a lease.
+                        heartbeats.wait_for_first_ack().await;
+                    }
+                };
+                tokio::select! {
+                    _ = self.shutdown_token.cancelled() => {}
+                    result = tokio::time::timeout(Duration::from_secs(5), startup) => {
+                        if result.is_err() {
+                            debug!("Worker lease startup did not become ready before polling");
+                        }
+                    }
+                }
+            })
+            .await;
     }
 
     /// Initiates async shutdown procedure, eventually ceases all polling of the server and shuts
@@ -1564,6 +1612,7 @@ impl Worker {
     #[instrument(skip(self), fields(run_id, workflow_id, task_queue=%self.config.task_queue))]
     pub async fn poll_workflow_activation(&self) -> Result<WorkflowActivation, PollError> {
         self.mark_started();
+        self.wait_for_workflow_task_lease_startup().await;
         match self.task_subsystems.workflows.as_ref() {
             Some(workflows) => {
                 let r = workflows.next_workflow_activation().await;
@@ -2416,6 +2465,7 @@ struct WorkerHeartbeatManager {
     heartbeat_callback: HeartbeatCallback,
     heartbeat_success_callback: HeartbeatSuccessCallback,
     heartbeat_accepted: Arc<AtomicBool>,
+    first_ack: Arc<Notify>,
     start_time: Arc<OnceLock<prost_types::Timestamp>>,
 }
 
@@ -2606,8 +2656,12 @@ impl WorkerHeartbeatManager {
         });
         let heartbeat_accepted = Arc::new(AtomicBool::new(false));
         let accepted = heartbeat_accepted.clone();
+        let first_ack = Arc::new(Notify::new());
+        let notify_ack = first_ack.clone();
         let heartbeat_success_callback: HeartbeatSuccessCallback = Arc::new(move || {
-            accepted.store(true, Ordering::Relaxed);
+            if !accepted.swap(true, Ordering::Relaxed) {
+                notify_ack.notify_one();
+            }
             // Take the env info because we only care about sending it one time
             environment_info.lock().take();
         });
@@ -2618,12 +2672,19 @@ impl WorkerHeartbeatManager {
             heartbeat_callback: worker_heartbeat_callback,
             heartbeat_success_callback,
             heartbeat_accepted,
+            first_ack,
             start_time,
         }
     }
 
-    fn mark_started(&self) {
-        let _ = self.start_time.set(SystemTime::now().into());
+    async fn wait_for_first_ack(&self) {
+        if !self.heartbeat_accepted.load(Ordering::Relaxed) {
+            self.first_ack.notified().await;
+        }
+    }
+
+    fn mark_started(&self) -> bool {
+        self.start_time.set(SystemTime::now().into()).is_ok()
     }
 }
 

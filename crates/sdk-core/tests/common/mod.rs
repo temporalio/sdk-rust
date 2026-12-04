@@ -752,23 +752,17 @@ impl TestWorker {
         self.inner.worker_instance_key()
     }
 
-    pub(crate) async fn wait_for_workflow_task_leases(&self) {
-        self.wait_for_worker_control_task_queue(true).await;
-    }
-
-    pub(crate) async fn wait_for_worker_control_task_queue(&self, require_lease: bool) {
+    pub(crate) async fn wait_for_worker_control_task_queue(&self) {
         let client = self.client.as_ref().expect("client must be set");
         let workers = client.connection().workers();
         // Start heartbeats without polling a Workflow Task before registration.
         tokio::select! {
             task = self.core_worker.poll_activity_task() => panic!("unexpected activity task: {task:?}"),
             ready = eventually(|| async {
-                if (!require_lease || workers.workflow_task_leases_ready(self.worker_instance_key()))
-                    && workers.worker_control_task_queue_enabled(&client.namespace())
-                {
+                if workers.worker_control_task_queue_enabled(&client.namespace()) {
                     Ok(())
                 } else {
-                    bail!("worker control task queue or lease is not ready")
+                    bail!("worker control task queue is not ready")
                 }
             }, Duration::from_secs(10)) => ready.unwrap(),
         }

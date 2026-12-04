@@ -221,7 +221,6 @@ async fn check_pending_timer_handoff(cancel_after_checkpoint: bool, replace_work
         .register_workflow::<HandoffSpeculativeTimer>()
         .unwrap();
     let mut worker = starter.worker().await;
-    worker.wait_for_workflow_task_leases().await;
     let handle = worker
         .submit_workflow(
             HandoffSpeculativeTimer::run,

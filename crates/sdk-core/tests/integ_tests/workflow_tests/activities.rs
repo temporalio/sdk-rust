@@ -273,7 +273,6 @@ async fn leased_activity_bursts_between_timers_replay(#[case] speculative_timers
         .register_workflow::<ActivityTimerActivityWorkflow>()
         .unwrap();
     let mut worker = starter.worker().await;
-    worker.wait_for_workflow_task_leases().await;
     let handle = worker
         .submit_workflow(
             ActivityTimerActivityWorkflow::run,
@@ -422,7 +421,6 @@ async fn leased_activity_command_boundary(
         .register_workflow::<SpeculationBoundaryChild>()
         .unwrap();
     let mut worker = starter.worker().await;
-    worker.wait_for_workflow_task_leases().await;
     let handle = worker
         .submit_workflow(
             SpeculativeActivityWithCommands::run,
@@ -808,9 +806,6 @@ async fn check_workflow_task_lease(trigger: LeasedTaskTrigger) {
         .register_workflow::<HandoffSpeculativeActivity>()
         .unwrap();
     let mut worker = starter.worker().await;
-    if starter.sdk_config.use_workflow_task_lease {
-        worker.wait_for_workflow_task_leases().await;
-    }
     let client = starter.get_core_client().await;
     let handle = client
         .start_workflow(
@@ -1156,7 +1151,7 @@ async fn speculative_activity_can_be_canceled_on_a_later_workflow_task(#[case] p
         .unwrap();
     let mut worker = starter.worker().await;
     if push {
-        worker.wait_for_worker_control_task_queue(false).await;
+        worker.wait_for_worker_control_task_queue().await;
     }
     let handle = worker
         .submit_workflow(
