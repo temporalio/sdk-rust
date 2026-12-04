@@ -4,18 +4,16 @@ use http_body_util::Full;
 use hyper::{body::Bytes, service::service_fn};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rcgen::generate_simple_self_signed;
+use rustls::{
+    NamedGroup, ServerConfig, SupportedProtocolVersion,
+    crypto::{SupportedKxGroup, aws_lc_rs},
+    pki_types::PrivatePkcs8KeyDer,
+    version::{TLS12, TLS13},
+};
 use std::{convert::Infallible, sync::Arc, time::Duration};
 use temporalio_common::protos::temporal::api::workflowservice::v1::GetSystemInfoRequest;
 use tokio::net::TcpListener;
-use tokio_rustls::{
-    TlsAcceptor,
-    rustls::{
-        NamedGroup, ServerConfig, SupportedProtocolVersion,
-        crypto::{SupportedKxGroup, aws_lc_rs},
-        pki_types::PrivatePkcs8KeyDer,
-        version::{TLS12, TLS13},
-    },
-};
+use tokio_rustls::TlsAcceptor;
 use tonic::IntoRequest;
 
 #[rstest::rstest]

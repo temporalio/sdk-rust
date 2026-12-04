@@ -16,9 +16,10 @@ readme = "README.md"
 features = ["experimental"]
 
 [features]
-default = ["envconfig", "tls-aws-lc"]
+default = ["envconfig"]
+# Preserve existing feature selections now that AWS-LC is unconditional.
+tls-aws-lc = []
 experimental = ["temporalio-common/experimental"]
-tls-aws-lc = ["tonic/tls-aws-lc", "temporalio-common/tls-aws-lc"]
 telemetry = ["dep:opentelemetry"]
 core-based-sdk = []
 envconfig = ["temporalio-common/envconfig"]
@@ -42,6 +43,7 @@ hyper = { version = "1.7.0" }
 hyper-util = "0.1.16"
 opentelemetry = { workspace = true, features = ["metrics"], optional = true }
 parking_lot = "0.12"
+rustls = { version = "0.23.46", default-features = false, features = ["prefer-post-quantum"] }
 thiserror = { workspace = true }
 tokio = { version = "1.47", default-features = false, features = [
   "io-util",
@@ -51,6 +53,7 @@ tokio = { version = "1.47", default-features = false, features = [
   "time",
 ] }
 tonic = { workspace = true, default-features = false, features = [
+  "tls-aws-lc",
   "tls-native-roots",
   "channel",
   "gzip",
