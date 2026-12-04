@@ -2258,8 +2258,8 @@ mod tests {
                     ResolveActivity, WorkflowActivation, workflow_activation_job::Variant,
                 },
                 workflow_commands::{
-                    ActivityCancellationType, RequestCancelActivity, RequestCancelLocalActivity,
-                    UpdateResponse, update_response, workflow_command,
+                    ActivityCancellationType, AppendToStream, RequestCancelActivity,
+                    RequestCancelLocalActivity, UpdateResponse, update_response, workflow_command,
                 },
             },
             temporal::api::{
@@ -2271,6 +2271,7 @@ mod tests {
                 workflowservice::v1::get_system_info_response::Capabilities,
             },
         };
+        use temporalio_streams::proto::sdk::StreamRef;
 
         #[derive(Clone, Copy, Debug)]
         enum Activity {
@@ -2398,9 +2399,9 @@ mod tests {
                     .iter()
                     .any(|j| matches!(j.variant, Some(Variant::SignalWorkflow(_))))
             );
-            let append = temporalio_common::protos::coresdk::workflow_commands::AppendToStream {
+            let append = AppendToStream {
                 seq: 1,
-                stream: Some(temporalio_streams::proto::sdk::StreamRef {
+                stream: Some(StreamRef {
                     id: "s".into(),
                     store: "mem".into(),
                 }),
