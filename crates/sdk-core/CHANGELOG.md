@@ -38,7 +38,7 @@ relevant information.
 
 ### Added
 * Opted-in ordinary activities can run before Workflow Task completion with ordered command and event reporting. Core retries within the Workflow Task budget and hands unfinished attempts to the server.
-* Core can hold opted-in Workflow Tasks beyond their original timeout with worker heartbeats. It commits speculative work when a configured limit or external input requires it, and discards speculative work when the server invalidates the attempt.
+* Workers can opt into Workflow Task leases. Core uses a lease only when the Server grants it on the current task; otherwise normal Workflow Task deadlines and heartbeating apply. Core commits speculative work when a configured limit or external input requires it, and discards it when the Server invalidates the attempt.
 * Cancellation of a speculative Activity can be recorded in the same Workflow Task as the result that triggered it.
 * Core preserves the last heartbeat time and details when handing off a running speculative Activity, then uses the normal Activity heartbeat path with the adopted task token.
 * Core routes push cancellation to a running Activity after handoff, even if the Activity does not heartbeat again.

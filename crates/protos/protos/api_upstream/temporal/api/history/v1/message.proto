@@ -219,8 +219,8 @@ message WorkflowExecutionStartedEventAttributes {
     // Serialization context propagated from the Nexus caller that started this workflow.
     temporal.api.nexus.v1.PropagatedSerializationContext propagated_nexus_serialization_context = 44;
 
-    // Experimental. Workflow Task attempts may use the processing worker's heartbeat lease.
-    bool use_workflow_task_lease = 45;
+    reserved 45;
+    reserved "use_workflow_task_lease";
 }
 
 

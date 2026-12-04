@@ -264,7 +264,7 @@ async fn leased_activity_bursts_between_timers_replay(#[case] speculative_timers
     )
     .unwrap();
     let mut starter = CoreWfStarter::new_with_runtime("leased_activity_bursts", runtime);
-    starter.workflow_options.use_workflow_task_lease = true;
+    starter.sdk_config.use_workflow_task_lease = true;
     starter.workflow_options.task_timeout = Some(Duration::from_secs(1));
     starter.sdk_config.max_workflow_task_lease_duration = Some(Duration::from_secs(30));
     starter
@@ -407,7 +407,7 @@ async fn leased_activity_command_boundary(
     )
     .unwrap();
     let mut starter = CoreWfStarter::new_with_runtime("leased_activity_command_boundary", runtime);
-    starter.workflow_options.use_workflow_task_lease = true;
+    starter.sdk_config.use_workflow_task_lease = true;
     starter.sdk_config.max_workflow_task_lease_duration = Some(Duration::from_secs(30));
     if omit_inputs {
         starter
@@ -725,7 +725,7 @@ enum LeasedTaskTrigger {
     Update,
     Termination,
     WorkflowTimeout,
-    NoOptIn,
+    WorkerOptedOut,
 }
 
 #[tokio::test]
@@ -764,8 +764,8 @@ async fn workflow_task_lease_workflow_timeout_discards_speculative_work() {
 }
 
 #[tokio::test]
-async fn workflow_task_lease_preserves_timeout_for_workflows_without_opt_in() {
-    check_workflow_task_lease(LeasedTaskTrigger::NoOptIn).await;
+async fn workflow_task_lease_preserves_timeout_when_worker_opts_out() {
+    check_workflow_task_lease(LeasedTaskTrigger::WorkerOptedOut).await;
 }
 
 async fn check_workflow_task_lease(trigger: LeasedTaskTrigger) {
@@ -778,7 +778,7 @@ async fn check_workflow_task_lease(trigger: LeasedTaskTrigger) {
     .unwrap();
     let mut starter = CoreWfStarter::new_with_runtime("workflow_task_lease", runtime);
     starter.workflow_options.task_timeout = Some(Duration::from_secs(1));
-    starter.workflow_options.use_workflow_task_lease = trigger != LeasedTaskTrigger::NoOptIn;
+    starter.sdk_config.use_workflow_task_lease = trigger != LeasedTaskTrigger::WorkerOptedOut;
     if trigger == LeasedTaskTrigger::WorkflowTimeout {
         starter.workflow_options.run_timeout = Some(Duration::from_secs(4));
     }
@@ -808,7 +808,9 @@ async fn check_workflow_task_lease(trigger: LeasedTaskTrigger) {
         .register_workflow::<HandoffSpeculativeActivity>()
         .unwrap();
     let mut worker = starter.worker().await;
-    worker.wait_for_workflow_task_leases().await;
+    if starter.sdk_config.use_workflow_task_lease {
+        worker.wait_for_workflow_task_leases().await;
+    }
     let client = starter.get_core_client().await;
     let handle = client
         .start_workflow(
@@ -835,7 +837,7 @@ async fn check_workflow_task_lease(trigger: LeasedTaskTrigger) {
                     EventType::WorkflowTaskCompleted | EventType::WorkflowTaskTimedOut
                 )));
             }
-            LeasedTaskTrigger::Events | LeasedTaskTrigger::NoOptIn => {}
+            LeasedTaskTrigger::Events | LeasedTaskTrigger::WorkerOptedOut => {}
             LeasedTaskTrigger::Signal => {
                 handle
                     .signal(HandoffSpeculativeActivity::wake, (), Default::default())
@@ -1137,10 +1139,7 @@ async fn speculative_activity_can_be_canceled_on_a_later_workflow_task(#[case] p
                 .unwrap(),
         )
         .unwrap();
-        let mut starter =
-            CoreWfStarter::new_with_runtime("push_cancel_after_activity_handoff", runtime);
-        starter.sdk_config.max_workflow_task_lease_duration = Some(Duration::from_secs(15));
-        starter
+        CoreWfStarter::new_with_runtime("push_cancel_after_activity_handoff", runtime)
     } else {
         CoreWfStarter::new("cancel_after_activity_handoff")
     };
@@ -1157,7 +1156,7 @@ async fn speculative_activity_can_be_canceled_on_a_later_workflow_task(#[case] p
         .unwrap();
     let mut worker = starter.worker().await;
     if push {
-        worker.wait_for_workflow_task_leases().await;
+        worker.wait_for_worker_control_task_queue(false).await;
     }
     let handle = worker
         .submit_workflow(

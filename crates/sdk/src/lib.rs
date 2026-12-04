@@ -245,10 +245,14 @@ pub struct WorkerOptions {
     /// the client used by this worker. If unset and the client has no identity, defaults to
     /// `{pid}@{hostname}`.
     pub client_identity_override: Option<String>,
+    /// Experimental: request Workflow Task leases. Tasks without a lease use normal Workflow
+    /// Task timeouts and heartbeating.
+    #[builder(default)]
+    pub use_workflow_task_lease: bool,
     /// Experimental: finish a leased Workflow Task when it has been held this long.
     pub max_workflow_task_lease_duration: Option<Duration>,
     /// Experimental: finish a leased Workflow Task after recording this many speculative commands and events.
-    /// If both limits are set, the first one reached wins. If neither is set, leases are disabled.
+    /// If both limits are set, the first one reached wins.
     pub max_workflow_task_lease_events: Option<usize>,
     /// Experimental: omit input from Workflow history for speculative Activities whose terminal
     /// result commits in the same Workflow Task that scheduled them. Defaults to false.
@@ -805,6 +809,7 @@ impl WorkerOptions {
                 })
             }))
             .max_cached_workflows(self.max_cached_workflows)
+            .use_workflow_task_lease(self.use_workflow_task_lease)
             .maybe_max_workflow_task_lease_duration(self.max_workflow_task_lease_duration)
             .maybe_max_workflow_task_lease_events(self.max_workflow_task_lease_events)
             .omit_completed_speculative_activity_inputs(

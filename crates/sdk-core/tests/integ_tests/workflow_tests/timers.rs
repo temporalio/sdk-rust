@@ -211,7 +211,7 @@ async fn check_pending_timer_handoff(cancel_after_checkpoint: bool, replace_work
     )
     .unwrap();
     let mut starter = CoreWfStarter::new_with_runtime("handoff_speculative_timer", runtime);
-    starter.workflow_options.use_workflow_task_lease = true;
+    starter.sdk_config.use_workflow_task_lease = true;
     starter.workflow_options.task_timeout = Some(Duration::from_secs(3));
     starter.sdk_config.max_workflow_task_lease_events = Some(1);
     starter.sdk_config.max_cached_workflows = if replace_worker { 0 } else { 10 };

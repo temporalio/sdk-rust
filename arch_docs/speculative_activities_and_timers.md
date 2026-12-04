@@ -15,8 +15,10 @@ guarantee. Core checks the history format, the remaining speculative execution b
 can run the work. For example, an Activity on another task queue or one that disallows eager
 execution is sent to the Server. A
 [Workflow Task lease](https://github.com/temporalio/temporal/blob/klassenq/local-activity-handoff/docs/architecture/workflow-task-lease-renewal.md)
-can extend the time available for speculative execution; the lease and the history format are
-separate choices.
+can extend the time available for speculative execution. The worker requests leases with
+`use_workflow_task_lease`, but only uses a lease when the Server grants it on the current task.
+Without a lease, Core keeps the ordinary Workflow Task budget and heartbeating. The lease and
+the history format are separate choices.
 
 ## Checkpoints and replay
 

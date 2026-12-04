@@ -3771,8 +3771,11 @@ async fn local_activities_can_be_delivered_during_shutdown() {
     );
 }
 
+#[rstest]
+#[case::lease_not_requested(false)]
+#[case::server_did_not_grant_lease(true)]
 #[tokio::test]
-async fn queries_can_be_received_while_heartbeating() {
+async fn queries_can_be_received_while_heartbeating(#[case] use_workflow_task_lease: bool) {
     let wfid = "fake_wf_id";
     let mut t = TestHistoryBuilder::default();
     t.add_wfe_started_with_wft_timeout(Duration::from_millis(200));
@@ -3810,7 +3813,10 @@ async fn queries_can_be_received_while_heartbeating() {
         .times(1)
         .returning(move |_, _| Ok(Default::default()));
     let mut mock = single_hist_mock_sg(wfid, t, tasks, mock, true);
-    mock.worker_cfg(|wc| wc.max_cached_workflows = 1);
+    mock.worker_cfg(|wc| {
+        wc.max_cached_workflows = 1;
+        wc.use_workflow_task_lease = use_workflow_task_lease;
+    });
     let core = mock_worker(mock);
 
     let task = core.poll_workflow_activation().await.unwrap();

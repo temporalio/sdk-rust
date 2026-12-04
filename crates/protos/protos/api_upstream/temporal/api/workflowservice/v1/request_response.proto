@@ -237,9 +237,8 @@ message StartWorkflowExecutionRequest {
     // Used only when eager execution is accepted.
     Capabilities eager_worker_capabilities = 33;
 
-    // Experimental. Use the worker's heartbeat lease for Workflow Tasks processed by
-    // workers that support it. Other workers use the configured Workflow Task timeout.
-    bool use_workflow_task_lease = 34;
+    reserved 34;
+    reserved "use_workflow_task_lease";
 
     message Capabilities {
         // Experimental. Whether this worker supports Workflow heartbeat notifications.
@@ -333,8 +332,8 @@ message PollWorkflowTaskQueueRequest {
         // Experimental. Whether this worker supports Workflow heartbeat notifications.
         bool supports_workflow_heartbeat_notification = 1;
 
-        // Experimental. Whether this worker supports renewing Workflow Task leases via
-        // RecordWorkerHeartbeat and receiving notifications for leased tasks.
+        // Experimental. Whether this worker requests Workflow Task leases and can renew them
+        // via RecordWorkerHeartbeat and receive notifications for leased tasks.
         bool supports_workflow_task_leases = 2;
     }
 
@@ -433,9 +432,10 @@ message PollWorkflowTaskQueueResponse {
     // no format has been selected yet; an older completed task means LEGACY.
     // This lets workers using incremental history retain the established mode.
     temporal.api.enums.v1.WorkflowHistoryFormat workflow_history_format = 20;
-    // Experimental. Whether the worker's heartbeat lease applies to this attempt.
+    // Experimental. Whether the server granted the worker's heartbeat lease for this attempt.
     // RecordWorkerHeartbeat renews the lease for all attempts bound to the reporting worker.
-    // If false, the configured Workflow Task timeout applies.
+    // If false or absent, the configured Workflow Task timeout and ordinary Workflow Task
+    // heartbeating apply.
     bool workflow_task_lease_enabled = 21;
 }
 
@@ -1036,9 +1036,8 @@ message SignalWithStartWorkflowExecutionRequest {
     // Time-skipping configuration. If not set, time skipping is disabled.
     temporal.api.common.v1.TimeSkippingConfig time_skipping_config = 27;
 
-    // Experimental. Use the worker's heartbeat lease for Workflow Tasks processed by
-    // workers that support it. Applies only when a new workflow execution is started.
-    bool use_workflow_task_lease = 28;
+    reserved 28;
+    reserved "use_workflow_task_lease";
 }
 
 message SignalWithStartWorkflowExecutionResponse {

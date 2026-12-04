@@ -1,4 +1,4 @@
-Workflows can opt into worker-heartbeat leases for speculative execution, and workers can finish a leased Workflow Task on an elapsed-time or event-count limit.
+Workers can opt into Workflow Task leases for speculative execution and checkpoint on an elapsed-time or event-count limit. Workflow Tasks without a lease use normal timeouts and heartbeating.
 When a regular Activity finishes speculatively, the workflow can cancel another speculative Activity before committing the same Workflow Task.
 A speculative Activity that continues after handoff can receive push cancellation through worker commands, with Activity heartbeats also reporting cancellation.
 A speculative Timer that has not fired when its Workflow Task checkpoints continues as a server Timer.

@@ -141,10 +141,14 @@ pub struct WorkerConfig {
     /// and host name is a good default. If set, overrides the identity set (if any) on the client
     /// used by this worker.
     pub client_identity_override: Option<String>,
+    /// Experimental: request leases for Workflow Tasks. When the server does not grant a lease
+    /// for a task, the worker uses the normal Workflow Task timeout and heartbeating.
+    #[builder(default)]
+    pub use_workflow_task_lease: bool,
     /// Experimental: finish a leased Workflow Task when it has been held this long.
     pub max_workflow_task_lease_duration: Option<Duration>,
     /// Experimental: finish a leased Workflow Task after recording this many speculative commands and events.
-    /// If both limits are set, the first one reached wins. If neither is set, leases are disabled.
+    /// If both limits are set, the first one reached wins.
     pub max_workflow_task_lease_events: Option<usize>,
     /// Experimental: omit input from the checkpoint and history for speculative Activities
     /// whose terminal result is in that same checkpoint. Inputs needed for dispatch or retry
@@ -1137,9 +1141,7 @@ impl Worker {
                             .as_ref()
                             .and_then(|telem| telem.trace_subscriber.clone()),
                     );
-                    if config.max_workflow_task_lease_duration.is_some()
-                        || config.max_workflow_task_lease_events.is_some()
-                    {
+                    if config.use_workflow_task_lease {
                         let _ = workflow_task_notification_slot
                             .set(workflows.task_notification_callback());
                     }
