@@ -888,9 +888,9 @@ fn recorded_page(entry: &StreamReadResult) -> Option<&StreamReadPage> {
     }
 }
 
-/// Returns the offset that the read entry of each marker of `t` with Records starts after, and the
-/// bytes of its Records in Stream `s`.
-fn markers_of(t: &TestHistoryBuilder, store: &MemoryStore) -> Vec<(Vec<u8>, usize)> {
+/// Returns the bytes of the Records of each read marker of `t` in Stream `s`, by the offset that
+/// the marker's read entry starts after. Leaves out the markers with no Record.
+fn markers_of(t: &TestHistoryBuilder, store: &MemoryStore) -> HashMap<Vec<u8>, usize> {
     let records = store.records("s");
     let events = t.get_full_history_info().unwrap().into_events();
     (events.iter())
@@ -907,38 +907,6 @@ fn markers_of(t: &TestHistoryBuilder, store: &MemoryStore) -> Vec<(Vec<u8>, usiz
         })
         .filter(|(_, bytes)| *bytes > 0)
         .collect()
-}
-
-/// Checks the reads of a replay of `markers`. The reads before an activation are those of a part,
-/// which reads the next markers in order, and whose Records fit `bound` unless it reads one
-/// marker. The replay reads each marker once. Returns the number of markers that each part reads.
-fn check_parts(
-    seed: u64,
-    markers: &[(Vec<u8>, usize)],
-    reads: &[Vec<ReadRecordsRequest>],
-    bound: usize,
-) -> Vec<usize> {
-    let starts = |reads: &[ReadRecordsRequest], after: &[u8]| {
-        (reads.iter())
-            .filter(|read| read.after_offset == after)
-            .count()
-    };
-    for (after, _) in markers {
-        assert_eq!(starts(&reads.concat(), after), 1, "seed {seed}: {after:?}");
-    }
-    let (mut next, mut parts) = (0, vec![]);
-    for part in reads.iter().filter(|reads| !reads.is_empty()) {
-        let read = (markers[next..].iter())
-            .take_while(|(after, _)| starts(part, after) > 0)
-            .count();
-        assert!(read > 0, "seed {seed}: marker {next}");
-        let held: usize = markers[next..next + read].iter().map(|(_, b)| b).sum();
-        assert!(read == 1 || held <= bound, "seed {seed}: {held}");
-        next += read;
-        parts.push(read);
-    }
-    assert_eq!(next, markers.len(), "seed {seed}");
-    parts
 }
 
 /// Replays `t` from the poll `task` on a Worker that `configure` sets, with the Workflow code
@@ -974,7 +942,8 @@ async fn replay_with_reads(
 // A replay reads the Records of History again from the Store in parts. A part is what it reads in
 // one go, for the next read markers of History. The replay reads the next part only once Workflow
 // code got the Records of the part before it, except those of a marker that the machines peeked
-// ahead of its activation. So it never holds the Records of more than two parts.
+// ahead of its activation. So it never holds the Records of more than two parts. The unit test
+// `a_replay_read_gives_the_records_or_its_cause` in `replay.rs` checks which markers a part takes.
 #[tokio::test]
 async fn a_replay_holds_at_most_two_parts_of_records() {
     const PART: usize = 64 << 10;
@@ -994,7 +963,7 @@ async fn a_replay_holds_at_most_two_parts_of_records() {
             append_sized(&store, "s", size).await;
         }
         let (live, t, whole) = first_run_with_a_timer_at_each_page(&store, page_records).await;
-        let markers = markers_of(&t, &store);
+        let bytes_after = markers_of(&t, &store);
         let parts_of_64_kib =
             |wc: &mut WorkerConfig| wc.stream_runtimes.settings.max_task_record_bytes = PART;
         let (jobs, reads) =
@@ -1002,17 +971,17 @@ async fn a_replay_holds_at_most_two_parts_of_records() {
         assert_eq!(jobs[..live.len()], live[..], "seed {seed}");
         let fired = vec![Job::FireTimer(FireTimer { seq: 1 })];
         assert_eq!(jobs[live.len()..], [fired], "seed {seed}");
-        let parts = check_parts(seed, &markers, &reads, PART);
-        most_parts = most_parts.max(parts.len());
+        most_parts = most_parts.max(reads.iter().filter(|part| !part.is_empty()).count());
         // The bytes that the replay read, and those that Workflow code got, before each activation.
         let size = |record: &StreamRecord| prost::Message::encoded_len(record);
-        let (mut read, mut given, mut next) = (0, 0, 0);
-        let mut last_two = [0, 0];
+        let (mut read, mut given, mut last_two) = (0, 0, [0, 0]);
         for (part, jobs) in reads.iter().zip(&jobs) {
             if !part.is_empty() {
-                let markers = &markers[next..next + part.len()];
-                next += part.len();
-                let bytes: usize = markers.iter().map(|(_, bytes)| bytes).sum();
+                // A read of an offset that no marker starts after fails the lookup.
+                let bytes: usize = part
+                    .iter()
+                    .map(|read| bytes_after[&read.after_offset])
+                    .sum();
                 last_two = [last_two[1], bytes];
                 read += bytes;
             }
