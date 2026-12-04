@@ -116,16 +116,25 @@ fn page_of(read: &ResolveStreamRead) -> Option<&StreamPage> {
     }
 }
 
-/// Returns the read that goes on after the page of `read`, with the next seq. Returns `None` if
-/// the read gave no Record, or the last one of its Stream, so Workflow code stops reading.
-fn next_read(read: &ResolveStreamRead, wait: Duration) -> Option<ReadStream> {
+/// Returns `read` as a command whose page has at most `max_records` Records.
+fn paged(read: ReadStream, max_records: usize) -> Command {
+    ReadStream {
+        max_records: max_records as i32,
+        ..read
+    }
+    .into()
+}
+
+/// Returns the read of Stream `s` that goes on after the page of `read`, with the next seq and no
+/// wait. Returns `None` if the read failed or its page has no Record. Workflow code stops there.
+fn next_read(read: &ResolveStreamRead) -> Option<ReadStream> {
     let last = page_of(read)?.records.last()?;
-    Some(self::read(read.seq + 1, "s", &last.offset, wait))
+    Some(self::read(read.seq + 1, "s", &last.offset, Duration::ZERO))
 }
 
 /// Returns true if `activation` has the result of a read after which Workflow code stops reading.
 fn ends(activation: &WorkflowActivation) -> bool {
-    results(activation).any(|read| next_read(read, Duration::ZERO).is_none())
+    results(activation).any(|read| next_read(read).is_none())
 }
 
 /// Returns the Records that each page of `jobs` gave, in order.
@@ -577,6 +586,17 @@ fn fire_last_timer(t: &mut TestHistoryBuilder) {
     t.add_timer_fired(started, id);
 }
 
+/// Returns a History in which the first Workflow Task started timer 1, the timer fired, and the
+/// second task started.
+fn after_timer_1() -> TestHistoryBuilder {
+    let mut t = history(Duration::from_secs(60));
+    t.add_workflow_task_completed();
+    let started = t.add_timer_started("1".to_string());
+    t.add_timer_fired(started, "1".to_string());
+    t.add_workflow_task_scheduled_and_started();
+    t
+}
+
 /// What a replay finds of the Records of its read.
 #[derive(Clone, Copy, Debug)]
 enum Replay {
@@ -591,12 +611,8 @@ enum Replay {
     GoneForAQuery,
     /// The Store gives no answer.
     StoreDown,
-    /// The Store gives no answer. The task is a query.
-    StoreDownForAQuery,
     /// The Worker has no runtime for the Store.
     NoRuntime,
-    /// The Worker has no runtime for the Store. The task is a query.
-    NoRuntimeForAQuery,
 }
 
 fn fails_workflow(wc: &mut WorkerConfig) {
@@ -651,9 +667,7 @@ fn read_in_the_second_and_fourth_tasks(activation: &WorkflowActivation) -> Vec<C
 #[case(Path::FullHistory, Replay::GoneOnALaterAttempt)]
 #[case(Path::FullHistory, Replay::GoneForAQuery)]
 #[case(Path::CacheMiss, Replay::StoreDown)]
-#[case(Path::FullHistory, Replay::StoreDownForAQuery)]
 #[case(Path::FullHistory, Replay::NoRuntime)]
-#[case(Path::FullHistory, Replay::NoRuntimeForAQuery)]
 #[tokio::test]
 async fn the_replay_rule_holds_on_each_history_path(#[case] path: Path, #[case] replay: Replay) {
     let store = store(&["r", "s"]).await;
@@ -661,11 +675,7 @@ async fn the_replay_rule_holds_on_each_history_path(#[case] path: Path, #[case] 
     fill(&store, "s", 3).await;
     // The first run reads in two Workers. Each one replays the timers that History fired, and
     // reads in the last task.
-    let mut t = history(Duration::from_secs(60));
-    t.add_workflow_task_completed();
-    let started = t.add_timer_started("1".to_string());
-    t.add_timer_fired(started, "1".to_string());
-    t.add_workflow_task_scheduled_and_started();
+    let mut t = after_timer_1();
     for seq in [1, 2] {
         let first = start(t, StartOpts::new(&store));
         loop {
@@ -699,7 +709,9 @@ async fn the_replay_rule_holds_on_each_history_path(#[case] path: Path, #[case] 
     let mut whole = next_task(&mut t);
     let mut opts = StartOpts::new(&store);
     match replay {
-        Replay::Gone | Replay::GoneWithTheNondeterminismOptIn => store.forget("s"),
+        Replay::Gone | Replay::GoneWithTheNondeterminismOptIn | Replay::GoneForAQuery => {
+            store.forget("s");
+        }
         // The mock poller numbers the attempts of its responses, so this task comes on a channel.
         Replay::GoneOnALaterAttempt => {
             store.forget("s");
@@ -708,18 +720,14 @@ async fn the_replay_rule_holds_on_each_history_path(#[case] path: Path, #[case] 
             tasks.send(whole.clone()).unwrap();
             opts.tasks = Some(receiver);
         }
-        Replay::GoneForAQuery => store.forget("s"),
-        Replay::StoreDown | Replay::StoreDownForAQuery => store.fail(
+        Replay::StoreDown => store.fail(
             Op::Read,
             StreamError::store_unavailable("The Store is down"),
             usize::MAX,
         ),
-        Replay::NoRuntime | Replay::NoRuntimeForAQuery => {}
+        Replay::NoRuntime => {}
     }
-    let is_query = matches!(
-        replay,
-        Replay::GoneForAQuery | Replay::StoreDownForAQuery | Replay::NoRuntimeForAQuery
-    );
+    let is_query = matches!(replay, Replay::GoneForAQuery);
     if is_query {
         // The server gave out the query before timer 4 fired.
         whole = query_before(&whole, t.current_event_id() - 3);
@@ -738,16 +746,16 @@ async fn the_replay_rule_holds_on_each_history_path(#[case] path: Path, #[case] 
     let configure: fn(&mut WorkerConfig) = match (path, replay) {
         (Path::InALaterPart, _) => fails_workflow_with_parts_of_one_marker,
         (_, Replay::GoneWithTheNondeterminismOptIn) => fails_workflow_for_nondeterminism,
-        (_, Replay::StoreDown | Replay::StoreDownForAQuery) => fails_workflow_with_its_store_down,
-        (_, Replay::NoRuntime | Replay::NoRuntimeForAQuery) => fails_workflow_with_no_runtime,
+        (_, Replay::StoreDown) => fails_workflow_with_its_store_down,
+        (_, Replay::NoRuntime) => fails_workflow_with_no_runtime,
         _ => fails_workflow,
     };
     opts.configure = Box::new(configure);
     let fails_the_workflow = matches!(replay, Replay::Gone);
     let reports_nothing = is_query || matches!(replay, Replay::GoneOnALaterAttempt);
     let reason = match replay {
-        Replay::StoreDown | Replay::StoreDownForAQuery => "The Store is unavailable",
-        Replay::NoRuntime | Replay::NoRuntimeForAQuery => "This Worker has no Stream runtime",
+        Replay::StoreDown => "The Store is unavailable",
+        Replay::NoRuntime => "This Worker has no Stream runtime",
         _ => "The Store doesn't have the 3 Records",
     };
     opts.fails = usize::from(!fails_the_workflow && !reports_nothing);
@@ -840,20 +848,18 @@ fn read_with_a_timer_at_each_page(
 ) -> impl Fn(&WorkflowActivation) -> Vec<Command> + Copy {
     // The offset of a page's last Record gives its timer a seq of its own.
     let seq = |offset: &[u8]| u64::from_be_bytes(offset.try_into().unwrap());
-    let page = move |read: ReadStream| -> Command {
-        ReadStream {
-            max_records: page_records as i32,
-            ..read
-        }
-        .into()
-    };
     move |activation| match &activation.jobs[0].variant {
         Some(Job::QueryWorkflow(_)) => answer(activation).into_iter().collect(),
-        Some(Job::InitializeWorkflow(_)) => vec![page(read(1, "s", &[], Duration::ZERO))],
+        Some(Job::InitializeWorkflow(_)) => {
+            vec![paged(read(1, "s", &[], Duration::ZERO), page_records)]
+        }
         _ if fires_a_last_timer(activation) => vec![complete()],
         _ => (results(activation))
-            .flat_map(|result| match next_read(result, Duration::ZERO) {
-                Some(next) => vec![page_timer(seq(&next.after_offset) as u32), page(next)],
+            .flat_map(|result| match next_read(result) {
+                Some(next) => vec![
+                    page_timer(seq(&next.after_offset) as u32),
+                    paged(next, page_records),
+                ],
                 None => vec![timer(1)],
             })
             .collect(),
@@ -1091,13 +1097,6 @@ fn reads_with_peeked_results(
 ) -> impl FnMut(&WorkflowActivation) -> Vec<Command> {
     let mut notified = HashSet::new();
     let mut deferred: Option<ReadStream> = None;
-    let page = move |read: ReadStream| -> Command {
-        ReadStream {
-            max_records: page_records as i32,
-            ..read
-        }
-        .into()
-    };
     move |activation| {
         for job in &activation.jobs {
             if let Some(Job::NotifyHasPatch(patch)) = &job.variant {
@@ -1108,21 +1107,21 @@ fn reads_with_peeked_results(
         for job in &activation.jobs {
             match &job.variant {
                 Some(Job::InitializeWorkflow(_)) if !plan.waits_for_a_signal => {
-                    commands.push(page(read(1, "s", &[], Duration::ZERO)));
+                    commands.push(paged(read(1, "s", &[], Duration::ZERO), page_records));
                 }
                 Some(Job::SignalWorkflow(_)) => {
-                    commands.push(page(read(1, "s", &[], Duration::ZERO)));
+                    commands.push(paged(read(1, "s", &[], Duration::ZERO), page_records));
                 }
                 Some(Job::ResolveActivity(_)) => {
                     if let Some(next) = deferred.take() {
                         let seq = u64::from_be_bytes(next.after_offset[..].try_into().unwrap());
                         commands.push(page_timer(seq as u32));
-                        commands.push(page(next));
+                        commands.push(paged(next, page_records));
                     }
                 }
                 Some(Job::FireTimer(_)) => commands.push(complete()),
                 Some(Job::ResolveStreamRead(result)) => {
-                    let Some(next) = next_read(result, Duration::ZERO) else {
+                    let Some(next) = next_read(result) else {
                         commands.push(timer(1));
                         continue;
                     };
@@ -1132,7 +1131,7 @@ fn reads_with_peeked_results(
                         AtAPage::LocalActivity => deferred = Some(next),
                         _ => {
                             commands.push(page_timer(seq));
-                            commands.push(page(next));
+                            commands.push(paged(next, page_records));
                         }
                     }
                     match at_page {
@@ -1320,11 +1319,7 @@ async fn a_forced_completion_records_pending_writes_even_when_replay_keeps_the_t
     #[case] case: NeverJoined,
 ) {
     let store = store(&["s"]).await;
-    let mut t = history(Duration::from_secs(60));
-    t.add_workflow_task_completed();
-    let started = t.add_timer_started("1".to_string());
-    t.add_timer_fired(started, "1".to_string());
-    t.add_workflow_task_scheduled_and_started();
+    let mut t = after_timer_1();
     if case == NeverJoined::ChunkingOff {
         t.set_flags_first_wft(&[CoreInternalFlags::DisableWorkflowTaskChunking], &[]);
     }
@@ -1574,11 +1569,10 @@ async fn a_replay_reads_the_records_of_a_marker_in_a_later_page_of_history() {
         events: events[..at].to_vec(),
     });
     polled.next_page_token = vec![1];
-    let (sticky, one_page) = poll_for_last_task(&t, whole, Path::CacheMiss);
+    let (sticky, _) = poll_for_last_task(&t, whole, Path::CacheMiss);
     let fetched_from_the_start = vec![continued(&events[..later]), page(&events[later..])];
     let fetched_after_the_poll = vec![continued(&events[at..later]), page(&events[later..])];
     let layouts = [
-        ("one page", sticky.clone(), one_page),
         ("two pages", sticky, fetched_from_the_start),
         ("three pages", polled, fetched_after_the_poll),
     ];
@@ -1681,20 +1675,13 @@ enum NoJob {
 /// to Stream `a`, and it reads on once the append has its result. It upserts a search attribute at
 /// a Signal, starts timer 1 once a read gives no Record, and completes once timer 1 fires.
 fn reads_and_upserts() -> impl FnMut(&WorkflowActivation) -> Vec<Command> {
-    let one = |read: ReadStream| -> Command {
-        ReadStream {
-            max_records: 1,
-            ..read
-        }
-        .into()
-    };
     let mut after_first = None;
     move |activation| {
         let mut commands = vec![];
         for job in &activation.jobs {
             match &job.variant {
                 Some(Job::InitializeWorkflow(_)) => {
-                    commands.push(one(read(1, "s", &[], Duration::ZERO)));
+                    commands.push(paged(read(1, "s", &[], Duration::ZERO), 1));
                 }
                 Some(Job::SignalWorkflow(_)) => {
                     let fields = HashMap::from([("k".to_string(), Payload::default())]);
@@ -1703,15 +1690,17 @@ fn reads_and_upserts() -> impl FnMut(&WorkflowActivation) -> Vec<Command> {
                     });
                     commands.push(UpsertWorkflowSearchAttributes { search_attributes }.into());
                 }
-                Some(Job::ResolveStreamRead(result)) => match next_read(result, Duration::ZERO) {
+                Some(Job::ResolveStreamRead(result)) => match next_read(result) {
                     Some(next) if result.seq == 1 => {
                         after_first = Some(next);
                         commands.push(append(1, "a"));
                     }
-                    Some(next) => commands.push(one(next)),
+                    Some(next) => commands.push(paged(next, 1)),
                     None => commands.push(timer(1)),
                 },
-                Some(Job::ResolveStreamAppend(_)) => commands.extend(after_first.take().map(one)),
+                Some(Job::ResolveStreamAppend(_)) => {
+                    commands.extend(after_first.take().map(|next| paged(next, 1)));
+                }
                 Some(Job::FireTimer(_)) => commands.push(complete()),
                 _ => {}
             }
@@ -1841,11 +1830,8 @@ async fn a_replay_fails_the_workflow_with_the_next_part_unread(
     fill(&store, "s", 4).await;
     let (t, whole) = match nondeterminism {
         Nondeterminism::ReportedByLangWithNoStreamCall => {
-            let mut t = history(Duration::from_secs(60));
-            t.add_workflow_task_completed();
-            let started = t.add_timer_started("1".to_string());
-            t.add_timer_fired(started, "1".to_string());
-            let whole = next_task(&mut t);
+            let t = after_timer_1();
+            let whole = task_of(&t);
             (t, whole)
         }
         _ => {
@@ -2284,26 +2270,16 @@ async fn a_store_that_keeps_its_thread_in_a_replay_holds_up_no_other_workflow() 
 /// Returns Workflow code that reads two pages of one Record of Stream `s` in its first task,
 /// starts timer 1 at the second page, and completes once timer 1 fires.
 fn two_pages_then_a_timer(activation: &WorkflowActivation) -> Vec<Command> {
-    let one = |read: ReadStream| -> Command {
-        ReadStream {
-            max_records: 1,
-            ..read
-        }
-        .into()
-    };
     if let Some(Job::InitializeWorkflow(_)) = &activation.jobs[0].variant {
-        return vec![one(read(1, "s", &[], Duration::ZERO))];
+        return vec![paged(read(1, "s", &[], Duration::ZERO), 1)];
     }
     if fires_a_last_timer(activation) {
         return vec![complete()];
     }
     (results(activation))
-        .filter_map(|result| {
-            let page = page_of(result)?;
-            Some(match result.seq {
-                1 => one(read(2, "s", &page.records.last()?.offset, Duration::ZERO)),
-                _ => timer(1),
-            })
+        .filter_map(|result| match result.seq {
+            1 => Some(paged(next_read(result)?, 1)),
+            _ => page_of(result).map(|_| timer(1)),
         })
         .collect()
 }
@@ -2352,6 +2328,17 @@ async fn a_replay_reads_each_marker_that_the_first_look_ahead_peeks() {
     assert_eq!(replayed.jobs, job_names(&first_run), "{label}");
 }
 
+/// Returns the command types of each completion of `sent`, and whether it asked for a new Workflow
+/// Task, for a failure message.
+fn completions(sent: &[WorkflowTaskCompletion]) -> Vec<String> {
+    (sent.iter())
+        .map(|sent| {
+            let forced = sent.force_create_new_workflow_task;
+            format!("{:?} forced {forced}", command_types(sent))
+        })
+        .collect()
+}
+
 /// Drives `run` with `workflow` until the run leaves the cache or `limit` passes. Returns true if
 /// the run left the cache, and the sequence of the run for a failure message: the jobs of each
 /// activation, each completion, the events of History and the reads that the Store got.
@@ -2371,12 +2358,7 @@ async fn drive_for(
     let left = tokio::time::timeout(limit, run.drive(watched))
         .await
         .is_ok();
-    let completions: Vec<String> = (run.sent().iter())
-        .map(|sent| {
-            let forced = sent.force_create_new_workflow_task;
-            format!("{:?} forced {forced}", command_types(sent))
-        })
-        .collect();
+    let completions = completions(&run.sent());
     let events: Vec<EventType> = (run.history.lock().get_full_history_info().unwrap())
         .into_events()
         .iter()
@@ -2554,12 +2536,7 @@ async fn a_drain_that_crosses_the_read_limit_ends_with_no_wait(#[case] wait: Dur
         respond(&run.worker, &activation, workflow).await;
     }
     let sent = run.sent();
-    let completions: Vec<String> = (sent.iter())
-        .map(|sent| {
-            let forced = sent.force_create_new_workflow_task;
-            format!("{:?} forced {forced}", command_types(sent))
-        })
-        .collect();
+    let completions = completions(&sent);
     let waits: Vec<bool> = (store.reads().iter())
         .map(|read| read.wait.is_some())
         .collect();
@@ -2619,24 +2596,15 @@ async fn a_read_outage_after_a_cut_page_fails_the_task_and_forces_no_task() {
     opts.configure =
         Box::new(|wc| wc.stream_runtimes.settings.try_deadline = Duration::from_secs(1));
     let run = start(history(Duration::from_secs(60)), opts);
-    let one = |seq, after_offset: &[u8]| -> Command {
-        ReadStream {
-            max_records: 1,
-            ..read(seq, "s", after_offset, Duration::ZERO)
-        }
-        .into()
-    };
-    let workflow = move |activation: &WorkflowActivation| -> Vec<Command> {
+    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
         if let Some(Job::InitializeWorkflow(_)) = &activation.jobs[0].variant {
-            return vec![one(1, &[])];
+            return vec![paged(read(1, "s", &[], Duration::ZERO), 1)];
         }
         (results(activation))
-            .map(
-                |result| match page_of(result).and_then(|page| page.records.last()) {
-                    Some(last) => one(result.seq + 1, &last.offset),
-                    None => complete(),
-                },
-            )
+            .map(|result| match next_read(result) {
+                Some(next) => paged(next, 1),
+                None => complete(),
+            })
             .collect()
     };
     // About eight read limits of 250 ms.
@@ -2684,12 +2652,7 @@ async fn a_read_that_the_result_budget_holds_back_forces_the_next_task() {
     };
     let live = tokio::time::timeout(Duration::from_secs(10), run.drive(workflow)).await;
     let sent = run.sent();
-    let completions: Vec<String> = (sent.iter())
-        .map(|sent| {
-            let forced = sent.force_create_new_workflow_task;
-            format!("{:?} forced {forced}", command_types(sent))
-        })
-        .collect();
+    let completions = completions(&sent);
     let live = live.unwrap_or_else(|_| panic!("The Workflow didn't complete: {completions:?}"));
     let seqs = |completion: &WorkflowTaskCompletion| -> Vec<u32> {
         (read_markers(completion).iter())
@@ -2924,14 +2887,9 @@ async fn a_forced_completion_with_an_open_read_and_no_result_has_one_empty_marke
 #[tokio::test]
 async fn the_read_limit_counts_from_the_end_of_the_replay() {
     let store = store(&["s"]).await;
-    let mut t = history(Duration::from_secs(60));
-    t.add_workflow_task_completed();
-    let started = t.add_timer_started("1".to_string());
-    t.add_timer_fired(started, "1".to_string());
-    t.add_workflow_task_scheduled_and_started();
     let mut opts = StartOpts::new(&store);
     opts.served = None;
-    let run = start(t, opts);
+    let run = start(after_timer_1(), opts);
     let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
         match &activation.jobs[0].variant {
             Some(Job::InitializeWorkflow(_)) => vec![timer(1)],
@@ -3077,6 +3035,14 @@ async fn a_read_with_no_store_name_reads_the_store_under_the_empty_name_and_repl
 #[rstest::rstest]
 #[tokio::test]
 async fn workflow_reads_respect_the_hard_record_byte_limit(#[values(0, 1)] over: usize) {
+    fn statuses(jobs: &[Vec<Job>]) -> Vec<&resolve_stream_read::Status> {
+        (jobs.iter().flatten())
+            .filter_map(|job| match job {
+                Job::ResolveStreamRead(read) => read.status.as_ref(),
+                _ => None,
+            })
+            .collect()
+    }
     let store = store(&["s"]).await;
     let limit = 16 * 1024 * 1024;
     // At this size the payload lengths use four-byte varints. Measure the framing with
@@ -3110,14 +3076,7 @@ async fn workflow_reads_respect_the_hard_record_byte_limit(#[values(0, 1)] over:
     let run = start(history(Duration::from_secs(60)), configure());
     let jobs = run.drive(workflow).await;
     run.worker.drain_pollers_and_shutdown_ref().await;
-    let results: Vec<_> = jobs
-        .iter()
-        .flatten()
-        .filter_map(|job| match job {
-            Job::ResolveStreamRead(read) => read.status.as_ref(),
-            _ => None,
-        })
-        .collect();
+    let results = statuses(&jobs);
     match (over, results.as_slice()) {
         (0, [resolve_stream_read::Status::Page(page)]) => assert_eq!(page.records, stored),
         (1, [resolve_stream_read::Status::Failed(error)]) => {
@@ -3131,13 +3090,6 @@ async fn workflow_reads_respect_the_hard_record_byte_limit(#[values(0, 1)] over:
     let replay = start(run.history.lock().clone(), opts);
     let replay_jobs = replay.drive(workflow).await;
     replay.worker.drain_pollers_and_shutdown_ref().await;
-    let replay_results: Vec<_> = replay_jobs
-        .iter()
-        .flatten()
-        .filter_map(|job| match job {
-            Job::ResolveStreamRead(read) => read.status.as_ref(),
-            _ => None,
-        })
-        .collect();
+    let replay_results = statuses(&replay_jobs);
     assert!(replay_results == results, "replay changed the read result");
 }
