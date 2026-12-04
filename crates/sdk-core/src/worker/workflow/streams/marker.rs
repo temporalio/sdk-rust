@@ -316,9 +316,13 @@ mod tests {
 
         let page = stream_read_result::Result::Page(StreamReadPage {
             record_count: 2,
-            digest: vec![0xab; 16],
+            digest: [vec![1], vec![0xab; 16]].concat(),
             record_bytes: 40,
+            wait_cut: false,
+        });
+        let cut = stream_read_result::Result::Page(StreamReadPage {
             wait_cut: true,
+            ..Default::default()
         });
         let failed = stream_read_result::Result::Failure(StreamFailure {
             reason: "STREAM_ERROR_REASON_EXPIRED".to_string(),
@@ -333,16 +337,27 @@ mod tests {
             result: Some(result),
         };
         let marker = StreamReadMarkerData {
-            reads: vec![entry(5, offset(41), page), entry(6, vec![], failed)],
+            reads: vec![
+                entry(5, offset(41), page),
+                entry(6, vec![], failed),
+                // Workflow code read on after the page of read 5, and the read limit cut it.
+                StreamReadResult {
+                    activation_index: 3,
+                    ..entry(7, offset(43), cut)
+                },
+            ],
         };
         let json = [
             r#"{"reads":[{"seq":5,"stream_id":"orders","store":"redis","activation_index":2,"#,
             r#""after_offset":"AAAAAAAAACk=","result":{"page":{"record_count":2,"#,
-            r#""digest":"q6urq6urq6urq6urq6urqw==","record_bytes":40,"#,
-            r#""wait_cut":true}}},"#,
+            r#""digest":"Aaurq6urq6urq6urq6urq6s=","record_bytes":40,"#,
+            r#""wait_cut":false}}},"#,
             r#"{"seq":6,"stream_id":"orders","store":"redis","activation_index":2,"#,
             r#""after_offset":"","result":{"failure":{"#,
-            r#""reason":"STREAM_ERROR_REASON_EXPIRED","message":"Trimmed"}}}]}"#,
+            r#""reason":"STREAM_ERROR_REASON_EXPIRED","message":"Trimmed"}}},"#,
+            r#"{"seq":7,"stream_id":"orders","store":"redis","activation_index":3,"#,
+            r#""after_offset":"AAAAAAAAACs=","result":{"page":{"record_count":0,"digest":"","#,
+            r#""record_bytes":0,"wait_cut":true}}}]}"#,
         ];
         assert_eq!(json_of(&marker_details(&marker).unwrap()), json.concat());
         let marker = PeekedMarker::Read(marker);

@@ -22,6 +22,8 @@ pub(crate) use marker::peeked_read_marker;
 pub(crate) use marker::{PeekedMarker, is_stream_marker, marker_details, peeked_marker};
 pub(super) use replay::StreamRecordsReq;
 pub(crate) use replay::{MarkerReads, ReplayReader, ReplayReads};
+#[cfg(test)]
+pub(crate) use {digest::digest, read::record_bytes};
 
 use crate::{
     WorkerConfig,
@@ -83,8 +85,7 @@ const REPLAY_RETRY_BOUND: Duration = Duration::from_secs(3);
 /// The maximum number of read entries whose Records a replay reads at the same time.
 const REPLAY_CONCURRENCY: usize = 8;
 
-/// Limit simultaneous replay reads across runs. Each part uses recorded byte counts. A legacy
-/// marker may exceed the part size and must be read on its own.
+/// Limit simultaneous replay reads across runs. Each part uses recorded byte counts.
 const REPLAY_READ_RUNS: usize = 4;
 
 /// The share of the time to a deadline that a read uses. The rest leaves room for the answer of a
@@ -689,11 +690,13 @@ mod tests {
         let reader = ReplayReader::new(StreamRuntimes::new([("mem".to_string(), runtime)]));
         let data = StreamReadMarkerData {
             reads: vec![StreamReadResult {
+                seq: 1,
                 stream_id: "stream".to_string(),
                 store: "mem".to_string(),
+                activation_index: 1,
                 result: Some(stream_read_result::Result::Page(StreamReadPage {
                     record_count: 1,
-                    digest: vec![1; 16],
+                    digest: vec![1; 17],
                     record_bytes: 32,
                     ..Default::default()
                 })),
@@ -706,6 +709,7 @@ mod tests {
         history.add(MarkerRecordedEventAttributes {
             marker_name: STREAM_READ_MARKER_NAME.to_string(),
             details: marker_details(&data).unwrap(),
+            workflow_task_completed_event_id: history.current_event_id(),
             ..Default::default()
         });
         history.add_workflow_task_scheduled_and_started();

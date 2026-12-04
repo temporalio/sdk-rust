@@ -64,9 +64,7 @@ relevant information.
 * A failed History fetch for an uncached legacy query no longer sends its token to the Workflow
   Task failure RPC, which the server rejects.
 * A Workflow Stream read returns an unsupported-read error for a single Record over 16 MiB.
-  New read markers preserve the Producer's optional timestamps and signed values during replay.
-  Workers can still replay the original marker format, including previously delivered oversized
-  Records. Older Workers cannot interpret the new digest format.
+  Read markers preserve the Producer's optional timestamps and signed values during replay.
 * Workflow queries retain task results when replay needs another History page.
 * Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,
   matching live execution.
