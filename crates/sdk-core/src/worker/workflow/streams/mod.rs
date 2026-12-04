@@ -13,7 +13,7 @@ pub(crate) use marker::{PeekedMarker, is_stream_marker, marker_details, peeked_m
 use crate::{
     WorkerConfig,
     worker::workflow::{
-        LocalResolution, LocalResolutionMsg, RunBasics, WorkflowTaskInfo,
+        LocalResolution, LocalResolutionMsg, RunBasics, WFMachinesError, WorkflowTaskInfo,
         workflow_stream::{LocalInput, LocalInputs},
     },
 };
@@ -24,7 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 use temporalio_common::protos::temporal::api::stream::v1::WorkflowTaskAttempt;
-use temporalio_streams::StreamRuntime;
+use temporalio_streams::{StreamRuntime, proto::sdk::StreamRef};
 use tokio::{runtime::Handle, sync::mpsc::UnboundedSender};
 use tracing::Span;
 
@@ -56,20 +56,27 @@ impl StreamRuntimes {
         self.runtimes.get(store)
     }
 
-    /// Returns the Store name for a ref that has none. It's the empty name if a runtime uses it,
-    /// else the name of the only runtime.
-    pub(crate) fn default_store(&self) -> Option<&str> {
-        if self.runtimes.contains_key("") {
-            return Some("");
+    /// Returns the name of the Store that serves `stream`. A ref with no Store name uses the
+    /// runtime under the empty name. If the Worker has none, it uses the only runtime.
+    pub(crate) fn store_of(&self, stream: &StreamRef) -> Result<String, WFMachinesError> {
+        let runtimes = &self.runtimes;
+        let store = if !stream.store.is_empty() || runtimes.contains_key("") {
+            &stream.store
+        } else if let (1, Some(only)) = (runtimes.len(), runtimes.keys().next()) {
+            only
+        } else {
+            return Err(WFMachinesError::Stream(format!(
+                "A Stream call with no Store name needs a Stream runtime under the empty name or \
+                 exactly one Stream runtime, and this Worker has {}",
+                runtimes.len()
+            )));
+        };
+        if !runtimes.contains_key(store) {
+            return Err(WFMachinesError::Stream(format!(
+                "This Worker has no Stream runtime for the Store `{store}`"
+            )));
         }
-        if self.runtimes.len() != 1 {
-            return None;
-        }
-        self.runtimes.keys().next().map(String::as_str)
-    }
-
-    pub(crate) fn count(&self) -> usize {
-        self.runtimes.len()
+        Ok(store.clone())
     }
 
     /// Checks the Store names, that each runtime is under one name, and the settings.

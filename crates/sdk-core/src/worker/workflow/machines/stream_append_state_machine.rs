@@ -99,16 +99,6 @@ pub(crate) enum AppendCommand {
     RecordResult(StreamAppendResult),
 }
 
-/// Where the run puts a new append.
-pub(crate) enum AppendPlacement {
-    /// The task replays, and lookahead found no result yet.
-    WaitForHistory,
-    /// The append is live, and goes to the queue of its Stream.
-    Enqueue,
-    /// History has the result, for the activation with this index.
-    ReadyAt(u64),
-}
-
 /// The command came while the task replays. Lookahead can still find its result.
 #[derive(Clone)]
 pub(crate) struct WaitingForHistory {
@@ -255,34 +245,15 @@ impl RecordedResult {
 }
 
 impl StreamAppendMachine {
-    /// Creates the machine of a new command, and returns it with its place in the run. `known` is
-    /// the result of the command, if lookahead found it before the command came.
-    pub(crate) fn schedule(
-        seq: u32,
-        stream: StreamRef,
-        bodies: Vec<Payload>,
-        replaying: bool,
-        known: Option<StreamAppendResult>,
-        task: Option<WorkflowTask>,
-        runtimes: &StreamRuntimes,
-    ) -> Result<(Self, AppendPlacement), WFMachinesError> {
-        let mut machine = Self::from_parts(
-            WaitingForHistory { bodies }.into(),
-            AppendData {
-                seq,
-                stream,
-                origin: None,
-            },
-        );
-        let placement = if let Some(entry) = known {
-            AppendPlacement::ReadyAt(machine.peek(entry)?)
-        } else if replaying {
-            AppendPlacement::WaitForHistory
-        } else {
-            machine.non_replay_task(task, runtimes)?;
-            AppendPlacement::Enqueue
+    /// Creates the machine of a new command. It waits until [`Self::peek`] gives it the result
+    /// from History, or [`Self::non_replay_task`] makes it live.
+    pub(crate) fn new(seq: u32, stream: StreamRef, bodies: Vec<Payload>) -> Self {
+        let data = AppendData {
+            seq,
+            stream,
+            origin: None,
         };
-        Ok((machine, placement))
+        Self::from_parts(WaitingForHistory { bodies }.into(), data)
     }
 
     pub(crate) fn stream(&self) -> &StreamRef {
@@ -315,24 +286,8 @@ impl StreamAppendMachine {
                 "Stream append {seq} went live with no Workflow Task"
             ))
         })?;
-        let store = if self.stream().store.is_empty() {
-            runtimes.default_store().ok_or_else(|| WFMachinesError::Stream(format!(
-                "A Stream call with no Store name needs a Stream runtime under the empty name or \
-                 exactly one Stream runtime, and this Worker has {}",
-                runtimes.count()
-            )))?
-        } else {
-            &self.stream().store
-        };
-        if runtimes.get(store).is_none() {
-            return Err(WFMachinesError::Stream(format!(
-                "This Worker has no Stream runtime for the Store `{store}`"
-            )));
-        }
-        let live = LiveTask {
-            task,
-            store: store.to_string(),
-        };
+        let store = runtimes.store_of(self.stream())?;
+        let live = LiveTask { task, store };
         self.on_event_mut(StreamAppendMachineEvents::NonReplayTask(live))
             .expect("An unmatched append can enter its Stream queue");
         Ok(true)
