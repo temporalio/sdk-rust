@@ -6,7 +6,8 @@
 //! `core_stream_append` marker. A replay takes the result from the marker and makes no Store call.
 //!
 //! One marker holds all the append results of one activation. So the marker command, and later
-//! the marker event, go to every machine that has a result in that marker.
+//! the marker event, go to every machine that has a result in that marker. A `StreamMarkerMachine`
+//! owns the marker command and passes them on.
 //!
 //! The run's `WorkflowStreamState` owns the machines and sends them their events. It decides when
 //! an append starts, because the appends to one Stream run one at a time, in command order. A
