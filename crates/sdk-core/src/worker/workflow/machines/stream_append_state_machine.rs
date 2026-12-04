@@ -35,7 +35,6 @@ use crate::worker::workflow::streams::{
     manager::{Call, Op},
     marker::append_job,
 };
-use std::sync::atomic::{AtomicU64, Ordering};
 use temporalio_common::protos::{
     coresdk::{
         external_data::{StreamAppendResult, stream_append_result},
@@ -51,9 +50,6 @@ use temporalio_streams::{
         sdk::{AppendRecordsRequest, StreamRef},
     },
 };
-
-// A late result from an evicted run must not match the same seq in its replacement.
-static CALL_IDS: AtomicU64 = AtomicU64::new(0);
 
 fsm! {
     pub(crate) name StreamAppendMachine;
@@ -214,7 +210,7 @@ impl Queued {
                 .map(|body| AppendRecord { body: Some(body) })
                 .collect(),
         };
-        let call_id = CALL_IDS.fetch_add(1, Ordering::Relaxed);
+        let call_id = Call::next_id();
         let call = Call {
             call_id,
             seq: data.seq,

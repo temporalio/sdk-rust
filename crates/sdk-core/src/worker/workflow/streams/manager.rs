@@ -3,7 +3,16 @@
 use super::{StreamRuntimes, StreamSettings};
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
 use parking_lot::Mutex;
-use std::{collections::HashMap, fmt, future::Future, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    fmt,
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use temporalio_client::jittered;
 use temporalio_common::protos::{
     coresdk::external_data::{StreamAppendOffsets, StreamFailure, stream_append_result},
@@ -43,6 +52,14 @@ pub(crate) struct Call {
     /// The Store name of the call's ref, which selects its runtime.
     pub(crate) store: String,
     pub(crate) op: Op,
+}
+
+impl Call {
+    // A late result from an evicted run must not match an append or read in its replacement.
+    pub(in crate::worker::workflow) fn next_id() -> u64 {
+        static CALL_IDS: AtomicU64 = AtomicU64::new(0);
+        CALL_IDS.fetch_add(1, Ordering::Relaxed)
+    }
 }
 
 #[derive(Debug)]

@@ -1384,7 +1384,7 @@ impl ManagedRun {
                 dbg_panic!("Attempted to report a successful completion for a broken evicted run");
                 (vec![], vec![])
             } else {
-                machines_wft_response.mark_open_stream_calls();
+                machines_wft_response.end_stream_calls_of_task();
                 let mut commands: Vec<_> = machines_wft_response.commands().collect();
                 // The server already has the replayed task that lang's queued commands came from,
                 // so sending them again would repeat or contradict its history. Core pushes the

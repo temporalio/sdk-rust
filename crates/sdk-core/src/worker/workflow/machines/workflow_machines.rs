@@ -41,7 +41,8 @@ use crate::{
             },
             nondeterminism,
             streams::{
-                StreamRequest, TaskState, WorkflowStreamState, marker_details, peeked_marker,
+                PeekedMarker, StreamRequest, TaskState, WorkflowStreamState, marker_details,
+                peeked_marker,
             },
         },
     },
@@ -65,7 +66,6 @@ use temporalio_common::{
         constants::STREAM_APPEND_MARKER_NAME,
         coresdk::{
             common::{LocalActivityOrigin, NamespacedWorkflowExecution, VersioningIntent},
-            external_data::StreamAppendMarkerData,
             workflow_activation::{
                 self, NotifyHasPatch, UpdateRandomSeed, WorkflowActivation, workflow_activation_job,
             },
@@ -201,7 +201,7 @@ pub(crate) struct WorkflowMachines {
     streams: WorkflowStreamState,
     // Lookahead gives Workflow code the results of a marker before History reaches its event.
     // The event ID keeps that event from taking the next queued command.
-    peeked_stream_markers: HashMap<i64, StreamAppendMarkerData>,
+    peeked_stream_markers: HashMap<i64, PeekedMarker>,
     activation_order: ActivationOrder,
 
     /// The workflow that is being driven by this instance of the machines
@@ -223,31 +223,33 @@ struct CommandAndMachine {
 #[derive(Debug)]
 enum CommandOwner {
     Machine(MachineKey),
-    /// A `core_stream_append` marker. It records the append results of one activation, so no
-    /// single machine owns it. The command and its event go to the `StreamAppendMachine` of each
-    /// of those results.
-    StreamAppendBatch(StreamAppendMarkerData),
+    /// A Stream marker. It records the results of one activation, so no single machine owns it.
+    /// The command and its event go to the call of each of those results.
+    StreamBatch(PeekedMarker),
 }
 
 impl CommandOwner {
     fn machine(&self) -> Option<MachineKey> {
         match self {
             Self::Machine(key) => Some(*key),
-            Self::StreamAppendBatch(_) => None,
+            Self::StreamBatch(_) => None,
         }
     }
 }
 
 impl CommandAndMachine {
-    fn stream_batch(data: StreamAppendMarkerData) -> Result<Self> {
+    fn stream_batch(data: PeekedMarker) -> Result<Self> {
+        let (name, details) = match &data {
+            PeekedMarker::Append(data) => (STREAM_APPEND_MARKER_NAME, marker_details(data)?),
+        };
         let attrs = RecordMarkerCommandAttributes {
-            marker_name: STREAM_APPEND_MARKER_NAME.to_owned(),
-            details: marker_details(&data)?,
+            marker_name: name.to_owned(),
+            details,
             ..Default::default()
         };
         Ok(Self {
             command: ProtoCommand::new(attrs.into(), Default::default()),
-            owner: CommandOwner::StreamAppendBatch(data),
+            owner: CommandOwner::StreamBatch(data),
         })
     }
 }
@@ -530,6 +532,15 @@ impl WorkflowMachines {
         self.streams.needs_next_task()
     }
 
+    fn end_stream_calls_of_task(&mut self) {
+        let Some(data) = self.streams.take_completion_marker() else {
+            return;
+        };
+        let marker =
+            CommandAndMachine::stream_batch(data).expect("An origin fits in a Stream marker");
+        self.commands.push_back(marker);
+    }
+
     /// Returns start info for the workflow if it has started
     pub(crate) fn get_started_info(&self) -> Option<&WorkflowStartedInfo> {
         self.drive_me.get_started_info()
@@ -655,7 +666,7 @@ impl WorkflowMachines {
             self.activation_order.results_given();
             // Replay places these results by their marker, so the marker goes before this
             // activation's commands.
-            if let Some(data) = self.streams.take_marker() {
+            if let Some(data) = self.streams.take_marker().map(PeekedMarker::Append) {
                 self.current_wf_task_commands
                     .push_back(CommandAndMachine::stream_batch(data)?);
             }
@@ -1046,7 +1057,7 @@ impl WorkflowMachines {
         enum DelayedAction {
             LocalActivityMarker(Box<CompleteLocalActivityData>),
             ProtocolMessage(IncomingProtocolMessage),
-            StreamMarker(i64, StreamAppendMarkerData),
+            StreamMarker(i64, PeekedMarker),
         }
         let mut delayed_actions = vec![];
         // Scan through to the next WFT, searching for any patch / la markers, so that we can
@@ -1121,9 +1132,9 @@ impl WorkflowMachines {
                 DelayedAction::ProtocolMessage(pm) => {
                     self.handle_protocol_message(pm)?;
                 }
-                DelayedAction::StreamMarker(id, data) => {
+                DelayedAction::StreamMarker(event_id, data) => {
                     self.streams.peeked(data.clone())?;
-                    self.peeked_stream_markers.insert(id, data);
+                    self.peeked_stream_markers.insert(event_id, data);
                 }
             }
         }
@@ -1307,9 +1318,7 @@ impl WorkflowMachines {
                         self.machines_by_event_id.insert(event_id, key);
                     }
                 }
-                CommandOwner::StreamAppendBatch(data) => {
-                    self.acknowledge_stream_marker(data, event)?
-                }
+                CommandOwner::StreamBatch(data) => self.acknowledge_stream_marker(data, event)?,
             }
             return Ok(EventHandlingOutcome::Normal);
         }
@@ -1318,7 +1327,7 @@ impl WorkflowMachines {
     /// Checks that `event` records the marker that this run sent, and gives it to the appends.
     fn acknowledge_stream_marker(
         &mut self,
-        sent: StreamAppendMarkerData,
+        sent: PeekedMarker,
         event: &HistoryEvent,
     ) -> Result<()> {
         if peeked_marker(event).transpose()?.as_ref() != Some(&sent) {
@@ -1479,10 +1488,8 @@ impl WorkflowMachines {
                         .handle_command(c.command.command_type())?;
                     self.process_machine_responses(*key, responses)?;
                 }
-                // The machine of each append in the marker takes the command.
-                CommandOwner::StreamAppendBatch(data) => {
-                    self.streams.command_record_marker(data)?
-                }
+                // The call of each result in the marker takes the command.
+                CommandOwner::StreamBatch(data) => self.streams.command_record_marker(data)?,
             }
             self.commands.push_back(c);
         }
@@ -2159,13 +2166,8 @@ impl MachinesWFTResponseContent<'_> {
     /// Records the origin of the appends that the task leaves open, in a marker with no result.
     /// Call it only for a completion that goes to the server. `prepare_commands` already ran for
     /// the task, so the command is added directly.
-    pub(crate) fn mark_open_stream_calls(&mut self) {
-        let Some(data) = self.me.streams.take_completion_marker() else {
-            return;
-        };
-        let marker =
-            CommandAndMachine::stream_batch(data).expect("An origin fits in a Stream marker");
-        self.me.commands.push_back(marker);
+    pub(crate) fn end_stream_calls_of_task(&mut self) {
+        self.me.end_stream_calls_of_task();
     }
 }
 
