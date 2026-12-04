@@ -21,6 +21,8 @@ pub mod grpc;
 pub mod interceptors;
 mod metrics;
 mod options_structs;
+#[cfg(feature = "payload-cache")]
+mod payload_cache_metrics;
 #[cfg(feature = "experimental")]
 /// Experimental APIs for configuring clients with reusable plugins.
 pub mod plugins;
@@ -86,6 +88,9 @@ pub use interceptors::{
 };
 pub use metrics::{LONG_REQUEST_LATENCY_HISTOGRAM_NAME, REQUEST_LATENCY_HISTOGRAM_NAME};
 pub use options_structs::*;
+#[cfg(feature = "payload-cache")]
+#[doc(hidden)]
+pub use payload_cache_metrics::bind_payload_cache;
 #[cfg(feature = "experimental")]
 pub use plugins::{
     ClientPlugin, ErasedClientPlugin, PluginApplyError, PluginError, PluginTarget, WorkerPluginData,
@@ -155,6 +160,8 @@ use std::{
     task::{Context, Poll},
     time::{Duration, SystemTime},
 };
+#[cfg(feature = "payload-cache")]
+use temporalio_common::telemetry::metrics::TemporalMeter;
 use temporalio_common::{
     ActivityDefinition, HasWorkflowDefinition, SignalDefinition, UntypedActivity, UpdateDefinition,
     data_converters::{
@@ -251,6 +258,8 @@ struct ConnectionInner {
     /// Configured payload/memo size warning thresholds (bytes); `0` disables that warning.
     payloads_warn_size: usize,
     memo_warn_size: usize,
+    #[cfg(feature = "payload-cache")]
+    metrics_meter: Option<TemporalMeter>,
 }
 
 /// Resolve a user-configured warning threshold (bytes) into the internal representation. `0`
@@ -475,6 +484,8 @@ impl Connection {
                     payloads_warn_size,
                 ),
                 memo_warn_size: resolve_warn_threshold("memo_warn_size", memo_warn_size),
+                #[cfg(feature = "payload-cache")]
+                metrics_meter: options.metrics_meter.clone(),
             }),
         })
     }
@@ -1141,6 +1152,16 @@ impl Client {
         let mut options = options;
         #[cfg(feature = "experimental")]
         plugins::apply_client_plugins(&mut options)?;
+        #[cfg(feature = "payload-cache")]
+        {
+            options.data_converter = bind_payload_cache(
+                options.data_converter.clone(),
+                options.payload_cache.clone(),
+                connection.inner.metrics_meter.clone(),
+                &options.namespace,
+                None,
+            );
+        }
         Ok(Client {
             connection,
             options: Arc::new(options),
@@ -1155,7 +1176,8 @@ impl Client {
     /// Return this client's options mutably.
     ///
     /// Note: If this client has been cloned, this will copy-on-write to avoid affecting other
-    /// clones.
+    /// clones. The payload cache is fixed when the client is created: changing it here has no
+    /// effect, and replacing the data converter here turns caching off.
     pub fn options_mut(&mut self) -> &mut ClientOptions {
         Arc::make_mut(&mut self.options)
     }
@@ -3018,6 +3040,105 @@ mod tests {
 
         assert!(connection.capabilities().is_none());
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(feature = "payload-cache")]
+    mod payload_cache {
+        use super::*;
+        use futures_util::future::BoxFuture;
+        use temporalio_common::{
+            data_converters::{
+                ExternalStorage, InMemoryPayloadCache, PayloadCache, StorageDriver,
+                StorageDriverClaim, StorageDriverError, StorageDriverRetrieveContext,
+                StorageDriverStoreContext,
+            },
+            protos::temporal::api::common::v1::Payload,
+        };
+
+        struct UnusedDriver;
+
+        impl StorageDriver for UnusedDriver {
+            fn name(&self) -> &str {
+                "unused"
+            }
+            fn driver_type(&self) -> &str {
+                "test.unused"
+            }
+            fn store(
+                &self,
+                _context: &StorageDriverStoreContext,
+                _payloads: Vec<Payload>,
+            ) -> BoxFuture<'static, Result<Vec<StorageDriverClaim>, StorageDriverError>>
+            {
+                unimplemented!()
+            }
+            fn retrieve(
+                &self,
+                _context: &StorageDriverRetrieveContext,
+                _claims: Vec<StorageDriverClaim>,
+            ) -> BoxFuture<'static, Result<Vec<Payload>, StorageDriverError>> {
+                unimplemented!()
+            }
+        }
+
+        async fn connection() -> Connection {
+            let service_override = CallbackBasedGrpcService {
+                callback: Arc::new(|_| Box::pin(async { Err(Status::unimplemented("")) })),
+            };
+            let options = ConnectionOptions::new(Url::parse("http://localhost:7233").unwrap())
+                .skip_get_system_info(true)
+                .service_override(service_override)
+                .dns_load_balancing(None)
+                .build();
+            Connection::connect(options).await.unwrap()
+        }
+
+        fn options_with_storage() -> ClientOptionsBuilder<client_options_builder::SetDataConverter>
+        {
+            ClientOptions::new("ns").data_converter(
+                DataConverter::default()
+                    .with_external_storage(ExternalStorage::new(Arc::new(UnusedDriver)).unwrap()),
+            )
+        }
+
+        #[tokio::test]
+        async fn the_client_uses_the_cache_set_on_its_options() {
+            let cache: Arc<dyn PayloadCache> = Arc::new(InMemoryPayloadCache::default());
+            let options = options_with_storage()
+                .payload_cache(Some(Arc::clone(&cache)))
+                .build();
+
+            let client = Client::new(connection().await, options).unwrap();
+
+            let bound = client.data_converter().payload_cache().unwrap();
+            assert!(Arc::ptr_eq(&bound.cache, &cache));
+            assert_eq!(bound.namespace, "ns");
+        }
+
+        #[tokio::test]
+        async fn caching_is_off_unless_a_cache_is_set() {
+            let client = Client::new(connection().await, options_with_storage().build()).unwrap();
+
+            assert!(client.data_converter().payload_cache().is_none());
+        }
+
+        #[tokio::test]
+        async fn a_client_built_from_another_clients_options_rebinds_the_cache() {
+            let cache: Arc<dyn PayloadCache> = Arc::new(InMemoryPayloadCache::default());
+            let first = Client::new(
+                connection().await,
+                options_with_storage()
+                    .payload_cache(Some(Arc::clone(&cache)))
+                    .build(),
+            )
+            .unwrap();
+            let mut options = first.options().clone();
+            options.payload_cache = None;
+
+            let second = Client::new(connection().await, options).unwrap();
+
+            assert!(second.data_converter().payload_cache().is_none());
+        }
     }
 
     #[tokio::test]
