@@ -1,7 +1,7 @@
 use crate::{
     WorkerClient, WorkerConfig,
     worker::{
-        PollError, PollerBehavior, TaskPollers, Worker, WorkerTelemetry, WorkerVersioningStrategy,
+        PollError, PollerBehavior, TaskPollers, Worker, WorkerVersioningStrategy,
         worker_control_task_queue,
     },
 };
@@ -53,7 +53,6 @@ impl SharedNamespaceWorker {
         client: Arc<dyn WorkerClient>,
         namespace: String,
         heartbeat_interval: Duration,
-        telemetry: Option<WorkerTelemetry>,
         namespace_description: Arc<NamespaceDescriptionSource>,
     ) -> Result<Self, anyhow::Error> {
         let reset_notify = Arc::new(Notify::new());
@@ -148,7 +147,7 @@ impl SharedNamespaceWorker {
                         }
                         Err(PollError::ShutDown) => true,
                         Err(e) => {
-                            warn!(error=?e, "Error polling nexus task for worker commands");
+                            warn!(error=?e, task_queue=%worker.config.task_queue, "Error polling nexus task for worker commands");
                             false
                         }
                     }
@@ -174,7 +173,7 @@ impl SharedNamespaceWorker {
                         None,
                         client.clone(),
                         TaskPollers::Real,
-                        telemetry,
+                        None,
                         None,
                         true,
                     ) {
@@ -358,7 +357,7 @@ async fn handle_worker_command_task(
     };
 
     if let Err(e) = worker.complete_nexus_task(completion).await {
-        warn!(error=?e, "Failed to complete worker command nexus task");
+        warn!(error=?e, task_queue=%worker.config.task_queue, "Failed to complete worker command nexus task");
     }
 }
 
@@ -393,7 +392,7 @@ mod tests {
             },
             workflowservice::v1::{
                 DescribeNamespaceResponse, PollNexusTaskQueueResponse,
-                RecordWorkerHeartbeatResponse, RespondNexusTaskCompletedResponse,
+                RecordWorkerHeartbeatResponse,
             },
         },
         worker::WorkerTaskTypes,
@@ -436,7 +435,6 @@ mod tests {
             client,
             "test-namespace".to_string(),
             Duration::from_millis(100),
-            None,
             Arc::new(temporalio_client::worker::NamespaceDescriptionSource::unresolved()),
         )
         .unwrap();
@@ -651,7 +649,6 @@ mod tests {
             client.clone(),
             namespace.clone(),
             Duration::from_millis(100),
-            None,
             Arc::new(temporalio_client::worker::NamespaceDescriptionSource::unresolved()),
         )
         .unwrap();
@@ -757,13 +754,17 @@ mod tests {
                     Ok(Default::default())
                 }
             });
-        mock.expect_complete_nexus_task()
-            .returning(move |_task_token, response| {
+        mock.expect_respond_to_worker_command().returning(
+            move |_task_token, reply, _control_queue| {
+                let Ok(response) = reply else {
+                    panic!("worker command should complete successfully");
+                };
                 if let Some(tx) = completion_tx.lock().unwrap().take() {
                     let _ = tx.send(response);
                 }
-                Ok(RespondNexusTaskCompletedResponse {})
-            });
+                Ok(())
+            },
+        );
 
         mock.expect_record_worker_heartbeat()
             .returning(move |_namespace, _worker_heartbeat| Ok(RecordWorkerHeartbeatResponse {}));

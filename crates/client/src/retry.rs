@@ -9,6 +9,7 @@ use std::{
     error::Error,
     fmt::Debug,
     future::Future,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tonic::Code;
@@ -144,6 +145,7 @@ impl RetryOptions {
 
 pub(crate) fn make_future_retry<R, F, Fut>(
     info: CallInfo,
+    worker_command_queue: Option<Arc<str>>,
     factory: F,
 ) -> FutureRetry<F, TonicErrorHandler>
 where
@@ -152,7 +154,10 @@ where
 {
     FutureRetry::new(
         factory,
-        TonicErrorHandler::new(info, RetryOptions::throttle_retry_policy()),
+        TonicErrorHandler {
+            worker_command_queue,
+            ..TonicErrorHandler::new(info, RetryOptions::throttle_retry_policy())
+        },
     )
 }
 
@@ -204,6 +209,7 @@ pub(crate) struct TonicErrorHandler {
     max_retries: usize,
     call_type: CallType,
     call_name: &'static str,
+    worker_command_queue: Option<Arc<str>>,
     retry_short_circuit: Option<NoRetryOnMatching>,
 }
 
@@ -212,6 +218,7 @@ impl TonicErrorHandler {
         Self {
             call_type: call_info.call_type,
             call_name: call_info.call_name,
+            worker_command_queue: None,
             max_retries: call_info.retry_cfg.max_retries,
             max_interval: call_info.retry_cfg.max_interval,
             backoff: call_info.retry_cfg.jittered_backoff(),
@@ -235,9 +242,15 @@ impl TonicErrorHandler {
         if do_log {
             // Error if unlimited retries have been going on for a while
             if self.max_retries == 0 && cur_attempt > 15 {
-                error!(error=?err, "gRPC call {} retried {} times", self.call_name, cur_attempt);
+                error!(
+                    error=?err, task_queue=self.worker_command_queue.as_deref(),
+                    "gRPC call {} retried {} times", self.call_name, cur_attempt
+                );
             } else {
-                warn!(error=?err, "gRPC call {} retried {} times", self.call_name, cur_attempt);
+                warn!(
+                    error=?err, task_queue=self.worker_command_queue.as_deref(),
+                    "gRPC call {} retried {} times", self.call_name, cur_attempt
+                );
             }
         }
     }
@@ -324,7 +337,10 @@ impl ErrorHandler<tonic::Status> for TonicErrorHandler {
             || transport_cancel_retry_allowed
         {
             if current_attempt == 1 {
-                debug!(error=?e, "gRPC call {} failed on first attempt", self.call_name);
+                debug!(
+                    error=?e, task_queue=self.worker_command_queue.as_deref(),
+                    "gRPC call {} failed on first attempt", self.call_name
+                );
             } else {
                 self.maybe_log_retry(current_attempt, &e);
             }

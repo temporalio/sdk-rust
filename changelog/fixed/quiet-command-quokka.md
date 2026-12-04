@@ -1,0 +1,1 @@
+Exclude the SDK's internal worker-command worker from application worker, poller, and Nexus task metrics. Its poll and reply RPC metrics use the stable `worker_commands=true` label. Poll and reply retry logs and terminal warnings include the full control queue.
