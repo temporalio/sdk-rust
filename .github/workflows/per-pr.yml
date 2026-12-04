@@ -113,7 +113,7 @@ jobs:
       matrix:
         include:
           - group: rust-1.88
-            crates: aws-s3driver client common common-wasm macros protos sdk-core workflow
+            crates: aws-s3driver client common common-wasm macros protos sdk-core streams workflow
             feature-args: --all-features
           - group: rust-1.92
             crates: sdk
@@ -303,7 +303,7 @@ jobs:
         with:
           mise-install-args: protoc
       - name: Start container for otel-collector and prometheus
-        uses: hoverkraft-tech/compose-action@b659c744ee9bed25aea2307c017ad849bd104433 # v3.2.0
+        uses: hoverkraft-tech/compose-action@cdaf49f2d715a87c3387e86cb35c772b14f0efe0 # v3.2.1
         with:
           compose-file: ./etc/docker/docker-compose-ci.yaml
       - run: cargo integ-test docker_

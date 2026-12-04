@@ -36,6 +36,41 @@ relevant information.
 
 ## Unreleased
 
+### Added
+* [lang-internal] The experimental `temporalio-streams` crate provides the `StreamStore` trait,
+  a validating `StreamRuntime` and `StoreLimits` for checking batches before dispatch.
+
+### Changed
+* The error logged when worker shutdown times out waiting for slots to be released now names the
+  task queue and how many workflow, activity, and local activity slots were still held.
+
+### Fixed
+* A failed History fetch for an uncached legacy query no longer sends its token to the Workflow
+  Task failure RPC, which the server rejects.
+* Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,
+  matching live execution.
+* A cancellation request for an already terminated Child Workflow no longer fails the parent Workflow Task.
+* Canceling an external Workflow Signal whose delivery has already failed no longer fails the
+  sending Workflow Task.
+
+* With `WorkflowErrorType::Nondeterminism` in `workflow_failure_errors`, a workflow that lang fails
+  for nondeterminism during replay now fails once, with lang's failure, and the completion has only
+  that `FailWorkflowExecution` command. Previously, the next event in history could replace that
+  failure with a nondeterminism error from Core, or add a second terminal command after it, which
+  the server refused, so the workflow task timed out and later attempts failed it without failing
+  the workflow. A nondeterminism error that Core finds during replay no longer sends lang's
+  commands of the replayed task, such as its `CompleteWorkflowExecution`, next to Core's fail
+  command.
+* When configured to fail workflows on nondeterminism, report the failure even if replay still
+  needs more history pages.
+
+* Calling into a worker after its shutdown has been finalized, such as completing or heartbeating an
+  activity that finishes late, now returns an error instead of aborting the process.
+* Workflow task heartbeats sent while a Local Activity runs now report the Workflow's versioning
+  behavior instead of the worker's default. Previously, a Pinned Workflow on a worker defaulting to
+  Auto-Upgrade could be moved to a new Worker Deployment Version and fail with a nondeterminism
+  error.
+
 ## [0.12.0] - 2026-11-23
 
 ### Added
