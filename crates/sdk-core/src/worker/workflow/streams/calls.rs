@@ -4,6 +4,7 @@
 use super::{
     MAX_STORE_NAME_BYTES, StreamRuntimes, TaskState, WorkflowTask,
     manager::{Outcome, Request, StreamResolution},
+    marker::PeekedMarker,
 };
 use crate::worker::workflow::{
     WFMachinesError,
@@ -41,14 +42,14 @@ impl fmt::Display for CallKey {
 #[derive(Default)]
 struct ReplayResults {
     // A marker can arrive before Workflow code issues its command.
-    unmatched: HashMap<u32, StreamAppendResult>,
+    unmatched_appends: HashMap<u32, StreamAppendResult>,
     ready: BTreeSet<(u64, CallKey)>,
 }
 
 impl ReplayResults {
-    fn insert(&mut self, entry: StreamAppendResult) -> Result<(), WFMachinesError> {
+    fn insert_append(&mut self, entry: StreamAppendResult) -> Result<(), WFMachinesError> {
         let seq = entry.seq;
-        if self.unmatched.insert(seq, entry).is_some() {
+        if self.unmatched_appends.insert(seq, entry).is_some() {
             return Err(second("result", CallKey::Append(seq)));
         }
         Ok(())
@@ -67,7 +68,7 @@ impl ReplayResults {
     }
 
     fn validate_consumed(&self) -> Result<(), WFMachinesError> {
-        if let Some(seq) = self.unmatched.keys().min() {
+        if let Some(seq) = self.unmatched_appends.keys().min() {
             return Err(WFMachinesError::Nondeterminism(format!(
                 "History has a result of Stream {} that Workflow code never issued",
                 CallKey::Append(*seq)
@@ -163,7 +164,7 @@ impl WorkflowStreamState {
             stream,
             bodies,
             replaying,
-            self.replay.unmatched.remove(&seq),
+            self.replay.unmatched_appends.remove(&seq),
             self.task.task(),
             &self.runtimes,
         )?;
@@ -227,26 +228,27 @@ impl WorkflowStreamState {
             return vec![];
         }
         let mut jobs = vec![];
-        while let Some((index, call)) = self.replay.take_due_result(activation) {
-            jobs.push(self.deliver(call, index));
+        while let Some((index, CallKey::Append(seq))) = self.replay.take_due_result(activation) {
+            jobs.push(self.deliver_append(seq, index));
         }
         if self.task.is_open() {
-            while let Some(call) = self.done.pop_first() {
-                jobs.push(self.deliver(call, activation));
+            while let Some(CallKey::Append(seq)) = self.done.pop_first() {
+                jobs.push(self.deliver_append(seq, activation));
             }
         }
         jobs
     }
 
     /// Holds the entries of a marker from History, each for its call.
-    pub(crate) fn peeked(&mut self, data: StreamAppendMarkerData) -> Result<(), WFMachinesError> {
+    pub(crate) fn peeked(&mut self, data: PeekedMarker) -> Result<(), WFMachinesError> {
+        let PeekedMarker::Append(data) = data;
         for append in data.appends {
             let seq = append.seq;
             if let Some(machine) = self.appends.get_mut(&seq) {
                 let index = machine.peek(append)?;
                 self.replay.ready.insert((index, CallKey::Append(seq)));
             } else {
-                self.replay.insert(append)?;
+                self.replay.insert_append(append)?;
             }
         }
         Ok(())
@@ -254,11 +256,9 @@ impl WorkflowStreamState {
 
     /// Handles a marker event. Every entry in the task's markers must already have its call, and
     /// Workflow code must have its result.
-    pub(crate) fn marker_recorded(
-        &mut self,
-        data: &StreamAppendMarkerData,
-    ) -> Result<(), WFMachinesError> {
+    pub(crate) fn marker_recorded(&mut self, data: &PeekedMarker) -> Result<(), WFMachinesError> {
         self.replay.validate_consumed()?;
+        let PeekedMarker::Append(data) = data;
         if let Some(origin) = data.pending_origin {
             let task = WorkflowTask {
                 workflow_task_id: origin.workflow_task_id,
@@ -285,8 +285,9 @@ impl WorkflowStreamState {
     /// Gives the marker command to the machine of each append in `data`.
     pub(crate) fn command_record_marker(
         &mut self,
-        data: &StreamAppendMarkerData,
+        data: &PeekedMarker,
     ) -> Result<(), WFMachinesError> {
+        let PeekedMarker::Append(data) = data;
         for entry in &data.appends {
             self.notified_appends
                 .get_mut(&entry.seq)
@@ -370,7 +371,7 @@ impl WorkflowStreamState {
 
     /// Returns the marker of a completion that leaves an append open. A new Worker resends the
     /// append with the origin of that task, so the Store can recognize the request.
-    pub(crate) fn take_completion_marker(&mut self) -> Option<StreamAppendMarkerData> {
+    pub(crate) fn take_completion_marker(&mut self) -> Option<PeekedMarker> {
         if self.done.is_empty() && self.outstanding() == 0 {
             return None;
         }
@@ -379,18 +380,17 @@ impl WorkflowStreamState {
             return None;
         }
         self.marked = true;
-        Some(StreamAppendMarkerData {
+        Some(PeekedMarker::Append(StreamAppendMarkerData {
             pending_origin,
             appends: vec![],
-        })
+        }))
     }
 
     pub(crate) fn take_requests(&mut self) -> Vec<Request> {
         std::mem::take(&mut self.requests)
     }
 
-    fn deliver(&mut self, call: CallKey, index: u64) -> workflow_activation_job::Variant {
-        let CallKey::Append(seq) = call;
+    fn deliver_append(&mut self, seq: u32, index: u64) -> workflow_activation_job::Variant {
         let mut append = self
             .appends
             .remove(&seq)
@@ -613,7 +613,7 @@ mod tests {
 
     /// Returns the marker of an activation at `activation` that has the result of append `seq` to
     /// the Stream `id`.
-    fn marker(activation: u64, seq: u32, id: &str) -> StreamAppendMarkerData {
+    fn marker(activation: u64, seq: u32, id: &str) -> PeekedMarker {
         let entry = StreamAppendResult {
             seq,
             stream_id: id.to_string(),
@@ -621,10 +621,10 @@ mod tests {
             activation_index: activation,
             result: Some(appended(seq)),
         };
-        StreamAppendMarkerData {
+        PeekedMarker::Append(StreamAppendMarkerData {
             pending_origin: None,
             appends: vec![entry],
-        }
+        })
     }
 
     /// Returns the seq and the activation index of each entry of `marker`.
@@ -846,7 +846,7 @@ mod tests {
         has_events: bool,
         activations: Vec<Activation>,
         /// The marker of each activation that got a live result, in order.
-        markers: Vec<StreamAppendMarkerData>,
+        markers: Vec<PeekedMarker>,
         /// True if this task sent the last command of the Workflow.
         ends_workflow: bool,
     }
@@ -890,9 +890,9 @@ mod tests {
         fn activate(
             &mut self,
             commands: &[Command],
-        ) -> Result<(Vec<Variant>, Option<StreamAppendMarkerData>), WFMachinesError> {
+        ) -> Result<(Vec<Variant>, Option<PeekedMarker>), WFMachinesError> {
             let jobs = self.calls.take_jobs(self.activation);
-            let marker = self.calls.take_marker();
+            let marker = self.calls.take_marker().map(PeekedMarker::Append);
             self.activation += 1;
             for command in commands {
                 match command {
@@ -1254,7 +1254,7 @@ mod tests {
             let open = self.run.calls.take_completion_marker();
             self.task.markers.extend(open);
             self.run.calls.set_task(TaskState::NoTask);
-            for marker in &self.task.markers {
+            for PeekedMarker::Append(marker) in &self.task.markers {
                 for append in &marker.appends {
                     self.unresolved.remove(&CallKey::Append(append.seq));
                 }
@@ -1327,7 +1327,7 @@ mod tests {
             assert_eq!(run.tracked(), self.unresolved, "seed {seed}");
             let recorded: BTreeSet<CallKey> = (self.history.iter())
                 .flat_map(|task| task.markers.iter())
-                .flat_map(|marker| marker.appends.iter())
+                .flat_map(|PeekedMarker::Append(marker)| marker.appends.iter())
                 .map(|append| CallKey::Append(append.seq))
                 .collect();
             for request in run.calls.take_requests() {
@@ -1343,7 +1343,11 @@ mod tests {
                 assert!(!recorded.contains(&key), "seed {seed}: {key} ran again");
                 let original = (self.history.iter())
                     .find(|task| task.issued(*seq))
-                    .and_then(|task| task.markers.iter().find_map(|m| m.pending_origin));
+                    .and_then(|task| {
+                        task.markers
+                            .iter()
+                            .find_map(|PeekedMarker::Append(m)| m.pending_origin)
+                    });
                 let mut expected = live;
                 if let Some(o) = original {
                     expected.workflow_task_id = o.workflow_task_id;
@@ -1467,7 +1471,7 @@ mod tests {
     fn mutate(rng: &mut StdRng, history: &mut [Task]) -> Option<Change> {
         let entries: Vec<(usize, usize, CallKey)> = (history.iter().enumerate())
             .flat_map(|(index, task)| task.markers.iter().enumerate().map(move |m| (index, m)))
-            .flat_map(|(index, (at, marker))| {
+            .flat_map(|(index, (at, PeekedMarker::Append(marker)))| {
                 (marker.appends.iter()).map(move |append| (index, at, CallKey::Append(append.seq)))
             })
             .collect();
@@ -1503,7 +1507,8 @@ mod tests {
             }
             return Some(change);
         }
-        let appends = &mut history[task].markers[at_marker].appends;
+        let PeekedMarker::Append(marker) = &mut history[task].markers[at_marker];
+        let appends = &mut marker.appends;
         let CallKey::Append(seq) = call;
         let at = appends.iter().position(|append| append.seq == seq)?;
         match change {
@@ -1658,9 +1663,9 @@ mod tests {
 
         let mut replay = with_default(Phase::Replaying);
         replay.append(nameless(1)).unwrap();
-        let mut entry = marker(0, 1, "s");
+        let PeekedMarker::Append(mut entry) = marker(0, 1, "s");
         entry.appends[0].store.clear();
-        replay.peeked(entry).unwrap();
+        replay.peeked(PeekedMarker::Append(entry)).unwrap();
         assert_eq!(jobs(&mut replay, 0), ["append 1"]);
         let mut recorded_in_mem = with_default(Phase::Replaying);
         recorded_in_mem.append(nameless(1)).unwrap();
