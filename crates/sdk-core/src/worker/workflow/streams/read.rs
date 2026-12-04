@@ -1,3 +1,5 @@
+//! The result of a live read, and the job that gives a read result to Workflow code.
+
 use super::{digest::digest, manager::failure_of};
 use prost::Message;
 use temporalio_common::protos::coresdk::{
@@ -10,16 +12,18 @@ use temporalio_streams::{
     record::field_len,
 };
 
+/// What Core knows about the Stream after the last Record of a page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum After {
-    /// The Store returned Records after the page.
+    /// The Store has more Records after the page.
     More,
     /// The Store answered, and Core doesn't know if more Records follow.
     Unknown,
-    /// Core made the result at the read limit, so it says nothing new.
+    /// Core made the page itself when the read time was over, so it learned nothing new.
     AsBefore,
 }
 
+/// The result of a live read, until an activation gives it to Workflow code.
 #[derive(Debug)]
 pub(crate) struct ReadDone {
     /// The marker entry, with an activation index of 0 until an activation takes it.
@@ -49,7 +53,8 @@ impl ReadDone {
         }
     }
 
-    // Keep the cursor unchanged so the next read skips no Records.
+    /// Returns the page with no Record of a read whose wait the read time ended. It keeps the
+    /// `after_offset` of the read, so the next read skips no Record.
     pub(crate) fn cut(stream: &StreamRef, seq: u32, after_offset: Vec<u8>) -> Self {
         let mut done = Self::page(stream, seq, after_offset, vec![], After::AsBefore);
         done.set_wait_cut();
@@ -119,14 +124,17 @@ impl ReadDone {
     }
 }
 
-// Include each field's framing bytes to match the Store page budget.
+/// Returns the size of `records` as a Store counts it for the `max_bytes` of a page. That count
+/// has the framing bytes of each Record.
 pub(crate) fn record_bytes(records: &[StreamRecord]) -> usize {
     (records.iter())
         .map(|record| field_len(record.encoded_len()))
         .sum()
 }
 
-// Live execution and replay must give Workflow code the same result fields.
+/// Returns the job that gives Workflow code the result in `entry`, with `records` as its page. A
+/// live run and a replay both build the job from the marker entry, so Workflow code gets the same
+/// job in both.
 pub(crate) fn read_job(entry: &StreamReadResult, records: Vec<StreamRecord>) -> ResolveStreamRead {
     let status = entry.result.as_ref().map(|result| match result {
         stream_read_result::Result::Page(page) => resolve_stream_read::Status::Page(StreamPage {

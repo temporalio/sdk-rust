@@ -1,16 +1,25 @@
-//! History keeps a digest so replay can detect changed Records without storing their contents.
+//! The digest of the Records of a read page.
+//!
+//! A `core_stream_read` marker doesn't hold the Records that Workflow code got. It holds a digest
+//! of them. A replay reads the Records from the Store again and compares their digest with the
+//! recorded one, so it finds Records that changed or are gone.
+//!
+//! The digest covers each part of a Record that Workflow code gets, which is its offset, its
+//! Producer and its body. History keeps the digests, so the encoding of a version never changes.
 
 use sha2::{Digest as _, Sha256};
 use temporalio_common::protos::temporal::api::common::v1::Payload;
 use temporalio_streams::proto::{StreamRecord, WorkflowTaskAttempt, producer::Kind};
 
-// The hash bytes of a digest, which come after its version byte.
+/// The number of hash bytes in a digest, after its version byte.
 const DIGEST_LEN: usize = 16;
 
-// Separate Record digests from other hashes of the same bytes.
+/// The first byte of the hashed data. It keeps the digest of Records different from another hash
+/// of the same bytes.
 const RECORDS_TAG: u8 = b'R';
 
-// The version keeps changes to attempt encoding from breaking existing History.
+/// The first byte of a digest. A change to the encoding needs a new version, so that a replay can
+/// still check the digests that History has.
 const VERSION: u8 = 1;
 
 /// Returns true if `digest` has the format that this Core writes.
@@ -18,7 +27,9 @@ pub(super) fn is_known_format(digest: &[u8]) -> bool {
     digest.len() == DIGEST_LEN + 1 && digest[0] == VERSION
 }
 
-// Fencing keys normalize attempt fields. Replay must detect changes to their original values.
+/// Returns the digest of `records`. It hashes the exact value of each Producer field, because
+/// Workflow code gets the exact values. The attempt key that a Store compares can be the same for
+/// two different values.
 pub(crate) fn digest(records: &[StreamRecord]) -> Vec<u8> {
     let mut hasher = Sha256::new();
     hasher.update([RECORDS_TAG]);
@@ -56,8 +67,8 @@ fn task(hasher: &mut Sha256, task: WorkflowTaskAttempt) {
     optional(hasher, task.started_time, timestamp);
 }
 
-// A future Producer field must not change a V1 digest, even if the Store's fencing key
-// starts using it. Hash only the fields explicitly defined by this marker format.
+// The digest has only the fields that this function lists. A field that a later version adds to
+// a Producer must not change a version 1 digest.
 fn producer_fields(h: &mut Sha256, kind: Option<&Kind>) {
     let Some(kind) = kind else {
         h.update([0]);
