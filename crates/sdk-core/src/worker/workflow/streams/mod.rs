@@ -54,14 +54,14 @@ const DEFAULT_PAGE_RECORDS: i32 = 256;
 /// The maximum size of the Records in the page of a read whose command has no `max_bytes`.
 const DEFAULT_PAGE_BYTES: i64 = 4 * 1024 * 1024;
 
-/// How long a check waits for the Store. A check is the one Store call with no wait that a read
-/// gets before a completion stops it, and each read after the read limit. It holds the task, so it
-/// is short.
+/// How long a check waits for the Store. A check is one Store call with no wait. A read with no
+/// answer gets one before its Workflow Task completes, and each read that starts after the read
+/// time is one. A check keeps the task open, so it's short.
 const READ_CHECK_DEADLINE: Duration = Duration::from_secs(1);
 
-/// The number of read results after which a Workflow Task starts no new read. A read that runs
-/// still gives its result. A read that the budget keeps back starts when the next task opens, and
-/// Core asks for that task immediately.
+/// The number of read results after which a Workflow Task starts no new read. A read that already
+/// runs still gives its result. A read that the limit keeps back starts when the next Workflow
+/// Task opens, and Core asks for that task immediately.
 const MAX_TASK_READ_RESULTS: usize = 256;
 
 /// How long a replay goes on trying a Store after its first try of that Store fails, each time it
@@ -72,7 +72,7 @@ const REPLAY_RETRY_BOUND: Duration = Duration::from_secs(3);
 /// The maximum number of read entries whose Records a replay reads at the same time.
 const REPLAY_CONCURRENCY: usize = 8;
 
-/// Limit simultaneous replay reads across runs. Each part uses recorded byte counts.
+/// The maximum number of runs whose replays read Records at the same time.
 const REPLAY_READ_RUNS: usize = 4;
 
 /// The share of the time to a deadline that a read uses. The rest leaves room for the answer of a
@@ -83,7 +83,8 @@ pub(in crate::worker::workflow) const READ_WAIT_SHARE: f32 = 0.9;
 /// runtime with a longer name fails the start of its Worker.
 const MAX_STORE_NAME_BYTES: usize = 4096;
 
-// A queued timeout must not expire a task in a replacement instance of the same run.
+// Each read limit has an id. A limit that is still in the input queue when its run is replaced
+// must not end the read time of the new run.
 static READ_LIMIT_IDS: AtomicU64 = AtomicU64::new(0);
 
 /// The Stream runtimes of a Worker, identified by the name of the Store that each one serves,
@@ -163,13 +164,13 @@ impl StreamRuntimes {
     }
 }
 
-/// The settings of a Worker's Stream calls. A call tries again after
-/// [`AnyReason::StoreUnavailable`](temporalio_streams::AnyReason::StoreUnavailable) or a try with
-/// no answer within `try_deadline`. If an append still waits to try again at the heartbeat of its
-/// Workflow Task, the task fails. So does a read that waits to try again at the read limit, at the
-/// completion or at the heartbeat of its task, and a check that fails. A replay read tries again
-/// for at most 3 s after its first failed try. SDKs keep the retry defaults, and only tests change
-/// them. A Worker with a setting out of its bounds fails to start.
+/// The settings of a Worker's Stream calls. A call tries again when the Store reports
+/// [`AnyReason::StoreUnavailable`](temporalio_streams::AnyReason::StoreUnavailable), or gives no
+/// answer within `try_deadline`. An append that still waits to try again at the heartbeat of its
+/// Workflow Task fails the task. So does a read that waits to try again when the read time is
+/// over, at the completion or at the heartbeat of its task, and a check that fails. A replay
+/// tries a read again for at most 3 s after its first failed try. SDKs keep the retry defaults,
+/// and only tests change them. A Worker with a setting that isn't valid fails to start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamSettings {
     /// The wait after the first failed try, 100 ms by default. Each later wait doubles, and the
@@ -183,11 +184,11 @@ pub struct StreamSettings {
     /// after its first failed try, so that and `try_deadline` together must stay under the
     /// Workflow Task timeout.
     pub(crate) try_deadline: Duration,
-    /// How long the reads of a Workflow Task can wait, from the start of the task or the end of its
-    /// replay. With `None` it's half the Workflow Task timeout. The read limit is always before the
-    /// heartbeat of the task, so a read alone never makes Core send a heartbeat. At the limit a
-    /// read with a wait gives a page with no Record, and a read with no wait goes on, but holds the
-    /// task no longer.
+    /// The read time of a Workflow Task, which is how long its reads can keep it open. It counts
+    /// from the start of the task, or from the end of its replay. With `None` it's half the
+    /// Workflow Task timeout. The read time always ends before the heartbeat of the task, so a
+    /// read alone never makes Core send a heartbeat. When it's over, a read with a wait gives a
+    /// page with no Record. A read with no wait goes on, and keeps the task open no longer.
     pub read_time: Option<Duration>,
     /// [`MAX_TASK_RECORD_BYTES`], which only a test changes. A replay also reads the Records of
     /// History in parts of this size. The first Workflow Task of a replay peeks each marker of a
@@ -358,8 +359,8 @@ impl RunStreams {
         self.streams.manager.check_read_tasks(&self.run_id)
     }
 
-    /// Sends the read limit of the task in hand to the run when the limit comes, once per task. It
-    /// must be called on the thread of the runs.
+    /// Starts the timer that tells the run when the read time of the current Workflow Task is
+    /// over. It starts one timer for each task. Call it on the thread of the runs.
     pub(super) fn read_limit_at(&self, limit: &mut ReadLimit) {
         let Some(at) = limit.at.filter(|_| limit.timer.is_none() && !limit.passed) else {
             return;
@@ -395,8 +396,8 @@ impl RunStreams {
     }
 }
 
-/// The read limit of the task in hand. After it, each new read of the task is a check, and only a
-/// check holds the task.
+/// The end of the read time of the current Workflow Task. After it, each new read of the task is a
+/// check, and only a check keeps the task open.
 #[derive(Debug, Default)]
 pub(super) struct ReadLimit {
     /// `None` until the run knows the Workflow Task timeout.
@@ -408,9 +409,9 @@ pub(super) struct ReadLimit {
 }
 
 impl ReadLimit {
-    /// Gives the limit to a task that Core got at `start`, with the Workflow Task timeout
-    /// `timeout`, if it has none. The caller sets it once the run is live, since a replay reads
-    /// nothing from its task's read time.
+    /// Sets the limit of a Workflow Task that Core got at `start` and that has the timeout
+    /// `timeout`, unless the task has a limit. The caller sets it when the replay of the task is
+    /// over, so that the replay takes nothing from the read time.
     pub(super) fn set(&mut self, settings: &StreamSettings, start: Instant, timeout: Duration) {
         // The limit leaves time for the results of the reads before the heartbeat point.
         let latest = timeout.mul_f32(WFT_HEARTBEAT_TIMEOUT_FRACTION * READ_WAIT_SHARE);

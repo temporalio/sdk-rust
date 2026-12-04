@@ -171,8 +171,8 @@ impl WFTExtractor {
             |_: &mut ()| PollNext::Right,
         )
         .buffer_unordered(max_fetch_concurrency);
-        // A slow Store must not block History fetches or the thread that runs Workflows.
-        // Limit concurrent replay reads to bound the Records held in memory.
+        // Each read is a task of its own, so a slow Store blocks no History fetch and not the
+        // thread of the runs. The limit on reads at the same time bounds the Records in memory.
         let handle = Handle::current();
         let records = records_stream
             .map(move |request| {
