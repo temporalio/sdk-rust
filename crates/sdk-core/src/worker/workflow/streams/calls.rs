@@ -591,14 +591,14 @@ mod tests {
         calls
     }
 
-    /// Returns calls with a runtime for each of `stores`, in an open Workflow Task.
+    /// Returns the calls of a new run with a runtime for each of `stores`, in its first Workflow
+    /// Task.
     fn calls_with(stores: &[&str], phase: Phase) -> TestCalls {
         let mut calls = TestCalls::new(runtimes(stores), phase);
         calls.set_task(TaskState::Open(task_attempt(3)));
         calls
     }
 
-    /// Completes the current task, and opens the next one.
     fn next_task(calls: &mut TestCalls, task: i64) {
         calls.set_task(TaskState::NoTask);
         calls.set_task(TaskState::Open(task_attempt(task)));
@@ -738,7 +738,7 @@ mod tests {
             .collect()
     }
 
-    /// Returns the key of a call that runs, and the id of its Stream.
+    /// Returns the key of a running call, and the id of its Stream.
     fn target(call: &Call) -> (CallKey, &str) {
         let Op::Append(request, _) = &call.op;
         (
@@ -771,12 +771,12 @@ mod tests {
     }
 
     #[test]
-    fn a_live_call_keeps_the_attempt_of_the_task_in_hand() {
+    fn an_append_writes_as_the_workflow_task_in_which_it_started() {
         let mut calls = calls(Phase::Live, 3);
         calls.append(append(1, "s")).unwrap();
         calls.append(append(2, "s")).unwrap();
         assert_eq!(started(&mut calls), ["append 1 of s at 3"]);
-        // Append 2 waits in the queue of its Stream past the end of its task.
+        // Append 2 waits behind append 1 past the end of the Workflow Task in which it started.
         next_task(&mut calls, 7);
         calls.append(append(3, "s")).unwrap();
         finish(&mut calls, CallKey::Append(1), None);
@@ -785,7 +785,7 @@ mod tests {
         assert_eq!(started(&mut calls), ["append 3 of s at 7"]);
     }
 
-    // An evicted run can answer after its replacement started the same append.
+    // A Store call of an evicted run can answer after the new run started the same append.
     #[test]
     fn a_result_of_an_evicted_run_matches_no_call_of_its_replacement() {
         let (mut evicted, mut replacement) = (calls(Phase::Live, 3), calls(Phase::Live, 3));
@@ -884,21 +884,21 @@ mod tests {
     /// A Workflow Task that History has, with what the first run did in it.
     #[derive(Clone, Debug, Default)]
     struct Task {
-        /// True if the events of the task give Workflow code a job, so the task has a first
-        /// activation even with no Stream result.
+        /// True if the events of the Workflow Task give Workflow code a job, so the task has a
+        /// first activation even with no Stream result.
         has_events: bool,
         activations: Vec<Activation>,
         /// The marker of each activation that got a live result, in order.
         markers: Vec<PeekedMarker>,
-        /// True if this task sent the last command of the Workflow.
+        /// True if this Workflow Task sent the last command of the Workflow.
         ends_workflow: bool,
     }
 
-    /// The jobs of each activation of one task, with the index of the activation.
+    /// The jobs of each activation of one Workflow Task, with the index of the activation.
     type TaskJobs = Vec<(u64, Vec<Variant>)>;
 
     impl Task {
-        /// Returns true if an activation of the task issued append `seq`.
+        /// Returns true if an activation of the Workflow Task issued append `seq`.
         fn issued(&self, seq: u32) -> bool {
             let mut commands =
                 (self.activations.iter()).flat_map(|activation| &activation.commands);
@@ -921,7 +921,7 @@ mod tests {
     /// A run that a generated test drives as the machines of Core do.
     struct Run {
         calls: TestCalls,
-        /// The index of the next activation of the current task.
+        /// The index of the next activation of the current Workflow Task.
         activation: u64,
         /// True once Workflow code sent its last command.
         ended: bool,
@@ -961,13 +961,13 @@ mod tests {
     /// What a replay gives.
     struct Replayed {
         jobs: Vec<TaskJobs>,
-        /// The task that sent the last command of the Workflow.
+        /// The Workflow Task that sent the last command of the Workflow.
         sent_in: Option<usize>,
         run: Run,
     }
 
-    /// Replays `history` with the commands of the first run of `seed`, and goes live in the task
-    /// `live`, as a new run of Core does.
+    /// Replays `history` with the commands of the first run of `seed`, and goes live in the
+    /// Workflow Task `live`, as a new run of Core does.
     fn replay(
         seed: u64,
         history: &[Task],
@@ -988,7 +988,7 @@ mod tests {
                     run.calls.marker_recorded(marker)?;
                 }
             }
-            // Core peeks the markers that the task's completion recorded before it activates.
+            // Core looks ahead at the markers of the Workflow Task before its first activation.
             for marker in &task.markers {
                 run.calls.peeked(marker.clone())?;
             }
@@ -1045,7 +1045,7 @@ mod tests {
     }
 
     /// The first run of a generated script. It writes History, and checks a replay of it at each
-    /// failed task and at the end.
+    /// failed Workflow Task and at the end.
     struct FirstRun<'a> {
         seed: u64,
         rng: StdRng,
@@ -1056,15 +1056,16 @@ mod tests {
         task_attempt: WorkflowTask,
         /// The Store calls in flight, which the Store answers in any order.
         in_flight: Vec<Call>,
-        /// Results that arrived while the run had no task. Core applies them after the events of
-        /// the next task.
+        /// Results that arrived while the run had no Workflow Task. Core applies them after the
+        /// events of the next task.
         deferred: Vec<StreamResolution>,
         last_append: u32,
         /// The calls whose result no marker has.
         unresolved: BTreeSet<CallKey>,
-        /// The state as of the last task in History, which a failed task goes back to.
+        /// The state as of the last Workflow Task in History, which a failed task goes back to.
         committed: (u32, BTreeSet<CallKey>),
-        /// True if the last completion asked for a new task, which can then have no event.
+        /// True if the last completion asked for a new Workflow Task, which can then have no
+        /// event.
         forced: bool,
     }
 
@@ -1092,7 +1093,7 @@ mod tests {
             }
         }
 
-        /// Runs the script for up to `tasks` tasks, or until the Workflow ends.
+        /// Runs the script for up to `tasks` Workflow Tasks, or until the Workflow ends.
         fn play(&mut self, tasks: usize) {
             let mut started = false;
             for _ in 0..tasks {
@@ -1131,7 +1132,7 @@ mod tests {
             self.dispatch();
         }
 
-        /// Runs the current task until it completes, and returns an error if it fails.
+        /// Runs the current Workflow Task until it completes, and returns an error if it fails.
         fn run_task(&mut self) -> Result<(), ()> {
             self.task.has_events = !self.forced || self.rng.random_bool(0.6);
             if self.task.has_events || self.run.calls.has_jobs(self.run.activation) {
@@ -1163,7 +1164,7 @@ mod tests {
                         self.dispatch();
                     }
                     36..=38 => {
-                        // The heartbeat completes the task while calls run.
+                        // The heartbeat completes the Workflow Task while calls run.
                         self.seen.heartbeats += 1;
                         self.complete();
                         return Ok(());
@@ -1290,8 +1291,8 @@ mod tests {
             dispatch(&mut self.run.calls, &mut self.in_flight);
         }
 
-        /// Completes the current task, and checks that the run tracks exactly the calls whose
-        /// result no marker has.
+        /// Completes the current Workflow Task, and checks that the run tracks exactly the calls
+        /// whose result no marker has.
         fn complete(&mut self) {
             self.forced = self.run.calls.needs_next_task();
             let open = self.run.calls.take_completion_marker();
@@ -1324,8 +1325,8 @@ mod tests {
             );
         }
 
-        /// Lets the Store answer while the run has no task. Core applies these results after the
-        /// events of the next task.
+        /// Lets the Store answer some calls while the run has no Workflow Task. The answers wait
+        /// in `deferred`.
         fn between_tasks(&mut self) {
             for _ in 0..self.rng.random_range(0..=2) {
                 if !self.in_flight.is_empty() {
@@ -1335,7 +1336,8 @@ mod tests {
             }
         }
 
-        /// Fails the current task. A new run replays History and goes live in the next attempt.
+        /// Fails the current Workflow Task. A new run replays History and goes live in the next
+        /// attempt.
         fn retry(&mut self) {
             self.seen.failed_tasks += 1;
             // The server writes the failure of a first attempt, so the second attempt starts at a
@@ -1452,7 +1454,6 @@ mod tests {
                             .push_back(CallKey::Append(appends));
                     }
                     16 => {
-                        // The last command of the Workflow stops each call.
                         calls.stop();
                         queues.clear();
                         ended = true;
@@ -1597,7 +1598,6 @@ mod tests {
         assert!(mutated > SEEDS / 2, "{mutated}");
     }
 
-    // Another job can ask for an activation after the last command dropped the calls.
     #[test]
     fn a_last_command_before_a_recorded_result_is_a_nondeterminism_error() {
         let mut replay = calls(Phase::Replaying, 3);
