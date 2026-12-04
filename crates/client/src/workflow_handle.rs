@@ -828,11 +828,13 @@ where
                         store_external_payloads(&mut request, &data_converter, &client.namespace(), target).await?;
                         let mut request = request.into_request();
                         options.rpc_options.apply_to(&mut request);
-                        let _response = WorkflowService::signal_workflow_execution(&mut client, request)
+                        let response = WorkflowService::signal_workflow_execution(&mut client, request)
                             .await
                             .map_err(WorkflowInteractionError::from_status)?;
                         #[cfg(feature = "experimental")]
-                        capture_nexus_response_link(&client, _response.into_inner().link);
+                        capture_nexus_response_link(&client, response.into_inner().link);
+                        #[cfg(not(feature = "experimental"))]
+                        let _ = response;
                         Ok(())
                     })
                 }
