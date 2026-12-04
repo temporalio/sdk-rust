@@ -84,7 +84,7 @@ impl DataConverter {
     #[cfg(feature = "payload-cache")]
     #[doc(hidden)]
     #[must_use]
-    pub fn with_payload_cache(mut self, payload_cache: Option<Arc<dyn PayloadCache>>) -> Self {
+    pub fn with_payload_cache(mut self, payload_cache: Option<NamespacedPayloadCache>) -> Self {
         if let Some(external_storage) = self.external_storage.take() {
             self.external_storage = Some(Arc::new(
                 Arc::unwrap_or_clone(external_storage).with_payload_cache(payload_cache),
@@ -96,7 +96,7 @@ impl DataConverter {
     /// The payload cache bound with [`Self::with_payload_cache`], if any.
     #[cfg(feature = "payload-cache")]
     #[doc(hidden)]
-    pub fn payload_cache(&self) -> Option<&Arc<dyn PayloadCache>> {
+    pub fn payload_cache(&self) -> Option<&NamespacedPayloadCache> {
         self.external_storage
             .as_deref()
             .and_then(ExternalStorage::payload_cache)

@@ -18,7 +18,7 @@ use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use prost::Message;
 #[cfg(feature = "payload-cache")]
-use temporalio_common_wasm::data_converters::PayloadCache;
+use temporalio_common_wasm::data_converters::NamespacedPayloadCache;
 use temporalio_common_wasm::data_converters::{
     ExternalStorage, StorageDriver, StorageDriverClaim, StorageDriverError, StorageDriverLimiter,
     StorageDriverPermit, StorageDriverRetrieveContext, StorageDriverSelectContext,
@@ -99,9 +99,13 @@ impl<Item: Sync> StorageDriverLimiter<Item> for UnboundedLimiter {
 
 const CACHE_KEY_PREFIX: &str = "v0/temporal/extstore/";
 
-/// The payload cache key for a stored payload's claim. Each part is prefixed with its UTF-8 byte
-/// length, and claim entries are ordered by the UTF-8 bytes of their keys.
-fn claim_cache_key(driver_name: &str, claim_data: &HashMap<String, String>) -> String {
+/// The payload cache key for a stored payload's claim within a namespace. Each part is prefixed
+/// with its UTF-8 byte length, and claim entries are ordered by the UTF-8 bytes of their keys.
+fn claim_cache_key(
+    namespace: &str,
+    driver_name: &str,
+    claim_data: &HashMap<String, String>,
+) -> String {
     fn push_length_prefixed(key: &mut String, value: &str) {
         key.push_str(&value.len().to_string());
         key.push(':');
@@ -110,6 +114,7 @@ fn claim_cache_key(driver_name: &str, claim_data: &HashMap<String, String>) -> S
     let mut entries: Vec<_> = claim_data.iter().collect();
     entries.sort_unstable_by_key(|(claim_key, _)| *claim_key);
     let mut key = CACHE_KEY_PREFIX.to_owned();
+    push_length_prefixed(&mut key, namespace);
     push_length_prefixed(&mut key, driver_name);
     for (claim_key, claim_value) in entries {
         push_length_prefixed(&mut key, claim_key);
@@ -123,7 +128,7 @@ fn claim_cache_key(driver_name: &str, claim_data: &HashMap<String, String>) -> S
 #[derive(Clone, Copy)]
 struct BoundCache<'a> {
     #[cfg(feature = "payload-cache")]
-    cache: Option<&'a Arc<dyn PayloadCache>>,
+    cache: Option<&'a NamespacedPayloadCache>,
     #[cfg(not(feature = "payload-cache"))]
     _storage: std::marker::PhantomData<&'a ExternalStorage>,
 }
@@ -152,14 +157,17 @@ impl<'a> BoundCache<'a> {
 
     /// The cache key for a claim, or `None` when there is no cache to look it up in.
     fn key(&self, driver_name: &str, claim_data: &HashMap<String, String>) -> Option<String> {
-        self.is_enabled()
-            .then(|| claim_cache_key(driver_name, claim_data))
+        #[cfg(feature = "payload-cache")]
+        let namespace = self.cache.map(|cache| cache.namespace.as_str());
+        #[cfg(not(feature = "payload-cache"))]
+        let namespace: Option<&str> = None;
+        namespace.map(|namespace| claim_cache_key(namespace, driver_name, claim_data))
     }
 
     async fn get(&self, key: &str) -> Option<Payload> {
         #[cfg(feature = "payload-cache")]
         if let Some(cache) = self.cache {
-            return cache.get(key).await.ok().flatten();
+            return cache.cache.get(key).await.ok().flatten();
         }
         let _ = key;
         None
@@ -168,7 +176,7 @@ impl<'a> BoundCache<'a> {
     async fn set(&self, key: &str, payload: &Payload) {
         #[cfg(feature = "payload-cache")]
         if let Some(cache) = self.cache {
-            let _ = cache.set(key, payload).await;
+            let _ = cache.cache.set(key, payload).await;
         }
         let _ = (key, payload);
     }
@@ -1384,7 +1392,7 @@ mod tests {
     }
 
     #[test]
-    fn the_cache_key_matches_every_other_sdk() {
+    fn the_cache_key_is_built_from_the_namespace_driver_and_sorted_claim() {
         let claim = |entries: &[(&str, &str)]| -> HashMap<String, String> {
             entries
                 .iter()
@@ -1392,20 +1400,24 @@ mod tests {
                 .collect()
         };
         assert_eq!(
-            claim_cache_key("aws-s3", &claim(&[("key", "1"), ("bucket", "abc")])),
-            "v0/temporal/extstore/6:aws-s36:bucket3:abc3:key1:1"
+            claim_cache_key(
+                "my-ns",
+                "aws-s3",
+                &claim(&[("key", "1"), ("bucket", "abc")])
+            ),
+            "v0/temporal/extstore/5:my-ns6:aws-s36:bucket3:abc3:key1:1"
         );
         assert_eq!(
-            claim_cache_key("d", &claim(&[("k", "é")])),
-            "v0/temporal/extstore/1:d1:k2:é"
+            claim_cache_key("ns", "d", &claim(&[("k", "é")])),
+            "v0/temporal/extstore/2:ns1:d1:k2:é"
         );
         assert_eq!(
-            claim_cache_key("d", &claim(&[("\u{FF01}", "a"), ("\u{1D11E}", "b")])),
-            "v0/temporal/extstore/1:d3:\u{FF01}1:a4:\u{1D11E}1:b"
+            claim_cache_key("ns", "d", &claim(&[("\u{FF01}", "a"), ("\u{1D11E}", "b")])),
+            "v0/temporal/extstore/2:ns1:d3:\u{FF01}1:a4:\u{1D11E}1:b"
         );
         assert_ne!(
-            claim_cache_key("s3", &claim(&[("a", "1:b1:2")])),
-            claim_cache_key("s3", &claim(&[("a", "1"), ("b", "2")]))
+            claim_cache_key("ns", "s3", &claim(&[("a", "1:b1:2")])),
+            claim_cache_key("ns", "s3", &claim(&[("a", "1"), ("b", "2")]))
         );
     }
 
@@ -1511,18 +1523,34 @@ mod tests {
         }
 
         /// The recording driver with a threshold of zero, so every payload is offloaded, with the
-        /// cache bound the way the client binds it.
+        /// cache bound for namespace `ns` the way the client binds it.
         fn cached_converter(
             batches: Arc<Mutex<Vec<usize>>>,
             cache: Arc<dyn PayloadCache>,
         ) -> DataConverter {
+            namespaced_converter(batches, cache, "ns")
+        }
+
+        /// [`cached_converter`] with the cache bound for `namespace`.
+        fn namespaced_converter(
+            batches: Arc<Mutex<Vec<usize>>>,
+            cache: Arc<dyn PayloadCache>,
+            namespace: &str,
+        ) -> DataConverter {
             DataConverter::default()
                 .with_external_storage(storage("mem", batches).with_payload_size_threshold(0))
-                .with_payload_cache(Some(cache))
+                .with_payload_cache(Some(NamespacedPayloadCache {
+                    cache,
+                    namespace: namespace.to_owned(),
+                }))
         }
 
         fn mem_key(key: &str) -> String {
-            claim_cache_key("mem", &HashMap::from([("key".to_owned(), key.to_owned())]))
+            claim_cache_key(
+                "ns",
+                "mem",
+                &HashMap::from([("key".to_owned(), key.to_owned())]),
+            )
         }
 
         #[tokio::test]
@@ -1600,6 +1628,48 @@ mod tests {
             assert_eq!(payloads[0].data, b"cached a");
             assert_eq!(payloads[1].data, b"b");
             assert_eq!(*batches.lock().unwrap(), vec![1], "one claim requested");
+            assert_eq!(totals.payload_count, 1);
+        }
+
+        #[tokio::test]
+        async fn a_payload_cached_in_one_namespace_is_downloaded_in_another() {
+            let batches = Arc::new(Mutex::new(vec![]));
+            let cache: Arc<dyn PayloadCache> = Arc::new(InMemoryPayloadCache::default());
+            let in_a = namespaced_converter(Arc::clone(&batches), Arc::clone(&cache), "ns-a");
+            let in_b = namespaced_converter(Arc::clone(&batches), Arc::clone(&cache), "ns-b");
+            let mut payloads = vec![inline("large")];
+
+            store_payloads(
+                &mut payloads,
+                in_a.external_storage().unwrap(),
+                None,
+                None,
+                &store_limiter(),
+            )
+            .await
+            .unwrap();
+            let totals =
+                retrieve_payloads(&mut payloads, in_b.external_storage().unwrap(), &limiter())
+                    .await
+                    .unwrap();
+
+            assert!(
+                cache
+                    .get(&claim_cache_key(
+                        "ns-a",
+                        "mem",
+                        &HashMap::from([("key".to_owned(), "large".to_owned())]),
+                    ))
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert_eq!(payloads[0].data, b"large");
+            assert_eq!(
+                *batches.lock().unwrap(),
+                vec![1, 1],
+                "the read reached the driver"
+            );
             assert_eq!(totals.payload_count, 1);
         }
 

@@ -3110,7 +3110,8 @@ mod tests {
             let client = Client::new(connection().await, options).unwrap();
 
             let bound = client.data_converter().payload_cache().unwrap();
-            assert!(Arc::ptr_eq(bound, &cache));
+            assert!(Arc::ptr_eq(&bound.cache, &cache));
+            assert_eq!(bound.namespace, "ns");
         }
 
         #[tokio::test]
