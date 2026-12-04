@@ -198,10 +198,13 @@ pub(crate) struct WorkflowMachines {
 
     /// Contains extra local-activity related data
     local_activity_data: LocalActivityData,
+    /// The Stream calls of the run.
     streams: WorkflowStreamState,
-    // Lookahead gives Workflow code the results of a marker before History reaches its event.
-    // The event ID keeps that event from taking the next queued command.
+    /// The Stream markers that Core found when it looked ahead in History, by event id. When the
+    /// replay reaches one of these events, the event goes to its appends and takes no command
+    /// from the queue.
     peeked_stream_markers: HashMap<i64, PeekedMarker>,
+    /// Counts the activations of the current Workflow Task, to place the results of markers.
     activation_order: ActivationOrder,
 
     /// The workflow that is being driven by this instance of the machines
@@ -219,12 +222,15 @@ struct CommandAndMachine {
     owner: CommandOwner,
 }
 
-/// What a command of the task belongs to. Its History event goes to the same owner.
+/// The owner of a command that Core sends to the server. The History event of the command goes
+/// to the same owner.
 #[derive(Debug)]
 enum CommandOwner {
+    /// One state machine. Every command has this owner, except a Stream marker.
     Machine(MachineKey),
-    /// A Stream marker. It records the results of one activation, so no single machine owns it.
-    /// The command and its event go to the call of each of those results.
+    /// A Stream marker. One marker records the results of all the Stream calls that gave a result
+    /// in one activation, so it has several owners. The command and its event go to the state
+    /// machine of each of those calls.
     StreamBatch(PeekedMarker),
 }
 
@@ -507,9 +513,10 @@ impl WorkflowMachines {
         self.streams.set_task(task);
     }
 
+    /// Returns true if the run can start a Local Activity or a Stream call now. That needs a
+    /// Workflow Task that is newer than the last completed one. A replay that ends on other
+    /// events, or on no event, has no such task.
     fn can_execute_local_work(&self) -> bool {
-        // Replay can finish on trailing events or an empty sequence. Only a newer Workflow Task
-        // gives local work an attempt to run on.
         !self.replaying
             && !self.update_only_task
             && self.last_history_from_server.wft_started_id
@@ -664,8 +671,8 @@ impl WorkflowMachines {
             let mut jobs: Vec<OutgoingJob> = results.into_iter().map(Into::into).collect();
             jobs.extend(self.drive_me.drain_jobs());
             self.activation_order.results_given();
-            // Replay places these results by their marker, so the marker goes before this
-            // activation's commands.
+            // The marker command goes before the commands that Workflow code issues in this
+            // activation, so that a replay finds the results before those commands.
             if let Some(data) = self.streams.take_marker().map(PeekedMarker::Append) {
                 self.current_wf_task_commands
                     .push_back(CommandAndMachine::stream_batch(data)?);
@@ -2163,9 +2170,9 @@ impl MachinesWFTResponseContent<'_> {
         self.me.get_metadata_for_wft_complete()
     }
 
-    /// Records the origin of the appends that the task leaves open, in a marker with no result.
+    /// Adds the marker with no result that a completion needs while a live append has no result.
     /// Call it only for a completion that goes to the server. `prepare_commands` already ran for
-    /// the task, so the command is added directly.
+    /// the Workflow Task, so the command goes straight to the command queue.
     pub(crate) fn end_stream_calls_of_task(&mut self) {
         self.me.end_stream_calls_of_task();
     }

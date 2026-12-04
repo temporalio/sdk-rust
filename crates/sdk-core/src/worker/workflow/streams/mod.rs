@@ -1,5 +1,5 @@
-//! Runs the Stream calls of Workflow code. Their results arrive as local inputs, and each call
-//! writes with the attempt of a Workflow Task.
+//! Runs the Stream calls of Workflow code against a Stream Store. A call runs while its Workflow
+//! Task is open, as a Local Activity does, and its result comes back to the run as a local input.
 
 mod calls;
 pub(super) mod manager;
@@ -170,8 +170,11 @@ impl StreamSettings {
     }
 }
 
+/// A Workflow Task attempt, as the Producer of an append identifies it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct WorkflowTask {
+    /// The started event id of the last completed Workflow Task. Each attempt of a task has the
+    /// same one.
     pub(super) workflow_task_id: i64,
     pub(super) attempt: WorkflowTaskAttempt,
 }
@@ -275,7 +278,7 @@ impl RunStreams {
 impl From<&WorkflowTaskInfo> for WorkflowTask {
     fn from(info: &WorkflowTaskInfo) -> Self {
         Self {
-            // A failed or timed-out attempt doesn't advance the last completed Workflow Task.
+            // An attempt that fails or times out doesn't change the last completed Workflow Task.
             workflow_task_id: info.previous_started_event_id,
             attempt: WorkflowTaskAttempt {
                 started_event_id: info.started_event_id,
