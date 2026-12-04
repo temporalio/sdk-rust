@@ -202,6 +202,12 @@ mod tests {
                     attempt: Some(task),
                     ..Default::default()
                 }),
+                // The same attempt of another Workflow Task.
+                Kind::Workflow(WorkflowProducer {
+                    workflow_task_id: 1,
+                    attempt: Some(task),
+                    ..Default::default()
+                }),
                 Kind::LocalActivity(LocalActivityProducer {
                     attempt: Some(LocalActivityAttempt {
                         task: Some(task),
