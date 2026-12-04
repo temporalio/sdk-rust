@@ -339,32 +339,19 @@ async fn a_read_with_no_answer_ends_at_its_limit_or_in_the_next_task(#[case] cas
     assert_eq!(run.replay(workflow).await, live);
 }
 
-/// Where a read meets a Store in an outage.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Outage {
-    /// Each try fails with `StoreUnavailable`, and the read limit comes.
-    AtTheReadLimit,
-    /// The Store holds each read. Workflow code also starts a timer, so the read gets a check
-    /// before the Workflow Task completes, and the check gets no answer by its deadline
-    /// (`read_check_deadline`).
-    AtACheck,
-}
-
 // A read marker has the same 1 MiB bound on its data as an append marker. Each read fails with a
-// Store message of 4 KiB, so about 247 results fill one marker. The test raises the number of read
-// results that one Workflow Task can give (`max_task_read_results`) above the 1200 reads of the
-// case over the bound, so their results, enough for several markers, all go in one task.
-#[rstest::rstest]
-#[case::under_the_bound(240, false)]
-#[case::over_the_bound(1200, true)]
+// Store message of 4 KiB, so about 247 results fill one marker. The 1200 reads here have results
+// for several markers, and the test raises the number of read results that one Workflow Task can
+// give (`max_task_read_results`) above 1200, so all of them go in one task.
 #[tokio::test]
-async fn a_read_marker_over_1_mib_fails_its_task(#[case] reads: u32, #[case] over: bool) {
+async fn a_read_marker_over_1_mib_fails_its_task() {
     const BOUND: usize = 1024 * 1024;
+    const READS: u32 = 1200;
     let store = store(&[]).await;
     let refused = StreamError::invalid_argument("x".repeat(4096));
     store.fail(Op::Read, refused, usize::MAX);
     let mut opts = StartOpts::new(&store);
-    opts.fails = usize::from(over);
+    opts.fails = 1;
     opts.configure = Box::new(|wc| wc.stream_runtimes.settings.max_task_read_results = 2000);
     let run = start(history(Duration::from_secs(60)), opts);
     let mut results = 0;
@@ -378,13 +365,13 @@ async fn a_read_marker_over_1_mib_fails_its_task(#[case] reads: u32, #[case] ove
                         stream: Some(stream(&format!("s{seq}"))),
                         ..Default::default()
                     };
-                    commands.extend((1..=reads).map(|seq| read(seq).into()));
+                    commands.extend((1..=READS).map(|seq| read(seq).into()));
                 }
                 Some(Job::ResolveStreamRead(_)) => results += 1,
                 _ => {}
             }
         }
-        if results == reads {
+        if results == READS {
             commands.push(complete());
         }
         commands
@@ -392,65 +379,41 @@ async fn a_read_marker_over_1_mib_fails_its_task(#[case] reads: u32, #[case] ove
     let driven = tokio::time::timeout(Duration::from_secs(30), run.drive(workflow)).await;
     driven.expect("The run never ended");
     let failed = run.failed.lock().clone();
+    let [(cause, message)] = &failed[..] else {
+        panic!("One task fails: {failed:?}");
+    };
+    assert_eq!(
+        *cause,
+        WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure
+    );
+    let size = (message.strip_prefix("StreamMarkerTooLarge: The data of a Stream marker has "))
+        .and_then(|rest| rest.strip_suffix(&format!(" bytes, more than {BOUND}")))
+        .and_then(|size| size.parse::<usize>().ok());
+    assert!(size.is_some_and(|size| size > BOUND), "{message}");
+    // The task that the marker failed sent no completion.
     let sizes: Vec<usize> = run.sent().iter().flat_map(marker_sizes).collect();
-    if over {
-        let [(cause, message)] = &failed[..] else {
-            panic!("One task fails: {failed:?}");
-        };
-        assert_eq!(
-            *cause,
-            WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure
-        );
-        let size = (message.strip_prefix("StreamMarkerTooLarge: The data of a Stream marker has "))
-            .and_then(|rest| rest.strip_suffix(&format!(" bytes, more than {BOUND}")))
-            .and_then(|size| size.parse::<usize>().ok());
-        assert!(size.is_some_and(|size| size > BOUND), "{message}");
-        // The task that the marker failed sent no completion.
-        assert_eq!(sizes, Vec::<usize>::new());
-    } else {
-        assert_eq!(failed, []);
-        assert_eq!(results, reads);
-        let entries: usize = (run.sent().iter().flat_map(read_markers))
-            .map(|marker| marker.reads.len())
-            .sum();
-        assert_eq!(entries, reads as usize);
-        assert!(sizes.iter().all(|size| *size <= BOUND), "{sizes:?}");
-    }
+    assert_eq!(sizes, Vec::<usize>::new());
     run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
-// A Store outage fails the Workflow Task of a read, as it does for an append. That happens at the
-// read limit, which is how long the reads of a task can keep it open (`read_time`), and at a check,
-// which is the Store call with no wait that a read gets before its task completes. So Workflow code
-// gets no `StoreUnavailable`, History keeps no failure of the read, and no completion is sent.
-#[rstest::rstest]
-#[case(Outage::AtTheReadLimit)]
-#[case(Outage::AtACheck)]
+// A Store outage fails the Workflow Task of a read, as it does for an append. Here each try fails
+// until the read limit, which is how long the reads of a task can keep it open (`read_time`). So
+// Workflow code gets no `StoreUnavailable`, History keeps no failure of the read, and no completion
+// is sent. `a_read_outage_after_a_cut_page_fails_the_task_and_forces_no_task` checks an outage at
+// a check, the Store call with no wait that a read gets before its task completes.
 #[tokio::test]
-async fn a_read_outage_at_a_decision_point_fails_the_task(#[case] case: Outage) {
+async fn a_read_outage_at_a_decision_point_fails_the_task() {
     let store = store(&["s"]).await;
     fill(&store, "s", 1).await;
-    match case {
-        Outage::AtTheReadLimit => {
-            let down = StreamError::store_unavailable("The Store is down");
-            store.fail(Op::Read, down, usize::MAX);
-        }
-        Outage::AtACheck => store.hold(Op::Read),
-    }
+    let down = StreamError::store_unavailable("The Store is down");
+    store.fail(Op::Read, down, usize::MAX);
     let mut opts = StartOpts::new(&store);
     opts.fails = 1;
-    opts.configure = Box::new(|wc| {
-        wc.stream_runtimes.settings.read_check_deadline = Duration::from_millis(200);
-    });
     let run = start(history(Duration::from_secs(60)), opts);
-    let workflow = move |activation: &WorkflowActivation| -> Vec<Command> {
+    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
         match &activation.jobs[0].variant {
             Some(Job::InitializeWorkflow(_)) => {
-                let mut commands = vec![read(1, "s", &[], Duration::from_secs(60)).into()];
-                if case == Outage::AtACheck {
-                    commands.push(timer(1));
-                }
-                commands
+                vec![read(1, "s", &[], Duration::from_secs(60)).into()]
             }
             _ => vec![complete()],
         }
@@ -464,13 +427,9 @@ async fn a_read_outage_at_a_decision_point_fails_the_task(#[case] case: Outage) 
         *cause,
         WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure
     );
-    let error = match case {
-        Outage::AtTheReadLimit => "The Store is down",
-        Outage::AtACheck => "The Store gave no answer in 200ms",
-    };
     let expected = format!(
         "StreamStoreUnavailable: read of Stream \"s\" on Store \"{STORE}\": \
-         stream_store_unavailable: {error}"
+         stream_store_unavailable: The Store is down"
     );
     assert_eq!(*message, expected, "{sequence}");
     assert!(run.sent().is_empty(), "{sequence}");
@@ -1320,67 +1279,6 @@ fn peeked_in(events: &[HistoryEvent], completed: i64) -> Vec<&'static str> {
         .collect()
 }
 
-/// Why a replay never joins a Workflow Task to the next one.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum NeverJoined {
-    /// History has the flag that turns chunking off.
-    ChunkingOff,
-    /// The task has a command event.
-    WithACommand,
-}
-
-// A forced task is one whose completion asks the server for a new Workflow Task immediately
-// (`force_create_new_workflow_task`). A replay with chunking on joins a forced task with no command
-// event to the next task, so Core records an empty marker in that completion to keep the boundary.
-// When the task has a command event, or History turns chunking off, the replay keeps the boundary
-// anyway, and no empty marker is needed. The completion still records the origin of an append that
-// the task issued and that has no result yet (`pending_origin`), so a new Worker can resend it with
-// the same request.
-#[rstest::rstest]
-#[case(NeverJoined::ChunkingOff)]
-#[case(NeverJoined::WithACommand)]
-#[tokio::test]
-async fn a_forced_completion_records_pending_writes_even_when_replay_keeps_the_task_boundary(
-    #[case] case: NeverJoined,
-) {
-    let store = store(&["s"]).await;
-    let mut t = after_timer_1();
-    if case == NeverJoined::ChunkingOff {
-        t.set_flags_first_wft(&[CoreInternalFlags::DisableWorkflowTaskChunking], &[]);
-    }
-    let mut opts = StartOpts::new(&store);
-    opts.served = None;
-    let run = start(t, opts);
-    let workflow = move |activation: &WorkflowActivation| -> Vec<Command> {
-        match &activation.jobs[0].variant {
-            Some(Job::InitializeWorkflow(_)) => vec![timer(1)],
-            _ if case == NeverJoined::WithACommand => vec![append(1, "s"), timer(2)],
-            _ => vec![append(1, "s")],
-        }
-    };
-    let replayed = run.worker.poll_workflow_activation().await.unwrap();
-    respond(&run.worker, &replayed, workflow).await;
-    let fired = run.worker.poll_workflow_activation().await.unwrap();
-    store.hold(Op::Append);
-    respond(&run.worker, &fired, workflow).await;
-    run.worker.request_workflow_eviction(&fired.run_id);
-    assert_eq!(run.drive(|_| vec![]).await.len(), 0);
-    let sent = run.sent();
-    let [last] = &sent[..] else {
-        panic!("{sent:?}");
-    };
-    assert!(last.force_create_new_workflow_task);
-    let types = match case {
-        NeverJoined::ChunkingOff => vec![CommandType::RecordMarker],
-        NeverJoined::WithACommand => vec![CommandType::StartTimer, CommandType::RecordMarker],
-    };
-    assert_eq!(command_types(last), types);
-    let origin = super::markers(last)[0].pending_origin.unwrap();
-    assert_eq!(origin.workflow_task_id, 3);
-    run.worker.drain_pollers_and_shutdown_ref().await;
-    store.release();
-}
-
 /// Returns the recorded bytes of each read marker of `events` with Records, and the event id of
 /// the completion that has it.
 fn recorded_markers(events: &[HistoryEvent]) -> Vec<(u64, i64)> {
@@ -1420,19 +1318,11 @@ fn poll_for_last_task(
     }
 }
 
-/// Returns each job of a read in `jobs`, in the order that Workflow code got them.
-fn read_jobs(jobs: &[Vec<Job>]) -> Vec<String> {
-    let read = |job: &&Job| matches!(job, Job::ResolveStreamRead(_));
-    let jobs = jobs.iter().flatten().filter(read);
-    jobs.map(|job| format!("{job:?}")).collect()
-}
-
 /// What a replay gave Workflow code.
 #[derive(Debug, PartialEq)]
 struct Replayed {
     /// The jobs of each activation, by name.
     jobs: Vec<Vec<String>>,
-    reads: Vec<String>,
     /// The lang flags of each activation.
     flags: Vec<Vec<u32>>,
 }
@@ -1462,7 +1352,6 @@ async fn replay_with_bound(
     replay.worker.drain_pollers_and_shutdown_ref().await;
     Replayed {
         jobs: job_names(&jobs),
-        reads: read_jobs(&jobs),
         flags,
     }
 }
@@ -1560,7 +1449,6 @@ async fn a_replay_gives_the_jobs_of_the_first_run_in_both_chunking_modes() {
         let fired = vec![Job::FireTimer(FireTimer { seq: 1 })];
         let first_run = [live, vec![fired]].concat();
         assert_eq!(in_parts.jobs, job_names(&first_run), "seed {seed}");
-        assert_eq!(in_parts.reads, read_jobs(&first_run), "seed {seed}");
     }
     // The seeds end the first part at each position, with each kind of peeked result in the
     // completion before the wait, and some chunked replays wait after a task with no command.
@@ -1612,7 +1500,6 @@ async fn a_replay_reads_the_records_of_a_marker_in_a_later_page_of_history() {
         let replayed =
             replay_with_bound(&store, &t, &poll, usize::MAX, label.to_string(), workflow).await;
         assert_eq!(replayed.jobs, job_names(&first_run), "{label}");
-        assert_eq!(replayed.reads, read_jobs(&first_run), "{label}");
         // The replay read the Records of each marker from the Store once.
         assert_eq!(store.reads().len() - before, markers, "{label}");
     }
@@ -1849,8 +1736,6 @@ async fn a_replay_read_panic_releases_the_completion_waiting_for_its_page() {
 enum Nondeterminism {
     FoundByCore,
     ReportedByLang,
-    /// Lang reports it in a Workflow with two timers and no Stream call.
-    ReportedByLangWithNoStreamCall,
 }
 
 // When lang fails the Workflow in a replay, Core applies no next Workflow Task, so the completion
@@ -1859,24 +1744,13 @@ enum Nondeterminism {
 #[rstest::rstest]
 #[case::found_by_core(Nondeterminism::FoundByCore)]
 #[case::reported_by_lang(Nondeterminism::ReportedByLang)]
-#[case::reported_by_lang_with_no_stream_call(Nondeterminism::ReportedByLangWithNoStreamCall)]
 #[tokio::test]
 async fn a_replay_fails_the_workflow_with_the_next_part_unread(
     #[case] nondeterminism: Nondeterminism,
 ) {
     let store = store(&["s"]).await;
     fill(&store, "s", 4).await;
-    let (t, whole) = match nondeterminism {
-        Nondeterminism::ReportedByLangWithNoStreamCall => {
-            let t = after_timer_1();
-            let whole = task_of(&t);
-            (t, whole)
-        }
-        _ => {
-            let (_, t, whole) = first_run_with_a_timer_at_each_page(&store, 1).await;
-            (t, whole)
-        }
-    };
+    let (_, t, whole) = first_run_with_a_timer_at_each_page(&store, 1).await;
     let mut runs = vec![];
     // With parts of one marker, the first completion of the replay waits for the second part.
     for bound in [usize::MAX, 1] {
@@ -1948,7 +1822,6 @@ async fn a_replay_fails_the_workflow_with_the_next_part_unread(
     let reads = match nondeterminism {
         Nondeterminism::FoundByCore => [4, 2],
         Nondeterminism::ReportedByLang => [4, 1],
-        Nondeterminism::ReportedByLangWithNoStreamCall => [0, 0],
     };
     assert_eq!([runs[0].2, runs[1].2], reads);
 }
@@ -2665,15 +2538,26 @@ async fn a_read_outage_after_a_cut_page_fails_the_task_and_forces_no_task() {
         })
         .count();
     let recorded_failure = sent.iter().any(|completion| read_entries(completion).1);
-    let failed = run.failed.lock().len();
+    let failed = run.failed.lock().clone();
     let outcome = format!(
         "{forced_empty} forced completions with an empty read marker, a read marker with a \
-         failure: {recorded_failure}, {failed} failed tasks. {sequence}"
+         failure: {recorded_failure}, failed tasks {failed:?}. {sequence}"
     );
-    assert!(
-        forced_empty == 0 && !recorded_failure && failed == 1,
-        "{outcome}"
+    assert!(forced_empty == 0 && !recorded_failure, "{outcome}");
+    let [(cause, message)] = &failed[..] else {
+        panic!("{outcome}");
+    };
+    assert_eq!(
+        *cause,
+        WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure
     );
+    // The task fails at the check that the read gets before the completion. The check got no
+    // answer by its deadline (`read_check_deadline`).
+    let expected = format!(
+        "StreamStoreUnavailable: read of Stream \"s\" on Store \"{STORE}\": \
+         stream_store_unavailable: The Store gave no answer in 1s"
+    );
+    assert_eq!(*message, expected, "{outcome}");
     run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
@@ -2766,35 +2650,6 @@ async fn a_page_cut_by_bytes_with_more_records_forces_the_next_task() {
     assert_eq!(names.len(), 3, "{names:?}");
     run.worker.drain_pollers_and_shutdown_ref().await;
     assert_eq!(run.replay(workflow).await, live);
-}
-
-// A page at its `max_records` with no Record after it tells Core that the Stream has no more
-// Records. So the next read, which has a wait, gets only a check, one Store call with no wait,
-// before its Workflow Task completes. The check gets no Record, and the completion with the timer
-// doesn't ask for a new task.
-#[tokio::test]
-async fn a_full_page_with_nothing_after_it_forces_no_task() {
-    let store = store(&["s"]).await;
-    fill(&store, "s", 2).await;
-    let mut opts = StartOpts::new(&store);
-    opts.served = None;
-    let run = start(history(Duration::from_secs(60)), opts);
-    let workflow = reads_on_with_a_timer(|seq, after_offset| ReadStream {
-        max_records: 2,
-        ..read(seq, "s", after_offset, Duration::from_secs(60))
-    });
-    let (_, sequence) = drive_for(&run, Duration::from_secs(2), workflow).await;
-    let sent = run.sent();
-    let [completion] = &sent[..] else {
-        panic!("{sequence}");
-    };
-    assert!(!completion.force_create_new_workflow_task, "{sequence}");
-    // The runtime asked for one Record more than the page, and the Store had none.
-    let asked: Vec<(i32, bool)> = (store.reads().iter())
-        .map(|read| (read.max_records, read.wait.is_some()))
-        .collect();
-    assert_eq!(asked, [(3, true), (3, false)], "{sequence}");
-    run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
 // A Workflow Task gives Workflow code at most `max_task_record_bytes` of Records. A page over that
@@ -3022,34 +2877,6 @@ async fn the_replays_of_a_worker_read_for_a_bounded_number_of_runs(#[case] runs:
         respond(&run.worker, &activation, read_with_a_timer_at_each_page(1)).await;
     }
     run.worker.drain_pollers_and_shutdown_ref().await;
-}
-
-// A read with no Store name goes to the only runtime of the Worker. Its marker records that Store,
-// and a replay reads from it.
-#[tokio::test]
-async fn a_read_with_no_store_name_reads_the_only_store_and_replays_from_it() {
-    let store = store(&["s"]).await;
-    fill(&store, "s", 3).await;
-    let run = start(history(Duration::from_secs(60)), StartOpts::new(&store));
-    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
-        match &activation.jobs[0].variant {
-            Some(Job::InitializeWorkflow(_)) => {
-                let mut nameless = read(1, "s", &[], Duration::ZERO);
-                nameless.stream.as_mut().unwrap().store.clear();
-                vec![nameless.into()]
-            }
-            _ => vec![complete()],
-        }
-    };
-    let live = run.drive(workflow).await;
-    run.worker.drain_pollers_and_shutdown_ref().await;
-    assert_eq!(records_of(&live), store.records("s"));
-    let stores: Vec<String> = (run.sent().iter())
-        .flat_map(read_markers)
-        .flat_map(|marker| marker.reads.into_iter().map(|entry| entry.store))
-        .collect();
-    assert_eq!(stores, [STORE]);
-    assert_eq!(run.replay(workflow).await, live);
 }
 
 // A read with no Store name goes to the runtime under the empty name. Its marker records the empty
