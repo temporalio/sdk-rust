@@ -1,6 +1,11 @@
-//! Reads the Records of History's read entries again for a replay. The entry of a read has only a
-//! count and a digest, so the replay reads that many Records after the entry's offset and checks
-//! them against the digest.
+//! Reads the Records that a replay gives Workflow code.
+//!
+//! A read marker in History has no Records. For each page it has the offset that the page starts
+//! after, the number of Records and a digest. A replay reads that many Records from the Store
+//! again and checks them against the digest, before the machines give the page to Workflow code.
+//!
+//! A History can have more Records than fit in memory. So a replay reads them a part at a time,
+//! and reads the next part only when Workflow code has the part before it.
 
 use super::{
     StreamRuntimes,
@@ -46,7 +51,8 @@ use tracing::debug;
 /// Why a replay can't give Workflow code the Records of a read entry.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ReplayError {
-    /// The Store has fewer Records after the entry's offset than the first run got, or other ones.
+    /// The Store no longer has the Records that the first run got. It has fewer Records after the
+    /// offset of the entry, or other ones.
     Gone(String),
     /// The Store gave no answer, or this Worker can't read from it, so another attempt may still
     /// read the Records.
@@ -56,18 +62,20 @@ pub(crate) enum ReplayError {
 }
 
 /// The Records that a replay read for the read entries of one marker, by the index of each entry.
-/// An entry with no Records has no result.
+/// An entry that needs no Records, such as a failure, has `None`.
 pub(crate) type MarkerReads = Vec<Option<Result<Vec<StreamRecord>, ReplayError>>>;
 
 /// The Records that a replay read for the markers of a History, by the event id of each marker.
 #[derive(Debug, Default)]
 pub(crate) struct ReplayReads {
     pub(crate) reads: HashMap<i64, MarkerReads>,
+    /// The event id of the first read marker whose Records the replay hasn't read yet.
     pub(crate) unread: Option<i64>,
 }
 
 impl ReplayReads {
-    // A replay must load marker Records before the machines can apply their History page.
+    /// Returns true if `update` has a read marker and no Records for it yet. A replay must read
+    /// them before the machines apply the events.
     pub(crate) fn needed_by(update: &HistoryUpdate) -> bool {
         update.stream_reads.is_none() && update.get_events().iter().any(is_read_marker)
     }
@@ -104,6 +112,7 @@ pub(in crate::worker::workflow) enum StreamRecordsReq {
     NewRun(Box<PermittedWFT>, Arc<HistfetchRC>),
     /// The next part, for a completion of the run that waits for it.
     NextPart(Box<NextPageReq>, Arc<HistfetchRC>),
+    /// The first part of a new page of History, for a completion of the run that waits for it.
     HistoryPage(Box<NextPageReq>, HistoryUpdate, Arc<HistfetchRC>),
 }
 
