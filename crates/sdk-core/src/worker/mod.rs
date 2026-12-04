@@ -110,7 +110,7 @@ use temporalio_common::{
     telemetry::metrics::TemporalMeter,
     worker::WorkerTaskTypes,
 };
-use tokio::sync::{Notify, OnceCell, mpsc::unbounded_channel, watch};
+use tokio::sync::{Notify, mpsc::unbounded_channel, watch};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tracing::Subscriber;
@@ -466,8 +466,6 @@ pub struct Worker {
     status: Arc<RwLock<WorkerStatus>>,
     /// Capabilities from the namespace description shared by workers on this connection.
     capabilities: Arc<NamespaceCapabilities>,
-    /// Startup coordination only; the poll request still checks the current control queue.
-    workflow_task_lease_startup: OnceCell<()>,
     /// Handle for the spawned ShutdownWorker RPC task, awaited during shutdown.
     shutdown_rpc_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -936,6 +934,7 @@ impl Worker {
         let worker_shutdown_token = shutdown_token.clone();
         let worker_local_act_mgr = local_act_mgr.clone();
         let worker_capabilities = capabilities.clone();
+        let poller_registrator = client_worker_registrator.clone();
 
         // Build the poller-dependent subsystems lazily. This closure runs once, after namespace
         // capabilities have been fetched (see `Worker::validate`), so the effective poller behavior
@@ -957,6 +956,30 @@ impl Worker {
                                 capabilities.clone(),
                             )
                             .boxed();
+                            let stream = if config.use_workflow_task_lease
+                                && poller_registrator.heartbeat_enabled()
+                            {
+                                let poller_registrator = poller_registrator.clone();
+                                let client = client.clone();
+                                let capabilities = capabilities.clone();
+                                let shutdown_token = shutdown_token.clone();
+                                // Gate only network polls. An eager task is already running on
+                                // the server and must not wait for lease startup.
+                                stream::once(async move {
+                                    poller_registrator
+                                        .wait_for_workflow_task_lease_startup(
+                                            &client,
+                                            &capabilities,
+                                            &shutdown_token,
+                                        )
+                                        .await;
+                                    stream
+                                })
+                                .flatten()
+                                .boxed()
+                            } else {
+                                stream
+                            };
                             let stream = if !client.is_mock() {
                                 // Some replay tests combine a mock client with real pollers,
                                 // and they don't need to use the external stream
@@ -1186,7 +1209,6 @@ impl Worker {
             client_worker_registrator,
             status: worker_status,
             capabilities: worker_capabilities,
-            workflow_task_lease_startup: OnceCell::new(),
             shutdown_rpc_handle: Mutex::new(None),
         })
     }
@@ -1203,46 +1225,6 @@ impl Worker {
                 .workers()
                 .request_heartbeat(&self.config.namespace);
         }
-    }
-
-    async fn wait_for_workflow_task_lease_startup(&self) {
-        if !self.config.use_workflow_task_lease || !self.config.task_types.enable_workflows {
-            return;
-        }
-        let Some(heartbeats) = self.client_worker_registrator.heartbeat_manager.as_ref() else {
-            return;
-        };
-        self.workflow_task_lease_startup
-            .get_or_init(|| async {
-                let startup = async {
-                    if self
-                        .capabilities
-                        .description
-                        .resolve(|| self.client.describe_namespace())
-                        .await
-                        .is_ok()
-                        && self
-                            .capabilities
-                            .capabilities()
-                            .is_some_and(|capabilities| {
-                                capabilities.worker_heartbeats && capabilities.worker_commands
-                            })
-                    {
-                        // The shared heartbeat sender starts the control poller before sending
-                        // heartbeats. If control setup failed, the poll proceeds without a lease.
-                        heartbeats.wait_for_first_ack().await;
-                    }
-                };
-                tokio::select! {
-                    _ = self.shutdown_token.cancelled() => {}
-                    result = tokio::time::timeout(Duration::from_secs(5), startup) => {
-                        if result.is_err() {
-                            debug!("Worker lease startup did not become ready before polling");
-                        }
-                    }
-                }
-            })
-            .await;
     }
 
     /// Initiates async shutdown procedure, eventually ceases all polling of the server and shuts
@@ -1612,7 +1594,6 @@ impl Worker {
     #[instrument(skip(self), fields(run_id, workflow_id, task_queue=%self.config.task_queue))]
     pub async fn poll_workflow_activation(&self) -> Result<WorkflowActivation, PollError> {
         self.mark_started();
-        self.wait_for_workflow_task_lease_startup().await;
         match self.task_subsystems.workflows.as_ref() {
             Some(workflows) => {
                 let r = workflows.next_workflow_activation().await;
@@ -2359,6 +2340,42 @@ struct ClientWorkerRegistrator {
     namespace_description: Arc<NamespaceDescriptionSource>,
     shared_namespace_worker: bool,
     task_types: WorkerTaskTypes,
+}
+
+impl ClientWorkerRegistrator {
+    async fn wait_for_workflow_task_lease_startup(
+        &self,
+        client: &Arc<dyn WorkerClient>,
+        capabilities: &NamespaceCapabilities,
+        shutdown_token: &CancellationToken,
+    ) {
+        let Some(heartbeats) = self.heartbeat_manager.as_ref() else {
+            return;
+        };
+        let startup = async {
+            if capabilities
+                .description
+                .resolve(|| client.describe_namespace())
+                .await
+                .is_ok()
+                && capabilities
+                    .capabilities()
+                    .is_some_and(|caps| caps.worker_heartbeats && caps.worker_commands)
+            {
+                // The shared heartbeat sender starts the control poller before sending
+                // heartbeats. If control setup failed, the poll proceeds without a lease.
+                heartbeats.wait_for_first_ack().await;
+            }
+        };
+        tokio::select! {
+            _ = shutdown_token.cancelled() => {}
+            result = tokio::time::timeout(Duration::from_secs(5), startup) => {
+                if result.is_err() {
+                    debug!("Worker lease startup did not become ready before polling");
+                }
+            }
+        }
+    }
 }
 
 impl ClientWorker for ClientWorkerRegistrator {
