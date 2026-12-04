@@ -16,13 +16,7 @@ readme = "README.md"
 all-features = true
 
 [features]
-default = ["tls-ring"]
-tls-ring = [
-  "temporalio-client/tls-ring",
-  "temporalio-common/tls-ring",
-  "opentelemetry-otlp?/tls-ring",
-  "tonic?/tls-ring",
-]
+default = ["tls-aws-lc"]
 tls-aws-lc = [
   "temporalio-client/tls-aws-lc",
   "temporalio-common/tls-aws-lc",

@@ -41,9 +41,9 @@ and an optional TOML file. File lookup order is `TEMPORAL_CONFIG_FILE`,
 error. `TEMPORAL_TASK_QUEUE` supplies the queue when the initial Worker options have an empty queue.
 Use `client_options` for explicit connection/client options.
 
-TLS uses ring by default. To select AWS-LC instead, disable default features and enable
-`tls-aws-lc`. The selected provider applies to both Temporal connections and the optional
-OpenTelemetry integration.
+TLS uses AWS-LC and prefers the hybrid post-quantum `X25519MLKEM768` key exchange, with
+classical fallback for compatibility. This applies to both Temporal connections and the
+optional OpenTelemetry integration.
 
 ## Versioning and defaults
 

@@ -41,6 +41,10 @@ relevant information.
   a validating `StreamRuntime` and `StoreLimits` for checking batches before dispatch.
 
 ### Changed
+* TLS now uses AWS-LC and prefers `X25519MLKEM768` hybrid post-quantum key exchange, with
+  classical fallback for compatibility. Building an SDK's native bridge from source requires a
+  native C/C++ toolchain; prebuilt SDK packages do not require these build tools.
+* [lang-internal] Removed the `tls-ring` Cargo feature; bridges must select `tls-aws-lc`.
 * The error logged when worker shutdown times out waiting for slots to be released now names the
   task queue and how many workflow, activity, and local activity slots were still held.
 

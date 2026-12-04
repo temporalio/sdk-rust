@@ -16,16 +16,9 @@ rust-version = "1.88.0"
 [lib]
 
 [features]
-default = ["envconfig", "prometheus", "tls-ring"]
+default = ["envconfig", "prometheus", "tls-aws-lc"]
 # Only controls adoption; recorded history must replay consistently in every build.
 disable_workflow_task_chunking = []
-tls-ring = [
-  "temporalio-client/tls-ring",
-  "temporalio-common/tls-ring",
-  "opentelemetry-otlp?/tls-ring",
-  "reqwest?/rustls-no-provider",
-  "tonic/tls-native-roots",
-]
 tls-aws-lc = [
   "temporalio-client/tls-aws-lc",
   "temporalio-common/tls-aws-lc",
