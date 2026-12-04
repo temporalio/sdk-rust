@@ -28,6 +28,7 @@ use crate::{
             LocalResolution, OutgoingJob, ProtoCommandExt, RunBasics, WFCommand, WFCommandVariant,
             WFMachinesError, WorkflowStartedInfo, fatal,
             history_update::NextWFT,
+            local_execution::LocalMetadata,
             machines::{
                 HistEventData,
                 activity_state_machine::ActivityMachine,
@@ -536,10 +537,14 @@ impl WorkflowMachines {
         (*self.observed_internal_flags)
             .borrow_mut()
             .write_all_known();
+        self.pending_commands().cloned()
+    }
+
+    pub(crate) fn pending_commands(&self) -> impl Iterator<Item = &ProtoCommand> {
         self.commands
             .iter()
             .filter(|c| !self.machine(c.machine).is_final_state())
-            .map(|c| c.command.clone())
+            .map(|c| &c.command)
     }
 
     pub(crate) fn local_timer_commands(
@@ -547,7 +552,10 @@ impl WorkflowMachines {
     ) -> Option<Vec<(u32, std::time::Duration, ProtoCommand)>> {
         self.commands
             .iter()
-            .filter(|command| !self.machine(command.machine).is_final_state())
+            .filter(|command| {
+                !self.machine(command.machine).is_final_state()
+                    && LocalMetadata::from_command(&command.command).is_none()
+            })
             .map(|command| {
                 if let Machines::TimerMachine(timer) = self.machine(command.machine)
                     && matches!(
@@ -567,7 +575,10 @@ impl WorkflowMachines {
     pub(crate) fn local_activity_commands(&self) -> Option<Vec<(ScheduleActivity, ProtoCommand)>> {
         self.commands
             .iter()
-            .filter(|command| !self.machine(command.machine).is_final_state())
+            .filter(|command| {
+                !self.machine(command.machine).is_final_state()
+                    && LocalMetadata::from_command(&command.command).is_none()
+            })
             .map(
                 |command| match (self.machine(command.machine), &command.command.attributes) {
                     (
@@ -831,7 +842,12 @@ impl WorkflowMachines {
             }
         };
         let num_events_to_process = events.len();
-        if num_events_to_process > 0 {
+        if num_events_to_process > 0
+            && (!self.last_history_from_server.ordered_format
+                || events
+                    .iter()
+                    .any(|e| e.event_type() == EventType::WorkflowTaskStarted))
+        {
             self.local_activity_data.wft_applied();
         }
 
@@ -1047,7 +1063,7 @@ impl WorkflowMachines {
                     workflow_activation_job::Variant::NotifyHasPatch(NotifyHasPatch { patch_id })
                         .into(),
                 );
-            } else if e.is_local_activity_marker() {
+            } else if e.is_local_activity_marker() && !e.is_ordered_local_activity_result() {
                 if let Some(la_dat) = e.clone().into_local_activity_marker_details() {
                     delayed_actions.push(DelayedAction::LocalActivityMarker(Box::new(la_dat)));
                 } else {
@@ -1223,6 +1239,20 @@ impl WorkflowMachines {
                 .ok_or_else(|| fatal!("Local activity marker was unparsable: {event:?}"))?;
             let cmdid = CommandID::LocalActivity(deets.seq);
             let mkey = self.get_machine_key(cmdid)?;
+            if self.last_history_from_server.ordered_format
+                && event.is_ordered_local_activity_result()
+                && let Machines::LocalActivityMachine(lam) = self.machine_mut(mkey)
+                && lam.will_accept_resolve_marker()
+            {
+                // The ordered prefix is split at results, so replay can resolve this marker
+                // here without looking ahead or applying the next command block too early.
+                let data = event
+                    .clone()
+                    .into_local_activity_marker_details()
+                    .ok_or_else(|| fatal!("Local activity marker was unparsable: {event:?}"))?;
+                let responses = lam.try_resolve_with_dat(data.into())?;
+                self.process_machine_responses(mkey, responses)?;
+            }
             if let Machines::LocalActivityMachine(lam) = self.machine(mkey) {
                 if lam.marker_should_get_special_handling()? {
                     self.submachine_handle_event(mkey, event_dat)?;

@@ -180,6 +180,8 @@ pub(crate) trait HistoryEventExt {
     fn get_patch_marker_details(&self) -> Option<(String, bool)>;
     /// If this history event represents a local activity marker, return true.
     fn is_local_activity_marker(&self) -> bool;
+    /// Whether the marker is in the ordered prefix before its Workflow Task completion.
+    fn is_ordered_local_activity_result(&self) -> bool;
     /// If this history event represents a local activity marker, return the marker id info.
     /// Returns `None` if it is any other kind of event or marker or the data is invalid.
     fn extract_local_activity_marker_data(&self) -> Option<LocalActivityMarkerData>;
@@ -215,6 +217,15 @@ impl HistoryEventExt for HistoryEvent {
             );
         }
         false
+    }
+
+    fn is_ordered_local_activity_result(&self) -> bool {
+        matches!(
+            &self.attributes,
+            Some(history_event::Attributes::MarkerRecordedEventAttributes(attrs))
+                if attrs.marker_name == LOCAL_ACTIVITY_MARKER_NAME
+                    && attrs.workflow_task_completed_event_id > self.event_id
+        )
     }
 
     fn extract_local_activity_marker_data(&self) -> Option<LocalActivityMarkerData> {

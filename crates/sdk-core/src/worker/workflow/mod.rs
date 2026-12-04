@@ -49,7 +49,7 @@ use futures_util::{
     Stream, StreamExt,
     future::abortable,
     stream,
-    stream::{BoxStream, PollNext},
+    stream::{BoxStream, FuturesUnordered, PollNext},
 };
 use itertools::Itertools;
 use prost_types::TimestampError;
@@ -65,7 +65,10 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime},
 };
-use temporalio_client::{MESSAGE_TOO_LARGE_KEY, worker::WorkflowTaskNotificationCallback};
+use temporalio_client::{
+    MESSAGE_TOO_LARGE_KEY,
+    worker::{CancelActivityCallback, WorkflowTaskNotificationCallback},
+};
 use temporalio_common::{
     payload_limits::PayloadLimitViolation,
     protos::{
@@ -165,6 +168,7 @@ struct PrecommitActivityRoute {
     scheduled_command_position: i64,
     optimistic_scheduled_event_id: i64,
     cancel_request: Option<(i64, i64)>,
+    push_cancel_requested: bool,
     started_offset: Duration,
     workflow_task_started: Instant,
     workflow_task_budget: Duration,
@@ -458,6 +462,7 @@ impl Workflows {
                         0
                     };
                 let mut maybe_record_terminal_metric = detect_terminal_command(&commands);
+                let closes_workflow = maybe_record_terminal_metric.is_some();
                 let ordered = checkpoint.is_some();
                 let (commands_and_events, pending_activities) = if let Some(checkpoint) = checkpoint
                 {
@@ -574,10 +579,21 @@ impl Workflows {
                                     eager_activities.push(activity);
                                 }
                             }
-                            self.precommit_activities.lock().retain(|_, route| {
-                                route.run_id != run_id
-                                    || route.workflow_task_token != task_token
-                                    || !matches!(route.phase, PrecommitActivityPhase::IdleRetry)
+                            self.precommit_activities.lock().retain(|token, route| {
+                                if route.workflow_task_token != task_token {
+                                    return true;
+                                }
+                                match route.phase {
+                                    PrecommitActivityPhase::IdleRetry => false,
+                                    // A successful close has no pending work to adopt.
+                                    PrecommitActivityPhase::Flushing if closes_workflow => {
+                                        if let Some(handle) = self.activity_tasks_handle.as_ref() {
+                                            handle.cancel_speculative_activity(token.clone(), true);
+                                        }
+                                        false
+                                    }
+                                    _ => true,
+                                }
                             });
                             self.handle_eager_activities(reserved_act_permits, eager_activities);
                         }
@@ -982,6 +998,75 @@ impl Workflows {
                 .ok()?;
             Some(receiver)
         })
+    }
+
+    pub(super) fn prepare_precommit_activity_start(&self, task_token: &TaskToken) -> bool {
+        let routes = self.precommit_activities.lock();
+        let Some(route) = routes.get(task_token) else {
+            return false;
+        };
+        // A push can race the first Activity poll. Requeue it now that the poller tracks the start.
+        if route.push_cancel_requested
+            && let Some(handle) = &self.activity_tasks_handle
+        {
+            handle.cancel_speculative_activity(task_token.clone(), false);
+        }
+        true
+    }
+
+    pub(super) fn cancel_adopted_activity_callback(&self) -> Option<CancelActivityCallback> {
+        let handle = self.activity_tasks_handle.clone()?;
+        let routes = self.precommit_activities.clone();
+        let shutdown = self.shutdown_token.clone();
+        Some(Arc::new(move |server_token| {
+            let mut routes_guard = routes.lock();
+            if let Some((local_token, route)) = routes_guard
+                .iter_mut()
+                .find(|(_, route)| matches!(&route.phase, PrecommitActivityPhase::Bound(token) if *token == server_token))
+            {
+                route.push_cancel_requested = true;
+                handle.cancel_speculative_activity(local_token.clone(), false);
+                return true;
+            }
+            // History can push a cancel after committing adoption but before replying to Core.
+            let waiting: Vec<_> = routes_guard
+                .iter()
+                .filter(|(_, route)| matches!(route.phase, PrecommitActivityPhase::Flushing))
+                .map(|(local_token, route)| (local_token.clone(), route.token_binding.subscribe()))
+                .collect();
+            drop(routes_guard);
+            if !waiting.is_empty() {
+                let routes = routes.clone();
+                let handle = handle.clone();
+                let shutdown = shutdown.clone();
+                tokio::spawn(async move {
+                    let mut bindings: FuturesUnordered<_> = waiting
+                        .into_iter()
+                        .map(|(local_token, mut binding)| async move {
+                            let token = binding.wait_for(Option::is_some).await.ok()?.clone()?;
+                            Some((local_token, token))
+                        })
+                        .collect();
+                    loop {
+                        tokio::select! {
+                            _ = shutdown.cancelled() => return,
+                            result = bindings.next() => match result {
+                                Some(Some((local_token, token))) if token == server_token => {
+                                    if let Some(route) = routes.lock().get_mut(&local_token) {
+                                        route.push_cancel_requested = true;
+                                        handle.cancel_speculative_activity(local_token, false);
+                                    }
+                                    return;
+                                }
+                                Some(_) => {}
+                                None => return,
+                            },
+                        }
+                    }
+                });
+            }
+            false
+        }))
     }
 
     pub(super) async fn route_precommit_activity_completion(

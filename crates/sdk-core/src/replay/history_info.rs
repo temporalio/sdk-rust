@@ -1,12 +1,17 @@
 use anyhow::{anyhow, bail};
 use rand::random;
 use std::borrow::Cow;
-use temporalio_common::protos::temporal::api::{
-    common::v1::WorkflowType,
-    enums::v1::{EventType, TaskQueueKind, WorkflowHistoryFormat},
-    history::v1::{History, HistoryEvent, WorkflowExecutionStartedEventAttributes, history_event},
-    taskqueue::v1::TaskQueue,
-    workflowservice::v1::{GetWorkflowExecutionHistoryResponse, PollWorkflowTaskQueueResponse},
+use temporalio_common::protos::{
+    constants::{LOCAL_ACTIVITY_MARKER_NAME, PATCH_MARKER_NAME},
+    temporal::api::{
+        common::v1::WorkflowType,
+        enums::v1::{EventType, TaskQueueKind, WorkflowHistoryFormat},
+        history::v1::{
+            History, HistoryEvent, WorkflowExecutionStartedEventAttributes, history_event,
+        },
+        taskqueue::v1::TaskQueue,
+        workflowservice::v1::{GetWorkflowExecutionHistoryResponse, PollWorkflowTaskQueueResponse},
+    },
 };
 
 /// Contains information about a validated history. Used for replay and other testing.
@@ -79,20 +84,31 @@ impl HistoryInfo {
                     true
                 } else if recorded_history_format != Some(WorkflowHistoryFormat::Legacy as i32) {
                     // Ordered tasks can record speculative commands and their results before completion.
-                    let completed = events[index + 1..].iter().find(|next| !matches!(next.event_type(),
-                        EventType::ActivityTaskScheduled
-                        | EventType::ActivityTaskStarted
-                        | EventType::ActivityTaskCompleted
-                        | EventType::ActivityTaskFailed
-                        | EventType::ActivityTaskTimedOut
-                        | EventType::ActivityTaskCancelRequested
-                        | EventType::ActivityTaskCanceled
-                        | EventType::TimerStarted
-                        | EventType::TimerFired
-                    )).is_some_and(|next| matches!(&next.attributes,
-                        Some(history_event::Attributes::WorkflowTaskCompletedEventAttributes(attrs))
-                            if attrs.started_event_id == event.event_id
-                    ));
+                    let completed = events[index + 1..]
+                        .iter()
+                        .find(|next| match next.event_type() {
+                            EventType::ActivityTaskScheduled
+                            | EventType::ActivityTaskStarted
+                            | EventType::ActivityTaskCompleted
+                            | EventType::ActivityTaskFailed
+                            | EventType::ActivityTaskTimedOut
+                            | EventType::ActivityTaskCancelRequested
+                            | EventType::ActivityTaskCanceled
+                            | EventType::TimerStarted
+                            | EventType::TimerFired
+                            | EventType::UpsertWorkflowSearchAttributes
+                            | EventType::WorkflowPropertiesModified => false,
+                            EventType::MarkerRecorded => !matches!(
+                                &next.attributes,
+                                Some(history_event::Attributes::MarkerRecordedEventAttributes(attrs))
+                                    if matches!(attrs.marker_name.as_str(), PATCH_MARKER_NAME | LOCAL_ACTIVITY_MARKER_NAME)
+                            ),
+                            _ => true,
+                        })
+                        .is_some_and(|next| matches!(&next.attributes,
+                            Some(history_event::Attributes::WorkflowTaskCompletedEventAttributes(attrs))
+                                if attrs.started_event_id == event.event_id
+                        ));
                     if completed {
                         workflow_history_format = WorkflowHistoryFormat::CommandsAndEvents as i32;
                     }

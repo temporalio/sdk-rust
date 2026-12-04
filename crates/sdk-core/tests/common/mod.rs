@@ -752,6 +752,24 @@ impl TestWorker {
         self.inner.worker_instance_key()
     }
 
+    pub(crate) async fn wait_for_workflow_task_leases(&self) {
+        let client = self.client.as_ref().expect("client must be set");
+        let workers = client.connection().workers();
+        // Start heartbeats without polling a Workflow Task before registration.
+        tokio::select! {
+            task = self.core_worker.poll_activity_task() => panic!("unexpected activity task: {task:?}"),
+            ready = eventually(|| async {
+                if workers.workflow_task_leases_ready(self.worker_instance_key())
+                    && workers.worker_control_task_queue_enabled(&client.namespace())
+                {
+                    Ok(())
+                } else {
+                    bail!("worker is not ready to receive leased Workflow Tasks")
+                }
+            }, Duration::from_secs(10)) => ready.unwrap(),
+        }
+    }
+
     /// Create a handle that can be used to submit workflows. Useful when workflows need to be
     /// started concurrently with running the worker.
     pub(crate) fn get_submitter_handle(&self) -> TestWorkerSubmitterHandle {

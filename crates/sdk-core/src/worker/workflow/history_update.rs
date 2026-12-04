@@ -1,6 +1,6 @@
 use crate::{
     internal_flags::CoreInternalFlags,
-    protosext::ValidPollWFTQResponse,
+    protosext::{HistoryEventExt, ValidPollWFTQResponse},
     worker::{
         client::WorkerClient,
         workflow::{CacheMissFetchReq, PermittedWFT, PreparedWFT},
@@ -842,15 +842,16 @@ fn find_end_index_of_next_wft_seq_chunked(
             continue;
         }
 
-        if ordered_completion_index.is_some_and(|completion_ix| ix < completion_ix)
-            && matches!(
-                e.event_type(),
-                EventType::ActivityTaskCompleted
-                    | EventType::ActivityTaskFailed
-                    | EventType::ActivityTaskTimedOut
-                    | EventType::ActivityTaskCanceled
-                    | EventType::TimerFired
-            )
+        if (ordered_format && e.is_ordered_local_activity_result())
+            || (ordered_completion_index.is_some_and(|completion_ix| ix < completion_ix)
+                && matches!(
+                    e.event_type(),
+                    EventType::ActivityTaskCompleted
+                        | EventType::ActivityTaskFailed
+                        | EventType::ActivityTaskTimedOut
+                        | EventType::ActivityTaskCanceled
+                        | EventType::TimerFired
+                ))
         {
             return NextWFTSeqEndIndex::Complete(ix);
         }

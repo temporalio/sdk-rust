@@ -115,6 +115,9 @@ it temporarily (current shell) with `ulimit -n 65535`, or add it to your `~/.zsh
 
 ### Local execution and Workflow Task lease tests
 
+See the [speculative Activities and Timers design](arch_docs/speculative_activities_and_timers.md)
+for checkpoint, replay, and handoff behavior.
+
 Run these tests against the [handoff server branch](https://github.com/temporalio/temporal/tree/klassenq/local-activity-handoff)
 built with the matching [API branch](https://github.com/temporalio/api/tree/klassenq/local-activity-handoff).
 Enable `frontend.WorkerHeartbeatsEnabled` and `frontend.WorkerCommandsEnabled` on that test server.

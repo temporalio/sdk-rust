@@ -45,7 +45,9 @@ use temporalio_common::{
         },
         temporal::api::{
             common::v1::{ActivityType, Payload, RetryPolicy},
-            enums::v1::{CommandType, EventType, RetryState as ProtoRetryState},
+            enums::v1::{
+                CommandType, EventType, RetryState as ProtoRetryState, WorkflowTaskFailedCause,
+            },
             failure::v1::{ActivityFailureInfo, Failure, failure::FailureInfo},
             history::v1::history_event::Attributes::WorkflowTaskFailedEventAttributes,
             sdk::v1::UserMetadata,
@@ -54,9 +56,9 @@ use temporalio_common::{
 };
 use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::{
-    ActivityExecutionError, ActivityOptions, CancellableFuture, LocalActivityOptions, RetryState,
-    SyncWorkflowContext, TimeoutType, TimerOptions, WorkflowContext, WorkflowContextView,
-    WorkflowResult,
+    ActivityExecutionError, ActivityOptions, CancellableFuture, ChildWorkflowOptions,
+    LocalActivityOptions, MemoValue, RetryState, SyncWorkflowContext, TimeoutType, TimerOptions,
+    WorkflowContext, WorkflowContextView, WorkflowResult,
     activities::{ActivityContext, ActivityError},
     interceptors::{
         ActivityInboundInterceptor, ExecuteActivityInput, ExecuteActivityOutput,
@@ -220,83 +222,408 @@ struct ActivityTimerActivityWorkflow;
 #[workflow_methods]
 impl ActivityTimerActivityWorkflow {
     #[run(name = "activity_timer_activity")]
-    async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
-        let first = ctx
-            .execute_activity(
-                StdActivities::echo,
-                "first".to_owned(),
-                ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5))
-                    .try_execute_locally(true)
-                    .build(),
-            )
-            .await?;
-        ctx.timer(
-            TimerOptions::builder(Duration::from_millis(25))
-                .try_execute_locally(true)
-                .build(),
-        )
-        .await;
-        let second = ctx
-            .execute_activity(
-                StdActivities::echo,
-                first,
-                ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5))
-                    .try_execute_locally(true)
-                    .build(),
-            )
-            .await?;
-        assert_eq!(second, "first");
-        Ok(())
+    async fn run(ctx: &mut WorkflowContext<Self>, local_timers: bool) -> WorkflowResult<String> {
+        let mut value = String::new();
+        let activity_options = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5))
+            .try_execute_locally(true)
+            .build();
+        for burst in ['a', 'b', 'c'] {
+            for step in ['1', '2'] {
+                value.push(burst);
+                value.push(step);
+                value = ctx
+                    .execute_activity(StdActivities::echo, value, activity_options.clone())
+                    .await?;
+            }
+            if burst != 'c' {
+                ctx.timer(
+                    TimerOptions::builder(Duration::from_millis(2200))
+                        .try_execute_locally(local_timers)
+                        .build(),
+                )
+                .await;
+            }
+        }
+        Ok(value)
     }
 }
 
+#[rstest::rstest]
+#[case::local_timers(true)]
+#[case::server_timers(false)]
 #[tokio::test]
-async fn activity_local_sleep_activity_use_one_workflow_task() {
-    let wf_name = "activity_timer_activity";
-    let mut starter = CoreWfStarter::new(wf_name);
+async fn leased_activity_bursts_between_timers_replay(#[case] local_timers: bool) {
+    let runtime = CoreRuntime::new_assume_tokio(
+        RuntimeOptions::builder()
+            .heartbeat_interval(Some(Duration::from_secs(1)))
+            .build()
+            .unwrap(),
+    )
+    .unwrap();
+    let mut starter = CoreWfStarter::new_with_runtime("leased_activity_bursts", runtime);
+    starter.workflow_options.use_workflow_task_lease = true;
+    starter.workflow_options.task_timeout = Some(Duration::from_secs(1));
+    starter.sdk_config.max_workflow_task_lease_duration = Some(Duration::from_secs(30));
     starter
         .sdk_config
         .register_activities(StdActivities)
         .register_workflow::<ActivityTimerActivityWorkflow>()
         .unwrap();
     let mut worker = starter.worker().await;
-    let handle = starter.start_with_worker(wf_name, &mut worker).await;
-    worker.run_until_done().await.unwrap();
+    worker.wait_for_workflow_task_leases().await;
+    let handle = worker
+        .submit_workflow(
+            ActivityTimerActivityWorkflow::run,
+            local_timers,
+            starter.workflow_options.clone(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        worker.run_until_done_intercepted(Some(FailOnNondeterminismInterceptor {})),
+    )
+    .await
+    .unwrap()
+    .unwrap();
 
-    let history = starter.get_history().await;
-    let types: Vec<_> = history
-        .events
+    let events = handle
+        .fetch_history(Default::default())
+        .into_events()
+        .await
+        .unwrap();
+    let mut expected = vec![EventType::WorkflowExecutionStarted];
+    for burst in 0..3 {
+        if burst == 0 || !local_timers {
+            expected.extend([
+                EventType::WorkflowTaskScheduled,
+                EventType::WorkflowTaskStarted,
+            ]);
+        }
+        for _ in 0..2 {
+            expected.extend([
+                EventType::ActivityTaskScheduled,
+                EventType::ActivityTaskStarted,
+                EventType::ActivityTaskCompleted,
+            ]);
+        }
+        if burst < 2 {
+            expected.push(EventType::TimerStarted);
+            if !local_timers {
+                expected.push(EventType::WorkflowTaskCompleted);
+            }
+            expected.push(EventType::TimerFired);
+        }
+    }
+    expected.extend([
+        EventType::WorkflowTaskCompleted,
+        EventType::WorkflowExecutionCompleted,
+    ]);
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.event_type())
+            .collect::<Vec<_>>(),
+        expected,
+    );
+    let result = handle.get_result(Default::default()).await.unwrap();
+    assert_eq!(result, "a1a2b1b2c1c2");
+    assert_eq!(
+        handle.fetch_history_and_replay(&mut worker).await.unwrap(),
+        Some(result.as_json_payload().unwrap()),
+    );
+}
+
+#[workflow]
+#[derive(Default)]
+struct SpeculativeActivityWithCommands;
+
+#[workflow_methods]
+impl SpeculativeActivityWithCommands {
+    #[run]
+    async fn run(ctx: &mut WorkflowContext<Self>, start_child: bool) -> WorkflowResult<String> {
+        let options = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5))
+            .try_execute_locally(true)
+            .build();
+        if !start_child {
+            assert!(ctx.patched("before-first-activity"));
+        }
+        let first = ctx
+            .execute_activity(StdActivities::echo, "first".to_owned(), options.clone())
+            .await?;
+        let child = if start_child {
+            Some(ctx.start_child_workflow(
+                SpeculationBoundaryChild::run,
+                (),
+                ChildWorkflowOptions::default(),
+            ))
+        } else {
+            ctx.upsert_memo([("activity_result", Some(MemoValue::new(first.clone())))])?;
+            assert!(ctx.patched("before-second-activity"));
+            None
+        };
+        let result = ctx
+            .execute_activity(StdActivities::echo, first, options)
+            .await?;
+        if let Some(child) = child {
+            child.await.expect("child should start").result().await?;
+        } else {
+            ctx.upsert_memo([("final_result", Some(MemoValue::new(result.clone())))])?;
+        }
+        Ok(result)
+    }
+}
+
+#[workflow]
+#[derive(Default)]
+struct SpeculationBoundaryChild;
+
+#[workflow_methods]
+impl SpeculationBoundaryChild {
+    #[run]
+    async fn run(_ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
+        Ok(())
+    }
+}
+
+#[rstest::rstest]
+#[case::metadata_keeps_task_open(false)]
+#[case::child_start_completes_task(true)]
+#[tokio::test]
+async fn leased_activity_command_boundary(#[case] start_child: bool) {
+    let runtime = CoreRuntime::new_assume_tokio(
+        RuntimeOptions::builder()
+            .heartbeat_interval(Some(Duration::from_secs(1)))
+            .build()
+            .unwrap(),
+    )
+    .unwrap();
+    let mut starter = CoreWfStarter::new_with_runtime("leased_activity_command_boundary", runtime);
+    starter.workflow_options.use_workflow_task_lease = true;
+    starter.sdk_config.max_workflow_task_lease_duration = Some(Duration::from_secs(30));
+    starter
+        .sdk_config
+        .register_activities(StdActivities)
+        .register_workflow::<SpeculativeActivityWithCommands>()
+        .unwrap()
+        .register_workflow::<SpeculationBoundaryChild>()
+        .unwrap();
+    let mut worker = starter.worker().await;
+    worker.wait_for_workflow_task_leases().await;
+    let handle = worker
+        .submit_workflow(
+            SpeculativeActivityWithCommands::run,
+            start_child,
+            starter.workflow_options.clone(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        worker.run_until_done_intercepted(Some(FailOnNondeterminismInterceptor {})),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let history = handle
+        .fetch_history(Default::default())
+        .into_events()
+        .await
+        .unwrap();
+    let events: Vec<_> = history
         .iter()
         .map(|event| event.event_type())
+        .filter(|event| {
+            matches!(
+                event,
+                EventType::ActivityTaskScheduled
+                    | EventType::ActivityTaskStarted
+                    | EventType::ActivityTaskCompleted
+                    | EventType::WorkflowTaskCompleted
+                    | EventType::WorkflowTaskFailed
+                    | EventType::WorkflowTaskTimedOut
+                    | EventType::MarkerRecorded
+                    | EventType::UpsertWorkflowSearchAttributes
+                    | EventType::WorkflowPropertiesModified
+                    | EventType::StartChildWorkflowExecutionInitiated
+            )
+        })
         .collect();
-    let positions = |event_type| {
-        types
+    if start_child {
+        // Both the child start and the second Activity are dispatched by the Server.
+        assert!(
+            events.starts_with(&[
+                EventType::ActivityTaskScheduled,
+                EventType::ActivityTaskStarted,
+                EventType::ActivityTaskCompleted,
+                EventType::WorkflowTaskCompleted,
+                EventType::StartChildWorkflowExecutionInitiated,
+                EventType::ActivityTaskScheduled,
+            ]),
+            "{events:?}"
+        );
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            EventType::WorkflowTaskFailed | EventType::WorkflowTaskTimedOut
+        )));
+        assert_eq!(
+            history
+                .iter()
+                .map(|event| event.event_type())
+                .filter(|event| matches!(
+                    event,
+                    EventType::StartChildWorkflowExecutionInitiated
+                        | EventType::ChildWorkflowExecutionStarted
+                        | EventType::ChildWorkflowExecutionCompleted
+                ))
+                .collect::<Vec<_>>(),
+            [
+                EventType::StartChildWorkflowExecutionInitiated,
+                EventType::ChildWorkflowExecutionStarted,
+                EventType::ChildWorkflowExecutionCompleted,
+            ]
+        );
+    } else {
+        assert_eq!(
+            events,
+            [
+                EventType::MarkerRecorded,
+                EventType::UpsertWorkflowSearchAttributes,
+                EventType::ActivityTaskScheduled,
+                EventType::ActivityTaskStarted,
+                EventType::ActivityTaskCompleted,
+                EventType::WorkflowPropertiesModified,
+                EventType::MarkerRecorded,
+                EventType::UpsertWorkflowSearchAttributes,
+                EventType::ActivityTaskScheduled,
+                EventType::ActivityTaskStarted,
+                EventType::ActivityTaskCompleted,
+                EventType::WorkflowPropertiesModified,
+                EventType::WorkflowTaskCompleted,
+            ]
+        );
+    }
+    let result = handle.get_result(Default::default()).await.unwrap();
+    assert_eq!(result, "first");
+    assert_eq!(
+        handle.fetch_history_and_replay(&mut worker).await.unwrap(),
+        Some(result.as_json_payload().unwrap()),
+    );
+}
+
+#[workflow]
+#[derive(Default)]
+struct SerialLocalAndSpeculativeWorkflow;
+
+#[workflow_methods]
+impl SerialLocalAndSpeculativeWorkflow {
+    #[run]
+    async fn run(ctx: &mut WorkflowContext<Self>, local_timer: bool) -> WorkflowResult<String> {
+        let value = ctx
+            .execute_local_activity(
+                StdActivities::echo,
+                "local".to_owned(),
+                LocalActivityOptions::default(),
+            )
+            .await?;
+        let value = ctx
+            .execute_activity(
+                StdActivities::echo,
+                format!("{value}-activity"),
+                ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5))
+                    .try_execute_locally(true)
+                    .build(),
+            )
+            .await?;
+        let value = ctx
+            .execute_local_activity(
+                StdActivities::echo,
+                format!("{value}-local"),
+                LocalActivityOptions::default(),
+            )
+            .await?;
+        ctx.timer(
+            TimerOptions::builder(Duration::from_millis(20))
+                .try_execute_locally(local_timer)
+                .build(),
+        )
+        .await;
+        Ok(value)
+    }
+}
+
+#[rstest::rstest]
+#[case::speculative_timer(true)]
+#[case::server_timer(false)]
+#[tokio::test]
+async fn serial_local_and_speculative_work(#[case] local_timer: bool) {
+    let mut starter = CoreWfStarter::new("serial_local_and_speculative_work");
+    starter.workflow_options.task_timeout = Some(Duration::from_secs(10));
+    starter
+        .sdk_config
+        .register_activities(StdActivities)
+        .register_workflow::<SerialLocalAndSpeculativeWorkflow>()
+        .unwrap();
+    let mut worker = starter.worker().await;
+    let handle = worker
+        .submit_workflow(
+            SerialLocalAndSpeculativeWorkflow::run,
+            local_timer,
+            starter.workflow_options.clone(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        worker.run_until_done_intercepted(Some(FailOnNondeterminismInterceptor {})),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let events = handle
+        .fetch_history(Default::default())
+        .into_events()
+        .await
+        .unwrap();
+    let mut expected = vec![
+        EventType::WorkflowExecutionStarted,
+        EventType::WorkflowTaskScheduled,
+        EventType::WorkflowTaskStarted,
+        EventType::MarkerRecorded,
+        EventType::ActivityTaskScheduled,
+        EventType::ActivityTaskStarted,
+        EventType::ActivityTaskCompleted,
+        EventType::MarkerRecorded,
+        EventType::TimerStarted,
+    ];
+    if local_timer {
+        expected.push(EventType::TimerFired);
+    } else {
+        expected.extend([
+            EventType::WorkflowTaskCompleted,
+            EventType::TimerFired,
+            EventType::WorkflowTaskScheduled,
+            EventType::WorkflowTaskStarted,
+        ]);
+    }
+    expected.extend([
+        EventType::WorkflowTaskCompleted,
+        EventType::WorkflowExecutionCompleted,
+    ]);
+    assert_eq!(
+        events
             .iter()
-            .enumerate()
-            .filter_map(|(index, observed)| (*observed == event_type).then_some(index))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(positions(EventType::WorkflowTaskStarted).len(), 1);
-    let scheduled = positions(EventType::ActivityTaskScheduled);
-    let completed = positions(EventType::ActivityTaskCompleted);
-    let timer_started = positions(EventType::TimerStarted);
-    let timer_fired = positions(EventType::TimerFired);
-    assert_eq!(scheduled.len(), 2);
-    assert_eq!(completed.len(), 2);
-    assert_eq!(timer_started.len(), 1);
-    assert_eq!(timer_fired.len(), 1);
-    assert!(scheduled[0] < completed[0]);
-    assert!(completed[0] < timer_started[0]);
-    assert!(timer_started[0] < timer_fired[0]);
-    assert!(timer_fired[0] < scheduled[1]);
-    assert!(scheduled[1] < completed[1]);
-    assert_eq!(positions(EventType::WorkflowExecutionCompleted).len(), 1);
-    assert!(
-        handle
-            .fetch_history_and_replay(&mut worker)
-            .await
-            .unwrap()
-            .is_some()
+            .map(|event| event.event_type())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    let result = handle.get_result(Default::default()).await.unwrap();
+    assert_eq!(result, "local-activity-local");
+    assert_eq!(
+        handle.fetch_history_and_replay(&mut worker).await.unwrap(),
+        Some(result.as_json_payload().unwrap()),
     );
 }
 
@@ -455,22 +782,8 @@ async fn check_workflow_task_lease(trigger: LeasedTaskTrigger) {
         .register_workflow::<HandoffPrecommitActivity>()
         .unwrap();
     let mut worker = starter.worker().await;
-    let core = worker.core_worker();
+    worker.wait_for_workflow_task_leases().await;
     let client = starter.get_core_client().await;
-    let workers = client.connection().workers();
-    // Start heartbeats without issuing a Workflow Task poll that could land before registration.
-    tokio::select! {
-        task = core.poll_activity_task() => panic!("unexpected activity task: {task:?}"),
-        ready = eventually(|| async {
-            if workers.workflow_task_leases_ready(core.worker_instance_key())
-                && workers.worker_control_task_queue_enabled(&temporalio_client::NamespacedClient::namespace(&client))
-            {
-                Ok(())
-            } else {
-                Err(anyhow!("worker is not ready to receive leased Workflow Tasks"))
-            }
-        }, Duration::from_secs(10)) => ready.unwrap(),
-    }
     let handle = client
         .start_workflow(
             HandoffPrecommitActivity::run,
@@ -588,9 +901,41 @@ async fn check_workflow_task_lease(trigger: LeasedTaskTrigger) {
         );
         shutdown();
     };
-    let ((), result) = join!(driver, worker.inner_mut().run());
+    let ((), result) = tokio::time::timeout(Duration::from_secs(20), async {
+        join!(driver, worker.inner_mut().run())
+    })
+    .await
+    .expect("leased workflow did not finish");
     result.unwrap();
     assert_eq!(executions.load(Ordering::SeqCst), 1);
+    let events = handle
+        .fetch_history(Default::default())
+        .into_events()
+        .await
+        .unwrap();
+    let force_closed = matches!(
+        trigger,
+        LeasedTaskTrigger::Termination | LeasedTaskTrigger::WorkflowTimeout
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.event_type() == EventType::WorkflowTaskTimedOut)
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter_map(|event| match &event.attributes {
+                Some(WorkflowTaskFailedEventAttributes(attrs)) => Some(attrs.cause()),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        if force_closed {
+            vec![WorkflowTaskFailedCause::ForceCloseCommand]
+        } else {
+            vec![]
+        },
+    );
     let expected = match trigger {
         LeasedTaskTrigger::Termination | LeasedTaskTrigger::WorkflowTimeout => None,
         _ => Some(
@@ -703,17 +1048,21 @@ async fn running_precommit_activity_continues_after_workflow_task_flush() {
 
 struct CancelAfterHandoffActivity {
     started: Arc<Notify>,
-    cancel_committed: Arc<Notify>,
+    cancel_committed: Option<Arc<Notify>>,
 }
 
 #[activities]
 impl CancelAfterHandoffActivity {
     #[activity]
     async fn held(self: Arc<Self>, ctx: ActivityContext) -> Result<(), ActivityError> {
-        ctx.record_heartbeat("before handoff").await?;
+        if self.cancel_committed.is_some() {
+            ctx.record_heartbeat("before handoff").await?;
+        }
         self.started.notify_one();
-        self.cancel_committed.notified().await;
-        ctx.record_heartbeat("after cancel request").await?;
+        if let Some(cancel_committed) = &self.cancel_committed {
+            cancel_committed.notified().await;
+            ctx.record_heartbeat("after cancel request").await?;
+        }
         ctx.cancelled().await;
         Err(ActivityError::cancelled())
     }
@@ -749,12 +1098,29 @@ impl CancelAfterHandoff {
     }
 }
 
+#[rstest::rstest]
+#[case::heartbeat(false)]
+#[case::push(true)]
 #[tokio::test]
-async fn speculative_activity_can_be_canceled_on_a_later_workflow_task() {
-    let mut starter = CoreWfStarter::new("cancel_after_activity_handoff");
+async fn speculative_activity_can_be_canceled_on_a_later_workflow_task(#[case] push: bool) {
+    let mut starter = if push {
+        let runtime = CoreRuntime::new_assume_tokio(
+            RuntimeOptions::builder()
+                .heartbeat_interval(Some(Duration::from_secs(1)))
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+        let mut starter =
+            CoreWfStarter::new_with_runtime("push_cancel_after_activity_handoff", runtime);
+        starter.sdk_config.max_workflow_task_lease_duration = Some(Duration::from_secs(15));
+        starter
+    } else {
+        CoreWfStarter::new("cancel_after_activity_handoff")
+    };
     starter.workflow_options.task_timeout = Some(Duration::from_secs(1));
     let started = Arc::new(Notify::new());
-    let cancel_committed = Arc::new(Notify::new());
+    let cancel_committed = (!push).then(|| Arc::new(Notify::new()));
     starter
         .sdk_config
         .register_activities(CancelAfterHandoffActivity {
@@ -764,6 +1130,9 @@ async fn speculative_activity_can_be_canceled_on_a_later_workflow_task() {
         .register_workflow::<CancelAfterHandoff>()
         .unwrap();
     let mut worker = starter.worker().await;
+    if push {
+        worker.wait_for_workflow_task_leases().await;
+    }
     let handle = worker
         .submit_workflow(
             CancelAfterHandoff::run,
@@ -798,15 +1167,18 @@ async fn speculative_activity_can_be_canceled_on_a_later_workflow_task() {
                 let [pending] = description.raw_description.pending_activities.as_slice() else {
                     panic!("expected one adopted activity");
                 };
-                assert!(pending.last_heartbeat_time.is_some());
-                assert!(pending.heartbeat_details.is_some());
+                assert_eq!(pending.heartbeat_details.is_some(), !push);
+                if !push {
+                    assert!(pending.last_heartbeat_time.is_some());
+                }
                 handle
                     .signal(CancelAfterHandoff::stop, (), Default::default())
                     .await?;
             }
         }
-        // This heartbeat should deliver the server's cancel request to the running activity.
-        cancel_committed.notify_one();
+        if let Some(cancel_committed) = cancel_committed {
+            cancel_committed.notify_one();
+        }
         Ok(())
     };
     tokio::time::timeout(Duration::from_secs(12), async {
@@ -1039,6 +1411,109 @@ async fn check_result_during_speculative_activation(checkpoint: bool) {
         .await
         .unwrap();
     replay.drain_pollers_and_shutdown_ref().await;
+}
+
+#[rstest::rstest]
+#[case::running(true)]
+#[case::queued(false)]
+#[tokio::test]
+async fn closing_workflow_discards_unfinished_speculative_activity(#[case] running: bool) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut starter = init_core_and_create_wf("close_with_speculative_activity").await;
+        let core = starter.get_core_worker().await;
+        let initial = core.poll_workflow_activation().await.unwrap();
+        let schedule = |seq: u32| {
+            ScheduleActivity {
+                seq,
+                activity_id: seq.to_string(),
+                activity_type: DEFAULT_ACTIVITY_TYPE.to_string(),
+                task_queue: starter.get_task_queue().to_string(),
+                start_to_close_timeout: Some(prost_dur!(from_secs(60))),
+                try_execute_locally: true,
+                ..Default::default()
+            }
+            .into()
+        };
+        core.complete_workflow_activation(WorkflowActivationCompletion::from_cmds(
+            initial.run_id.clone(),
+            vec![schedule(1), schedule(2)],
+        ))
+        .await
+        .unwrap();
+        let winner = core.poll_activity_task().await.unwrap();
+        assert_matches!(
+            winner.variant,
+            Some(act_task::Variant::Start(start)) if start.activity_id == "1"
+        );
+        assert!(
+            temporalio_common::protos::TaskToken::from(winner.task_token.clone())
+                .is_precommit_activity_task()
+        );
+        let loser = if running {
+            let task = core.poll_activity_task().await.unwrap();
+            assert_matches!(
+                task.variant,
+                Some(act_task::Variant::Start(start)) if start.activity_id == "2"
+            );
+            Some(task.task_token)
+        } else {
+            None
+        };
+        core.complete_activity_task(ActivityTaskCompletion {
+            task_token: winner.task_token,
+            result: Some(ActivityExecutionResult::ok(vec![1].into())),
+        })
+        .await
+        .unwrap();
+        let resolved = core.poll_workflow_activation().await.unwrap();
+        assert_matches!(
+            resolved.jobs.as_slice(),
+            [WorkflowActivationJob {
+                variant: Some(workflow_activation_job::Variant::ResolveActivity(
+                    ResolveActivity { seq: 1, .. }
+                ))
+            }]
+        );
+        core.complete_execution(&resolved.run_id).await;
+        core.handle_eviction().await;
+
+        if let Some(token) = loser {
+            let cancel = core.poll_activity_task().await.unwrap();
+            assert_eq!(cancel.task_token, token);
+            assert_matches!(cancel.variant, Some(act_task::Variant::Cancel(_)));
+            core.complete_activity_task(ActivityTaskCompletion {
+                task_token: token,
+                result: Some(ActivityExecutionResult::cancel_from_details(None)),
+            })
+            .await
+            .unwrap();
+        }
+        core.drain_pollers_and_shutdown_ref().await;
+
+        let event_types: Vec<_> = starter
+            .get_history()
+            .await
+            .events
+            .iter()
+            .map(|event| event.event_type())
+            .collect();
+        assert_eq!(
+            event_types,
+            [
+                EventType::WorkflowExecutionStarted,
+                EventType::WorkflowTaskScheduled,
+                EventType::WorkflowTaskStarted,
+                EventType::ActivityTaskScheduled,
+                EventType::ActivityTaskScheduled,
+                EventType::ActivityTaskStarted,
+                EventType::ActivityTaskCompleted,
+                EventType::WorkflowTaskCompleted,
+                EventType::WorkflowExecutionCompleted,
+            ]
+        );
+    })
+    .await
+    .expect("workflow did not close and release its speculative activities");
 }
 
 struct SpeculativeActivityRace {

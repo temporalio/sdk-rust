@@ -1,6 +1,9 @@
 Workflows can opt into worker-heartbeat leases for speculative execution, and workers can finish a leased Workflow Task on an elapsed-time or event-count limit.
 When a regular Activity finishes speculatively, the workflow can cancel another speculative Activity before committing the same Workflow Task.
-A speculative Activity that continues after handoff can still receive cancellation through its normal Activity heartbeats.
+A speculative Activity that continues after handoff can receive push cancellation through worker commands, with Activity heartbeats also reporting cancellation.
 A speculative Timer that has not fired when its Workflow Task checkpoints continues as a server Timer.
 Speculative Activity results that race a checkpoint are reported once, and workflow commands retain their order relative to those results during replay.
+Calling `patched()` or upserting Memo or Search Attributes no longer ends a Workflow Task that can otherwise continue speculatively.
+Short Local Activities can run serially with speculative Activities and Timers in one Workflow Task.
 Workers with workflow caching disabled can finish speculative Activities before releasing the active Workflow Task.
+Workflows can close while a speculative Activity is still running.

@@ -91,7 +91,7 @@ use temporalio_common::{
         TaskToken,
         coresdk::{
             ActivityTaskCompletion,
-            activity_task::ActivityTask,
+            activity_task::{ActivityTask, activity_task::Variant as ActivityTaskVariant},
             nexus::{NexusTask, NexusTaskCompletion},
             workflow_activation::{WorkflowActivation, remove_from_cache::EvictionReason},
             workflow_completion::WorkflowActivationCompletion,
@@ -1080,10 +1080,6 @@ impl Worker {
                     ))
                 });
 
-                if let Some(mgr) = &at_task_mgr {
-                    let _ = cancel_activity_slot.set(mgr.cancel_activity_callback());
-                }
-
                 let nexus_mgr = nexus_poller.map(|poller| {
                     NexusManager::new(
                         poller,
@@ -1144,6 +1140,16 @@ impl Worker {
                     }
                     workflows
                 });
+                if let Some(mgr) = &at_task_mgr {
+                    let cancel_activity = mgr.cancel_activity_callback();
+                    let cancel_adopted = workflows
+                        .as_ref()
+                        .and_then(Workflows::cancel_adopted_activity_callback);
+                    let _ = cancel_activity_slot.set(Arc::new(move |token| {
+                        cancel_activity(token.clone())
+                            || cancel_adopted.as_ref().is_some_and(|cancel| cancel(token))
+                    }));
+                }
                 TaskSubsystems {
                     workflows,
                     at_task_mgr,
@@ -1389,12 +1395,30 @@ impl Worker {
             }
         };
 
-        let r = tokio::select! {
+        let mut r = tokio::select! {
             biased;
 
             r = local_activities_poll => r,
             r = act_mgr_poll => r,
         };
+        if let Ok(Some(task)) = &mut r
+            && matches!(task.variant, Some(ActivityTaskVariant::Start(_)))
+            && let Some(act_mgr) = self.task_subsystems.at_task_mgr.as_ref()
+        {
+            let token: TaskToken = std::mem::take(&mut task.task_token).into();
+            if token.is_precommit_activity_task()
+                && !self
+                    .task_subsystems
+                    .workflows
+                    .as_ref()
+                    .is_some_and(|workflows| workflows.prepare_precommit_activity_start(&token))
+            {
+                // A close can discard a speculative attempt before lang polls its start.
+                act_mgr.complete_precommit(token).await;
+                return Ok(None);
+            }
+            task.task_token = token.into_inner();
+        }
         // Since we consider network errors (at this level) fatal, we want to start shutdown if one
         // is encountered
         if matches!(r, Err(PollError::TonicError(_))) {

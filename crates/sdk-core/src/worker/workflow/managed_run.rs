@@ -886,6 +886,37 @@ impl ManagedRun {
         self.update_to_acts(res.map(Into::into))
     }
 
+    fn record_local_metadata(&mut self, task_started: SystemTime) -> Result<()> {
+        // Keep metadata in command order so optimistic event IDs and replay still agree.
+        loop {
+            let Some(command) = self.wfm.machines.pending_commands().next() else {
+                return Ok(());
+            };
+            let Some(metadata) = local_execution::LocalMetadata::from_command(command) else {
+                return Ok(());
+            };
+            let (event_type, attributes) = metadata.event();
+            self.ordered_journal.push(WorkflowTaskCommandOrEvent {
+                value: Some(workflow_task_command_or_event::Value::Command(
+                    command.clone(),
+                )),
+                elapsed_since_task_delivery: Some(
+                    self.activation_offset
+                        .try_into()
+                        .expect("Workflow Task elapsed time fits protobuf duration"),
+                ),
+                ..Default::default()
+            });
+            self.wfm.machines.apply_optimistic_event(HistoryEvent {
+                event_id: self.wfm.machines.last_processed_event + 1,
+                event_type: event_type as i32,
+                event_time: Some((task_started + self.activation_offset).into()),
+                attributes: Some(attributes),
+                ..Default::default()
+            })?;
+        }
+    }
+
     fn try_start_local_activities(&mut self) -> Result<bool> {
         let Some(task) = self.wft.as_ref() else {
             return Ok(false);
@@ -945,6 +976,7 @@ impl ManagedRun {
         else {
             return Ok(false);
         };
+        let handle = handle.clone();
         let run_id = self.run_id().to_owned();
         let workflow_id = task.info.wf_id.clone();
         let workflow_type = self.wfm.machines.workflow_type.clone();
@@ -954,7 +986,7 @@ impl ManagedRun {
             let tx = self.local_tx.clone();
             let flush = LocalTimerFlushMsg {
                 run_id: run_id.clone(),
-                task_token,
+                task_token: task_token.clone(),
             };
             tokio::spawn(async move {
                 tokio::time::sleep_until((start_time + budget).into()).await;
@@ -965,6 +997,7 @@ impl ManagedRun {
             });
         }
         for ((attrs, command), permit) in commands.into_iter().zip(permits) {
+            self.record_local_metadata(task_started)?;
             let Some(command::Attributes::ScheduleActivityTaskCommandAttributes(api_attrs)) =
                 command.attributes.as_ref()
             else {
@@ -1011,7 +1044,7 @@ impl ManagedRun {
                 ..Default::default()
             })?;
             let mut token_bytes = run_id.as_bytes().to_vec();
-            token_bytes.extend(task.info.task_token.clone().into_inner());
+            token_bytes.extend(task_token.clone().into_inner());
             token_bytes.extend(position.to_le_bytes());
             let local_token = TaskToken::new_precommit_activity_token(token_bytes);
             let (token_binding, _) = tokio::sync::watch::channel(None);
@@ -1048,10 +1081,11 @@ impl ManagedRun {
                 super::PrecommitActivityRoute {
                     run_id: run_id.clone(),
                     activity_id: attrs.activity_id,
-                    workflow_task_token: task.info.task_token.clone(),
+                    workflow_task_token: task_token.clone(),
                     scheduled_command_position: position,
                     optimistic_scheduled_event_id: scheduled_id,
                     cancel_request: None,
+                    push_cancel_requested: false,
                     started_offset: start_time.elapsed(),
                     workflow_task_started: start_time,
                     workflow_task_budget: budget,
@@ -1071,6 +1105,7 @@ impl ManagedRun {
                 resp: poll_response,
             }]);
         }
+        self.record_local_metadata(task_started)?;
         Ok(true)
     }
 
@@ -1135,6 +1170,7 @@ impl ManagedRun {
             });
         }
         for (_, duration, command) in commands {
+            self.record_local_metadata(task_started)?;
             let Some(command::Attributes::StartTimerCommandAttributes(attrs)) =
                 command.attributes.as_ref()
             else {
@@ -1190,6 +1226,7 @@ impl ManagedRun {
                 tokio_util::task::AbortOnDropHandle::new(timer),
             );
         }
+        self.record_local_metadata(task_started)?;
         Ok(true)
     }
 
@@ -1265,8 +1302,12 @@ impl ManagedRun {
         let Some(task_started) = task.info.started_time else {
             return Ok(());
         };
-        let commands = self.wfm.machines.get_commands().collect::<Vec<_>>();
-        for mut command in commands {
+        let task_token = task.info.task_token.clone();
+        loop {
+            self.record_local_metadata(task_started)?;
+            let Some(mut command) = self.wfm.machines.pending_commands().next().cloned() else {
+                break;
+            };
             let Some(command::Attributes::RequestCancelActivityTaskCommandAttributes(attrs)) =
                 command.attributes.as_mut()
             else {
@@ -1277,7 +1318,7 @@ impl ManagedRun {
             let request_position = self.ordered_journal.len() as i64 + 1;
             let mut routes = self.precommit_activities.lock();
             let Some((token, route)) = routes.iter_mut().find(|(_, route)| {
-                route.workflow_task_token == task.info.task_token
+                route.workflow_task_token == task_token
                     && route.optimistic_scheduled_event_id == scheduled_event_id
                     && matches!(
                         route.phase,

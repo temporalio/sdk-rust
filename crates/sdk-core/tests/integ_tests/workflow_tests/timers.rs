@@ -190,15 +190,20 @@ impl HandoffSpeculativeTimer {
 
 #[tokio::test]
 async fn workflow_task_lease_hands_pending_timer_to_server() {
-    check_pending_timer_handoff(false).await;
+    check_pending_timer_handoff(false, false).await;
 }
 
 #[tokio::test]
 async fn workflow_task_lease_can_cancel_timer_after_handoff() {
-    check_pending_timer_handoff(true).await;
+    check_pending_timer_handoff(true, false).await;
 }
 
-async fn check_pending_timer_handoff(cancel_after_checkpoint: bool) {
+#[tokio::test]
+async fn workflow_task_lease_can_cancel_timer_after_replacing_worker() {
+    check_pending_timer_handoff(true, true).await;
+}
+
+async fn check_pending_timer_handoff(cancel_after_checkpoint: bool, replace_worker: bool) {
     let runtime = CoreRuntime::new_assume_tokio(
         RuntimeOptions::builder()
             .heartbeat_interval(Some(Duration::from_secs(1)))
@@ -210,29 +215,14 @@ async fn check_pending_timer_handoff(cancel_after_checkpoint: bool) {
     starter.workflow_options.use_workflow_task_lease = true;
     starter.workflow_options.task_timeout = Some(Duration::from_secs(3));
     starter.sdk_config.max_workflow_task_lease_events = Some(1);
-    starter.sdk_config.max_cached_workflows = 10;
+    starter.sdk_config.max_cached_workflows = if replace_worker { 0 } else { 10 };
     starter
         .sdk_config
         .register_activities(StdActivities)
         .register_workflow::<HandoffSpeculativeTimer>()
         .unwrap();
     let mut worker = starter.worker().await;
-    let core = worker.core_worker();
-    let client = starter.get_core_client().await;
-    let workers = client.connection().workers();
-    // Register the heartbeat before the first Workflow Task poll.
-    tokio::select! {
-        task = core.poll_activity_task() => panic!("unexpected activity task: {task:?}"),
-        ready = eventually(|| async {
-            if workers.workflow_task_leases_ready(core.worker_instance_key())
-                && workers.worker_control_task_queue_enabled(&temporalio_client::NamespacedClient::namespace(&client))
-            {
-                Ok(())
-            } else {
-                Err(anyhow!("worker is not ready to receive leased Workflow Tasks"))
-            }
-        }, Duration::from_secs(10)) => ready.unwrap(),
-    }
+    worker.wait_for_workflow_task_leases().await;
     let handle = worker
         .submit_workflow(
             HandoffSpeculativeTimer::run,
@@ -241,26 +231,53 @@ async fn check_pending_timer_handoff(cancel_after_checkpoint: bool) {
         )
         .await
         .unwrap();
+    let wait_for_checkpoint = || async {
+        eventually(
+            || async {
+                let events = handle
+                    .fetch_history(Default::default())
+                    .into_events()
+                    .await?;
+                if events
+                    .iter()
+                    .any(|event| event.event_type() == EventType::WorkflowTaskCompleted)
+                {
+                    Ok(())
+                } else {
+                    Err(anyhow!("timer's Workflow Task has not checkpointed"))
+                }
+            },
+            Duration::from_secs(5),
+        )
+        .await
+    };
+    if replace_worker {
+        worker.set_worker_interceptor(FailOnNondeterminismInterceptor {});
+        let stop = worker.inner_mut().shutdown_handle();
+        tokio::time::timeout(Duration::from_secs(12), async {
+            tokio::try_join!(
+                async {
+                    wait_for_checkpoint().await?;
+                    stop();
+                    Ok(())
+                },
+                async { worker.inner_mut().run().await.map_err(anyhow::Error::from) },
+            )
+        })
+        .await
+        .expect("first worker did not checkpoint and shut down")
+        .unwrap();
+        worker = starter.clone_no_worker().worker().await;
+        worker.expect_workflow_completion(
+            handle.info().workflow_id.clone(),
+            handle.info().run_id.clone(),
+        );
+    }
     let driver = async {
         if cancel_after_checkpoint {
-            eventually(
-                || async {
-                    let events = handle
-                        .fetch_history(Default::default())
-                        .into_events()
-                        .await?;
-                    if events
-                        .iter()
-                        .any(|event| event.event_type() == EventType::WorkflowTaskCompleted)
-                    {
-                        Ok(())
-                    } else {
-                        Err(anyhow!("timer's Workflow Task has not checkpointed"))
-                    }
-                },
-                Duration::from_secs(5),
-            )
-            .await?;
+            if !replace_worker {
+                wait_for_checkpoint().await?;
+            }
             handle
                 .signal(HandoffSpeculativeTimer::stop, (), Default::default())
                 .await?;
@@ -307,6 +324,81 @@ async fn check_pending_timer_handoff(cancel_after_checkpoint: bool) {
             .map(|event| event.event_type())
             .collect::<Vec<_>>(),
         expected
+    );
+    assert!(
+        handle
+            .fetch_history_and_replay(&mut worker)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[workflow]
+#[derive(Default)]
+struct CloseWithPendingSpeculativeTimer;
+
+#[workflow_methods]
+impl CloseWithPendingSpeculativeTimer {
+    #[run]
+    async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
+        let _pending = ctx.timer(
+            TimerOptions::builder(Duration::from_secs(3))
+                .try_execute_locally(true)
+                .build(),
+        );
+        ctx.timer(
+            TimerOptions::builder(Duration::from_millis(25))
+                .try_execute_locally(true)
+                .build(),
+        )
+        .await;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn close_with_pending_speculative_timer_replays() {
+    let mut starter = CoreWfStarter::new("close_with_pending_speculative_timer");
+    starter.workflow_options.task_timeout = Some(Duration::from_secs(10));
+    starter
+        .sdk_config
+        .register_workflow::<CloseWithPendingSpeculativeTimer>()
+        .unwrap();
+    let mut worker = starter.worker().await;
+    let handle = worker
+        .submit_workflow(
+            CloseWithPendingSpeculativeTimer::run,
+            (),
+            starter.workflow_options.clone(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), worker.run_until_done())
+        .await
+        .unwrap()
+        .unwrap();
+    handle.get_result(Default::default()).await.unwrap();
+    let events = handle
+        .fetch_history(Default::default())
+        .into_events()
+        .await
+        .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.event_type())
+            .collect::<Vec<_>>(),
+        [
+            EventType::WorkflowExecutionStarted,
+            EventType::WorkflowTaskScheduled,
+            EventType::WorkflowTaskStarted,
+            EventType::TimerStarted,
+            EventType::TimerStarted,
+            EventType::TimerFired,
+            EventType::WorkflowTaskCompleted,
+            EventType::WorkflowExecutionCompleted,
+        ]
     );
     assert!(
         handle
