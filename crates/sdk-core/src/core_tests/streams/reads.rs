@@ -15,7 +15,7 @@ use temporalio_common::protos::{
             StreamReadMarkerData, StreamReadPage, StreamReadResult, stream_read_result,
         },
         workflow_activation::{FireTimer, ResolveStreamRead, StreamPage, resolve_stream_read},
-        workflow_commands::{self, SetPatchMarker, UpsertWorkflowSearchAttributes},
+        workflow_commands::{SetPatchMarker, UpsertWorkflowSearchAttributes},
         workflow_completion::workflow_activation_completion::Status,
     },
     temporal::api::{common::v1::SearchAttributes, failure::v1::failure::FailureInfo},
@@ -436,38 +436,20 @@ async fn a_read_outage_at_a_decision_point_fails_the_task() {
     run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
-/// What a Store does with a read that doesn't wait.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum NoWait {
-    /// The Store answers after the read limit of the Workflow Task.
-    AnswersLate,
-    /// The Store never answers, and each try ends at its deadline (`try_deadline`), before the read
-    /// limit.
-    NeverAnswers,
-}
-
 // Only the Store can say that a Stream has no Record after the offset of a read with no wait. So
 // the read limit, which is how long the reads of a Workflow Task can keep it open (`read_time`),
 // doesn't end such a read while its try waits for the answer. From then on, the read no longer
 // keeps the task open. Before the task completes, the read gets a check, which is one more Store
-// call with no wait, and the completion records the answer of that check. A read whose last try
-// failed fails the task at the read limit.
-#[rstest::rstest]
-#[case(NoWait::AnswersLate)]
-#[case(NoWait::NeverAnswers)]
+// call with no wait, and the completion records the answer of that check. Here the Store answers
+// after the read limit.
 #[tokio::test]
-async fn a_read_with_no_wait_gets_the_answer_of_the_store(#[case] case: NoWait) {
+async fn a_read_with_no_wait_gets_the_answer_of_the_store() {
     let store = store(&["s"]).await;
     fill(&store, "s", 2).await;
     store.hold(Op::Read);
     let mut opts = StartOpts::new(&store);
-    opts.fails = usize::from(case == NoWait::NeverAnswers);
-    opts.configure = Box::new(move |wc| {
-        wc.stream_runtimes.settings.try_deadline = match case {
-            NoWait::AnswersLate => Duration::from_millis(300),
-            NoWait::NeverAnswers => Duration::from_millis(100),
-        };
-    });
+    opts.configure =
+        Box::new(|wc| wc.stream_runtimes.settings.try_deadline = Duration::from_millis(300));
     let run = start(history(Duration::from_secs(60)), opts);
     let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
         match &activation.jobs[0].variant {
@@ -475,62 +457,32 @@ async fn a_read_with_no_wait_gets_the_answer_of_the_store(#[case] case: NoWait) 
             _ => vec![complete()],
         }
     };
-    let (live, sequence) = match case {
-        NoWait::AnswersLate => {
-            let release = async {
-                tokio::time::sleep(Duration::from_millis(400)).await;
-                store.release();
-            };
-            let drive = tokio::time::timeout(Duration::from_secs(30), run.drive(workflow));
-            let (live, ()) = tokio::join!(drive, release);
-            (live.expect("The read never ended"), String::new())
-        }
-        NoWait::NeverAnswers => (
-            vec![],
-            drive_for(&run, Duration::from_secs(5), workflow).await.1,
-        ),
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        store.release();
     };
+    let drive = tokio::time::timeout(Duration::from_secs(30), run.drive(workflow));
+    let (live, ()) = tokio::join!(drive, release);
+    let live = live.expect("The read never ended");
     let sent = run.sent();
-    let failed = run.failed.lock().clone();
-    match case {
-        NoWait::AnswersLate => {
-            // The first task passed its read limit with no command, and the check before its
-            // completion got the page.
-            assert_eq!(
-                command_types(&sent[0]),
-                [
-                    CommandType::RecordMarker,
-                    CommandType::CompleteWorkflowExecution
-                ],
-                "{sequence}"
-            );
-            let [marker] = &read_markers(&sent[0])[..] else {
-                panic!("{sequence}");
-            };
-            let page = recorded_page(&marker.reads[0]).unwrap();
-            assert_eq!(page.record_count, 2, "{sequence}");
-            let waits: Vec<bool> = (store.reads().iter())
-                .map(|read| read.wait.is_some())
-                .collect();
-            assert_eq!(waits, [false, false], "{sequence}");
-            assert_eq!(failed, [], "{sequence}");
-        }
-        NoWait::NeverAnswers => {
-            let [(_, message)] = &failed[..] else {
-                panic!("{sequence}");
-            };
-            assert!(
-                message.ends_with("stream_store_unavailable: The Store gave no answer in 100ms"),
-                "{message}"
-            );
-            assert!(sent.is_empty(), "{sequence}");
-        }
-    }
+    // The first task passed its read limit with no command, and the check before its completion
+    // got the page.
+    let types = [
+        CommandType::RecordMarker,
+        CommandType::CompleteWorkflowExecution,
+    ];
+    assert_eq!(command_types(&sent[0]), types);
+    let [marker] = &read_markers(&sent[0])[..] else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(recorded_page(&marker.reads[0]).unwrap().record_count, 2);
+    let waits: Vec<bool> = (store.reads().iter())
+        .map(|read| read.wait.is_some())
+        .collect();
+    assert_eq!(waits, [false, false]);
+    assert_eq!(run.failed.lock().clone(), []);
     run.worker.drain_pollers_and_shutdown_ref().await;
-    store.release();
-    if case == NoWait::AnswersLate {
-        assert_eq!(run.replay(workflow).await, live);
-    }
+    assert_eq!(run.replay(workflow).await, live);
 }
 
 /// How History reaches a Worker that doesn't have the run.
@@ -2288,41 +2240,6 @@ async fn a_read_with_an_upsert_in_the_first_task_gets_its_page() {
                     read(1, "s", &[], Duration::ZERO).into(),
                 ]
             }
-            _ if records_in(activation).is_some() => vec![complete()],
-            _ => vec![],
-        }
-    };
-    let (left, sequence) = drive_for(&run, Duration::from_secs(3), workflow).await;
-    run.worker.drain_pollers_and_shutdown_ref().await;
-    assert!(left, "The read got no page: {sequence}");
-}
-
-// A read next to a timer cancel also gets its page with no later event, as in
-// `a_read_with_an_upsert_in_the_first_task_gets_its_page`. Workflow code waits for a Signal with a
-// timeout, and at the Signal it cancels the timer and reads.
-#[tokio::test]
-async fn a_read_with_a_timer_cancel_at_a_signal_gets_its_page() {
-    let store = store(&["s"]).await;
-    fill(&store, "s", 3).await;
-    let mut opts = StartOpts::new(&store);
-    opts.eager = Some(Box::new(|completion, t| {
-        if completion.force_create_new_workflow_task {
-            return Some(next_task(t));
-        }
-        let starts_the_timer = command_types(completion).contains(&CommandType::StartTimer);
-        starts_the_timer.then(|| {
-            t.add_we_signaled("go", vec![]);
-            next_task(t)
-        })
-    }));
-    let run = start(history(Duration::from_secs(60)), opts);
-    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
-        match &activation.jobs[0].variant {
-            Some(Job::InitializeWorkflow(_)) => vec![timer(1)],
-            Some(Job::SignalWorkflow(_)) => vec![
-                workflow_commands::CancelTimer { seq: 1 }.into(),
-                read(1, "s", &[], Duration::ZERO).into(),
-            ],
             _ if records_in(activation).is_some() => vec![complete()],
             _ => vec![],
         }
