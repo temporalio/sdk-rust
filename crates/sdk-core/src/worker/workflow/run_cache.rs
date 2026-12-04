@@ -24,7 +24,7 @@ pub(super) struct RunCache {
     local_activity_request_sink: Option<Rc<dyn LocalActivityRequestSink>>,
     local_tx: UnboundedSender<LocalInput>,
     activity_tasks_handle: Option<crate::worker::activities::ActivitiesFromWFTsHandle>,
-    precommit_activities: super::PrecommitActivityRoutes,
+    speculative_activities: super::SpeculativeActivityRoutes,
 
     metrics: MetricsContext,
 }
@@ -37,7 +37,7 @@ impl RunCache {
         server_capabilities: get_system_info_response::Capabilities,
         local_tx: UnboundedSender<LocalInput>,
         activity_tasks_handle: Option<crate::worker::activities::ActivitiesFromWFTsHandle>,
-        precommit_activities: super::PrecommitActivityRoutes,
+        speculative_activities: super::SpeculativeActivityRoutes,
         local_activity_request_sink: Option<impl LocalActivityRequestSink>,
         metrics: MetricsContext,
     ) -> Self {
@@ -54,7 +54,7 @@ impl RunCache {
             server_capabilities,
             local_tx,
             activity_tasks_handle,
-            precommit_activities,
+            speculative_activities,
             runs: LruCache::new(
                 NonZeroUsize::new(lru_size).expect("LRU size is guaranteed positive"),
             ),
@@ -95,7 +95,7 @@ impl RunCache {
             self.local_activity_request_sink.clone(),
             self.local_tx.clone(),
             self.activity_tasks_handle.clone(),
-            self.precommit_activities.clone(),
+            self.speculative_activities.clone(),
         );
         if self.runs.push(run_id, mrh).is_some() {
             panic!("Overflowed run cache! Cache owner is expected to avoid this!");

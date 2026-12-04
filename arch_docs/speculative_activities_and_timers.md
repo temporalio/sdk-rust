@@ -11,7 +11,7 @@ not the separate, marker-based Local Activity API, and it does not make Activity
 transactional.
 
 Workflow code opts in per Activity or Timer with `try_execute_locally`. This is a hint, not a
-guarantee. Core checks the history format, the remaining local execution budget, and whether it
+guarantee. Core checks the history format, the remaining speculative execution budget, and whether it
 can run the work. For example, an Activity on another task queue or one that disallows eager
 execution is sent to the Server. A
 [Workflow Task lease](https://github.com/temporalio/temporal/blob/klassenq/local-activity-handoff/docs/architecture/workflow-task-lease-renewal.md)
@@ -72,12 +72,12 @@ ordinary Activity.
 | Timer path | At runtime and in history |
 | --- | --- |
 | Fires speculatively | Core resolves the Timer locally and resumes workflow code in the same Workflow Task. `TimerStarted` and `TimerFired` are recorded before `WorkflowTaskCompleted`. |
-| Still pending at checkpoint | History keeps the original `TimerStarted` and schedules the Server Timer. Core discards the local wake-up; if the Timer later fires, only the Server records `TimerFired`. Normal cancellation works after handoff, including on another worker. |
+| Still pending at checkpoint | History keeps the original `TimerStarted` and schedules the Server Timer. Core discards the worker's wake-up; if the Timer later fires, only the Server records `TimerFired`. Normal cancellation works after handoff, including on another worker. |
 | Runs on the Server from the start | Core checkpoints instead of waiting locally. The Server records the start as part of that completion and fires the Timer afterward. This is the normal path if the Timer does not opt in or its delay exceeds the remaining local budget. |
 
 Replay observes the recorded fire or cancellation; it does not wait out the Timer again. If the
-workflow closes or the attempt is invalidated before a local Timer's result is committed, the
-local wake-up is discarded. Cancelling a Timer that has already started speculatively uses a
+workflow closes or the attempt is invalidated before a speculative Timer's result is committed, the
+worker's wake-up is discarded. Cancelling a Timer that has already started speculatively uses a
 normal Server cancellation command at checkpoint, rather than writing a speculative
 `TimerCanceled` event.
 
@@ -95,22 +95,50 @@ another worker. Core freezes the pending Activity snapshot as part of the checkp
 
 After adoption, the Server owns timeouts and retries. A running attempt keeps its attempt number,
 start time, and latest heartbeat details. Core uses the Server-issued token for subsequent results
-and heartbeats. If a local result races the checkpoint, it is either included in the journal or
+and heartbeats. If a speculative result races the checkpoint, it is either included in the journal or
 reported to the Server after token binding, not both.
 
 When push cancellation is enabled and the worker advertises a control queue, History can send the
 adopted token on that queue. Core routes the cancel to the same local attempt, including when the
 command arrives before the handoff response. Activity heartbeats still report cancellation if push
 is unavailable. See the
-[Server development guide](https://github.com/temporalio/temporal/blob/klassenq/local-activity-handoff/docs/development/local-activity-handoff.md)
+[Server development guide](https://github.com/temporalio/temporal/blob/klassenq/local-activity-handoff/docs/development/speculative-activities-and-timers.md)
 for setup and the test that verifies cancellation without Activity heartbeats.
+
+### Retries before handoff
+
+Core matches non-retryable error types exactly, as History does. If the next retry would be
+scheduled after the Activity's Schedule-to-Close deadline, Core records the last failure with
+retry state `Timeout` instead of scheduling the retry. This is a check on the next retry's
+scheduled time, not a guarantee that a running speculative attempt is interrupted at the deadline.
+
+Before checkpoint, omitted retry policy fields use Core's built-in defaults: a 1-second initial
+interval, a backoff coefficient of 2, a maximum interval of 100 times the initial interval, and
+no attempt limit. Namespace-configured Server defaults aren't available to Core before handoff.
+Set the retry policy explicitly if the speculative phase needs different defaults. After handoff,
+the Server applies its normal retry policy to subsequent failures.
+
+### Omitting input for terminal speculative Activities
+
+The experimental worker option `omit_completed_speculative_activity_inputs` is off by default.
+When enabled, Core sends no input payload for a speculative Activity whose terminal event
+(completion, failure, timeout, or cancellation) is in the same checkpoint as its schedule.
+The Activity receives its original input when it runs. Core still sends inputs for ordinary
+dispatch and for unfinished speculative Activities, including retries handed off to the Server.
+
+This reduces completion request and history size. It does not remove the result or failure
+needed for replay. There is no protocol marker in this prototype: history readers see an absent
+input, just as they would for an Activity scheduled without arguments. The Server cannot
+validate input bytes it does not receive. Use the option only in controlled experiments where
+inputs are not needed for history inspection or audit. Reset and recovery compatibility has
+not been verified.
 
 ## Failure and compatibility limits
 
 - Speculation is an optimization, not a promise. Core may fall back to Server execution because
   of the remaining budget, available Activity slots, task queue, or the other commands in the
   activation. A command mix that needs Server execution can checkpoint even if some operations
-  in that mix opted into local execution.
+  in that mix opted into speculative execution.
 - Waiting on a speculative Timer keeps the Workflow Task slot occupied. With a lease, waiting can
   outlast the original task timeout, but still competes for worker slots. Use Server Timers for
   waits that should release the slot or already be durable while waiting.

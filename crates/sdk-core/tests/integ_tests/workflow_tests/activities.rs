@@ -49,7 +49,7 @@ use temporalio_common::{
                 CommandType, EventType, RetryState as ProtoRetryState, WorkflowTaskFailedCause,
             },
             failure::v1::{ActivityFailureInfo, Failure, failure::FailureInfo},
-            history::v1::history_event::Attributes::WorkflowTaskFailedEventAttributes,
+            history::v1::history_event::Attributes::{self, WorkflowTaskFailedEventAttributes},
             sdk::v1::UserMetadata,
         },
     },
@@ -108,11 +108,11 @@ impl OneActivityWorkflow {
 
 #[workflow]
 #[derive(Default)]
-struct TwoPrecommitActivities;
+struct TwoSpeculativeActivities;
 
 #[workflow_methods]
-impl TwoPrecommitActivities {
-    #[run(name = "two_precommit_activities")]
+impl TwoSpeculativeActivities {
+    #[run(name = "two_speculative_activities")]
     async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
         let first = ctx
             .execute_activity(
@@ -153,7 +153,7 @@ async fn ordinary_activities_complete_before_one_workflow_task_commit_without_ca
 }
 
 async fn check_ordinary_activities_complete_before_one_workflow_task_commit(without_cache: bool) {
-    let wf_name = "two_precommit_activities";
+    let wf_name = "two_speculative_activities";
     let mut starter = CoreWfStarter::new(wf_name);
     if without_cache {
         starter.sdk_config.max_cached_workflows = 0;
@@ -162,7 +162,7 @@ async fn check_ordinary_activities_complete_before_one_workflow_task_commit(with
     starter
         .sdk_config
         .register_activities(StdActivities)
-        .register_workflow::<TwoPrecommitActivities>()
+        .register_workflow::<TwoSpeculativeActivities>()
         .unwrap();
     let mut worker = starter.worker().await;
     let handle = starter.start_with_worker(wf_name, &mut worker).await;
@@ -222,7 +222,10 @@ struct ActivityTimerActivityWorkflow;
 #[workflow_methods]
 impl ActivityTimerActivityWorkflow {
     #[run(name = "activity_timer_activity")]
-    async fn run(ctx: &mut WorkflowContext<Self>, local_timers: bool) -> WorkflowResult<String> {
+    async fn run(
+        ctx: &mut WorkflowContext<Self>,
+        speculative_timers: bool,
+    ) -> WorkflowResult<String> {
         let mut value = String::new();
         let activity_options = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5))
             .try_execute_locally(true)
@@ -238,7 +241,7 @@ impl ActivityTimerActivityWorkflow {
             if burst != 'c' {
                 ctx.timer(
                     TimerOptions::builder(Duration::from_millis(2200))
-                        .try_execute_locally(local_timers)
+                        .try_execute_locally(speculative_timers)
                         .build(),
                 )
                 .await;
@@ -249,10 +252,10 @@ impl ActivityTimerActivityWorkflow {
 }
 
 #[rstest::rstest]
-#[case::local_timers(true)]
+#[case::speculative_timers(true)]
 #[case::server_timers(false)]
 #[tokio::test]
-async fn leased_activity_bursts_between_timers_replay(#[case] local_timers: bool) {
+async fn leased_activity_bursts_between_timers_replay(#[case] speculative_timers: bool) {
     let runtime = CoreRuntime::new_assume_tokio(
         RuntimeOptions::builder()
             .heartbeat_interval(Some(Duration::from_secs(1)))
@@ -274,7 +277,7 @@ async fn leased_activity_bursts_between_timers_replay(#[case] local_timers: bool
     let handle = worker
         .submit_workflow(
             ActivityTimerActivityWorkflow::run,
-            local_timers,
+            speculative_timers,
             starter.workflow_options.clone(),
         )
         .await
@@ -294,7 +297,7 @@ async fn leased_activity_bursts_between_timers_replay(#[case] local_timers: bool
         .unwrap();
     let mut expected = vec![EventType::WorkflowExecutionStarted];
     for burst in 0..3 {
-        if burst == 0 || !local_timers {
+        if burst == 0 || !speculative_timers {
             expected.extend([
                 EventType::WorkflowTaskScheduled,
                 EventType::WorkflowTaskStarted,
@@ -309,7 +312,7 @@ async fn leased_activity_bursts_between_timers_replay(#[case] local_timers: bool
         }
         if burst < 2 {
             expected.push(EventType::TimerStarted);
-            if !local_timers {
+            if !speculative_timers {
                 expected.push(EventType::WorkflowTaskCompleted);
             }
             expected.push(EventType::TimerFired);
@@ -387,10 +390,15 @@ impl SpeculationBoundaryChild {
 }
 
 #[rstest::rstest]
-#[case::metadata_keeps_task_open(false)]
-#[case::child_start_completes_task(true)]
+#[case::metadata_keeps_task_open(false, false, [true, true])]
+#[case::child_start_completes_task(true, false, [true, true])]
+#[case::omit_only_speculative_input(true, true, [false, true])]
 #[tokio::test]
-async fn leased_activity_command_boundary(#[case] start_child: bool) {
+async fn leased_activity_command_boundary(
+    #[case] start_child: bool,
+    #[case] omit_inputs: bool,
+    #[case] expected_inputs: [bool; 2],
+) {
     let runtime = CoreRuntime::new_assume_tokio(
         RuntimeOptions::builder()
             .heartbeat_interval(Some(Duration::from_secs(1)))
@@ -401,6 +409,11 @@ async fn leased_activity_command_boundary(#[case] start_child: bool) {
     let mut starter = CoreWfStarter::new_with_runtime("leased_activity_command_boundary", runtime);
     starter.workflow_options.use_workflow_task_lease = true;
     starter.sdk_config.max_workflow_task_lease_duration = Some(Duration::from_secs(30));
+    if omit_inputs {
+        starter
+            .sdk_config
+            .omit_completed_speculative_activity_inputs = true;
+    }
     starter
         .sdk_config
         .register_activities(StdActivities)
@@ -431,6 +444,16 @@ async fn leased_activity_command_boundary(#[case] start_child: bool) {
         .into_events()
         .await
         .unwrap();
+    let scheduled_inputs: Vec<_> = history
+        .iter()
+        .filter_map(|event| match &event.attributes {
+            Some(Attributes::ActivityTaskScheduledEventAttributes(attrs)) => {
+                Some(attrs.input.is_some())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(scheduled_inputs, expected_inputs);
     let events: Vec<_> = history
         .iter()
         .map(|event| event.event_type())
@@ -519,7 +542,10 @@ struct SerialLocalAndSpeculativeWorkflow;
 #[workflow_methods]
 impl SerialLocalAndSpeculativeWorkflow {
     #[run]
-    async fn run(ctx: &mut WorkflowContext<Self>, local_timer: bool) -> WorkflowResult<String> {
+    async fn run(
+        ctx: &mut WorkflowContext<Self>,
+        speculative_timer: bool,
+    ) -> WorkflowResult<String> {
         let value = ctx
             .execute_local_activity(
                 StdActivities::echo,
@@ -545,7 +571,7 @@ impl SerialLocalAndSpeculativeWorkflow {
             .await?;
         ctx.timer(
             TimerOptions::builder(Duration::from_millis(20))
-                .try_execute_locally(local_timer)
+                .try_execute_locally(speculative_timer)
                 .build(),
         )
         .await;
@@ -557,7 +583,7 @@ impl SerialLocalAndSpeculativeWorkflow {
 #[case::speculative_timer(true)]
 #[case::server_timer(false)]
 #[tokio::test]
-async fn serial_local_and_speculative_work(#[case] local_timer: bool) {
+async fn serial_local_and_speculative_work(#[case] speculative_timer: bool) {
     let mut starter = CoreWfStarter::new("serial_local_and_speculative_work");
     starter.workflow_options.task_timeout = Some(Duration::from_secs(10));
     starter
@@ -569,7 +595,7 @@ async fn serial_local_and_speculative_work(#[case] local_timer: bool) {
     let handle = worker
         .submit_workflow(
             SerialLocalAndSpeculativeWorkflow::run,
-            local_timer,
+            speculative_timer,
             starter.workflow_options.clone(),
         )
         .await
@@ -598,7 +624,7 @@ async fn serial_local_and_speculative_work(#[case] local_timer: bool) {
         EventType::MarkerRecorded,
         EventType::TimerStarted,
     ];
-    if local_timer {
+    if speculative_timer {
         expected.push(EventType::TimerFired);
     } else {
         expected.extend([
@@ -627,7 +653,7 @@ async fn serial_local_and_speculative_work(#[case] local_timer: bool) {
     );
 }
 
-struct HeldPrecommitActivity {
+struct HeldSpeculativeActivity {
     started: Arc<Notify>,
     release: Arc<Notify>,
     cancelled: Arc<Notify>,
@@ -635,7 +661,7 @@ struct HeldPrecommitActivity {
 }
 
 #[activities]
-impl HeldPrecommitActivity {
+impl HeldSpeculativeActivity {
     #[activity]
     async fn held(self: Arc<Self>, ctx: ActivityContext) -> Result<(), ActivityError> {
         self.executions.fetch_add(1, Ordering::SeqCst);
@@ -655,16 +681,16 @@ impl HeldPrecommitActivity {
 
 #[workflow]
 #[derive(Default)]
-struct HandoffPrecommitActivity {
+struct HandoffSpeculativeActivity {
     signal_seen: bool,
 }
 
 #[workflow_methods]
-impl HandoffPrecommitActivity {
-    #[run(name = "handoff_precommit_activity")]
+impl HandoffSpeculativeActivity {
+    #[run(name = "handoff_speculative_activity")]
     async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<bool> {
         ctx.execute_activity(
-            HeldPrecommitActivity::held,
+            HeldSpeculativeActivity::held,
             (),
             ActivityOptions::with_start_to_close_timeout(Duration::from_secs(10))
                 .try_execute_locally(true)
@@ -773,20 +799,20 @@ async fn check_workflow_task_lease(trigger: LeasedTaskTrigger) {
     let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     starter
         .sdk_config
-        .register_activities(HeldPrecommitActivity {
+        .register_activities(HeldSpeculativeActivity {
             started: started.clone(),
             release: release.clone(),
             cancelled: cancelled.clone(),
             executions: executions.clone(),
         })
-        .register_workflow::<HandoffPrecommitActivity>()
+        .register_workflow::<HandoffSpeculativeActivity>()
         .unwrap();
     let mut worker = starter.worker().await;
     worker.wait_for_workflow_task_leases().await;
     let client = starter.get_core_client().await;
     let handle = client
         .start_workflow(
-            HandoffPrecommitActivity::run,
+            HandoffSpeculativeActivity::run,
             (),
             starter.workflow_options.clone(),
         )
@@ -812,7 +838,7 @@ async fn check_workflow_task_lease(trigger: LeasedTaskTrigger) {
             LeasedTaskTrigger::Events | LeasedTaskTrigger::NoOptIn => {}
             LeasedTaskTrigger::Signal => {
                 handle
-                    .signal(HandoffPrecommitActivity::wake, (), Default::default())
+                    .signal(HandoffSpeculativeActivity::wake, (), Default::default())
                     .await
                     .unwrap();
             }
@@ -820,7 +846,7 @@ async fn check_workflow_task_lease(trigger: LeasedTaskTrigger) {
                 assert!(
                     tokio::time::timeout(
                         Duration::from_secs(8),
-                        handle.query(HandoffPrecommitActivity::ready, (), Default::default())
+                        handle.query(HandoffSpeculativeActivity::ready, (), Default::default())
                     )
                     .await
                     .unwrap()
@@ -832,7 +858,7 @@ async fn check_workflow_task_lease(trigger: LeasedTaskTrigger) {
                     tokio::time::timeout(
                         Duration::from_secs(8),
                         handle.execute_update(
-                            HandoffPrecommitActivity::update_ready,
+                            HandoffSpeculativeActivity::update_ready,
                             (),
                             WorkflowExecuteUpdateOptions::default(),
                         ),
@@ -952,8 +978,8 @@ async fn check_workflow_task_lease(trigger: LeasedTaskTrigger) {
 }
 
 #[tokio::test]
-async fn running_precommit_activity_continues_after_workflow_task_flush() {
-    let wf_name = "handoff_precommit_activity";
+async fn running_speculative_activity_continues_after_checkpoint() {
+    let wf_name = "handoff_speculative_activity";
     let mut starter = CoreWfStarter::new(wf_name);
     starter.workflow_options.task_timeout = Some(Duration::from_secs(3));
     let started = Arc::new(Notify::new());
@@ -961,13 +987,13 @@ async fn running_precommit_activity_continues_after_workflow_task_flush() {
     let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     starter
         .sdk_config
-        .register_activities(HeldPrecommitActivity {
+        .register_activities(HeldSpeculativeActivity {
             started: started.clone(),
             release: release.clone(),
             cancelled: Arc::new(Notify::new()),
             executions: executions.clone(),
         })
-        .register_workflow::<HandoffPrecommitActivity>()
+        .register_workflow::<HandoffSpeculativeActivity>()
         .unwrap();
     let mut worker = starter.worker().await;
     let handle = starter.start_with_worker(wf_name, &mut worker).await;
@@ -1264,11 +1290,11 @@ async fn check_result_during_speculative_activation(checkpoint: bool) {
     let loser = core.poll_activity_task().await.unwrap();
     assert!(
         temporalio_common::protos::TaskToken::from(winner.task_token.clone())
-            .is_precommit_activity_task()
+            .is_speculative_activity_task()
     );
     assert!(
         temporalio_common::protos::TaskToken::from(loser.task_token.clone())
-            .is_precommit_activity_task()
+            .is_speculative_activity_task()
     );
     let complete_activity = |task_token| ActivityTaskCompletion {
         task_token,
@@ -1447,7 +1473,7 @@ async fn closing_workflow_discards_unfinished_speculative_activity(#[case] runni
         );
         assert!(
             temporalio_common::protos::TaskToken::from(winner.task_token.clone())
-                .is_precommit_activity_task()
+                .is_speculative_activity_task()
         );
         let loser = if running {
             let task = core.poll_activity_task().await.unwrap();
@@ -1691,14 +1717,19 @@ async fn check_speculative_activity_race(handoff: bool, loser_completes: bool) {
     );
 }
 
-struct FailFirstPrecommitActivity {
+struct FailFirstSpeculativeActivity {
     executions: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[activities]
-impl FailFirstPrecommitActivity {
+impl FailFirstSpeculativeActivity {
     #[activity]
-    async fn fail_first(self: Arc<Self>, _ctx: ActivityContext) -> Result<(), ActivityError> {
+    async fn fail_first(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: String,
+    ) -> Result<(), ActivityError> {
+        assert_eq!(input, "retry input");
         if self.executions.fetch_add(1, Ordering::SeqCst) == 0 {
             Err(anyhow!("retry locally").into())
         } else {
@@ -1709,35 +1740,35 @@ impl FailFirstPrecommitActivity {
 
 #[workflow]
 #[derive(Default)]
-struct RetryPrecommitActivity;
+struct RetrySpeculativeActivity;
 
 #[workflow_methods]
-impl RetryPrecommitActivity {
-    #[run(name = "retry_precommit_activity")]
+impl RetrySpeculativeActivity {
+    #[run(name = "retry_speculative_activity")]
     async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
-        execute_retry_precommit_activity(ctx, 25).await
+        execute_retry_speculative_activity(ctx, 25).await
     }
 }
 
 #[workflow]
 #[derive(Default)]
-struct HandoffRetryPrecommitActivity;
+struct HandoffRetrySpeculativeActivity;
 
 #[workflow_methods]
-impl HandoffRetryPrecommitActivity {
-    #[run(name = "handoff_retry_precommit_activity")]
+impl HandoffRetrySpeculativeActivity {
+    #[run(name = "handoff_retry_speculative_activity")]
     async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
-        execute_retry_precommit_activity(ctx, 3000).await
+        execute_retry_speculative_activity(ctx, 3000).await
     }
 }
 
-async fn execute_retry_precommit_activity<W: Send + Sync + 'static>(
+async fn execute_retry_speculative_activity<W: Send + Sync + 'static>(
     ctx: &mut WorkflowContext<W>,
     retry_delay_ms: u64,
 ) -> WorkflowResult<()> {
     ctx.execute_activity(
-        FailFirstPrecommitActivity::fail_first,
-        (),
+        FailFirstSpeculativeActivity::fail_first,
+        "retry input".to_owned(),
         ActivityOptions::with_start_to_close_timeout(Duration::from_secs(10))
             .retry_policy(RetryPolicy {
                 initial_interval: Some(prost_dur!(from_millis(retry_delay_ms))),
@@ -1751,23 +1782,26 @@ async fn execute_retry_precommit_activity<W: Send + Sync + 'static>(
     Ok(())
 }
 
-async fn run_retry_precommit_activity(retry_delay_ms: u64, task_timeout: Duration) {
+async fn run_retry_speculative_activity(retry_delay_ms: u64, task_timeout: Duration) {
     let wf_name = if retry_delay_ms == 25 {
-        "retry_precommit_activity"
+        "retry_speculative_activity"
     } else {
-        "handoff_retry_precommit_activity"
+        "handoff_retry_speculative_activity"
     };
     let mut starter = CoreWfStarter::new(wf_name);
     starter.workflow_options.task_timeout = Some(task_timeout);
+    starter
+        .sdk_config
+        .omit_completed_speculative_activity_inputs = true;
     let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     starter
         .sdk_config
-        .register_activities(FailFirstPrecommitActivity {
+        .register_activities(FailFirstSpeculativeActivity {
             executions: executions.clone(),
         })
-        .register_workflow::<RetryPrecommitActivity>()
+        .register_workflow::<RetrySpeculativeActivity>()
         .unwrap()
-        .register_workflow::<HandoffRetryPrecommitActivity>()
+        .register_workflow::<HandoffRetrySpeculativeActivity>()
         .unwrap();
     let mut worker = starter.worker().await;
     let handle = starter.start_with_worker(wf_name, &mut worker).await;
@@ -1786,13 +1820,19 @@ async fn run_retry_precommit_activity(retry_delay_ms: u64, task_timeout: Duratio
             .iter()
             .any(|event| event.event_type() == EventType::WorkflowTaskFailed)
     );
+    let scheduled_inputs: Vec<_> = history
+        .events
+        .iter()
+        .filter_map(|event| match &event.attributes {
+            Some(Attributes::ActivityTaskScheduledEventAttributes(attrs)) => {
+                Some(attrs.input.is_some())
+            }
+            _ => None,
+        })
+        .collect();
     assert_eq!(
-        history
-            .events
-            .iter()
-            .filter(|event| event.event_type() == EventType::ActivityTaskScheduled)
-            .count(),
-        1
+        scheduled_inputs,
+        [wf_name == "handoff_retry_speculative_activity"]
     );
     assert_eq!(
         history
@@ -1821,23 +1861,23 @@ async fn run_retry_precommit_activity(retry_delay_ms: u64, task_timeout: Duratio
 }
 
 #[tokio::test]
-async fn precommit_activity_retries_within_one_workflow_task() {
-    run_retry_precommit_activity(25, Duration::from_secs(3)).await;
+async fn speculative_activity_retries_within_one_workflow_task() {
+    run_retry_speculative_activity(25, Duration::from_secs(3)).await;
 }
 
 #[tokio::test]
-async fn precommit_activity_retry_hands_off_to_server() {
-    run_retry_precommit_activity(3000, Duration::from_secs(2)).await;
+async fn speculative_activity_retry_hands_off_to_server() {
+    run_retry_speculative_activity(3000, Duration::from_secs(2)).await;
 }
 
-struct HeldRetryPrecommitActivity {
+struct HeldRetrySpeculativeActivity {
     retry_started: Arc<Notify>,
     release: Arc<Notify>,
     executions: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[activities]
-impl HeldRetryPrecommitActivity {
+impl HeldRetrySpeculativeActivity {
     #[activity]
     async fn fail_then_hold(self: Arc<Self>, _ctx: ActivityContext) -> Result<(), ActivityError> {
         if self.executions.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -1852,14 +1892,14 @@ impl HeldRetryPrecommitActivity {
 
 #[workflow]
 #[derive(Default)]
-struct RunningRetryPrecommitActivity;
+struct RunningRetrySpeculativeActivity;
 
 #[workflow_methods]
-impl RunningRetryPrecommitActivity {
-    #[run(name = "running_retry_precommit_activity")]
+impl RunningRetrySpeculativeActivity {
+    #[run(name = "running_retry_speculative_activity")]
     async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
         ctx.execute_activity(
-            HeldRetryPrecommitActivity::fail_then_hold,
+            HeldRetrySpeculativeActivity::fail_then_hold,
             (),
             ActivityOptions::with_start_to_close_timeout(Duration::from_secs(10))
                 .retry_policy(RetryPolicy {
@@ -1876,8 +1916,8 @@ impl RunningRetryPrecommitActivity {
 }
 
 #[tokio::test]
-async fn locally_retried_activity_finishes_after_workflow_task_flush() {
-    let wf_name = "running_retry_precommit_activity";
+async fn speculative_activity_retried_on_worker_finishes_after_checkpoint() {
+    let wf_name = "running_retry_speculative_activity";
     let mut starter = CoreWfStarter::new(wf_name);
     starter.workflow_options.task_timeout = Some(Duration::from_secs(2));
     let retry_started = Arc::new(Notify::new());
@@ -1885,12 +1925,12 @@ async fn locally_retried_activity_finishes_after_workflow_task_flush() {
     let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     starter
         .sdk_config
-        .register_activities(HeldRetryPrecommitActivity {
+        .register_activities(HeldRetrySpeculativeActivity {
             retry_started: retry_started.clone(),
             release: release.clone(),
             executions: executions.clone(),
         })
-        .register_workflow::<RunningRetryPrecommitActivity>()
+        .register_workflow::<RunningRetrySpeculativeActivity>()
         .unwrap();
     let mut worker = starter.worker().await;
     let handle = starter.start_with_worker(wf_name, &mut worker).await;
@@ -1974,32 +2014,44 @@ async fn locally_retried_activity_finishes_after_workflow_task_flush() {
     assert_eq!(executions.load(Ordering::SeqCst), 2);
 }
 
-struct RejectPrecommitActivity;
+struct RejectActivity;
 
 #[activities]
-impl RejectPrecommitActivity {
+impl RejectActivity {
     #[activity]
-    async fn reject(_ctx: ActivityContext) -> Result<(), ActivityError> {
+    async fn reject(_ctx: ActivityContext, non_retryable: bool) -> Result<(), ActivityError> {
         Err(ActivityError::application(
-            ApplicationFailure::non_retryable(anyhow!("rejected")),
+            ApplicationFailure::builder(anyhow!("rejected"))
+                .type_name("Rejected".to_owned())
+                .non_retryable(non_retryable)
+                .build(),
         ))
     }
 }
 
 #[workflow]
 #[derive(Default)]
-struct TerminalPrecommitActivity;
+struct TerminalActivityRetry;
 
 #[workflow_methods]
-impl TerminalPrecommitActivity {
-    #[run(name = "terminal_precommit_activity")]
-    async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
+impl TerminalActivityRetry {
+    #[run]
+    async fn run(
+        ctx: &mut WorkflowContext<Self>,
+        (speculative, non_retryable, error_type, delay_ms): (bool, bool, String, u64),
+    ) -> WorkflowResult<()> {
         let result = ctx
             .execute_activity(
-                RejectPrecommitActivity::reject,
-                (),
-                ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5))
-                    .try_execute_locally(true)
+                RejectActivity::reject,
+                non_retryable,
+                ActivityOptions::with_schedule_to_close_timeout(Duration::from_secs(2))
+                    .retry_policy(RetryPolicy {
+                        initial_interval: Some(prost_dur!(from_millis(delay_ms))),
+                        maximum_attempts: 2,
+                        non_retryable_error_types: vec![error_type],
+                        ..Default::default()
+                    })
+                    .try_execute_locally(speculative)
                     .build(),
             )
             .await;
@@ -2008,46 +2060,71 @@ impl TerminalPrecommitActivity {
     }
 }
 
+#[rstest::rstest]
+#[case::explicit_non_retryable(true, "Different", 25, 1, ProtoRetryState::NonRetryableFailure)]
+#[case::exact_type_match(false, "Rejected", 25, 1, ProtoRetryState::NonRetryableFailure)]
+#[case::different_case_retries(false, "rejected", 25, 2, ProtoRetryState::MaximumAttemptsReached)]
+#[case::backoff_exceeds_schedule_to_close(false, "Different", 3_000, 1, ProtoRetryState::Timeout)]
 #[tokio::test]
-async fn terminal_precommit_activity_failure_is_in_history() {
-    let wf_name = "terminal_precommit_activity";
-    let mut starter = CoreWfStarter::new(wf_name);
-    starter
-        .sdk_config
-        .register_activities(RejectPrecommitActivity)
-        .register_workflow::<TerminalPrecommitActivity>()
-        .unwrap();
-    let mut worker = starter.worker().await;
-    let handle = starter.start_with_worker(wf_name, &mut worker).await;
-    worker.run_until_done().await.unwrap();
-    let history = starter.get_history().await;
-    assert!(
-        history
-            .events
-            .iter()
-            .any(|event| event.event_type() == EventType::WorkflowExecutionCompleted)
-    );
-    assert_eq!(
-        history
-            .events
-            .iter()
-            .filter(|event| event.event_type() == EventType::ActivityTaskFailed)
-            .count(),
-        1
-    );
-    assert!(
-        !history
-            .events
-            .iter()
-            .any(|event| event.event_type() == EventType::WorkflowTaskFailed)
-    );
-    assert!(
-        handle
-            .fetch_history_and_replay(&mut worker)
+async fn speculative_activity_retry_matches_server(
+    #[case] non_retryable: bool,
+    #[case] error_type: &str,
+    #[case] delay_ms: u64,
+    #[case] expected_attempt: i32,
+    #[case] expected_state: ProtoRetryState,
+) {
+    for speculative in [false, true] {
+        let mut starter = CoreWfStarter::new("speculative_activity_retry_matches_server");
+        // A retry exceeding Schedule-to-Close would fit in the Workflow Task budget.
+        starter.workflow_options.task_timeout = Some(Duration::from_secs(10));
+        starter
+            .sdk_config
+            .register_activities(RejectActivity)
+            .register_workflow::<TerminalActivityRetry>()
+            .unwrap();
+        let mut worker = starter.worker().await;
+        let handle = worker
+            .submit_workflow(
+                TerminalActivityRetry::run,
+                (speculative, non_retryable, error_type.to_owned(), delay_ms),
+                starter.workflow_options.clone(),
+            )
             .await
+            .unwrap();
+        worker.run_until_done().await.unwrap();
+
+        let history = starter.get_history().await;
+        let first_checkpoint = history
+            .events
+            .iter()
+            .find(|event| event.event_type() == EventType::WorkflowTaskCompleted)
             .unwrap()
-            .is_some()
-    );
+            .event_id;
+        let mut attempts = Vec::new();
+        let mut failures = Vec::new();
+        for event in history.events {
+            match event.attributes {
+                Some(Attributes::ActivityTaskStartedEventAttributes(attrs)) => {
+                    attempts.push(attrs.attempt);
+                }
+                Some(Attributes::ActivityTaskFailedEventAttributes(attrs)) => {
+                    failures.push((attrs.retry_state(), event.event_id < first_checkpoint));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(attempts, [expected_attempt], "speculative={speculative}");
+        assert_eq!(failures, [(expected_state, speculative)]);
+        if speculative {
+            assert!(
+                handle
+                    .fetch_history_and_replay(&mut worker)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+    }
 }
 
 #[workflow]

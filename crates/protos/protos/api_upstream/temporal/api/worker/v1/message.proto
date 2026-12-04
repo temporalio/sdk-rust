@@ -351,11 +351,11 @@ message WorkflowTaskNotification {
   enum Reason {
     REASON_UNSPECIFIED = 0;
     // External input is waiting. Complete the current task at a safe point with its
-    // ordered commands and events and any pending Activity handoffs. The server can then
+    // ordered commands and events and any pending speculative Activity handoffs. The server can then
     // deliver the input on a subsequent task.
     REASON_EXTERNAL_WORK_PENDING = 1;
     // The attempt is no longer valid, for example because the workflow was terminated or
-    // timed out. Stop local work where possible and discard uncommitted events.
+    // timed out. Stop speculative work where possible and discard uncommitted events.
     REASON_TASK_INVALIDATED = 2;
   }
 

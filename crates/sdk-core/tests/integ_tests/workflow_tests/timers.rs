@@ -84,9 +84,8 @@ async fn timer_workflow_manual() {
 }
 
 #[tokio::test]
-async fn timer_executes_locally_with_one_workflow_task() {
-    let mut starter =
-        init_core_and_create_wf("timer_executes_locally_with_one_workflow_task").await;
+async fn speculative_timer_fires_in_one_workflow_task() {
+    let mut starter = init_core_and_create_wf("speculative_timer_fires_in_one_workflow_task").await;
     let core = starter.get_core_worker().await;
     let task = core.poll_workflow_activation().await.unwrap();
     let run_id = task.run_id;
@@ -411,11 +410,11 @@ async fn close_with_pending_speculative_timer_replays() {
 
 #[workflow]
 #[derive(Default)]
-struct SequentialLocalTimersWf;
+struct SequentialSpeculativeTimersWf;
 
 #[workflow_methods]
-impl SequentialLocalTimersWf {
-    #[run(name = "sequential_local_timers")]
+impl SequentialSpeculativeTimersWf {
+    #[run(name = "sequential_speculative_timers")]
     async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
         for _ in 0..2 {
             ctx.timer(
@@ -430,12 +429,12 @@ impl SequentialLocalTimersWf {
 }
 
 #[tokio::test]
-async fn sequential_local_timers_use_one_workflow_task() {
-    let wf_name = "sequential_local_timers";
+async fn sequential_speculative_timers_use_one_workflow_task() {
+    let wf_name = "sequential_speculative_timers";
     let mut starter = CoreWfStarter::new(wf_name);
     starter
         .sdk_config
-        .register_workflow::<SequentialLocalTimersWf>()
+        .register_workflow::<SequentialSpeculativeTimersWf>()
         .unwrap();
     let mut worker = starter.worker().await;
     let handle = starter.start_with_worker(wf_name, &mut worker).await;

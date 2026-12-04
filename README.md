@@ -113,7 +113,7 @@ NOTE: Integration tests should pass locally, if running on MacOS and you see int
 with an error that mentions `Too many open files`, this is likely due to `ulimit -n` being too low. You can raise
 it temporarily (current shell) with `ulimit -n 65535`, or add it to your `~/.zshrc` file to apply to all shells.
 
-### Local execution and Workflow Task lease tests
+### Speculative execution and Workflow Task lease tests
 
 See the [speculative Activities and Timers design](arch_docs/speculative_activities_and_timers.md)
 for checkpoint, replay, and handoff behavior.

@@ -250,6 +250,10 @@ pub struct WorkerOptions {
     /// Experimental: finish a leased Workflow Task after recording this many speculative commands and events.
     /// If both limits are set, the first one reached wins. If neither is set, leases are disabled.
     pub max_workflow_task_lease_events: Option<usize>,
+    /// Experimental: omit input from Workflow history for speculative Activities whose terminal
+    /// result commits in the same Workflow Task that scheduled them. Defaults to false.
+    #[builder(default)]
+    pub omit_completed_speculative_activity_inputs: bool,
     /// If set nonzero, workflows will be cached and sticky task queues will be used, meaning that
     /// history updates are applied incrementally to suspended instances of workflow execution.
     /// Workflows are evicted according to a least-recently-used policy once the cache maximum is
@@ -803,6 +807,9 @@ impl WorkerOptions {
             .max_cached_workflows(self.max_cached_workflows)
             .maybe_max_workflow_task_lease_duration(self.max_workflow_task_lease_duration)
             .maybe_max_workflow_task_lease_events(self.max_workflow_task_lease_events)
+            .omit_completed_speculative_activity_inputs(
+                self.omit_completed_speculative_activity_inputs,
+            )
             .tuner(tuner)
             .maybe_workflow_task_poller_behavior(
                 self.workflow_task_poller_behavior

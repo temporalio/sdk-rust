@@ -28,7 +28,6 @@ use crate::{
             LocalResolution, OutgoingJob, ProtoCommandExt, RunBasics, WFCommand, WFCommandVariant,
             WFMachinesError, WorkflowStartedInfo, fatal,
             history_update::NextWFT,
-            local_execution::LocalMetadata,
             machines::{
                 HistEventData,
                 activity_state_machine::ActivityMachine,
@@ -39,6 +38,7 @@ use crate::{
                 upsert_search_attributes_state_machine::upsert_search_attrs_internal,
             },
             nondeterminism,
+            speculation::CheckpointMetadata,
         },
     },
 };
@@ -547,14 +547,14 @@ impl WorkflowMachines {
             .map(|c| &c.command)
     }
 
-    pub(crate) fn local_timer_commands(
+    pub(crate) fn speculative_timer_commands(
         &self,
     ) -> Option<Vec<(u32, std::time::Duration, ProtoCommand)>> {
         self.commands
             .iter()
             .filter(|command| {
                 !self.machine(command.machine).is_final_state()
-                    && LocalMetadata::from_command(&command.command).is_none()
+                    && CheckpointMetadata::from_command(&command.command).is_none()
             })
             .map(|command| {
                 if let Machines::TimerMachine(timer) = self.machine(command.machine)
@@ -572,12 +572,14 @@ impl WorkflowMachines {
             .collect()
     }
 
-    pub(crate) fn local_activity_commands(&self) -> Option<Vec<(ScheduleActivity, ProtoCommand)>> {
+    pub(crate) fn speculative_activity_commands(
+        &self,
+    ) -> Option<Vec<(ScheduleActivity, ProtoCommand)>> {
         self.commands
             .iter()
             .filter(|command| {
                 !self.machine(command.machine).is_final_state()
-                    && LocalMetadata::from_command(&command.command).is_none()
+                    && CheckpointMetadata::from_command(&command.command).is_none()
             })
             .map(
                 |command| match (self.machine(command.machine), &command.command.attributes) {

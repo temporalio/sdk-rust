@@ -4,10 +4,10 @@
 
 mod driven_workflow;
 mod history_update;
-mod local_execution;
 mod machines;
 mod managed_run;
 mod run_cache;
+mod speculation;
 mod wft_extraction;
 pub(crate) mod wft_poller;
 mod workflow_stream;
@@ -135,7 +135,7 @@ type InternalFlagsRef = Rc<RefCell<InternalFlags>>;
 pub(crate) struct Workflows {
     task_queue: String,
     local_tx: UnboundedSender<LocalInput>,
-    precommit_activities: PrecommitActivityRoutes,
+    speculative_activities: SpeculativeActivityRoutes,
     processing_task: TakeCell<thread::JoinHandle<()>>,
     activation_stream: tokio::sync::Mutex<(
         BoxedActivationStream,
@@ -159,9 +159,10 @@ pub(crate) struct Workflows {
     shutdown_token: CancellationToken,
 }
 
-type PrecommitActivityRoutes = Arc<parking_lot::Mutex<HashMap<TaskToken, PrecommitActivityRoute>>>;
+type SpeculativeActivityRoutes =
+    Arc<parking_lot::Mutex<HashMap<TaskToken, SpeculativeActivityRoute>>>;
 
-struct PrecommitActivityRoute {
+struct SpeculativeActivityRoute {
     run_id: String,
     activity_id: String,
     workflow_task_token: TaskToken,
@@ -172,18 +173,19 @@ struct PrecommitActivityRoute {
     started_offset: Duration,
     workflow_task_started: Instant,
     workflow_task_budget: Duration,
+    retry_deadline_offset: Option<Duration>,
     task: PollActivityTaskQueueResponse,
     attempt: i32,
     last_failure: Option<temporalio_common::protos::temporal::api::failure::v1::Failure>,
     last_attempt_complete_offset: Option<Duration>,
     next_attempt_schedule_offset: Option<Duration>,
-    phase: PrecommitActivityPhase,
+    phase: SpeculativeActivityPhase,
     retry_timer: Option<tokio_util::task::AbortOnDropHandle<()>>,
     token_binding: watch::Sender<Option<TaskToken>>,
     last_heartbeat: Option<(Duration, Vec<Payload>)>,
 }
 
-enum PrecommitActivityPhase {
+enum SpeculativeActivityPhase {
     Running,
     RetryDelay,
     IdleRetry,
@@ -191,8 +193,8 @@ enum PrecommitActivityPhase {
     Bound(TaskToken),
 }
 
-pub(super) enum PrecommitActivityCompletionTarget {
-    Local,
+pub(super) enum SpeculativeActivityCompletionTarget {
+    Speculative,
     Server(TaskToken),
 }
 
@@ -234,7 +236,7 @@ impl Workflows {
         tracing_sub: Option<Arc<dyn Subscriber + Send + Sync>>,
     ) -> Self {
         let (local_tx, local_rx) = unbounded_channel();
-        let precommit_activities = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let speculative_activities = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let (fetch_tx, fetch_rx) = unbounded_channel();
         let shutdown_tok = basics.shutdown_token.clone();
         let task_queue = basics.worker_config.task_queue.clone();
@@ -265,7 +267,7 @@ impl Workflows {
         let (activation_tx, activation_rx) = unbounded_channel();
         let (start_polling_tx, start_polling_rx) = oneshot::channel();
         let local_tx_for_stream = local_tx.clone();
-        let precommit_activities_for_stream = precommit_activities.clone();
+        let speculative_activities_for_stream = speculative_activities.clone();
         let activity_tasks_handle_for_stream = activity_tasks_handle.clone();
         // We must spawn a task to constantly poll the activation stream, because otherwise
         // activation completions would not cause anything to happen until the next poll.
@@ -301,7 +303,7 @@ impl Workflows {
                         locals_stream,
                         local_tx_for_stream,
                         activity_tasks_handle_for_stream,
-                        precommit_activities_for_stream,
+                        speculative_activities_for_stream,
                         local_activity_request_sink,
                     );
 
@@ -332,7 +334,7 @@ impl Workflows {
         Self {
             task_queue,
             local_tx,
-            precommit_activities,
+            speculative_activities,
             processing_task: TakeCell::new(processing_task),
             activation_stream: tokio::sync::Mutex::new((
                 UnboundedReceiverStream::new(activation_rx).boxed(),
@@ -543,7 +545,7 @@ impl Workflows {
                             let mut eager_activities = Vec::new();
                             for activity in response.activity_tasks {
                                 let adopted = self
-                                    .precommit_activities
+                                    .speculative_activities
                                     .lock()
                                     .iter_mut()
                                     .find(|(_, route)| {
@@ -552,14 +554,14 @@ impl Workflows {
                                             && route.activity_id == activity.activity_id
                                             && matches!(
                                                 route.phase,
-                                                PrecommitActivityPhase::Flushing
+                                                SpeculativeActivityPhase::Flushing
                                             )
                                     })
                                     .map(|(token, route)| {
                                         let server_token =
                                             TaskToken::from(activity.task_token.clone());
                                         route.phase =
-                                            PrecommitActivityPhase::Bound(server_token.clone());
+                                            SpeculativeActivityPhase::Bound(server_token.clone());
                                         // Heartbeats already in the snapshot were applied by History.
                                         // Only forward one that arrived while completion was in flight.
                                         if let Some((_, details)) = route.last_heartbeat.take()
@@ -579,14 +581,14 @@ impl Workflows {
                                     eager_activities.push(activity);
                                 }
                             }
-                            self.precommit_activities.lock().retain(|token, route| {
+                            self.speculative_activities.lock().retain(|token, route| {
                                 if route.workflow_task_token != task_token {
                                     return true;
                                 }
                                 match route.phase {
-                                    PrecommitActivityPhase::IdleRetry => false,
+                                    SpeculativeActivityPhase::IdleRetry => false,
                                     // A successful close has no pending work to adopt.
-                                    PrecommitActivityPhase::Flushing if closes_workflow => {
+                                    SpeculativeActivityPhase::Flushing if closes_workflow => {
                                         if let Some(handle) = self.activity_tasks_handle.as_ref() {
                                             handle.cancel_speculative_activity(token.clone(), true);
                                         }
@@ -598,7 +600,7 @@ impl Workflows {
                             self.handle_eager_activities(reserved_act_permits, eager_activities);
                         }
                         Err(e) => {
-                            self.precommit_activities.lock().retain(|_, route| {
+                            self.speculative_activities.lock().retain(|_, route| {
                                 route.run_id != run_id || route.workflow_task_token != task_token
                             });
                             let cause_and_failure =
@@ -1000,8 +1002,8 @@ impl Workflows {
         })
     }
 
-    pub(super) fn prepare_precommit_activity_start(&self, task_token: &TaskToken) -> bool {
-        let routes = self.precommit_activities.lock();
+    pub(super) fn prepare_speculative_activity_start(&self, task_token: &TaskToken) -> bool {
+        let routes = self.speculative_activities.lock();
         let Some(route) = routes.get(task_token) else {
             return false;
         };
@@ -1016,13 +1018,13 @@ impl Workflows {
 
     pub(super) fn cancel_adopted_activity_callback(&self) -> Option<CancelActivityCallback> {
         let handle = self.activity_tasks_handle.clone()?;
-        let routes = self.precommit_activities.clone();
+        let routes = self.speculative_activities.clone();
         let shutdown = self.shutdown_token.clone();
         Some(Arc::new(move |server_token| {
             let mut routes_guard = routes.lock();
             if let Some((local_token, route)) = routes_guard
                 .iter_mut()
-                .find(|(_, route)| matches!(&route.phase, PrecommitActivityPhase::Bound(token) if *token == server_token))
+                .find(|(_, route)| matches!(&route.phase, SpeculativeActivityPhase::Bound(token) if *token == server_token))
             {
                 route.push_cancel_requested = true;
                 handle.cancel_speculative_activity(local_token.clone(), false);
@@ -1031,7 +1033,7 @@ impl Workflows {
             // History can push a cancel after committing adoption but before replying to Core.
             let waiting: Vec<_> = routes_guard
                 .iter()
-                .filter(|(_, route)| matches!(route.phase, PrecommitActivityPhase::Flushing))
+                .filter(|(_, route)| matches!(route.phase, SpeculativeActivityPhase::Flushing))
                 .map(|(local_token, route)| (local_token.clone(), route.token_binding.subscribe()))
                 .collect();
             drop(routes_guard);
@@ -1069,31 +1071,31 @@ impl Workflows {
         }))
     }
 
-    pub(super) async fn route_precommit_activity_completion(
+    pub(super) async fn route_speculative_activity_completion(
         &self,
         task_token: &TaskToken,
         status: &aer::Status,
-    ) -> Option<PrecommitActivityCompletionTarget> {
+    ) -> Option<SpeculativeActivityCompletionTarget> {
         enum Decision {
-            Local(Box<PrecommitActivityCompletedMsg>, oneshot::Receiver<()>),
-            Flush(LocalTimerFlushMsg, watch::Receiver<Option<TaskToken>>),
+            Speculative(Box<SpeculativeActivityCompletedMsg>, oneshot::Receiver<()>),
+            Flush(CheckpointRequest, watch::Receiver<Option<TaskToken>>),
             Wait(watch::Receiver<Option<TaskToken>>),
             Server(TaskToken),
         }
         loop {
             let decision = {
-                let mut routes = self.precommit_activities.lock();
+                let mut routes = self.speculative_activities.lock();
                 let route = routes.get_mut(task_token)?;
-                match local_execution::route_activity_completion(
+                match speculation::route_activity_completion(
                     &mut route.phase,
                     matches!(status, aer::Status::Completed(_) | aer::Status::Failed(_))
                         || (matches!(status, aer::Status::Cancelled(_))
                             && route.cancel_request.is_some()),
                 ) {
-                    local_execution::CompletionRouteDecision::Local => {
+                    speculation::CompletionRouteDecision::Speculative => {
                         let (applied, applied_rx) = oneshot::channel();
-                        Decision::Local(
-                            Box::new(PrecommitActivityCompletedMsg {
+                        Decision::Speculative(
+                            Box::new(SpeculativeActivityCompletedMsg {
                                 run_id: route.run_id.clone(),
                                 local_task_token: task_token.clone(),
                                 workflow_task_token: route.workflow_task_token.clone(),
@@ -1108,42 +1110,43 @@ impl Workflows {
                             applied_rx,
                         )
                     }
-                    local_execution::CompletionRouteDecision::Flush => Decision::Flush(
-                        LocalTimerFlushMsg {
+                    speculation::CompletionRouteDecision::Flush => Decision::Flush(
+                        CheckpointRequest {
                             run_id: route.run_id.clone(),
                             task_token: route.workflow_task_token.clone(),
                         },
                         route.token_binding.subscribe(),
                     ),
-                    local_execution::CompletionRouteDecision::Wait => {
+                    speculation::CompletionRouteDecision::Wait => {
                         Decision::Wait(route.token_binding.subscribe())
                     }
-                    local_execution::CompletionRouteDecision::Ignore => return None,
-                    local_execution::CompletionRouteDecision::Server(server_token) => {
+                    speculation::CompletionRouteDecision::Ignore => return None,
+                    speculation::CompletionRouteDecision::Server(server_token) => {
                         routes.remove(task_token);
                         Decision::Server(server_token)
                     }
                 }
             };
             match decision {
-                Decision::Local(completed, applied) => {
+                Decision::Speculative(completed, applied) => {
                     let _ = self.local_tx.send(LocalInput {
-                        input: LocalInputs::PrecommitActivityCompleted(*completed),
+                        input: LocalInputs::SpeculativeActivityCompleted(*completed),
                         span: Span::current(),
                     });
                     if applied.await.is_ok() {
-                        return Some(PrecommitActivityCompletionTarget::Local);
+                        return Some(SpeculativeActivityCompletionTarget::Speculative);
                     }
                     // A checkpoint won if the workflow thread froze this route before
                     // accepting the result. Retry routing against the adopted attempt.
                     if !self
-                        .precommit_activities
+                        .speculative_activities
                         .lock()
                         .get(task_token)
                         .is_some_and(|route| {
                             matches!(
                                 route.phase,
-                                PrecommitActivityPhase::Flushing | PrecommitActivityPhase::Bound(_)
+                                SpeculativeActivityPhase::Flushing
+                                    | SpeculativeActivityPhase::Bound(_)
                             )
                         })
                     {
@@ -1152,7 +1155,7 @@ impl Workflows {
                 }
                 Decision::Flush(flush, mut watcher) => {
                     let _ = self.local_tx.send(LocalInput {
-                        input: LocalInputs::LocalTimerFlush(flush),
+                        input: LocalInputs::CheckpointRequested(flush),
                         span: Span::current(),
                     });
                     if watcher.changed().await.is_err() {
@@ -1165,20 +1168,20 @@ impl Workflows {
                     }
                 }
                 Decision::Server(server_token) => {
-                    return Some(PrecommitActivityCompletionTarget::Server(server_token));
+                    return Some(SpeculativeActivityCompletionTarget::Server(server_token));
                 }
             }
         }
     }
 
-    pub(super) fn record_precommit_activity_heartbeat(
+    pub(super) fn record_speculative_activity_heartbeat(
         &self,
         task_token: &TaskToken,
         details: &[Payload],
     ) -> Option<TaskToken> {
-        let mut routes = self.precommit_activities.lock();
+        let mut routes = self.speculative_activities.lock();
         let route = routes.get_mut(task_token)?;
-        let server_token = local_execution::heartbeat_server_token(&route.phase);
+        let server_token = speculation::heartbeat_server_token(&route.phase);
         if server_token.is_none() {
             route.last_heartbeat = Some((route.workflow_task_started.elapsed(), details.to_vec()));
         }
@@ -1636,7 +1639,7 @@ struct LocalResolutionMsg {
     res: LocalResolution,
 }
 #[derive(Debug)]
-struct LocalTimerFiredMsg {
+struct SpeculativeTimerFiredMsg {
     run_id: String,
     task_token: TaskToken,
     timer_id: String,
@@ -1644,7 +1647,7 @@ struct LocalTimerFiredMsg {
     command_position: i64,
 }
 #[derive(Debug)]
-struct PrecommitActivityCompletedMsg {
+struct SpeculativeActivityCompletedMsg {
     run_id: String,
     local_task_token: TaskToken,
     workflow_task_token: TaskToken,
@@ -1657,7 +1660,7 @@ struct PrecommitActivityCompletedMsg {
     applied: oneshot::Sender<()>,
 }
 #[derive(Debug)]
-struct LocalTimerFlushMsg {
+struct CheckpointRequest {
     run_id: String,
     task_token: TaskToken,
 }
@@ -2126,6 +2129,7 @@ enum CommandID {
 #[derive(Debug, Clone)]
 struct WorkflowStartedInfo {
     workflow_task_timeout: Option<Duration>,
+    workflow_run_timeout: Option<Duration>,
     memo: Option<Memo>,
     search_attrs: Option<SearchAttributes>,
     retry_policy: Option<RetryPolicy>,

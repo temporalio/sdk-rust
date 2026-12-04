@@ -9,16 +9,17 @@ use crate::{
         LEGACY_QUERY_ID, LocalActRequest, WorkflowErrorType,
         workflow::{
             ActivationAction, ActivationCompleteOutcome, ActivationCompleteResult,
-            ActivationOrAuto, BufferedTasks, EvictionRequestResult, FailedActivationWFTReport,
-            HeartbeatTimeoutMsg, HistoryUpdate, LocalActivityRequestSink, LocalInput, LocalInputs,
-            LocalResolution, LocalTimerFiredMsg, LocalTimerFlushMsg, NextPageReq,
-            OutstandingActivation, OutstandingTask, PermittedWFT, PrecommitActivityPhase,
-            RequestEvictMsg, RunBasics, ServerCommandsWithWorkflowInfo, SpeculativeCheckpoint,
-            TaskStorageMetrics, WFCommand, WFCommandVariant, WFMachinesError,
-            WFT_HEARTBEAT_TIMEOUT_FRACTION, WFTReportStatus, WftFailureKind, WorkflowTaskInfo,
+            ActivationOrAuto, BufferedTasks, CheckpointRequest, EvictionRequestResult,
+            FailedActivationWFTReport, HeartbeatTimeoutMsg, HistoryUpdate,
+            LocalActivityRequestSink, LocalInput, LocalInputs, LocalResolution, NextPageReq,
+            OutstandingActivation, OutstandingTask, PermittedWFT, RequestEvictMsg, RunBasics,
+            ServerCommandsWithWorkflowInfo, SpeculativeActivityPhase, SpeculativeCheckpoint,
+            SpeculativeTimerFiredMsg, TaskStorageMetrics, WFCommand, WFCommandVariant,
+            WFMachinesError, WFT_HEARTBEAT_TIMEOUT_FRACTION, WFTReportStatus, WftFailureKind,
+            WorkflowTaskInfo,
             history_update::HistoryPaginator,
-            local_execution,
             machines::{MachinesWFTResponseContent, WorkflowMachines},
+            speculation,
         },
     },
 };
@@ -74,8 +75,8 @@ type Result<T, E = WFMachinesError> = std::result::Result<T, E>;
 pub(super) type RunUpdateAct = Option<ActivationOrAuto>;
 
 enum SpeculativeResult {
-    Timer(LocalTimerFiredMsg),
-    Activity(Box<super::PrecommitActivityCompletedMsg>),
+    Timer(SpeculativeTimerFiredMsg),
+    Activity(Box<super::SpeculativeActivityCompletedMsg>),
 }
 
 /// Manages access to a specific workflow run. Everything inside is entirely synchronous and should
@@ -132,12 +133,12 @@ pub(super) struct ManagedRun {
     ordered_completion_supported: bool,
     local_tx: UnboundedSender<LocalInput>,
     activity_tasks_handle: Option<crate::worker::activities::ActivitiesFromWFTsHandle>,
-    precommit_activities: super::PrecommitActivityRoutes,
+    speculative_activities: super::SpeculativeActivityRoutes,
     ordered_journal: Vec<WorkflowTaskCommandOrEvent>,
-    local_timers: HashMap<i64, tokio_util::task::AbortOnDropHandle<()>>,
+    speculative_timers: HashMap<i64, tokio_util::task::AbortOnDropHandle<()>>,
     deferred_speculative_results: VecDeque<SpeculativeResult>,
     activation_offset: Duration,
-    local_flush_pending: bool,
+    checkpoint_pending: bool,
 }
 impl ManagedRun {
     pub(super) fn new(
@@ -146,7 +147,7 @@ impl ManagedRun {
         local_activity_request_sink: Option<Rc<dyn LocalActivityRequestSink>>,
         local_tx: UnboundedSender<LocalInput>,
         activity_tasks_handle: Option<crate::worker::activities::ActivitiesFromWFTsHandle>,
-        precommit_activities: super::PrecommitActivityRoutes,
+        speculative_activities: super::SpeculativeActivityRoutes,
     ) -> (Self, RunUpdateAct) {
         let metrics = basics.metrics.clone();
         let config = basics.worker_config.clone();
@@ -169,12 +170,12 @@ impl ManagedRun {
             ordered_completion_supported,
             local_tx,
             activity_tasks_handle,
-            precommit_activities,
+            speculative_activities,
             ordered_journal: Vec::new(),
-            local_timers: HashMap::new(),
+            speculative_timers: HashMap::new(),
             deferred_speculative_results: VecDeque::new(),
             activation_offset: Duration::ZERO,
-            local_flush_pending: false,
+            checkpoint_pending: false,
         };
         let rua = me.incoming_wft(wft);
         (me, rua)
@@ -236,10 +237,10 @@ impl ManagedRun {
         }
         let start_time = Instant::now();
         self.ordered_journal.clear();
-        self.local_timers.clear();
+        self.speculative_timers.clear();
         self.deferred_speculative_results.clear();
         self.activation_offset = Duration::ZERO;
-        self.local_flush_pending = false;
+        self.checkpoint_pending = false;
 
         let mut work = pwft.work;
         debug!(
@@ -303,7 +304,7 @@ impl ManagedRun {
             && let Some(deadline) = start_time.checked_add(duration)
         {
             let tx = self.local_tx.clone();
-            let flush = LocalTimerFlushMsg {
+            let flush = CheckpointRequest {
                 run_id: self.run_id().to_owned(),
                 task_token: wft_info.task_token.clone(),
             };
@@ -311,7 +312,7 @@ impl ManagedRun {
                 async move {
                     tokio::time::sleep_until(deadline.into()).await;
                     let _ = tx.send(LocalInput {
-                        input: LocalInputs::LocalTimerFlush(flush),
+                        input: LocalInputs::CheckpointRequested(flush),
                         span: Span::current(),
                     });
                 },
@@ -460,7 +461,7 @@ impl ManagedRun {
         // execution must do the same, and cannot move a result ahead of an
         // ordinary command that still needs to be sent to the server.
         while !self.am_broken
-            && !self.local_flush_pending
+            && !self.checkpoint_pending
             && !self.wfm.machines.replaying
             && !self.wfm.machines.activation_needed()
             && !self.deferred_speculative_results.is_empty()
@@ -471,13 +472,13 @@ impl ManagedRun {
                 .pop_front()
                 .expect("checked above")
             {
-                SpeculativeResult::Timer(fired) => self.apply_local_timer_fire(fired)?,
+                SpeculativeResult::Timer(fired) => self.apply_speculative_timer_fire(fired)?,
                 SpeculativeResult::Activity(completed) => {
-                    self.apply_precommit_activity_completion(*completed)?;
+                    self.apply_speculative_activity_completion(*completed)?;
                 }
             }
             if self.workflow_task_lease_event_limit_reached() {
-                self.begin_local_flush();
+                self.begin_checkpoint();
             }
         }
 
@@ -509,7 +510,7 @@ impl ManagedRun {
                     )));
                 }
             }
-            if self.local_flush_pending
+            if self.checkpoint_pending
                 || self
                     .waiting_on_la
                     .as_ref()
@@ -886,13 +887,13 @@ impl ManagedRun {
         self.update_to_acts(res.map(Into::into))
     }
 
-    fn record_local_metadata(&mut self, task_started: SystemTime) -> Result<()> {
+    fn record_checkpoint_metadata(&mut self, task_started: SystemTime) -> Result<()> {
         // Keep metadata in command order so optimistic event IDs and replay still agree.
         loop {
             let Some(command) = self.wfm.machines.pending_commands().next() else {
                 return Ok(());
             };
-            let Some(metadata) = local_execution::LocalMetadata::from_command(command) else {
+            let Some(metadata) = speculation::CheckpointMetadata::from_command(command) else {
                 return Ok(());
             };
             let (event_type, attributes) = metadata.event();
@@ -917,14 +918,14 @@ impl ManagedRun {
         }
     }
 
-    fn try_start_local_activities(&mut self) -> Result<bool> {
+    fn try_start_speculative_activities(&mut self) -> Result<bool> {
         let Some(task) = self.wft.as_ref() else {
             return Ok(false);
         };
-        if !local_execution::local_start_allowed(
+        if !speculation::speculative_start_allowed(
             task.info.workflow_history_format,
             self.wfm.machines.replaying,
-            self.local_flush_pending,
+            self.checkpoint_pending,
             self.wfm.machines.outstanding_local_activity_count(),
         ) {
             return Ok(false);
@@ -932,12 +933,12 @@ impl ManagedRun {
         let Some(handle) = self.activity_tasks_handle.as_ref() else {
             return Ok(false);
         };
-        let Some(commands) = self.wfm.machines.local_activity_commands() else {
+        let Some(commands) = self.wfm.machines.speculative_activity_commands() else {
             return Ok(false);
         };
         if commands.is_empty()
             || commands.iter().any(|(attrs, _)| {
-                !local_execution::local_activity_command_allowed(
+                !speculation::speculative_activity_command_allowed(
                     &attrs.task_queue,
                     &self.config.task_queue,
                     attrs.do_not_eagerly_execute,
@@ -946,14 +947,13 @@ impl ManagedRun {
         {
             return Ok(false);
         }
-        let Some(timeout) = self
-            .wfm
-            .machines
-            .get_started_info()
-            .and_then(|s| s.workflow_task_timeout)
-        else {
+        let Some(started_info) = self.wfm.machines.get_started_info() else {
             return Ok(false);
         };
+        let Some(timeout) = started_info.workflow_task_timeout else {
+            return Ok(false);
+        };
+        let workflow_run_timeout = started_info.workflow_run_timeout;
         let budget = if task.info.workflow_task_lease_enabled {
             self.config
                 .max_workflow_task_lease_duration
@@ -962,7 +962,7 @@ impl ManagedRun {
             timeout.mul_f32(WFT_HEARTBEAT_TIMEOUT_FRACTION)
         };
         let Some(budget) =
-            local_execution::local_activity_budget(budget, task.start_time.elapsed())
+            speculation::speculative_activity_budget(budget, task.start_time.elapsed())
         else {
             return Ok(false);
         };
@@ -984,25 +984,25 @@ impl ManagedRun {
         let start_time = task.start_time;
         if !task.info.workflow_task_lease_enabled && self.ordered_journal.is_empty() {
             let tx = self.local_tx.clone();
-            let flush = LocalTimerFlushMsg {
+            let flush = CheckpointRequest {
                 run_id: run_id.clone(),
                 task_token: task_token.clone(),
             };
             tokio::spawn(async move {
                 tokio::time::sleep_until((start_time + budget).into()).await;
                 let _ = tx.send(LocalInput {
-                    input: LocalInputs::LocalTimerFlush(flush),
+                    input: LocalInputs::CheckpointRequested(flush),
                     span: Span::current(),
                 });
             });
         }
         for ((attrs, command), permit) in commands.into_iter().zip(permits) {
-            self.record_local_metadata(task_started)?;
+            self.record_checkpoint_metadata(task_started)?;
             let Some(command::Attributes::ScheduleActivityTaskCommandAttributes(api_attrs)) =
                 command.attributes.as_ref()
             else {
                 return Err(WFMachinesError::Fatal(
-                    "local activity has no schedule attributes".into(),
+                    "speculative activity has no schedule attributes".into(),
                 ));
             };
             let position = self.ordered_journal.len() as i64 + 1;
@@ -1046,7 +1046,7 @@ impl ManagedRun {
             let mut token_bytes = run_id.as_bytes().to_vec();
             token_bytes.extend(task_token.clone().into_inner());
             token_bytes.extend(position.to_le_bytes());
-            let local_token = TaskToken::new_precommit_activity_token(token_bytes);
+            let local_token = TaskToken::new_speculative_activity_token(token_bytes);
             let (token_binding, _) = tokio::sync::watch::channel(None);
             let now: Timestamp = SystemTime::now().into();
             let poll_response = PollActivityTaskQueueResponse {
@@ -1076,9 +1076,9 @@ impl ManagedRun {
                 priority: api_attrs.priority.clone(),
                 ..Default::default()
             };
-            self.precommit_activities.lock().insert(
+            self.speculative_activities.lock().insert(
                 local_token,
-                super::PrecommitActivityRoute {
+                super::SpeculativeActivityRoute {
                     run_id: run_id.clone(),
                     activity_id: attrs.activity_id,
                     workflow_task_token: task_token.clone(),
@@ -1089,12 +1089,19 @@ impl ManagedRun {
                     started_offset: start_time.elapsed(),
                     workflow_task_started: start_time,
                     workflow_task_budget: budget,
+                    retry_deadline_offset: speculation::activity_retry_deadline(
+                        self.activation_offset,
+                        api_attrs
+                            .schedule_to_close_timeout
+                            .and_then(|timeout| timeout.try_into().ok()),
+                        workflow_run_timeout,
+                    ),
                     task: poll_response.clone(),
                     attempt: 1,
                     last_failure: None,
                     last_attempt_complete_offset: None,
                     next_attempt_schedule_offset: None,
-                    phase: super::PrecommitActivityPhase::Running,
+                    phase: super::SpeculativeActivityPhase::Running,
                     retry_timer: None,
                     token_binding,
                     last_heartbeat: None,
@@ -1105,24 +1112,24 @@ impl ManagedRun {
                 resp: poll_response,
             }]);
         }
-        self.record_local_metadata(task_started)?;
+        self.record_checkpoint_metadata(task_started)?;
         Ok(true)
     }
 
-    fn try_start_local_timers(&mut self) -> Result<bool> {
+    fn try_start_speculative_timers(&mut self) -> Result<bool> {
         let Some(task) = self.wft.as_ref() else {
             return Ok(false);
         };
-        if !local_execution::local_start_allowed(
+        if !speculation::speculative_start_allowed(
             task.info.workflow_history_format,
             self.wfm.machines.replaying,
-            self.local_flush_pending,
+            self.checkpoint_pending,
             self.wfm.machines.outstanding_local_activity_count(),
         ) || task.info.started_time.is_none()
         {
             return Ok(false);
         }
-        let Some(commands) = self.wfm.machines.local_timer_commands() else {
+        let Some(commands) = self.wfm.machines.speculative_timer_commands() else {
             return Ok(false);
         };
         if commands.is_empty() {
@@ -1143,7 +1150,7 @@ impl ManagedRun {
         } else {
             timeout.mul_f32(WFT_HEARTBEAT_TIMEOUT_FRACTION)
         };
-        let remaining = local_execution::local_timer_remaining(budget, task.start_time.elapsed());
+        let remaining = speculation::speculative_timer_remaining(budget, task.start_time.elapsed());
         if commands
             .iter()
             .any(|(_, duration, _)| *duration > remaining)
@@ -1157,25 +1164,25 @@ impl ManagedRun {
         let start_time = task.start_time;
         if !task.info.workflow_task_lease_enabled && self.ordered_journal.is_empty() {
             let tx = self.local_tx.clone();
-            let flush = LocalTimerFlushMsg {
+            let flush = CheckpointRequest {
                 run_id: run_id.clone(),
                 task_token: task_token.clone(),
             };
             tokio::spawn(async move {
                 tokio::time::sleep_until((start_time + budget).into()).await;
                 let _ = tx.send(LocalInput {
-                    input: LocalInputs::LocalTimerFlush(flush),
+                    input: LocalInputs::CheckpointRequested(flush),
                     span: Span::current(),
                 });
             });
         }
         for (_, duration, command) in commands {
-            self.record_local_metadata(task_started)?;
+            self.record_checkpoint_metadata(task_started)?;
             let Some(command::Attributes::StartTimerCommandAttributes(attrs)) =
                 command.attributes.as_ref()
             else {
                 return Err(WFMachinesError::Fatal(
-                    "local timer command has no start attributes".into(),
+                    "speculative timer command has no start attributes".into(),
                 ));
             };
             let timer_id = attrs.timer_id.clone();
@@ -1207,7 +1214,7 @@ impl ManagedRun {
                 ..Default::default()
             })?;
             let tx = self.local_tx.clone();
-            let fired = LocalTimerFiredMsg {
+            let fired = SpeculativeTimerFiredMsg {
                 run_id: run_id.clone(),
                 task_token: task_token.clone(),
                 timer_id,
@@ -1217,25 +1224,30 @@ impl ManagedRun {
             let timer = tokio::spawn(async move {
                 tokio::time::sleep(duration).await;
                 let _ = tx.send(LocalInput {
-                    input: LocalInputs::LocalTimerFired(fired),
+                    input: LocalInputs::SpeculativeTimerFired(fired),
                     span: Span::current(),
                 });
             });
-            self.local_timers.insert(
+            self.speculative_timers.insert(
                 command_position,
                 tokio_util::task::AbortOnDropHandle::new(timer),
             );
         }
-        self.record_local_metadata(task_started)?;
+        self.record_checkpoint_metadata(task_started)?;
         Ok(true)
     }
 
-    pub(super) fn local_timer_fired(&mut self, fired: LocalTimerFiredMsg) -> RunUpdateAct {
+    pub(super) fn speculative_timer_fired(
+        &mut self,
+        fired: SpeculativeTimerFiredMsg,
+    ) -> RunUpdateAct {
         if self
             .wft
             .as_ref()
             .is_none_or(|task| task.info.task_token != fired.task_token)
-            || !self.local_timers.contains_key(&fired.command_position)
+            || !self
+                .speculative_timers
+                .contains_key(&fired.command_position)
         {
             return None;
         }
@@ -1244,8 +1256,12 @@ impl ManagedRun {
         self.check_more_activations()
     }
 
-    fn apply_local_timer_fire(&mut self, fired: LocalTimerFiredMsg) -> Result<()> {
-        if self.local_timers.remove(&fired.command_position).is_none() {
+    fn apply_speculative_timer_fire(&mut self, fired: SpeculativeTimerFiredMsg) -> Result<()> {
+        if self
+            .speculative_timers
+            .remove(&fired.command_position)
+            .is_none()
+        {
             return Ok(());
         }
         let task = self
@@ -1256,7 +1272,7 @@ impl ManagedRun {
         let task_started = task
             .info
             .started_time
-            .expect("local timer requires task time");
+            .expect("speculative timer requires task time");
         let request_position = self.ordered_journal.len() as i64 + 1;
         let event_time: Timestamp = (task_started + offset).into();
         let attrs = TimerFiredEventAttributes {
@@ -1295,7 +1311,7 @@ impl ManagedRun {
         Ok(())
     }
 
-    fn cancel_precommit_activities(&mut self) -> Result<()> {
+    fn cancel_speculative_activities(&mut self) -> Result<()> {
         let Some(task) = self.wft.as_ref() else {
             return Ok(());
         };
@@ -1304,7 +1320,7 @@ impl ManagedRun {
         };
         let task_token = task.info.task_token.clone();
         loop {
-            self.record_local_metadata(task_started)?;
+            self.record_checkpoint_metadata(task_started)?;
             let Some(mut command) = self.wfm.machines.pending_commands().next().cloned() else {
                 break;
             };
@@ -1316,14 +1332,14 @@ impl ManagedRun {
             let scheduled_event_id = attrs.scheduled_event_id;
             let request_id = self.wfm.machines.last_processed_event + 1;
             let request_position = self.ordered_journal.len() as i64 + 1;
-            let mut routes = self.precommit_activities.lock();
+            let mut routes = self.speculative_activities.lock();
             let Some((token, route)) = routes.iter_mut().find(|(_, route)| {
                 route.workflow_task_token == task_token
                     && route.optimistic_scheduled_event_id == scheduled_event_id
                     && matches!(
                         route.phase,
-                        super::PrecommitActivityPhase::Running
-                            | super::PrecommitActivityPhase::Flushing
+                        super::SpeculativeActivityPhase::Running
+                            | super::SpeculativeActivityPhase::Flushing
                     )
             }) else {
                 break;
@@ -1363,69 +1379,77 @@ impl ManagedRun {
         Ok(())
     }
 
-    fn retry_precommit_activity(
+    fn retry_speculative_activity(
         &mut self,
-        completed: &super::PrecommitActivityCompletedMsg,
+        completed: &super::SpeculativeActivityCompletedMsg,
         failure: &temporalio_common::protos::coresdk::activity_result::Failure,
-    ) -> Result<bool> {
-        let mut routes = self.precommit_activities.lock();
+    ) -> RetryState {
+        let mut routes = self.speculative_activities.lock();
         let Some(route) = routes.get_mut(&completed.local_task_token) else {
-            return Ok(false);
+            return RetryState::InternalServerError;
         };
         if route.cancel_request.is_some() {
-            return Ok(false);
+            return RetryState::CancelRequested;
         }
-        let policy = ValidatedRetryPolicy::from_proto_with_defaults(
-            route.task.retry_policy.clone().unwrap_or_default(),
-        );
-        let application_failure =
-            failure
-                .failure
-                .as_ref()
-                .and_then(|failure| match failure.failure_info.as_ref() {
-                    Some(FailureInfo::ApplicationFailureInfo(info)) => Some(info),
-                    _ => None,
-                });
-        let Some(delay) = policy.should_retry(
+        let mut policy = route.task.retry_policy.clone().unwrap_or_default();
+        policy.initial_interval = policy
+            .initial_interval
+            .filter(|d| d.seconds != 0 || d.nanos != 0);
+        policy.maximum_interval = policy
+            .maximum_interval
+            .filter(|d| d.seconds != 0 || d.nanos != 0);
+        let policy = ValidatedRetryPolicy::from_proto_with_defaults(policy);
+        // Results can wait behind a Workflow activation. Base backoff on when Core processes
+        // the failure, as History does, so a deferred result cannot schedule an expired retry.
+        let retry_decision_offset = route.workflow_task_started.elapsed();
+        let delay = match policy.speculative_retry_delay(
             NonZero::new(route.attempt.try_into().unwrap_or(1)).expect("attempt is positive"),
-            application_failure,
-        ) else {
-            return Ok(false);
+            failure.failure.as_ref(),
+            retry_decision_offset,
+            route.retry_deadline_offset,
+        ) {
+            Ok(delay) => delay,
+            Err(state) => return state,
         };
-        let plan = local_execution::precommit_retry_plan(
+        let plan = speculation::speculative_retry_plan(
             delay,
-            completed.completed_offset,
+            retry_decision_offset,
             route.workflow_task_budget,
-            self.local_flush_pending,
+            self.checkpoint_pending,
             self.activity_tasks_handle.is_some(),
         );
         route.attempt += 1;
         route.last_failure = failure.failure.clone();
         route.last_attempt_complete_offset = Some(completed.completed_offset);
         route.next_attempt_schedule_offset = Some(plan.next_offset);
-        let continue_locally = plan.continue_locally;
-        route.phase = if continue_locally {
-            super::PrecommitActivityPhase::RetryDelay
+        let continue_speculatively = plan.continue_speculatively;
+        route.phase = if continue_speculatively {
+            super::SpeculativeActivityPhase::RetryDelay
         } else {
-            super::PrecommitActivityPhase::IdleRetry
+            super::SpeculativeActivityPhase::IdleRetry
         };
         let run_id = route.run_id.clone();
         let workflow_task_token = route.workflow_task_token.clone();
-        if continue_locally {
-            let routes = self.precommit_activities.clone();
+        if continue_speculatively {
+            let routes = self.speculative_activities.clone();
             let handle = self.activity_tasks_handle.clone().expect("checked above");
             let tx = self.local_tx.clone();
             let local_token = completed.local_task_token.clone();
+            let workflow_task_started = route.workflow_task_started;
             let retry = tokio::spawn(async move {
-                tokio::time::sleep(plan.delay).await;
+                tokio::time::sleep(
+                    plan.next_offset
+                        .saturating_sub(workflow_task_started.elapsed()),
+                )
+                .await;
                 let Some(permit) = handle.reserve_slot() else {
                     if let Some(route) = routes.lock().get_mut(&local_token)
-                        && matches!(route.phase, super::PrecommitActivityPhase::RetryDelay)
+                        && matches!(route.phase, super::SpeculativeActivityPhase::RetryDelay)
                     {
-                        route.phase = super::PrecommitActivityPhase::IdleRetry;
+                        route.phase = super::SpeculativeActivityPhase::IdleRetry;
                     }
                     let _ = tx.send(LocalInput {
-                        input: LocalInputs::LocalTimerFlush(LocalTimerFlushMsg {
+                        input: LocalInputs::CheckpointRequested(CheckpointRequest {
                             run_id,
                             task_token: workflow_task_token,
                         }),
@@ -1438,7 +1462,7 @@ impl ManagedRun {
                     let Some(route) = routes.get_mut(&local_token) else {
                         return;
                     };
-                    if !matches!(route.phase, super::PrecommitActivityPhase::RetryDelay) {
+                    if !matches!(route.phase, super::SpeculativeActivityPhase::RetryDelay) {
                         return;
                     }
                     route.started_offset = route.workflow_task_started.elapsed();
@@ -1447,7 +1471,7 @@ impl ManagedRun {
                     let now: Timestamp = SystemTime::now().into();
                     route.task.started_time = Some(now);
                     route.task.current_attempt_scheduled_time = Some(now);
-                    route.phase = super::PrecommitActivityPhase::Running;
+                    route.phase = super::SpeculativeActivityPhase::Running;
                     route.task.clone()
                 };
                 handle.add_tasks([TrackedPermittedTqResp { permit, resp: task }]);
@@ -1455,19 +1479,19 @@ impl ManagedRun {
             route.retry_timer = Some(tokio_util::task::AbortOnDropHandle::new(retry));
         } else {
             let _ = self.local_tx.send(LocalInput {
-                input: LocalInputs::LocalTimerFlush(LocalTimerFlushMsg {
+                input: LocalInputs::CheckpointRequested(CheckpointRequest {
                     run_id,
                     task_token: workflow_task_token,
                 }),
                 span: Span::current(),
             });
         }
-        Ok(true)
+        RetryState::InProgress
     }
 
-    pub(super) fn precommit_activity_completed(
+    pub(super) fn speculative_activity_completed(
         &mut self,
-        completed: super::PrecommitActivityCompletedMsg,
+        completed: super::SpeculativeActivityCompletedMsg,
     ) -> RunUpdateAct {
         if self
             .wft
@@ -1484,30 +1508,34 @@ impl ManagedRun {
 
     fn activity_result_can_be_applied(
         &self,
-        completed: &super::PrecommitActivityCompletedMsg,
+        completed: &super::SpeculativeActivityCompletedMsg,
     ) -> bool {
-        self.precommit_activities
+        self.speculative_activities
             .lock()
             .get(&completed.local_task_token)
             .is_some_and(|route| {
                 route.attempt == completed.attempt
-                    && matches!(route.phase, super::PrecommitActivityPhase::Running)
+                    && matches!(route.phase, super::SpeculativeActivityPhase::Running)
             })
     }
 
-    fn apply_precommit_activity_completion(
+    fn apply_speculative_activity_completion(
         &mut self,
-        completed: super::PrecommitActivityCompletedMsg,
+        completed: super::SpeculativeActivityCompletedMsg,
     ) -> Result<()> {
         if !self.activity_result_can_be_applied(&completed) {
             return Ok(());
         }
-        if let aer::Status::Failed(failure) = &completed.status
-            && self.retry_precommit_activity(&completed, failure)?
-        {
-            let _ = completed.applied.send(());
-            return Ok(());
-        }
+        let retry_state = if let aer::Status::Failed(failure) = &completed.status {
+            let state = self.retry_speculative_activity(&completed, failure);
+            if state == RetryState::InProgress {
+                let _ = completed.applied.send(());
+                return Ok(());
+            }
+            state
+        } else {
+            RetryState::Unspecified
+        };
         let task = self
             .wft
             .as_ref()
@@ -1515,7 +1543,7 @@ impl ManagedRun {
         let task_started = task
             .info
             .started_time
-            .expect("local activity requires task time");
+            .expect("speculative activity requires task time");
         // Starts are journaled at completion, so their observed offsets may predate
         // results already in the journal (including the winner of an activity race).
         let started_offset = completed.started_offset.max(self.activation_offset);
@@ -1583,39 +1611,30 @@ impl ManagedRun {
                     ),
                 )
             }
-            aer::Status::Failed(failure) => {
-                let retry_state = if failure.failure.as_ref().is_some_and(|failure| {
-                        matches!(failure.failure_info.as_ref(), Some(FailureInfo::ApplicationFailureInfo(info)) if info.non_retryable)
-                    }) {
-                        RetryState::NonRetryableFailure
-                    } else {
-                        RetryState::MaximumAttemptsReached
-                    };
-                (
-                    EventType::ActivityTaskFailed,
-                    history_event::Attributes::ActivityTaskFailedEventAttributes(
-                        ActivityTaskFailedEventAttributes {
-                            scheduled_event_id: completed.scheduled_command_position,
-                            started_event_id: started_position,
-                            failure: failure.failure.clone(),
-                            retry_state: retry_state as i32,
-                            ..Default::default()
-                        },
-                    ),
-                    history_event::Attributes::ActivityTaskFailedEventAttributes(
-                        ActivityTaskFailedEventAttributes {
-                            scheduled_event_id: completed.optimistic_scheduled_event_id,
-                            started_event_id: started_id,
-                            failure: failure.failure,
-                            retry_state: retry_state as i32,
-                            ..Default::default()
-                        },
-                    ),
-                )
-            }
+            aer::Status::Failed(failure) => (
+                EventType::ActivityTaskFailed,
+                history_event::Attributes::ActivityTaskFailedEventAttributes(
+                    ActivityTaskFailedEventAttributes {
+                        scheduled_event_id: completed.scheduled_command_position,
+                        started_event_id: started_position,
+                        failure: failure.failure.clone(),
+                        retry_state: retry_state as i32,
+                        ..Default::default()
+                    },
+                ),
+                history_event::Attributes::ActivityTaskFailedEventAttributes(
+                    ActivityTaskFailedEventAttributes {
+                        scheduled_event_id: completed.optimistic_scheduled_event_id,
+                        started_event_id: started_id,
+                        failure: failure.failure,
+                        retry_state: retry_state as i32,
+                        ..Default::default()
+                    },
+                ),
+            ),
             aer::Status::Cancelled(cancelled) => {
                 let (request_position, request_id) = self
-                    .precommit_activities
+                    .speculative_activities
                     .lock()
                     .get(&completed.local_task_token)
                     .and_then(|route| route.cancel_request)
@@ -1652,7 +1671,7 @@ impl ManagedRun {
             }
             _ => {
                 return Err(WFMachinesError::Fatal(
-                    "unsupported precommit activity completion".into(),
+                    "unsupported speculative activity completion".into(),
                 ));
             }
         };
@@ -1678,7 +1697,7 @@ impl ManagedRun {
             ..Default::default()
         })?;
         self.activation_offset = completed_offset;
-        self.precommit_activities
+        self.speculative_activities
             .lock()
             .remove(&completed.local_task_token);
         let _ = completed.applied.send(());
@@ -1695,7 +1714,7 @@ impl ManagedRun {
                 .is_some_and(|limit| self.ordered_journal.len() >= limit)
     }
 
-    pub(super) fn local_timer_flush(&mut self, flush: LocalTimerFlushMsg) -> RunUpdateAct {
+    pub(super) fn request_checkpoint(&mut self, flush: CheckpointRequest) -> RunUpdateAct {
         if self
             .wft
             .as_ref()
@@ -1708,12 +1727,12 @@ impl ManagedRun {
         {
             return None;
         }
-        self.begin_local_flush();
+        self.begin_checkpoint();
         self.check_more_activations()
     }
 
-    fn begin_local_flush(&mut self) {
-        self.local_flush_pending = true;
+    fn begin_checkpoint(&mut self) {
+        self.checkpoint_pending = true;
         if let Some(waiting) = self.waiting_on_la.as_mut() {
             waiting.hb_timeout_handle.abort();
             waiting.heartbeat_timeout_pending = true;
@@ -1724,7 +1743,7 @@ impl ManagedRun {
         let task = self.wft.as_ref()?;
         match reason {
             TaskNotificationReason::ExternalWorkPending => {
-                self.local_timer_flush(LocalTimerFlushMsg {
+                self.request_checkpoint(CheckpointRequest {
                     run_id: self.run_id().to_owned(),
                     task_token: task.info.task_token.clone(),
                 })
@@ -1733,11 +1752,11 @@ impl ManagedRun {
                 self.am_broken = true;
                 self.wft.take();
                 self.ordered_journal.clear();
-                self.local_timers.clear();
+                self.speculative_timers.clear();
                 self.deferred_speculative_results.clear();
-                self.precommit_activities.lock().retain(|token, route| {
+                self.speculative_activities.lock().retain(|token, route| {
                     let keep = route.run_id != self.wfm.machines.run_id
-                        || matches!(route.phase, super::PrecommitActivityPhase::Bound(_));
+                        || matches!(route.phase, super::SpeculativeActivityPhase::Bound(_));
                     if !keep && let Some(handle) = self.activity_tasks_handle.as_ref() {
                         handle.cancel_speculative_activity(token.clone(), true);
                     }
@@ -1794,8 +1813,8 @@ impl ManagedRun {
             )));
         }
 
-        let mut local_timers_started = false;
-        let mut local_activities_started = false;
+        let mut speculative_timers_started = false;
+        let mut speculative_activities_started = false;
         let outcome = (|| {
             // Send commands from lang into the machines then check if the workflow run needs
             // another activation and mark it if so
@@ -1816,10 +1835,10 @@ impl ManagedRun {
             self.stamp_dispatching_task(&mut new_local_acts);
             self.sink_la_requests(new_local_acts)?;
             if !self.wfm.machines.replaying && !self.ordered_journal.is_empty() {
-                self.cancel_precommit_activities()?;
+                self.cancel_speculative_activities()?;
             }
-            local_activities_started = self.try_start_local_activities()?;
-            local_timers_started = self.try_start_local_timers()?;
+            speculative_activities_started = self.try_start_speculative_activities()?;
+            speculative_timers_started = self.try_start_speculative_timers()?;
 
             if self.wfm.machines.outstanding_local_activity_count() == 0 {
                 Ok(None)
@@ -1844,24 +1863,26 @@ impl ManagedRun {
                 if let Some(waiting) = self.waiting_on_la.take() {
                     waiting.hb_timeout_handle.abort();
                 }
-                let waiting_on_speculation = !self.local_flush_pending
+                let waiting_on_speculation = !self.checkpoint_pending
                     && self.wfm.machines.get_commands().next().is_none()
                     && self.wft.as_ref().is_some_and(|task| {
-                        !self.local_timers.is_empty()
-                            || self.precommit_activities.lock().values().any(|route| {
+                        !self.speculative_timers.is_empty()
+                            || self.speculative_activities.lock().values().any(|route| {
                                 route.workflow_task_token == task.info.task_token
                                     && matches!(
                                         route.phase,
-                                        super::PrecommitActivityPhase::Running
-                                            | super::PrecommitActivityPhase::RetryDelay
+                                        super::SpeculativeActivityPhase::Running
+                                            | super::SpeculativeActivityPhase::RetryDelay
                                     )
                             })
                     });
                 if self.workflow_task_lease_event_limit_reached() {
-                    self.begin_local_flush();
+                    self.begin_checkpoint();
                 }
-                let wait = !self.local_flush_pending
-                    && (local_timers_started || local_activities_started || waiting_on_speculation);
+                let wait = !self.checkpoint_pending
+                    && (speculative_timers_started
+                        || speculative_activities_started
+                        || waiting_on_speculation);
                 if wait {
                     return Ok(Some(FulfillableActivationComplete {
                         result: ActivationCompleteResult {
@@ -2271,22 +2292,22 @@ impl ManagedRun {
         }
 
         let pending_activities = self
-            .precommit_activities
+            .speculative_activities
             .lock()
             .values_mut()
             .filter(|route| &route.workflow_task_token == task_token)
             .filter_map(|route| {
                 let running_locally = match route.phase {
-                    PrecommitActivityPhase::Running | PrecommitActivityPhase::Flushing => {
-                        route.phase = PrecommitActivityPhase::Flushing;
+                    SpeculativeActivityPhase::Running | SpeculativeActivityPhase::Flushing => {
+                        route.phase = SpeculativeActivityPhase::Flushing;
                         true
                     }
-                    PrecommitActivityPhase::RetryDelay | PrecommitActivityPhase::IdleRetry => {
+                    SpeculativeActivityPhase::RetryDelay | SpeculativeActivityPhase::IdleRetry => {
                         route.retry_timer = None;
-                        route.phase = PrecommitActivityPhase::IdleRetry;
+                        route.phase = SpeculativeActivityPhase::IdleRetry;
                         false
                     }
-                    PrecommitActivityPhase::Bound(_) => return None,
+                    SpeculativeActivityPhase::Bound(_) => return None,
                 };
                 let (last_heartbeat_update_offset, last_heartbeat_details) = route
                     .last_heartbeat
@@ -2307,12 +2328,17 @@ impl ManagedRun {
                 })
             })
             .collect();
-        self.local_timers.clear();
+        self.speculative_timers.clear();
         // These results never reached the machines. After the phase change,
         // dropping their acknowledgments sends the Activity results to the server.
         self.deferred_speculative_results.clear();
+        let mut journal = std::mem::take(&mut self.ordered_journal);
+        if self.config.omit_completed_speculative_activity_inputs {
+            // The completion path has already matched the original schedule commands.
+            speculation::omit_terminal_activity_inputs(&mut journal);
+        }
         SpeculativeCheckpoint {
-            journal: std::mem::take(&mut self.ordered_journal),
+            journal,
             pending_activities,
         }
     }

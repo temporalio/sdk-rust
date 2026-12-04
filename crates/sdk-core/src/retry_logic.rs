@@ -1,6 +1,8 @@
 use std::{num::NonZero, time::Duration};
 use temporalio_common::protos::temporal::api::{
-    common::v1::RetryPolicy, failure::v1::ApplicationFailureInfo,
+    common::v1::RetryPolicy,
+    enums::v1::{RetryState, TimeoutType},
+    failure::v1::{ApplicationFailureInfo, Failure, failure::FailureInfo},
 };
 
 /// Represents a retry policy where all fields have valid values. Durations are stored in std type.
@@ -70,7 +72,7 @@ impl ValidatedRetryPolicy {
         attempt_number: NonZero<u32>,
         application_failure: Option<&ApplicationFailureInfo>,
     ) -> Option<Duration> {
-        if self.maximum_attempts > 0 && attempt_number.get() >= self.maximum_attempts {
+        if self.attempt_limit_reached(attempt_number) {
             return None;
         }
 
@@ -88,9 +90,73 @@ impl ValidatedRetryPolicy {
             }
         }
 
+        Some(self.retry_delay(attempt_number, application_failure))
+    }
+
+    pub(crate) fn speculative_retry_delay(
+        &self,
+        attempt: NonZero<u32>,
+        failure: Option<&Failure>,
+        now: Duration,
+        deadline: Option<Duration>,
+    ) -> Result<Duration, RetryState> {
+        let application_failure = match failure.and_then(|f| f.failure_info.as_ref()) {
+            Some(FailureInfo::ApplicationFailureInfo(info)) => {
+                if info.non_retryable || self.non_retryable_error_types.contains(&info.r#type) {
+                    return Err(RetryState::NonRetryableFailure);
+                }
+                Some(info)
+            }
+            Some(FailureInfo::TimeoutFailureInfo(info)) => {
+                let failure_type = match info.timeout_type() {
+                    TimeoutType::ScheduleToStart | TimeoutType::ScheduleToClose => {
+                        return Err(RetryState::Timeout);
+                    }
+                    TimeoutType::StartToClose => "TemporalTimeout:StartToClose",
+                    TimeoutType::Heartbeat => "TemporalTimeout:Heartbeat",
+                    TimeoutType::Unspecified => return Err(RetryState::NonRetryableFailure),
+                };
+                if self
+                    .non_retryable_error_types
+                    .iter()
+                    .any(|t| t == failure_type)
+                {
+                    return Err(RetryState::NonRetryableFailure);
+                }
+                None
+            }
+            Some(FailureInfo::CanceledFailureInfo(_) | FailureInfo::TerminatedFailureInfo(_)) => {
+                return Err(RetryState::NonRetryableFailure);
+            }
+            Some(FailureInfo::ServerFailureInfo(info)) if info.non_retryable => {
+                return Err(RetryState::NonRetryableFailure);
+            }
+            _ => None,
+        };
+
+        if self.attempt_limit_reached(attempt) {
+            return Err(RetryState::MaximumAttemptsReached);
+        }
+        let delay = self.retry_delay(attempt, application_failure);
+        if delay.is_zero() || deadline.is_some_and(|deadline| now.saturating_add(delay) > deadline)
+        {
+            return Err(RetryState::Timeout);
+        }
+        Ok(delay)
+    }
+
+    fn attempt_limit_reached(&self, attempt: NonZero<u32>) -> bool {
+        self.maximum_attempts > 0 && attempt.get() >= self.maximum_attempts
+    }
+
+    fn retry_delay(
+        &self,
+        attempt_number: NonZero<u32>,
+        application_failure: Option<&ApplicationFailureInfo>,
+    ) -> Duration {
         if let Some(explicit_delay) = application_failure.and_then(|af| af.next_retry_delay) {
             match explicit_delay.try_into() {
-                Ok(delay) => return Some(delay),
+                Ok(delay) => return delay,
                 Err(e) => error!(
                     "Failed to convert retry delay of application failure. Normal delay calculation will be used. Conversion error: `{}`. Application failure: {:?}",
                     e, application_failure
@@ -99,19 +165,17 @@ impl ValidatedRetryPolicy {
         }
 
         if attempt_number.get() == 1 {
-            return Some(self.initial_interval);
+            return self.initial_interval;
         }
 
-        let delay = i32::try_from(attempt_number.get())
+        i32::try_from(attempt_number.get())
             .ok()
             .and_then(|attempt| {
                 let factor = self.backoff_coefficient.powi(attempt - 1);
                 Duration::try_from_secs_f64(factor * self.initial_interval.as_secs_f64()).ok()
             })
             .map(|interval| interval.min(self.maximum_interval))
-            .unwrap_or(self.maximum_interval);
-
-        Some(delay)
+            .unwrap_or(self.maximum_interval)
     }
 }
 
@@ -161,6 +225,39 @@ mod tests {
         assert_eq!(rp.maximum_interval, Duration::from_secs(100));
         assert_eq!(rp.maximum_attempts, 0);
         assert!(rp.non_retryable_error_types.is_empty());
+    }
+
+    #[test]
+    fn speculative_retry_uses_override_at_schedule_to_close_boundary() {
+        let policy = ValidatedRetryPolicy::from_proto_with_defaults(RetryPolicy {
+            initial_interval: Some(prost_dur!(from_secs(1))),
+            maximum_interval: Some(prost_dur!(from_secs(2))),
+            ..Default::default()
+        });
+        let failure = Failure {
+            failure_info: Some(FailureInfo::ApplicationFailureInfo(
+                ApplicationFailureInfo {
+                    next_retry_delay: Some(prost_dur!(from_secs(5))),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        let now = Duration::from_secs(4);
+        let deadline = Duration::from_secs(9);
+        assert_eq!(
+            policy.speculative_retry_delay(nz!(1), Some(&failure), now, Some(deadline)),
+            Ok(Duration::from_secs(5))
+        );
+        assert_eq!(
+            policy.speculative_retry_delay(
+                nz!(1),
+                Some(&failure),
+                now + Duration::from_nanos(1),
+                Some(deadline)
+            ),
+            Err(RetryState::Timeout)
+        );
     }
 
     #[test]

@@ -48,6 +48,8 @@ relevant information.
 * Core preserves Local Activity markers in order with speculative results so serial execution can continue in the same Workflow Task.
 * Core retains runs with uncommitted speculative work even when the worker is configured with a zero-sized workflow cache.
 * Core discards unfinished speculative Activities when their Workflow closes instead of handing them off.
+* Core stops speculative Activity retries past Schedule-to-Close and records why retries stopped, using the Server's case-sensitive failure classification.
+* Workers can opt in to omitting inputs from checkpoints for speculative Activities whose terminal result commits in the same Workflow Task as their schedule.
 
 ### Fixed
 * Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,

@@ -584,7 +584,7 @@ impl WorkerActivityTasks {
         }
     }
 
-    pub(crate) async fn complete_precommit(&self, task_token: TaskToken) {
+    pub(crate) async fn complete_speculative_activity(&self, task_token: TaskToken) {
         let _completion_guard =
             ActiveCounter::<fn(usize)>::new(self.completions_in_flight.clone(), None);
         let act_info = self.outstanding_activity_tasks.lock().remove(&task_token);
@@ -596,7 +596,7 @@ impl WorkerActivityTasks {
         }
     }
 
-    pub(crate) fn record_precommit_heartbeat(&self, details: &ActivityHeartbeat) {
+    pub(crate) fn record_speculative_heartbeat(&self, details: &ActivityHeartbeat) {
         let task_token: TaskToken = details.task_token.clone().into();
         if let Some(activity) = self.outstanding_activity_tasks.lock().get_mut(&task_token) {
             activity.last_heartbeat_details = Some(details.details.clone());

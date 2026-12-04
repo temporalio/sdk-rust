@@ -68,7 +68,7 @@ impl WFStream {
         local_rx: impl Stream<Item = LocalInput> + Send + 'static,
         local_tx: UnboundedSender<LocalInput>,
         activity_tasks_handle: Option<crate::worker::activities::ActivitiesFromWFTsHandle>,
-        precommit_activities: PrecommitActivityRoutes,
+        speculative_activities: SpeculativeActivityRoutes,
         local_activity_request_sink: Option<impl LocalActivityRequestSink>,
     ) -> impl Stream<Item = Result<WFStreamOutput, PollError>> {
         let all_inputs = stream::select_with_strategy(
@@ -86,7 +86,7 @@ impl WFStream {
             basics,
             local_tx,
             activity_tasks_handle,
-            precommit_activities,
+            speculative_activities,
             local_activity_request_sink,
         )
     }
@@ -96,7 +96,7 @@ impl WFStream {
         basics: WorkflowBasics,
         local_tx: UnboundedSender<LocalInput>,
         activity_tasks_handle: Option<crate::worker::activities::ActivitiesFromWFTsHandle>,
-        precommit_activities: PrecommitActivityRoutes,
+        speculative_activities: SpeculativeActivityRoutes,
         local_activity_request_sink: Option<impl LocalActivityRequestSink>,
     ) -> impl Stream<Item = Result<WFStreamOutput, PollError>> {
         let mut state = WFStream {
@@ -107,7 +107,7 @@ impl WFStream {
                 basics.server_capabilities,
                 local_tx,
                 activity_tasks_handle,
-                precommit_activities,
+                speculative_activities,
                 local_activity_request_sink,
                 basics.metrics.clone(),
             ),
@@ -152,18 +152,18 @@ impl WFStream {
                                 state.process_post_activation(*report)
                             }
                             LocalInputs::LocalResolution(res) => state.local_resolution(res),
-                            LocalInputs::LocalTimerFired(fired) => state
+                            LocalInputs::SpeculativeTimerFired(fired) => state
                                 .runs
                                 .get_mut(&fired.run_id)
-                                .and_then(|run| run.local_timer_fired(fired)),
-                            LocalInputs::PrecommitActivityCompleted(completed) => state
+                                .and_then(|run| run.speculative_timer_fired(fired)),
+                            LocalInputs::SpeculativeActivityCompleted(completed) => state
                                 .runs
                                 .get_mut(&completed.run_id)
-                                .and_then(|run| run.precommit_activity_completed(completed)),
-                            LocalInputs::LocalTimerFlush(flush) => state
+                                .and_then(|run| run.speculative_activity_completed(completed)),
+                            LocalInputs::CheckpointRequested(flush) => state
                                 .runs
                                 .get_mut(&flush.run_id)
-                                .and_then(|run| run.local_timer_flush(flush)),
+                                .and_then(|run| run.request_checkpoint(flush)),
                             LocalInputs::WorkflowTaskNotification { notification, ack } => {
                                 let token = TaskToken::from(notification.task_token.clone());
                                 let run_id = state.runs.runs_lru_order().find_map(|(id, run)| {
@@ -733,9 +733,9 @@ pub(super) enum LocalInputs {
         update: HistoryUpdate,
     },
     LocalResolution(LocalResolutionMsg),
-    LocalTimerFired(LocalTimerFiredMsg),
-    PrecommitActivityCompleted(PrecommitActivityCompletedMsg),
-    LocalTimerFlush(LocalTimerFlushMsg),
+    SpeculativeTimerFired(SpeculativeTimerFiredMsg),
+    SpeculativeActivityCompleted(SpeculativeActivityCompletedMsg),
+    CheckpointRequested(CheckpointRequest),
     WorkflowTaskNotification {
         notification: WorkflowTaskNotification,
         ack: oneshot::Sender<bool>,
@@ -755,9 +755,9 @@ impl LocalInputs {
             LocalInputs::Completion(c) => c.completion.run_id(),
             LocalInputs::FetchedPageCompletion { paginator, .. } => &paginator.run_id,
             LocalInputs::LocalResolution(lr) => &lr.run_id,
-            LocalInputs::LocalTimerFired(fired) => &fired.run_id,
-            LocalInputs::PrecommitActivityCompleted(completed) => &completed.run_id,
-            LocalInputs::LocalTimerFlush(flush) => &flush.run_id,
+            LocalInputs::SpeculativeTimerFired(fired) => &fired.run_id,
+            LocalInputs::SpeculativeActivityCompleted(completed) => &completed.run_id,
+            LocalInputs::CheckpointRequested(flush) => &flush.run_id,
             LocalInputs::PostActivation(pa) => &pa.run_id,
             LocalInputs::RequestEviction(re) => &re.run_id,
             LocalInputs::HeartbeatTimeout(run_id)

@@ -73,7 +73,7 @@ use tokio::sync::{Barrier, Notify, watch};
 use uuid::Uuid;
 
 #[tokio::test]
-async fn opted_local_timer_fires_within_one_ordered_workflow_task() {
+async fn speculative_timer_fires_within_one_ordered_workflow_task() {
     let capabilities = temporalio_common::protos::temporal::api::workflowservice::v1::get_system_info_response::Capabilities {
         workflow_commands_and_events: true,
         ..*DEFAULT_TEST_CAPABILITIES

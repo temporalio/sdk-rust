@@ -146,6 +146,11 @@ pub struct WorkerConfig {
     /// Experimental: finish a leased Workflow Task after recording this many speculative commands and events.
     /// If both limits are set, the first one reached wins. If neither is set, leases are disabled.
     pub max_workflow_task_lease_events: Option<usize>,
+    /// Experimental: omit input from the checkpoint and history for speculative Activities
+    /// whose terminal result is in that same checkpoint. Inputs needed for dispatch or retry
+    /// are still sent. Defaults to false.
+    #[builder(default)]
+    pub omit_completed_speculative_activity_inputs: bool,
     /// If set nonzero, workflows will be cached and sticky task queues will be used, meaning that
     /// history updates are applied incrementally to suspended instances of workflow execution.
     /// Workflows are evicted according to a least-recently-used policy once the cache maximum is
@@ -1406,15 +1411,15 @@ impl Worker {
             && let Some(act_mgr) = self.task_subsystems.at_task_mgr.as_ref()
         {
             let token: TaskToken = std::mem::take(&mut task.task_token).into();
-            if token.is_precommit_activity_task()
+            if token.is_speculative_activity_task()
                 && !self
                     .task_subsystems
                     .workflows
                     .as_ref()
-                    .is_some_and(|workflows| workflows.prepare_precommit_activity_start(&token))
+                    .is_some_and(|workflows| workflows.prepare_speculative_activity_start(&token))
             {
                 // A close can discard a speculative attempt before lang polls its start.
-                act_mgr.complete_precommit(token).await;
+                act_mgr.complete_speculative_activity(token).await;
                 return Ok(None);
             }
             task.task_token = token.into_inner();
@@ -1448,16 +1453,16 @@ impl Worker {
     pub fn record_activity_heartbeat(&self, details: ActivityHeartbeat) {
         if let Some(at_mgr) = self.task_subsystems.at_task_mgr.as_ref() {
             let tt: TaskToken = details.task_token.clone().into();
-            let report_token = if tt.is_precommit_activity_task() {
+            let report_token = if tt.is_speculative_activity_task() {
                 let Some(token) = self
                     .task_subsystems
                     .workflows
                     .as_ref()
                     .and_then(|workflows| {
-                        workflows.record_precommit_activity_heartbeat(&tt, &details.details)
+                        workflows.record_speculative_activity_heartbeat(&tt, &details.details)
                     })
                 else {
-                    at_mgr.record_precommit_heartbeat(&details);
+                    at_mgr.record_speculative_heartbeat(&details);
                     return;
                 };
                 Some(token)
@@ -1503,7 +1508,7 @@ impl Worker {
             return Ok(());
         }
 
-        if task_token.is_precommit_activity_task() {
+        if task_token.is_speculative_activity_task() {
             let workflows = self
                 .task_subsystems
                 .workflows
@@ -1515,19 +1520,19 @@ impl Worker {
                 .as_ref()
                 .ok_or(CompleteActivityError::ActivityNotEnabled)?;
             match workflows
-                .route_precommit_activity_completion(&task_token, &status)
+                .route_speculative_activity_completion(&task_token, &status)
                 .await
             {
-                Some(workflow::PrecommitActivityCompletionTarget::Local) => {
-                    at_mgr.complete_precommit(task_token).await;
+                Some(workflow::SpeculativeActivityCompletionTarget::Speculative) => {
+                    at_mgr.complete_speculative_activity(task_token).await;
                 }
-                Some(workflow::PrecommitActivityCompletionTarget::Server(server_token)) => {
+                Some(workflow::SpeculativeActivityCompletionTarget::Server(server_token)) => {
                     at_mgr
                         .complete(task_token, status, &*self.client, Some(server_token))
                         .await;
                 }
                 None => {
-                    at_mgr.complete_precommit(task_token).await;
+                    at_mgr.complete_speculative_activity(task_token).await;
                 }
             }
             return Ok(());

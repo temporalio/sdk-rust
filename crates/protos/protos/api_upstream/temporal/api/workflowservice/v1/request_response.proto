@@ -518,11 +518,11 @@ message RespondWorkflowTaskCompletedRequest {
     // is not supported on this path.
     repeated WorkflowTaskCommandOrEvent commands_and_events = 23;
 
-    // Snapshot of unfinished activities scheduled in commands_and_events.
-    // A running attempt started optimistically on the worker before this RPC;
+    // Snapshot of unfinished speculative Activities scheduled in commands_and_events.
+    // A running attempt started speculatively on the worker before this RPC;
     // the server adopts it and returns a task token in activity_tasks, without
     // granting a second eager dispatch for that schedule command. An idle
-    // attempt is dispatched by the server. Intermediate local retries are not
+    // attempt is dispatched by the server. Intermediate speculative retries are not
     // recorded separately in history.
     repeated PendingActivityHandoff pending_activities = 24;
 
@@ -553,10 +553,9 @@ message RespondWorkflowTaskCompletedRequest {
 message RespondWorkflowTaskCompletedResponse {
     // See `RespondWorkflowTaskCompletedResponse::return_new_workflow_task`
     PollWorkflowTaskQueueResponse workflow_task = 1;
-    // Eagerly dispatched activities and attempt-bound task tokens for
-    // activities still running locally when the Workflow Task completed. The
-    // worker attaches a returned token to an already-running local activity
-    // instead of starting that activity again.
+    // Eagerly dispatched Activities and attempt-bound task tokens for
+    // speculative Activity attempts adopted at Workflow Task completion.
+    // The worker attaches an adopted attempt's token without starting it again.
     repeated PollActivityTaskQueueResponse activity_tasks = 2;
     // If non zero, indicates the server has discarded the workflow task that was being responded to.
     // Will be the event ID of the last workflow task started event in the history before the new workflow task.
@@ -1493,7 +1492,7 @@ message GetSystemInfoResponse {
         bool server_scaled_provider_cloud_run = 13;
 
         // The server supports worker-selected workflow history format and
-        // ordered commands_and_events completions with local timing.
+        // ordered commands_and_events completions with worker-reported timing.
         bool workflow_commands_and_events = 14;
 
     }
@@ -3843,7 +3842,7 @@ message PollWorkflowExecutionTimeSkippingResponse {
 // the command creates exactly one history event. In this initial protocol a
 // trusted worker may produce ActivityTaskStarted, ActivityTaskCompleted,
 // ActivityTaskFailed, ActivityTaskTimedOut, ActivityTaskCanceled, and TimerFired
-// events. Activity completion events represent terminal outcomes after local
+// events. Activity completion events represent terminal outcomes after speculative
 // retries; intermediate failures remain in pending_activities at handoff.
 // Multiple command/result cycles still belong to the one
 // polled Workflow Task; the server inserts its completion event once. Proxy
@@ -3856,7 +3855,7 @@ message WorkflowTaskCommandOrEvent {
     }
     // Monotonic elapsed time since worker receipt of the polled task. Required
     // on the new completion path. Commands use the fixed logical time of the
-    // activation that produced them; local result events use their observed
+    // activation that produced them; speculative result events use their observed
     // elapsed time. The server adds this offset to its WorkflowTaskStarted
     // event time for the replayable logical timestamp. The offset must not
     // exceed elapsed_since_task_delivery_at_send on the completion request.
@@ -3871,19 +3870,19 @@ message WorkflowTaskCommandOrEvent {
     int64 cancel_activity_scheduled_command_position = 4;
 }
 
-// An unfinished activity scheduled by a command in the same completion.
+// An unfinished speculative Activity scheduled by a command in the same completion.
 // scheduled_command_position is the one-based position in commands_and_events.
 // attempt is the currently running attempt, or the next attempt to dispatch.
-// A locally resolved activity is represented instead by started and terminal
+// A speculative Activity that has resolved is represented instead by started and terminal
 // completion events in commands_and_events and must not appear here.
 message PendingActivityHandoff {
     int64 scheduled_command_position = 1;
     int32 attempt = 2;
     temporal.api.failure.v1.Failure last_failure = 3;
     temporal.api.common.v1.Payloads last_heartbeat_details = 5;
-    // A running attempt stays with the local worker until completion or timeout.
+    // A running attempt stays with the same worker until completion or timeout.
     // The server returns its task token via activity_tasks; Core attaches that
-    // token to the already-running activity without starting it again.
+    // token to the already-running Activity without starting it again.
     // If cancellation was requested in the stream, it remains pending after handoff.
     // An idle attempt cannot be handed off with cancellation pending.
     // Otherwise the server dispatches the next attempt according to its retry schedule.

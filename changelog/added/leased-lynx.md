@@ -7,3 +7,5 @@ Calling `patched()` or upserting Memo or Search Attributes no longer ends a Work
 Short Local Activities can run serially with speculative Activities and Timers in one Workflow Task.
 Workers with workflow caching disabled can finish speculative Activities before releasing the active Workflow Task.
 Workflows can close while a speculative Activity is still running.
+Speculative Activity retries respect Schedule-to-Close and match the Server's case-sensitive non-retryable error types.
+Workers can opt in to omitting inputs from history for speculative Activities that finish in the same Workflow Task.

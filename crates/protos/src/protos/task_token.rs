@@ -5,7 +5,8 @@ use std::{
 };
 
 static LOCAL_ACT_TASK_TOKEN_PREFIX: &[u8] = b"local_act_";
-static PRECOMMIT_ACTIVITY_TOKEN_PREFIX: &[u8] = b"precommit_activity_";
+// Keep the original prefix so the terminology change does not affect token bytes.
+static SPECULATIVE_ACTIVITY_TOKEN_PREFIX: &[u8] = b"precommit_activity_";
 
 #[derive(
     Hash,
@@ -39,16 +40,16 @@ impl TaskToken {
         self.0.starts_with(LOCAL_ACT_TASK_TOKEN_PREFIX)
     }
 
-    /// Identity for an ordinary activity dispatched before its schedule is committed.
-    pub fn new_precommit_activity_token(unique_data: impl IntoIterator<Item = u8>) -> Self {
-        let mut bytes = PRECOMMIT_ACTIVITY_TOKEN_PREFIX.to_vec();
+    /// Creates a worker-issued token for a speculative Activity.
+    pub fn new_speculative_activity_token(unique_data: impl IntoIterator<Item = u8>) -> Self {
+        let mut bytes = SPECULATIVE_ACTIVITY_TOKEN_PREFIX.to_vec();
         bytes.extend(unique_data);
         TaskToken(bytes)
     }
 
-    /// Returns whether this token names an ordinary activity dispatched before commit.
-    pub fn is_precommit_activity_task(&self) -> bool {
-        self.0.starts_with(PRECOMMIT_ACTIVITY_TOKEN_PREFIX)
+    /// Returns whether this is a worker-issued token for a speculative Activity.
+    pub fn is_speculative_activity_task(&self) -> bool {
+        self.0.starts_with(SPECULATIVE_ACTIVITY_TOKEN_PREFIX)
     }
 }
 

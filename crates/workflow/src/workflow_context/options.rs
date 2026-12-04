@@ -288,8 +288,8 @@ pub struct ActivityOptions {
     /// If true, disable eager execution for this activity
     #[builder(default)]
     pub do_not_eagerly_execute: bool,
-    /// Try to execute this ordinary activity in the worker before the Workflow Task is committed.
-    /// The worker may still send it to the server when local execution is unavailable.
+    /// Try to run this ordinary Activity speculatively, before the Workflow Task commits.
+    /// The worker falls back to the Server when speculative execution is unavailable.
     #[builder(default)]
     pub try_execute_locally: bool,
     /// Event Groups to attach to the resulting schedule-activity command, in addition to any
@@ -616,8 +616,8 @@ pub struct TimerOptions {
     pub cancellation_token: Option<WorkflowCancellationToken>,
     /// Summary of the timer
     pub summary: Option<String>,
-    /// Try to fire this timer in the worker before the Workflow Task is committed.
-    /// The worker may still send it to the server when it exceeds the local wait budget.
+    /// Try to fire this Timer speculatively, before the Workflow Task commits.
+    /// The worker falls back to the Server when the Timer exceeds the speculative wait budget.
     #[builder(default)]
     pub try_execute_locally: bool,
     /// Event Groups to attach to the resulting start-timer command, in addition to any groups from
