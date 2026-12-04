@@ -12,7 +12,7 @@ use crate::data_converters::{
 use crate::{
     data_converters::{DataConverter, PayloadConversionError, SerializationContextData},
     payload_visitor::PayloadFieldCollectable,
-    protos::coresdk::common::ExternalStorageMetrics,
+    protos::{coresdk::common::ExternalStorageMetrics, temporal::api::common::v1::Payload},
 };
 use std::{collections::BTreeSet, time::Instant};
 
@@ -182,6 +182,12 @@ impl StoreTarget {
 #[cfg(feature = "experimental")]
 fn non_empty(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
+}
+
+/// Whether the payload is an external storage reference, either plain or encoded by a payload
+/// codec.
+pub fn is_reference(payload: &Payload) -> bool {
+    references::is_plain_reference(payload) || references::is_marked_reference(payload)
 }
 
 /// Replace every external storage reference in an inbound message with the payload it points at.

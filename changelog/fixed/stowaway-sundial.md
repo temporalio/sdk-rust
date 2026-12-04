@@ -1,0 +1,1 @@
+With experimental external storage (requires the `experimental` feature), schedule updates now offload unchanged inline workflow action payloads that exceed the size threshold, such as on a schedule created before external storage was configured.

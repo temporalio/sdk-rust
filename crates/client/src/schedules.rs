@@ -19,7 +19,9 @@ use temporalio_common::{
         DataConverter, PayloadConversionError, SerializationContextData, TemporalDeserializable,
         TemporalSerializable, WorkflowSerializationContext,
     },
-    external_storage::{StoreTarget, retrieve_external_payloads, store_external_payloads},
+    external_storage::{
+        StoreTarget, is_reference, retrieve_external_payloads, store_external_payloads,
+    },
     payload_visitor::decode_payloads,
     protos::{
         coresdk::IntoPayloadsExt,
@@ -1243,13 +1245,10 @@ where
         mut update: ScheduleUpdate,
         rpc_options: RpcOptions,
     ) -> Result<(), ScheduleError> {
-        // A retained action already went through storage when it was first sent, and storing it
-        // again would wrap its references in new ones.
+        let context_data = SerializationContextData::Workflow(WorkflowSerializationContext::new());
         if let Some(action) = update.pending_action.take() {
             let mut action = action.into_proto(self.client.data_converter()).await?;
             let target = schedule_store_target(&self.namespace, &action);
-            let context_data =
-                SerializationContextData::Workflow(WorkflowSerializationContext::new());
             store_external_payloads(
                 &mut action,
                 self.client.data_converter(),
@@ -1259,6 +1258,51 @@ where
             )
             .await?;
             update.schedule.action = Some(action);
+        } else if let Some(action) = update.schedule.action.as_mut() {
+            // A retained action's references go back as they are, since storing them again would
+            // wrap them in new ones. Its inline payloads are stored now in case they are over the
+            // threshold, for example when the schedule was created before storage was configured.
+            let target = schedule_store_target(&self.namespace, action);
+            if let Some(schedule_proto::schedule_action::Action::StartWorkflow(info)) =
+                action.action.as_mut()
+            {
+                let mut inline: Vec<&mut common_proto::Payload> = info
+                    .input
+                    .iter_mut()
+                    .flat_map(|input| input.payloads.iter_mut())
+                    .chain(
+                        info.memo
+                            .iter_mut()
+                            .flat_map(|memo| memo.fields.values_mut()),
+                    )
+                    .chain(
+                        info.header
+                            .iter_mut()
+                            .flat_map(|header| header.fields.values_mut()),
+                    )
+                    .chain(info.user_metadata.iter_mut().flat_map(|metadata| {
+                        metadata
+                            .summary
+                            .iter_mut()
+                            .chain(metadata.details.iter_mut())
+                    }))
+                    .filter(|payload| !is_reference(payload))
+                    .collect();
+                let mut stored = common_proto::Payloads {
+                    payloads: inline.iter_mut().map(|p| std::mem::take(*p)).collect(),
+                };
+                store_external_payloads(
+                    &mut stored,
+                    self.client.data_converter(),
+                    &context_data,
+                    &self.namespace,
+                    target,
+                )
+                .await?;
+                for (slot, payload) in inline.into_iter().zip(stored.payloads) {
+                    *slot = payload;
+                }
+            }
         }
         let mut request = UpdateScheduleRequest {
             namespace: self.namespace.clone(),
@@ -1719,13 +1763,14 @@ mod tests {
         },
         protos::temporal::api::{
             common::v1::{
-                Memo, Payload, Payloads, SearchAttributes,
+                Header, Memo, Payload, Payloads, SearchAttributes,
                 WorkflowExecution as ProtoWorkflowExecution, WorkflowType,
             },
             schedule::v1::{
                 Schedule, ScheduleActionResult, ScheduleInfo, ScheduleListEntry, ScheduleListInfo,
                 ScheduleSpec, ScheduleState,
             },
+            sdk::v1::UserMetadata,
             taskqueue::v1::TaskQueue,
             workflow::v1::NewWorkflowExecutionInfo,
             workflowservice::v1::{
@@ -2959,6 +3004,98 @@ mod tests {
         );
 
         assert_eq!(driver.stored.lock().unwrap().len(), 1);
+        assert_eq!(driver.retrieved.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(feature = "experimental")]
+    #[tokio::test]
+    async fn schedule_updates_store_inline_retained_payloads_in_place() {
+        let driver = CountingDriver::default();
+        let data_converter = converter_storing_everything(&driver);
+        let context = SerializationContextData::Workflow(WorkflowSerializationContext::new());
+        let inline = |value: &str| Payload {
+            metadata: HashMap::from([("encoding".to_owned(), b"json/plain".to_vec())]),
+            data: format!("\"{value}\"").into_bytes(),
+            ..Default::default()
+        };
+        let mut stored = Payloads {
+            payloads: vec![inline("stored-arg"), inline("stored-details")],
+        };
+        store_external_payloads(&mut stored, &data_converter, &context, "", None)
+            .await
+            .unwrap();
+        let [stored_arg, stored_details] = <[Payload; 2]>::try_from(stored.payloads).unwrap();
+        let mut describe_response = describe_response_with_start_workflow(Some(Payloads {
+            payloads: vec![inline("inline-arg"), stored_arg.clone()],
+        }));
+        let Some(schedule_proto::schedule_action::Action::StartWorkflow(info)) = describe_response
+            .schedule
+            .as_mut()
+            .and_then(|s| s.action.as_mut())
+            .and_then(|a| a.action.as_mut())
+        else {
+            unreachable!()
+        };
+        info.memo = Some(Memo {
+            fields: HashMap::from([("memo".to_owned(), inline("memo"))]),
+        });
+        info.header = Some(Header {
+            fields: HashMap::from([("header".to_owned(), inline("header"))]),
+        });
+        info.user_metadata = Some(UserMetadata {
+            summary: Some(inline("summary")),
+            details: Some(stored_details.clone()),
+        });
+        let client = MockScheduleClient {
+            describe_response,
+            data_converter,
+            ..Default::default()
+        };
+
+        make_schedule_handle(client.clone())
+            .update(
+                |update| {
+                    update.set_note("changed");
+                },
+                RpcOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        let sent = client.captured.updated_schedule.lock().unwrap();
+        let Some(schedule_proto::schedule_action::Action::StartWorkflow(info)) =
+            &sent.as_ref().unwrap().action.as_ref().unwrap().action
+        else {
+            panic!("expected start workflow");
+        };
+        let input = &info.input.as_ref().unwrap().payloads;
+        assert!(is_reference(&input[0]));
+        assert_eq!(input[1], stored_arg);
+        assert!(is_reference(&info.memo.as_ref().unwrap().fields["memo"]));
+        assert!(is_reference(
+            &info.header.as_ref().unwrap().fields["header"]
+        ));
+        let metadata = info.user_metadata.as_ref().unwrap();
+        assert!(is_reference(metadata.summary.as_ref().unwrap()));
+        assert_eq!(metadata.details.as_ref().unwrap(), &stored_details);
+        let stored_values: Vec<_> = driver
+            .stored
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|payload| String::from_utf8(payload.data.clone()).unwrap())
+            .collect();
+        assert_eq!(
+            stored_values,
+            [
+                "\"stored-arg\"",
+                "\"stored-details\"",
+                "\"inline-arg\"",
+                "\"memo\"",
+                "\"header\"",
+                "\"summary\"",
+            ]
+        );
         assert_eq!(driver.retrieved.load(Ordering::SeqCst), 0);
     }
 

@@ -1,7 +1,7 @@
 use crate::{
     common::{
-        CoreWfStarter, eventually, get_integ_connection, get_integ_runtime_options,
-        integ_namespace, prom_metrics, rand_6_chars,
+        CoreWfStarter, eventually, get_integ_client, get_integ_connection,
+        get_integ_runtime_options, integ_namespace, prom_metrics, rand_6_chars,
     },
     integ_tests::metrics_tests::get_text,
 };
@@ -25,6 +25,7 @@ use temporalio_client::{
     WorkflowExecuteUpdateOptions, WorkflowListOptions, WorkflowQueryOptions, WorkflowSignalOptions,
     WorkflowStartOptions, WorkflowTerminateOptions,
     errors::{WorkflowGetResultError, WorkflowStartError},
+    grpc::WorkflowService,
     schedules::{CreateScheduleOptions, ScheduleAction, ScheduleDescriptionAction, ScheduleSpec},
 };
 use temporalio_common::{
@@ -45,6 +46,9 @@ use temporalio_common::{
             enums::v1::WorkflowTaskFailedCause,
             failure::v1::failure::FailureInfo,
             history::v1::history_event::Attributes,
+            schedule::v1::schedule_action,
+            workflow::v1::NewWorkflowExecutionInfo,
+            workflowservice::v1::DescribeScheduleRequest,
         },
     },
 };
@@ -57,6 +61,7 @@ use temporalio_sdk::{
 };
 use temporalio_sdk_core::CoreRuntime;
 use tokio::sync::mpsc;
+use tonic::IntoRequest;
 
 const REFERENCE_MESSAGE_TYPE: &[u8] = b"temporal.api.sdk.v1.ExternalStorageReference";
 
@@ -1075,6 +1080,77 @@ async fn schedule_arguments_round_trip_through_external_storage() {
         .unwrap();
     assert_eq!(driver.stored.lock().unwrap().len(), 1);
 
+    let description = handle.describe(Default::default()).await.unwrap();
+    let ScheduleDescriptionAction::StartWorkflow(action) = description.action() else {
+        panic!("expected a start workflow action");
+    };
+    let stored: String = action
+        .args()
+        .await
+        .unwrap()
+        .expect("input should be present");
+    assert_eq!(stored, input);
+
+    handle.delete(Default::default()).await.unwrap();
+}
+
+async fn raw_schedule_action(client: &Client, schedule_id: &str) -> NewWorkflowExecutionInfo {
+    let response = WorkflowService::describe_schedule(
+        &mut client.clone(),
+        DescribeScheduleRequest {
+            namespace: integ_namespace(),
+            schedule_id: schedule_id.to_owned(),
+        }
+        .into_request(),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    match response.schedule.unwrap().action.unwrap().action.unwrap() {
+        schedule_action::Action::StartWorkflow(info) => info,
+    }
+}
+
+#[tokio::test]
+async fn schedule_updates_store_unchanged_inline_arguments() {
+    let schedule_id = format!("inline_schedule_{}", rand_6_chars());
+    let input = "a".repeat(10_000);
+    let client_without_storage = get_integ_client(integ_namespace(), None).await;
+    client_without_storage
+        .create_schedule(
+            &schedule_id,
+            CreateScheduleOptions::builder()
+                .action(ScheduleAction::start_workflow(
+                    LargePayloadWorkflow::run,
+                    input.clone(),
+                    "unused-task-queue",
+                    format!("wf-{schedule_id}"),
+                ))
+                .spec(ScheduleSpec::from_interval(Duration::from_secs(3600)))
+                .paused(true)
+                .build(),
+        )
+        .await
+        .unwrap();
+    let before = raw_schedule_action(&client_without_storage, &schedule_id).await;
+    assert!(!is_reference(&before.input.unwrap().payloads[0]));
+
+    let driver = Arc::new(InMemoryDriver::default());
+    let client = client_with_storage(driver.clone()).await;
+    let handle = client.get_schedule_handle(&schedule_id);
+    handle
+        .update(
+            |update| {
+                update.set_note("updated");
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(driver.stored.lock().unwrap().len(), 1);
+    let after = raw_schedule_action(&client, &schedule_id).await;
+    assert!(is_reference(&after.input.unwrap().payloads[0]));
     let description = handle.describe(Default::default()).await.unwrap();
     let ScheduleDescriptionAction::StartWorkflow(action) = description.action() else {
         panic!("expected a start workflow action");
