@@ -437,6 +437,10 @@ message PollWorkflowTaskQueueResponse {
     // If false or absent, the configured Workflow Task timeout and ordinary Workflow Task
     // heartbeating apply.
     bool workflow_task_lease_enabled = 21;
+
+    // Experimental. Do not start new speculative Activities or Timers on this task.
+    // This does not change the workflow history format or how recorded work is replayed.
+    bool speculative_execution_disabled = 22;
 }
 
 message RespondWorkflowTaskCompletedRequest {

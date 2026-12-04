@@ -119,11 +119,13 @@ impl<'a> CheckpointMetadata<'a> {
 
 pub(super) fn speculative_start_allowed(
     history_format: i32,
+    speculative_execution_disabled: bool,
     replaying: bool,
     flush_pending: bool,
     outstanding_local_activities: usize,
 ) -> bool {
     history_format == WorkflowHistoryFormat::CommandsAndEvents as i32
+        && !speculative_execution_disabled
         && !replaying
         && !flush_pending
         && outstanding_local_activities == 0

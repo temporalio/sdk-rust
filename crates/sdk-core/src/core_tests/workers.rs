@@ -5,8 +5,8 @@ use crate::{
     replay::{TestHistoryBuilder, canned_histories},
     test_help::{
         MockPollCfg, MockWorkerInputs, MocksHolder, QueueResponse, ResponseType, WorkerExt,
-        WorkerTestHelpers, build_fake_worker, build_mock_pollers, mock_worker, start_timer_cmd,
-        test_worker_cfg,
+        WorkerTestHelpers, build_fake_worker, build_mock_pollers, hist_to_poll_resp, mock_worker,
+        start_timer_cmd, test_worker_cfg,
     },
     worker::{
         self, PollerBehavior,
@@ -62,7 +62,7 @@ use temporalio_common::{
                 PollNexusTaskQueueResponse, PollWorkflowTaskQueueResponse,
                 RespondActivityTaskCompletedResponse, RespondNexusTaskCompletedResponse,
                 RespondNexusTaskFailedResponse, RespondWorkflowTaskCompletedResponse,
-                ShutdownWorkerResponse,
+                ShutdownWorkerResponse, workflow_task_command_or_event::Value,
             },
         },
     },
@@ -72,24 +72,31 @@ use temporalio_common::{
 use tokio::sync::{Barrier, Notify, watch};
 use uuid::Uuid;
 
+#[rstest::rstest]
 #[tokio::test]
-async fn speculative_timer_fires_within_one_ordered_workflow_task() {
+async fn speculative_timer_respects_workflow_task_policy(
+    #[values(false, true)] speculation_disabled: bool,
+) {
     let capabilities = temporalio_common::protos::temporal::api::workflowservice::v1::get_system_info_response::Capabilities {
         workflow_commands_and_events: true,
         ..*DEFAULT_TEST_CAPABILITIES
     };
     let mock = mock_worker_client_with_capabilities(capabilities);
-    let mut polls =
-        MockPollCfg::from_resp_batches("fakeid", canned_histories::single_timer("1"), [1], mock);
+    let history = canned_histories::single_timer("1");
+    let mut task = hist_to_poll_resp(&history, "fakeid", 1.into()).resp;
+    task.speculative_execution_disabled = speculation_disabled;
+    let mut polls = MockPollCfg::from_resp_batches("fakeid", history, [task], mock);
+    polls.num_expected_completions = Some(1.into());
     polls.completion_asserts_from_expectations(|mut asserts| {
-        asserts.then(|completion| {
+        asserts.then(move |completion| {
             assert_eq!(completion.workflow_history_format, WorkflowHistoryFormat::CommandsAndEvents as i32);
             assert!(completion.commands.is_empty());
-            assert_eq!(completion.commands_and_events.len(), 3);
-            use temporalio_common::protos::temporal::api::workflowservice::v1::workflow_task_command_or_event::Value;
+            assert_eq!(completion.commands_and_events.len(), if speculation_disabled { 1 } else { 3 });
             assert!(matches!(completion.commands_and_events[0].value, Some(Value::Command(_))));
-            assert!(matches!(&completion.commands_and_events[1].value, Some(Value::Event(event)) if event.event_type() == EventType::TimerFired));
-            assert!(matches!(completion.commands_and_events[2].value, Some(Value::Command(_))));
+            if !speculation_disabled {
+                assert!(matches!(&completion.commands_and_events[1].value, Some(Value::Event(event)) if event.event_type() == EventType::TimerFired));
+                assert!(matches!(completion.commands_and_events[2].value, Some(Value::Command(_))));
+            }
         });
     });
     polls.enforce_correct_number_of_polls = false;
@@ -107,6 +114,10 @@ async fn speculative_timer_fires_within_one_ordered_workflow_task() {
     ))
     .await
     .unwrap();
+    if speculation_disabled {
+        core.drain_pollers_and_shutdown_ref().await;
+        return;
+    }
     let fired = tokio::time::timeout(Duration::from_secs(3), core.poll_workflow_activation())
         .await
         .unwrap()

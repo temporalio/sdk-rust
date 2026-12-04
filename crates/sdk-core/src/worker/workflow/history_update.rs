@@ -180,6 +180,7 @@ impl HistoryPaginator {
             started_time: wft.started_time,
             workflow_history_format: wft.workflow_history_format,
             workflow_task_lease_enabled: wft.workflow_task_lease_enabled,
+            speculative_execution_disabled: wft.speculative_execution_disabled,
             execution: wft.workflow_execution,
             workflow_type: wft.workflow_type,
             legacy_query: wft.legacy_query,

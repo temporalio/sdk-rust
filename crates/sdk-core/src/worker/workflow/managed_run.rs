@@ -272,6 +272,7 @@ impl ManagedRun {
             started_time: work.started_time,
             workflow_history_format,
             workflow_task_lease_enabled: work.workflow_task_lease_enabled,
+            speculative_execution_disabled: work.speculative_execution_disabled,
             previous_started_event_id: work.update.previous_wft_started_id,
             task_token: work.task_token,
             wf_id: work.execution.workflow_id.clone(),
@@ -924,6 +925,7 @@ impl ManagedRun {
         };
         if !speculation::speculative_start_allowed(
             task.info.workflow_history_format,
+            task.info.speculative_execution_disabled,
             self.wfm.machines.replaying,
             self.checkpoint_pending,
             self.wfm.machines.outstanding_local_activity_count(),
@@ -1122,6 +1124,7 @@ impl ManagedRun {
         };
         if !speculation::speculative_start_allowed(
             task.info.workflow_history_format,
+            task.info.speculative_execution_disabled,
             self.wfm.machines.replaying,
             self.checkpoint_pending,
             self.wfm.machines.outstanding_local_activity_count(),

@@ -20,6 +20,10 @@ can extend the time available for speculative execution. The worker requests lea
 Without a lease, Core keeps the ordinary Workflow Task budget and heartbeating. The lease and
 the history format are separate choices.
 
+The Server can disable new lease grants and speculative execution independently per namespace.
+If the Server marks a Workflow Task as speculation-disabled, Core sends opted-in commands to the
+Server instead of starting them locally. The execution's history format and replay are unchanged.
+
 ## Checkpoints and replay
 
 A checkpoint is a normal `RespondWorkflowTaskCompleted` call. Core sends the ordered journal

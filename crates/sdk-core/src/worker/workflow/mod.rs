@@ -1383,6 +1383,7 @@ struct PreparedWFT {
     started_time: Option<SystemTime>,
     workflow_history_format: i32,
     workflow_task_lease_enabled: bool,
+    speculative_execution_disabled: bool,
     execution: WorkflowExecution,
     workflow_type: String,
     legacy_query: Option<WorkflowQuery>,
@@ -1463,6 +1464,7 @@ struct WorkflowTaskInfo {
     started_time: Option<SystemTime>,
     workflow_history_format: i32,
     workflow_task_lease_enabled: bool,
+    speculative_execution_disabled: bool,
     /// The started event id of the run's last completed task, from the poll response.
     previous_started_event_id: i64,
     /// Exists to allow easy tagging of spans with workflow ids. Is duplicative of info inside the
