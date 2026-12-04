@@ -1,0 +1,1 @@
+**Experimental**: Schedule updates that keep the existing workflow action now offload its inline payloads that exceed the size threshold, such as those of a schedule created before external storage was configured.
