@@ -835,7 +835,7 @@ mod tests {
             let checked = reading.clone();
             let fault = move |rng: &mut StdRng, request: &StoreRead| {
                 let mut reading = checked.lock();
-                // The Store waits at most what the read has left to wait.
+                // The Store waits no longer than the time that the read has left.
                 let left = (reading.wait_until).map_or(Duration::MAX, |until| {
                     until.saturating_duration_since(Instant::now())
                 });
@@ -912,8 +912,9 @@ mod tests {
                     tokio::select! {
                         resolution = results.recv() => break resolution.unwrap(),
                         () = tokio::time::sleep(look) => {
-                            // A read keeps the failure of its last try while it waits to try
-                            // again, and notes no outage that could fail its task at the heartbeat.
+                            // While a read waits for its next try, it keeps the failure of its
+                            // last try. It reports no outage through the manager, which is how
+                            // an append fails its Workflow Task at the heartbeat.
                             assert_eq!(manager.outage("r"), None, "seed {seed}");
                             outages += usize::from(last_try.lock().is_some());
                         }
@@ -925,15 +926,15 @@ mod tests {
                 let answers = reading.lock().answers;
                 match &done.entry.result {
                     Some(stream_read_result::Result::Page(_)) => {}
-                    // Only a Store that can fail the read ends it with a failure.
+                    // A read ends with a failure only if its Store can fail a read.
                     other => {
                         assert!(fails, "seed {seed}: {other:?}");
                         ends[0] += 1;
                         break;
                     }
                 };
-                // The page is the last answer of the Store. Only a read with a wait asks again, and
-                // each ask again comes `MIN_ASK_AGAIN` or more after the ask before it.
+                // The page is the last answer of the Store. Only a read with a wait polls the Store
+                // again, and it waits at least `MIN_ASK_AGAIN` between two polls.
                 assert!(answers == 1 || !wait.is_zero(), "seed {seed}");
                 let spaced = MIN_ASK_AGAIN * u32::try_from(answers - 1).unwrap();
                 assert!(started.elapsed() >= spaced, "seed {seed}");
@@ -959,8 +960,8 @@ mod tests {
                 got.extend(records);
                 let all = store.records_after(&after_offset);
                 assert!(all.starts_with(&got), "seed {seed}");
-                // A page with no Record comes once the wait is over, even from a Store that
-                // answers before it.
+                // A page with no Record arrives only when the wait is over, also if the Store
+                // answered earlier.
                 if !came {
                     assert!(started.elapsed() >= wait, "seed {seed}");
                     if !ignores_wait {
@@ -979,9 +980,9 @@ mod tests {
             assert_eq!(violations.concat(), Vec::<String>::new(), "seed {seed}");
             early += store.model.lock().answered_early;
         }
-        // The scripts reach each kind of end, an outage, a Store that answers before the wait, a
-        // Stream that takes several reads, a page with more Records after it, and a read that
-        // asks again.
+        // The scripts cover each way that a read ends. They also cover an outage, a Store that
+        // answers before the wait is over, a Stream that needs several reads, a page with more
+        // Records after it, and a read that polls the Store again.
         let reached = [outages, early, loops, more, again];
         assert!(
             ends.iter().chain(&reached).all(|count| *count > 0),

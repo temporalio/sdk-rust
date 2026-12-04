@@ -601,8 +601,7 @@ mod tests {
         }
     }
 
-    /// Returns a text of at most `bytes` bytes, and of fewer than 4 less, with characters of one
-    /// to four bytes.
+    /// Returns a text of `bytes - 3` to `bytes` bytes. Its characters have one to four bytes.
     fn text(rng: &mut StdRng, bytes: usize) -> String {
         let mut text = String::new();
         loop {
@@ -632,7 +631,8 @@ mod tests {
         message.ends_with("...")
     }
 
-    /// When each try of a Store came, and when it failed if it got `StoreUnavailable` or no answer.
+    /// The start time of each try of a Store. A try that got `StoreUnavailable` or no answer also
+    /// has the time of that failure.
     type Tries = Arc<Mutex<Vec<(Instant, Option<Instant>)>>>;
 
     /// A Store of a replay, with the Stream that the first run read from it.
@@ -744,9 +744,9 @@ mod tests {
         }
     }
 
-    // Only a Store that gives no answer, or one that this Worker can't read or has no runtime for,
-    // leaves the Records unknown. Fewer Records or other ones are gone. An entry gets the result
-    // of its own Store, whatever the other Store does.
+    // The Records of an entry are unknown only if the Store gives no answer, if this Worker
+    // can't read the Store, or if it has no runtime for it. If the Store has fewer Records, or
+    // other Records, the Records are gone. The result of an entry depends only on its own Store.
     #[tokio::test(start_paused = true)]
     async fn a_replay_read_gives_the_records_or_its_cause() {
         let (mut together, mut stopped, mut cut_off, mut timed_out) = (0, 0, 0, 0);
@@ -823,7 +823,7 @@ mod tests {
             while reader.has_unread() {
                 let seen = stores.each_ref().map(|store| store.tries.lock().len());
                 let mut part = reader.read_next().await;
-                // On each Store, the deadline stops each try, and no try starts after it.
+                // On each Store, the deadline ends a running try, and no try starts after it.
                 let end = Instant::now();
                 let bound = settings.replay_retry_bound;
                 let mut deadlines = vec![];
@@ -841,8 +841,8 @@ mod tests {
                 if let Some(last) = deadlines.iter().max() {
                     assert!(end <= *last, "seed {seed}: {:?} late", end - *last);
                 }
-                // A part takes at least one marker, and those that it takes fit the bound unless
-                // it takes only one. The next one would pass the bound.
+                // A part takes at least one marker. With more than one, its markers fit the bound
+                // together, and the next marker would not fit.
                 let taken: Vec<&(i64, usize)> = (needing[next..].iter())
                     .take_while(|(event_id, _)| {
                         let marker = part.take(*event_id);
@@ -888,8 +888,8 @@ mod tests {
                     .map(|record| field_len(record.encoded_len()))
                     .max()
                     .unwrap_or(0);
-                // A try gets at most the Records that its entry has left and one more, which the
-                // runtime asks for.
+                // A try gets at most the Records that its entry still needs, plus the one more
+                // Record that the runtime asks for.
                 let answered = store.model.answered.load(Ordering::Relaxed);
                 let most = read.iter().map(|page| page.record_count).max().unwrap_or(0) as usize;
                 let tries = store.tries.lock().len();

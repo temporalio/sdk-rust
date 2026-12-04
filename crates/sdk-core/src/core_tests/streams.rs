@@ -383,7 +383,7 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
     mock.worker_cfg(|wc| {
         wc.max_cached_workflows = cache;
         wc.stream_runtimes = runtimes(&store);
-        // A read with no answer ends at its read limit, so a short one keeps the tests fast.
+        // A read that gets no answer ends at its read limit, so a short limit keeps tests fast.
         wc.stream_runtimes.settings.read_time = Some(Duration::from_millis(250));
         if from_channel {
             // With one History fetch at a time, Core polls for the next Workflow Task of the
@@ -1354,7 +1354,7 @@ async fn a_panicked_waiting_read_fails_its_task_at_the_read_limit() {
     opts.configure = Box::new(|wc| {
         wc.stream_runtimes.settings.read_time = Some(Duration::from_millis(200));
     });
-    // The heartbeat comes well after the read cutoff.
+    // The task heartbeat is due long after the read limit.
     let run = start(history(Duration::from_secs(60)), opts);
     let drive = run.drive(|activation| {
         assert!(matches!(
@@ -1373,7 +1373,7 @@ async fn a_panicked_waiting_read_fails_its_task_at_the_read_limit() {
     });
     tokio::time::timeout(Duration::from_secs(10), drive)
         .await
-        .expect("The read cutoff did not fail the task");
+        .expect("The read limit did not fail the task");
     assert_eq!(
         run.failed.lock()[0],
         (
@@ -2482,8 +2482,8 @@ fn script(rng: &mut StdRng) -> Vec<Vec<Command>> {
                         appends += 1;
                         commands.push(append(appends, &id));
                     }
-                    // A read of the first Records of a Stream. Some reads wait for one if it has
-                    // none.
+                    // A read from the start of a Stream. Some of these reads wait for a Record
+                    // if the Stream has none.
                     5..=6 => {
                         reads += 1;
                         let wait = rng.random_bool(0.5).then(|| Duration::from_secs(60));
@@ -2928,8 +2928,8 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
             assert_eq!(replayed, first, "seed {seed}");
         }
 
-        // Only the Store can end a read that doesn't wait with no Record, so such a read of a
-        // Stream that had a Record gets a page with one, or a failure.
+        // Core never ends a read that has no wait with an empty page of its own. So if the
+        // Stream had a Record, such a read gets a page with a Record, or a failure.
         let results = live.iter().flatten().filter_map(|job| match job {
             Job::ResolveStreamRead(read) => Some(read),
             _ => None,
