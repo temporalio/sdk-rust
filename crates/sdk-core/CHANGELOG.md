@@ -49,6 +49,7 @@ relevant information.
   Task failure RPC, which the server rejects.
 * Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,
   matching live execution.
+* A cancellation request for an already terminated Child Workflow no longer fails the parent Workflow Task.
 * Canceling an external Workflow Signal whose delivery has already failed no longer fails the
   sending Workflow Task.
 
