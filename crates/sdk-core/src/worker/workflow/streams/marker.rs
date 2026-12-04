@@ -33,6 +33,12 @@ const MAX_MARKER_DATA_BYTES: usize = 1024 * 1024;
 /// from earlier releases.
 const MARKER_DATA_KEY: &str = "data";
 
+/// The data of a Stream marker in History.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PeekedMarker {
+    Append(StreamAppendMarkerData),
+}
+
 /// Returns the job for a marker entry. Live runs and replays both build the job from the entry, so
 /// Workflow code gets the same job either way.
 pub(crate) fn append_job(entry: &StreamAppendResult) -> ResolveStreamAppend {
@@ -83,10 +89,8 @@ pub(crate) fn is_stream_marker(event: &HistoryEvent) -> bool {
 
 /// Decodes a `core_stream_append` marker event. Returns `None` for any other event, and an error
 /// for a marker that doesn't decode or has a result that Core can't deliver.
-pub(crate) fn peeked_marker(
-    event: &HistoryEvent,
-) -> Option<Result<StreamAppendMarkerData, WFMachinesError>> {
-    marker_of(event).map(decode)
+pub(crate) fn peeked_marker(event: &HistoryEvent) -> Option<Result<PeekedMarker, WFMachinesError>> {
+    marker_of(event).map(|marker| decode_append(marker).map(PeekedMarker::Append))
 }
 
 fn marker_of(event: &HistoryEvent) -> Option<&MarkerRecordedEventAttributes> {
@@ -122,7 +126,7 @@ struct Entry<'a> {
     activation: u64,
 }
 
-fn decode(
+fn decode_append(
     marker: &MarkerRecordedEventAttributes,
 ) -> Result<StreamAppendMarkerData, WFMachinesError> {
     let data: StreamAppendMarkerData = data(marker)?;
@@ -253,7 +257,10 @@ mod tests {
             r#""started_time":{"seconds":1,"nanos":500}}}"#,
         ];
         assert_eq!(std::str::from_utf8(&data.data).unwrap(), json.concat());
-        assert_eq!(peeked_marker(&event(details)), Some(Ok(marker)));
+        assert_eq!(
+            peeked_marker(&event(details)),
+            Some(Ok(PeekedMarker::Append(marker)))
+        );
     }
 
     // The server rejects an event over 2 MB, so marker data is limited to 1 MiB.
@@ -335,7 +342,10 @@ mod tests {
         };
         let details = marker_details(&append).unwrap();
         let data = serde_json::to_value(&append).unwrap();
-        assert_eq!(peeked_marker(&event(details)), Some(Ok(append)));
+        assert_eq!(
+            peeked_marker(&event(details)),
+            Some(Ok(PeekedMarker::Append(append)))
+        );
         let entry = &data["appends"][0];
         let details = |payload: Payload| HashMap::from([("data".to_string(), payload.into())]);
         let encoded = |entry: &Value| details(json(&json!({"appends": [entry]})));
