@@ -22,10 +22,15 @@ use temporalio_common::protos::{
     },
 };
 use temporalio_streams::{
-    AnyReason, StreamError, StreamRuntime,
+    AnyReason, AppendReason, StreamError, StreamRuntime,
     proto::{StreamErrorReason, sdk::AppendRecordsRequest},
 };
-use tokio::{runtime::Handle, task::AbortHandle};
+use tokio::{
+    runtime::Handle,
+    sync::watch,
+    task::{AbortHandle, JoinSet},
+};
+use tracing::warn;
 
 /// Maximum length in bytes of a failure message, as Workflow code gets it and a marker records it.
 /// A Store can return error text of any size.
@@ -35,13 +40,27 @@ const MAX_FAILURE_MESSAGE_BYTES: usize = 4096;
 /// value.
 const RETRY_RANDOMIZATION: f64 = 0.2;
 
-/// A request to start or stop a call of a run.
+/// A request to start, stop or finish calls of a run.
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)] // Most requests start a call
 pub(crate) enum Request {
     Run(Call),
     /// Stops the call with this id, which then gives no result.
     Stop(u64),
+    /// Finishes the appends of a Workflow that ended, one chain for each Stream, once the server
+    /// accepts the last command. Others can read the Stream, so its Records still matter after the
+    /// Workflow is done.
+    Finish(Vec<Chain>),
+}
+
+/// The appends of one Stream that have no result when the Workflow ends, in command order.
+#[derive(Debug, Default)]
+pub(crate) struct Chain {
+    /// The running call of the Stream. The chain sends its request again first, and the Store
+    /// recognizes a write that it already has by the request id.
+    pub(crate) running: Option<u64>,
+    /// The calls that haven't started yet.
+    pub(crate) queued: Vec<Call>,
 }
 
 /// A call to start, with the request that each of its tries sends.
@@ -91,6 +110,8 @@ struct Task {
     abort: AbortHandle,
     /// The failure of the last try, while the call waits to try again.
     outage: Option<String>,
+    /// The call, so that the end of its Workflow can send it again.
+    call: Arc<Call>,
 }
 
 /// Runs a Worker's Store calls on the Worker's tokio runtime, so a slow Store never blocks the
@@ -100,6 +121,29 @@ pub(crate) struct StreamManager {
     handle: Handle,
     sink: Sink,
     tasks: Tasks,
+    /// The chains of each run whose last command the server hasn't accepted yet. If it never
+    /// does, Core evicts the run, and another run sends those appends again.
+    pending: Mutex<HashMap<String, Vec<Chain>>>,
+    /// The chains of Workflows that ended. An eviction doesn't stop them.
+    finishing: Mutex<JoinSet<()>>,
+    /// The number of chains that haven't ended.
+    open_chains: Arc<watch::Sender<usize>>,
+}
+
+/// Counts a chain as open for as long as it lives, also when it's aborted.
+struct OpenChain(Arc<watch::Sender<usize>>);
+
+impl OpenChain {
+    fn new(open: &Arc<watch::Sender<usize>>) -> Self {
+        open.send_modify(|count| *count += 1);
+        Self(open.clone())
+    }
+}
+
+impl Drop for OpenChain {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
 }
 
 impl StreamManager {
@@ -115,10 +159,13 @@ impl StreamManager {
             handle,
             sink: Arc::new(sink),
             tasks: Default::default(),
+            pending: Default::default(),
+            finishing: Default::default(),
+            open_chains: Arc::new(watch::channel(0).0),
         }
     }
 
-    /// Starts and stops calls of the run `run_id`.
+    /// Starts, stops and finishes calls of the run `run_id`.
     pub(crate) fn dispatch(&self, run_id: &str, requests: Vec<Request>) {
         // The lock stays held across each spawn, so the entry of a call is there even if the call
         // ends immediately.
@@ -126,16 +173,24 @@ impl StreamManager {
         for request in requests {
             match request {
                 Request::Run(call) => {
-                    let call_id = call.call_id;
-                    let abort = self.spawn(run_id, call);
+                    let call = Arc::new(call);
+                    let abort = self.spawn(run_id, call.clone());
                     let run = tasks.entry(run_id.to_string()).or_default();
                     run.insert(
-                        call_id,
+                        call.call_id,
                         Task {
                             abort,
                             outage: None,
+                            call,
                         },
                     );
+                }
+                Request::Finish(chains) => {
+                    let mut pending = self.pending.lock();
+                    pending
+                        .entry(run_id.to_string())
+                        .or_default()
+                        .extend(chains);
                 }
                 Request::Stop(call_id) => {
                     if let Some(run) = tasks.get_mut(run_id)
@@ -153,6 +208,8 @@ impl StreamManager {
 
     /// Stops every call of the run. The run ignores a result that a call already sent.
     pub(crate) fn cancel_run(&self, run_id: &str) {
+        // The server didn't accept the last command, so another run sends these appends again.
+        self.pending.lock().remove(run_id);
         if let Some(run) = self.tasks.lock().remove(run_id) {
             for task in run.into_values() {
                 task.abort.abort();
@@ -176,39 +233,131 @@ impl StreamManager {
             })
     }
 
-    fn spawn(&self, run_id: &str, call: Call) -> AbortHandle {
-        let Call {
-            call_id,
-            seq,
-            store,
-            op,
-        } = call;
-        let Op::Append(request, _) = &op;
-        let stream_id = request.r#ref.as_ref().map_or("", |stream| &stream.id);
-        let runtime = (self.runtimes.get(&store).cloned())
-            .expect("The run starts no call on a Store with no runtime");
+    fn spawn(&self, run_id: &str, call: Arc<Call>) -> AbortHandle {
+        let runtime = self.runtime(&call);
         let settings = self.runtimes.settings;
         let note = Note {
             tasks: self.tasks.clone(),
             run_id: run_id.to_string(),
-            call_id,
-            what: format!("append of Stream \"{stream_id}\" on Store \"{store}\""),
+            call_id: call.call_id,
+            what: call.to_string(),
         };
         let sink = self.sink.clone();
         let task = self.handle.spawn(async move {
-            let outcome = run(&runtime, op, settings, &note).await;
+            let outcome = run(&runtime, &call.op, settings, &note).await;
             if note.end() {
                 sink(
                     note.run_id,
                     StreamResolution {
-                        call_id,
-                        seq,
+                        call_id: call.call_id,
+                        seq: call.seq,
                         outcome,
                     },
                 );
             }
         });
         task.abort_handle()
+    }
+
+    /// Starts the chains of the run's last command, because the server accepted it. A running
+    /// call stops, and its chain sends it again. A running call that already answered isn't sent
+    /// again, because the Store wrote it or refused it for good.
+    pub(crate) fn completion_accepted(&self, run_id: &str) {
+        let Some(chains) = self.pending.lock().remove(run_id) else {
+            return;
+        };
+        let mut tasks = self.tasks.lock();
+        for chain in chains {
+            let running = chain.running.and_then(|call_id| {
+                let task = tasks.get_mut(run_id)?.remove(&call_id)?;
+                task.abort.abort();
+                Some(task.call)
+            });
+            let calls = running
+                .into_iter()
+                .chain(chain.queued.into_iter().map(Arc::new));
+            self.finish(run_id, calls.collect());
+        }
+        if tasks.get(run_id).is_some_and(HashMap::is_empty) {
+            tasks.remove(run_id);
+        }
+    }
+
+    /// Sends the calls of one chain in order, with one try each that waits up to `try_deadline`.
+    /// Their results go nowhere, because the Workflow has ended.
+    fn finish(&self, run_id: &str, calls: Vec<Arc<Call>>) {
+        if calls.is_empty() {
+            return;
+        }
+        let calls: Vec<_> = (calls.into_iter())
+            .map(|call| (self.runtime(&call), call))
+            .collect();
+        let deadline = self.runtimes.settings.try_deadline;
+        let (run_id, open) = (run_id.to_string(), OpenChain::new(&self.open_chains));
+        let mut finishing = self.finishing.lock();
+        // A chain that ended keeps its entry until someone joins it.
+        while let Some(ended) = finishing.try_join_next() {
+            if let Err(error) = ended
+                && error.is_panic()
+            {
+                warn!("A chain of Stream appends after the end of a Workflow panicked");
+            }
+        }
+        finishing.spawn_on(
+            async move {
+                let _open = open;
+                let total = calls.len();
+                for (sent, (runtime, call)) in calls.into_iter().enumerate() {
+                    let Op::Append(request, request_id) = &call.op;
+                    let send = runtime.append_records(request.clone(), request_id.clone());
+                    let error = match tokio::time::timeout(deadline, send).await {
+                        Ok(Ok(_)) => continue,
+                        // Each later append of the Stream has the same attempt, so a fenced one
+                        // stops the chain too.
+                        Ok(Err(error))
+                            if !is_outage(&error) && error.reason != AppendReason::Fenced =>
+                        {
+                            warn!(%run_id, seq = call.seq, "The {call} failed after its Workflow \
+                                  ended: {error}");
+                            continue;
+                        }
+                        Ok(Err(error)) => error.to_string(),
+                        Err(_) => format!("no answer in {deadline:?}"),
+                    };
+                    // That try may still take effect, so no later append of the Stream can go.
+                    let skipped = total - sent - 1;
+                    warn!(%run_id, seq = call.seq, skipped, "The {call} failed after its Workflow \
+                          ended, and the later appends of its Stream don't go: {error}");
+                    break;
+                }
+            },
+            &self.handle,
+        );
+    }
+
+    /// Waits until the chains of the Workflows that ended are done. Each call of a chain waits up
+    /// to `try_deadline`, and a chain stops at the first try that gets no final answer or is
+    /// fenced.
+    pub(crate) async fn wait_for_finishing(&self) {
+        let mut open = self.open_chains.subscribe();
+        let _ = open.wait_for(|count| *count == 0).await;
+    }
+
+    fn runtime(&self, call: &Call) -> Arc<StreamRuntime> {
+        (self.runtimes.get(&call.store).cloned())
+            .expect("The run starts no call on a Store with no runtime")
+    }
+}
+
+impl fmt::Display for Call {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Op::Append(request, _) = &self.op;
+        let stream_id = request.r#ref.as_ref().map_or("", |stream| &stream.id);
+        write!(
+            f,
+            "append of Stream \"{stream_id}\" on Store \"{}\"",
+            self.store
+        )
     }
 }
 
@@ -222,7 +371,7 @@ impl Drop for StreamManager {
     }
 }
 
-async fn run(runtime: &StreamRuntime, op: Op, settings: StreamSettings, note: &Note) -> Outcome {
+async fn run(runtime: &StreamRuntime, op: &Op, settings: StreamSettings, note: &Note) -> Outcome {
     match op {
         Op::Append(request, request_id) => {
             let send = || runtime.append_records(request.clone(), request_id.clone());
@@ -455,6 +604,77 @@ mod tests {
                 format!("r{call_id}"),
             ),
         })
+    }
+
+    /// Returns the call of `append(call_id)`.
+    fn call(call_id: u64) -> Call {
+        let Request::Run(call) = append(call_id) else {
+            unreachable!("An append is a call to run");
+        };
+        call
+    }
+
+    fn request_ids(store: &MemoryStore) -> Vec<String> {
+        (store.requests().into_iter())
+            .map(|StoreRequest::Append(_, request_id)| request_id)
+            .collect()
+    }
+
+    /// Starts call 1, and finishes it and call 2, which hasn't started, at the end of the run.
+    async fn finish_after_a_running_call(manager: &StreamManager) {
+        manager.dispatch("r", vec![append(1)]);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let chain = Chain {
+            running: Some(1),
+            queued: vec![call(2)],
+        };
+        manager.dispatch("r", vec![Request::Finish(vec![chain])]);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finish_waits_until_the_server_accepts_the_last_command() {
+        let (store, manager, mut results) = manager().await;
+        store.hold(StoreOp::Append);
+        finish_after_a_running_call(&manager).await;
+        assert_eq!(request_ids(&store), ["r1"]);
+        manager.completion_accepted("r");
+        store.release();
+        manager.wait_for_finishing().await;
+        // The running call goes again as the same request, and the waiting one follows. The run
+        // gets no result.
+        assert_eq!(request_ids(&store), ["r1", "r1", "r2"]);
+        assert_eq!(store.records("s").len(), 2);
+        assert!(results.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_eviction_before_the_server_accepts_the_last_command_finishes_nothing() {
+        let (store, manager, _results) = manager().await;
+        store.hold(StoreOp::Append);
+        finish_after_a_running_call(&manager).await;
+        manager.cancel_run("r");
+        manager.completion_accepted("r");
+        store.release();
+        manager.wait_for_finishing().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(request_ids(&store), ["r1"]);
+        assert!(store.records("s").is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_chain_stops_at_a_try_with_no_answer() {
+        let (store, manager, _results) = manager().await;
+        store.hold(StoreOp::Append);
+        let chain = Chain {
+            running: None,
+            queued: vec![call(1), call(2)],
+        };
+        manager.dispatch("r", vec![Request::Finish(vec![chain])]);
+        manager.completion_accepted("r");
+        manager.wait_for_finishing().await;
+        // That try may still take effect, so the later append of the Stream doesn't go.
+        assert_eq!(request_ids(&store), ["r1"]);
     }
 
     #[tokio::test(start_paused = true)]
