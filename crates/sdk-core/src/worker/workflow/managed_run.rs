@@ -417,6 +417,8 @@ impl ManagedRun {
                 self.wfm.machines.history_size_bytes(),
                 task_duration,
                 task_storage_metrics,
+                ot.info.workflow_task_lease_enabled,
+                report_status,
             );
         }
 
@@ -2933,7 +2935,20 @@ fn log_workflow_task_duration(
     history_size_bytes: u64,
     duration: Duration,
     storage: &TaskStorageMetrics,
+    lease_granted: bool,
+    report_status: WFTReportStatus,
 ) {
+    if lease_granted
+        && matches!(
+            report_status,
+            WFTReportStatus::Reported {
+                completion_accepted: true,
+                ..
+            }
+        )
+    {
+        return;
+    }
     let threshold = wft_duration_warn_threshold();
     if duration <= threshold {
         return;
@@ -2993,14 +3008,15 @@ fn sorted(names: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        TaskStorageMetrics, log_workflow_task_duration, parse_wft_duration_warn_threshold,
+        TaskStorageMetrics, WFTReportStatus, log_workflow_task_duration,
+        parse_wft_duration_warn_threshold,
     };
     use crate::worker::workflow::{WFCommand, WFCommandVariant};
     use std::{
         fmt::Write,
         mem::{Discriminant, discriminant},
         sync::{Arc, Mutex},
-        time::Duration,
+        time::{Duration, Instant},
     };
     use temporalio_common::protos::coresdk::common::ExternalStorageMetrics;
     use tracing::{
@@ -3056,10 +3072,29 @@ mod tests {
         fn exit(&self, _: &span::Id) {}
     }
 
-    fn capture(duration: Duration, storage: &TaskStorageMetrics) -> Option<CapturedEvent> {
+    fn capture(
+        duration: Duration,
+        storage: &TaskStorageMetrics,
+        lease_granted: bool,
+        completion_accepted: bool,
+    ) -> Option<CapturedEvent> {
         let sub = CapturingSub::default();
         tracing::subscriber::with_default(sub.clone(), || {
-            log_workflow_task_duration("run-1", "MyWorkflow", 12, 3, 4096, duration, storage);
+            log_workflow_task_duration(
+                "run-1",
+                "MyWorkflow",
+                12,
+                3,
+                4096,
+                duration,
+                storage,
+                lease_granted,
+                WFTReportStatus::Reported {
+                    reset_last_started_to: None,
+                    completion_time: Instant::now(),
+                    completion_accepted,
+                },
+            );
         });
         sub.events.lock().unwrap().drain(..).next()
     }
@@ -3067,14 +3102,23 @@ mod tests {
     #[test]
     fn tmprl1104_warns_only_over_threshold() {
         let none = TaskStorageMetrics::default();
-        assert!(capture(Duration::from_secs(2), &none).is_none());
-        let warn_ev = capture(Duration::from_secs(7), &none).expect("warn emitted");
+        assert!(capture(Duration::from_secs(2), &none, false, true).is_none());
+        let warn_ev = capture(Duration::from_secs(7), &none, false, true).expect("warn emitted");
         assert_eq!(warn_ev.level, Some(Level::WARN));
         assert!(
             warn_ev.fields.contains("[TMPRL1104]"),
             "fields: {}",
             warn_ev.fields
         );
+    }
+
+    #[test]
+    fn tmprl1104_only_suppressed_for_accepted_leased_completion() {
+        let duration = Duration::from_secs(7);
+        let storage = TaskStorageMetrics::default();
+        assert!(capture(duration, &storage, true, true).is_none());
+        let warning = capture(duration, &storage, true, false).expect("warn emitted");
+        assert!(warning.fields.contains("[TMPRL1104]"));
     }
 
     #[test]
@@ -3121,7 +3165,7 @@ mod tests {
             }),
             upload: None,
         };
-        let ev = capture(Duration::from_secs(6), &storage).expect("warn emitted");
+        let ev = capture(Duration::from_secs(6), &storage, false, true).expect("warn emitted");
         assert!(ev.fields.contains("attempt=3"), "fields: {}", ev.fields);
         assert!(
             ev.fields.contains("[TMPRL1104] run-1:12:3"),

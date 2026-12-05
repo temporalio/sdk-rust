@@ -526,7 +526,7 @@ impl Workflows {
                 completion.sticky_attributes = sticky_attrs;
 
                 let mut reset_last_started_to = None;
-                self.handle_wft_reporting_errs(run_id, || async {
+                let complete_task = || async {
                     match self
                         .client
                         .complete_workflow_task(completion, self.shutdown_token.clone())
@@ -647,11 +647,13 @@ impl Workflows {
                     };
 
                     Ok(())
-                })
-                .await;
+                };
+                let completion_accepted =
+                    self.handle_wft_reporting_errs(run_id, complete_task).await;
                 WFTReportStatus::Reported {
                     reset_last_started_to,
                     completion_time,
+                    completion_accepted,
                 }
             }
             ServerCommandsWithWorkflowInfo {
@@ -664,6 +666,7 @@ impl Workflows {
                 WFTReportStatus::Reported {
                     reset_last_started_to: None,
                     completion_time,
+                    completion_accepted: false,
                 }
             }
         }
@@ -723,6 +726,7 @@ impl Workflows {
         WFTReportStatus::Reported {
             reset_last_started_to: None,
             completion_time,
+            completion_accepted: false,
         }
     }
 
@@ -932,34 +936,36 @@ impl Workflows {
         self.send_local(Box::new(msg));
     }
 
-    /// Handle server errors from either completing or failing a workflow task. Un-handleable errors
-    /// trigger a workflow eviction and are logged.
-    async fn handle_wft_reporting_errs<T, Fut>(&self, run_id: &str, completer: impl FnOnce() -> Fut)
+    /// Returns whether the report succeeded. Errors are logged and trigger workflow eviction.
+    async fn handle_wft_reporting_errs<T, Fut>(
+        &self,
+        run_id: &str,
+        completer: impl FnOnce() -> Fut,
+    ) -> bool
     where
         Fut: Future<Output = Result<T, tonic::Status>>,
     {
-        let mut should_evict = None;
-        if let Err(err) = completer().await {
-            match err.code() {
-                // Silence unhandled command errors since the lang SDK cannot do anything
-                // about them besides poll again, which it will do anyway.
-                tonic::Code::InvalidArgument if err.message() == "UnhandledCommand" => {
-                    debug!(error = %err, run_id, "Unhandled command response when completing");
-                    should_evict = Some(EvictionReason::UnhandledCommand);
-                }
-                tonic::Code::NotFound => {
-                    warn!(error = %err, run_id, "Task not found when completing");
-                    should_evict = Some(EvictionReason::TaskNotFound);
-                }
-                _ => {
-                    warn!(error= %err, "Error while completing workflow activation");
-                    should_evict = Some(EvictionReason::Fatal);
-                }
+        let Err(err) = completer().await else {
+            return true;
+        };
+        let reason = match err.code() {
+            // Silence unhandled command errors since the lang SDK cannot do anything
+            // about them besides poll again, which it will do anyway.
+            tonic::Code::InvalidArgument if err.message() == "UnhandledCommand" => {
+                debug!(error = %err, run_id, "Unhandled command response when completing");
+                EvictionReason::UnhandledCommand
             }
-        }
-        if let Some(reason) = should_evict {
-            self.request_eviction(run_id, "Error reporting WFT to server", reason);
-        }
+            tonic::Code::NotFound => {
+                warn!(error = %err, run_id, "Task not found when completing");
+                EvictionReason::TaskNotFound
+            }
+            _ => {
+                warn!(error= %err, "Error while completing workflow activation");
+                EvictionReason::Fatal
+            }
+        };
+        self.request_eviction(run_id, "Error reporting WFT to server", reason);
+        false
     }
 
     /// Sends a message to the workflow processing stream. Returns true if the message was sent
@@ -1746,6 +1752,8 @@ enum WFTReportStatus {
     Reported {
         reset_last_started_to: Option<i64>,
         completion_time: Instant,
+        /// Only a successful `RespondWorkflowTaskCompleted` counts, not a reported failure or query.
+        completion_accepted: bool,
     },
     /// The WFT completion was not reported when finishing the activation, because there's still
     /// work to be done. EX: Running LAs.
