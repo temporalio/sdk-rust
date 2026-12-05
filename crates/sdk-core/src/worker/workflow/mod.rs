@@ -150,8 +150,6 @@ pub(crate) struct Workflows {
     default_versioning_behavior: Option<VersioningBehavior>,
     namespace_capabilities: Arc<NamespaceCapabilities>,
     shutdown_token: CancellationToken,
-    /// The Stream manager of the Worker. Shutdown waits for the appends of Workflows that ended.
-    streams: Arc<Streams>,
 }
 
 pub(crate) struct WorkflowBasics {
@@ -194,7 +192,6 @@ impl Workflows {
         let (local_tx, local_rx) = unbounded_channel();
         let (fetch_tx, fetch_rx) = unbounded_channel();
         let streams = Arc::new(Streams::new(&basics.worker_config, local_tx.clone()));
-        let processing_streams = streams.clone();
         let shutdown_tok = basics.shutdown_token.clone();
         let task_queue = basics.worker_config.task_queue.clone();
         let max_eager_activity_reservations_per_workflow_task = basics
@@ -256,7 +253,7 @@ impl Workflows {
                         extracted_wft_stream,
                         locals_stream,
                         local_activity_request_sink,
-                        processing_streams,
+                        streams,
                     );
 
                     while let Some(output) = stream.next().await {
@@ -301,7 +298,6 @@ impl Workflows {
             default_versioning_behavior,
             namespace_capabilities,
             shutdown_token,
-            streams,
         }
     }
 
@@ -452,7 +448,6 @@ impl Workflows {
                             if let Some(record) = maybe_record_terminal_metric.take() {
                                 record(&run_metrics);
                             }
-                            self.streams.completion_accepted(run_id);
                             if response.reset_history_event_id > 0 {
                                 reset_last_started_to = Some(response.reset_history_event_id);
                             }
@@ -782,9 +777,6 @@ impl Workflows {
                 anyhow!("Error joining workflow processing thread: {as_str:?}")
             })?;
         }
-        // The runs are gone, so no new append starts. The appends that are still finishing get up
-        // to one try deadline, and the drop of the manager stops the rest.
-        self.streams.wait_for_finishing().await;
         Ok(())
     }
 

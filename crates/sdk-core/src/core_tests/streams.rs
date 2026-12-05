@@ -174,9 +174,6 @@ struct StartOpts {
     chunking_off: bool,
     /// The number of Workflow Task failures that the test expects.
     fails: usize,
-    /// The mock server answers `NotFound` to each completion with `CompleteWorkflowExecution`, and
-    /// writes no event for it.
-    reject_last: bool,
     configure: fn(&mut WorkerConfig),
 }
 
@@ -192,7 +189,6 @@ impl StartOpts {
             replay: false,
             chunking_off: false,
             fails: 0,
-            reject_last: false,
             configure: |_| {},
         }
     }
@@ -222,7 +218,6 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
         replay,
         mut chunking_off,
         fails,
-        reject_last,
         configure,
     } = opts;
     let sent = Arc::new(Mutex::new(vec![]));
@@ -252,10 +247,6 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
     let (kept, written) = (sent.clone(), history.clone());
     let complete = move |completion: &WorkflowTaskCompletion| {
         kept.lock().push(completion.clone());
-        let last = CommandType::CompleteWorkflowExecution;
-        if reject_last && command_types(completion).contains(&last) {
-            return Err(tonic::Status::not_found("Workflow Task not found"));
-        }
         let number = kept.lock().len();
         let mut history = written.lock();
         write(&mut history, completion);
@@ -844,12 +835,6 @@ impl Ending {
         self.calls.iter().filter(move |call| call.state == state)
     }
 
-    /// Returns the appends that Core finishes after the last command: the running and the waiting
-    /// ones, and the ones in the completion that has the last command.
-    fn finished(&self) -> impl Iterator<Item = &EndingCall> {
-        (self.calls.iter()).filter(|call| matches!(call.state, Runs | Waits | WithTheCommand))
-    }
-
     /// Returns the History up to task 2.
     fn history(&self, task_timeout: Duration) -> TestHistoryBuilder {
         let mut t = history(task_timeout);
@@ -875,8 +860,7 @@ impl Ending {
         }
         if number == 1 + self.taken.len() {
             // In the last activation, Workflow code sends one append before its completion command
-            // and one after it. Core moves the completion command after the other commands, so it
-            // finishes both appends.
+            // and one after it. Neither append has a result yet, so the completion drops both.
             let mut with_the_command = self.with(WithTheCommand).map(EndingCall::command);
             commands.extend(with_the_command.next());
             commands.push(complete());
@@ -890,7 +874,7 @@ impl Ending {
 #[case::complete(false)]
 #[case::store_outage(true)]
 #[tokio::test]
-async fn the_last_command_of_a_workflow_finishes_each_append_with_no_result(#[case] down: bool) {
+async fn the_last_command_of_a_workflow_drops_each_call_with_no_result(#[case] down: bool) {
     let mut calls = if down {
         vec![(Runs, "running"), (Waits, "running")]
     } else {
@@ -981,30 +965,14 @@ async fn the_last_command_of_a_workflow_finishes_each_append_with_no_result(#[ca
             .await
             .unwrap();
     }
+    // A call that the last command didn't stop would now write, unless the Store is down.
+    for call in &ending.calls {
+        store.release_stream(&call.stream);
+    }
     // Lang gets no job after the last command.
     let after = run.drive(|_| vec![]).await;
     assert_eq!(after, Vec::<Vec<Job>>::new(), "{ending:?}");
-    // The Store lets the finished appends write only once the shutdown has started, so the
-    // shutdown must wait for them.
-    let release = {
-        let (store, streams) = (
-            store.clone(),
-            ids.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
-        );
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            for id in streams {
-                store.release_stream(&id);
-            }
-        })
-    };
     worker.drain_pollers_and_shutdown_ref().await;
-    // In an outage the Store refuses each try immediately, so nothing waits for the release.
-    assert!(
-        down || release.is_finished(),
-        "The shutdown didn't wait for the appends"
-    );
-    release.await.unwrap();
 
     // The completion has a marker for each result that Workflow code took, and then the last
     // command. It doesn't ask for a new Workflow Task.
@@ -1028,33 +996,22 @@ async fn the_last_command_of_a_workflow_finishes_each_append_with_no_result(#[ca
     assert_eq!(command_types(&sent[0]), types, "{ending:?}");
     assert!(!sent[0].force_create_new_workflow_task, "{ending:?}");
 
-    // After the last command, each finished append gets one more try, and a running one goes again
-    // as the same request. An append in an outage also tries again before the last command.
-    let finished: Vec<u32> = ending.finished().map(|call| call.seq).collect();
-    let tried = (ending.calls.iter()).filter(|call| call.reaches_the_store());
-    let tries = tried.clone().count() + finished.len();
-    let tried = tried.chain(ending.finished());
-    let mut reached: Vec<String> = tried.map(|call| call.stream.clone()).collect();
+    // No Store call starts after the last command, and a call that had no answer writes
+    // nothing. Each call reaches the Store once, except an append in an outage, which tries
+    // again.
+    let mut reached: Vec<String> = (ending.calls.iter())
+        .filter(|call| call.reaches_the_store())
+        .map(|call| call.stream.clone())
+        .collect();
     reached.sort();
-    reached.dedup();
     assert_eq!(calls_at(&store), reached, "{ending:?}");
-    assert!(down || store.requests().len() == tries, "{ending:?}");
-    let writes = |call: &EndingCall| {
-        matches!(call.state, Taken | Answered) || (!down && finished.contains(&call.seq))
-    };
+    assert!(
+        down || store.requests().len() == reached.len(),
+        "{ending:?}"
+    );
     for call in &ending.calls {
-        assert_eq!(written(&store, call), writes(call), "{call:?}");
-    }
-    // Each Stream has the Record of each append that writes once, in command order, also when a
-    // running append went again.
-    for id in &ids {
-        let records = store.records(id);
-        let bodies: Vec<u8> = (records.iter())
-            .map(|record| record.body.as_ref().unwrap().data[0])
-            .collect();
-        let of_stream = (ending.calls.iter()).filter(|call| call.stream == *id && writes(call));
-        let expected: Vec<u8> = of_stream.map(|call| call.seq as u8).collect();
-        assert_eq!(bodies, expected, "{id}");
+        let answered = matches!(call.state, Taken | Answered);
+        assert_eq!(written(&store, call), answered, "{call:?}");
     }
 
     let requests = store.requests().len();
@@ -1081,52 +1038,6 @@ fn calls_at(store: &MemoryStore) -> Vec<String> {
 
 fn written(store: &MemoryStore, call: &EndingCall) -> bool {
     !store.records(&call.stream).is_empty()
-}
-
-// The server can refuse the completion with the last command. Then the Workflow didn't end, so no
-// append of that completion may write, and the run is evicted like after any other refusal.
-#[tokio::test]
-async fn a_refused_last_completion_finishes_no_append() {
-    let store = store(&["a", "b"]).await;
-    store.hold_stream("a");
-    store.hold_stream("b");
-    let mut opts = StartOpts::new(&store);
-    opts.reject_last = true;
-    opts.configure = long_try_deadline;
-    let run = start(history(Duration::from_secs(60)), opts);
-    let worker = &run.worker;
-    let init = worker.poll_workflow_activation().await.unwrap();
-    let commands = vec![append(1, "a"), local_activity(1)];
-    let completion = WorkflowActivationCompletion::from_cmds(init.run_id.clone(), commands);
-    worker
-        .complete_workflow_activation(completion)
-        .await
-        .unwrap();
-    let local = worker.poll_activity_task().await.unwrap();
-    wait_until(|| store.requests().len() == 1).await;
-    let result = ActivityTaskCompletion {
-        task_token: local.task_token,
-        result: Some(ActivityExecutionResult::ok(vec![1].into())),
-    };
-    worker.complete_activity_task(result).await.unwrap();
-    let second = worker.poll_workflow_activation().await.unwrap();
-    // Append 1 runs, append 2 waits behind it, and append 3 comes with the last command.
-    let commands = vec![append(2, "a"), append(3, "b"), complete()];
-    let completion = WorkflowActivationCompletion::from_cmds(second.run_id.clone(), commands);
-    worker
-        .complete_workflow_activation(completion)
-        .await
-        .unwrap();
-    let (jobs, evicted) = drive_until_evicted(worker, |_| vec![]).await;
-    assert_eq!(evicted, Some(EvictionReason::TaskNotFound), "{jobs:?}");
-    store.release_stream("a");
-    store.release_stream("b");
-    worker.drain_pollers_and_shutdown_ref().await;
-    // Nothing outside Core shows that an append stopped, so give one that still runs time to write.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(calls_at(&store), ["a"]);
-    assert!(store.records("a").is_empty());
-    assert!(store.records("b").is_empty());
 }
 
 /// An append that waits at a hold of the Store must not count as a try with no answer.

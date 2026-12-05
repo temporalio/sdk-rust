@@ -232,17 +232,6 @@ impl Streams {
             local_tx,
         }
     }
-
-    /// Waits until the chains of appends of the Workflows that ended are done, for at most one try
-    /// deadline.
-    pub(super) async fn wait_for_finishing(&self) {
-        self.manager.wait_for_finishing().await;
-    }
-
-    /// Starts to finish the appends of the run's last command, because the server accepted it.
-    pub(super) fn completion_accepted(&self, run_id: &str) {
-        self.manager.completion_accepted(run_id);
-    }
 }
 
 /// A Worker's Stream manager, scoped to one run.
