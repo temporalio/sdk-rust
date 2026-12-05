@@ -2428,7 +2428,7 @@ where
 
         let stream = stream::unfold(
             initial_state,
-            move |(next_page_token, mut buffer, mut yielded, exhausted)| {
+            move |(mut next_page_token, mut buffer, mut yielded, mut exhausted)| {
                 let client = client.clone();
                 let namespace = namespace.clone();
                 let query = query.clone();
@@ -2441,105 +2441,103 @@ where
                         return None;
                     }
 
-                    if let Some(exec) = buffer.pop_front() {
-                        yielded += 1;
-                        return Some((Ok(exec), (next_page_token, buffer, yielded, exhausted)));
-                    }
-
-                    if exhausted {
-                        return None;
-                    }
-
-                    let response = interceptors::call_list_workflows_page(
-                        client.client_interceptors(),
-                        ListWorkflowsPageInput {
-                            query,
-                            next_page_token: next_page_token.clone(),
-                            rpc_options,
-                        },
-                        Next::new({
-                            let mut rpc_client = client.clone();
-                            move |input: ListWorkflowsPageInput| -> BoxFuture<
-                                '_,
-                                Result<ListWorkflowsPageOutput, ClientError>,
-                            > {
-                                Box::pin(async move {
-                                    let mut request = ListWorkflowExecutionsRequest {
-                                        namespace,
-                                        page_size: 0,
-                                        next_page_token: input.next_page_token,
-                                        query: input.query,
-                                    }
-                                    .into_request();
-                                    input.rpc_options.apply_to(&mut request);
-                                    let mut response = WorkflowService::list_workflow_executions(
-                                        &mut rpc_client,
-                                        request,
-                                    )
-                                    .await?
-                                    .into_inner();
-                                    let context_data = SerializationContextData::Workflow(
-                                        WorkflowSerializationContext::new(),
-                                    );
-                                    retrieve_external_payloads(
-                                        &mut response,
-                                        rpc_client.data_converter(),
-                                        &context_data,
-                                    )
-                                    .await?;
-                                    Ok(ListWorkflowsPageOutput::new(
-                                        response.executions,
-                                        response.next_page_token,
-                                    ))
-                                })
-                            }
-                        }),
-                    )
-                    .await;
-
-                    match response {
-                        Ok(mut output) => {
-                            let new_exhausted = output.next_page_token.is_empty();
-                            let new_token = output.next_page_token;
-
-                            let data_converter = client.data_converter().clone();
-                            for execution in &mut output.executions {
-                                if let Some(memo) = execution.memo.as_mut()
-                                    && let Err(err) = decode_payloads(
-                                        memo,
-                                        data_converter.codec(),
-                                        &SerializationContextData::Workflow(
+                    while buffer.is_empty() && !exhausted {
+                        let namespace = namespace.clone();
+                        let response = interceptors::call_list_workflows_page(
+                            client.client_interceptors(),
+                            ListWorkflowsPageInput {
+                                query: query.clone(),
+                                next_page_token: next_page_token.clone(),
+                                rpc_options: rpc_options.clone(),
+                            },
+                            Next::new({
+                                let mut rpc_client = client.clone();
+                                move |input: ListWorkflowsPageInput| -> BoxFuture<
+                                    '_,
+                                    Result<ListWorkflowsPageOutput, ClientError>,
+                                > {
+                                    Box::pin(async move {
+                                        let mut request = ListWorkflowExecutionsRequest {
+                                            namespace,
+                                            page_size: 0,
+                                            next_page_token: input.next_page_token,
+                                            query: input.query,
+                                        }
+                                        .into_request();
+                                        input.rpc_options.apply_to(&mut request);
+                                        let mut response =
+                                            WorkflowService::list_workflow_executions(
+                                                &mut rpc_client,
+                                                request,
+                                            )
+                                            .await?
+                                            .into_inner();
+                                        let context_data = SerializationContextData::Workflow(
                                             WorkflowSerializationContext::new(),
-                                        ),
-                                    )
-                                    .await
-                                {
-                                    return Some((
-                                        Err(ClientError::from(err)),
-                                        (new_token, buffer, yielded, true),
-                                    ));
+                                        );
+                                        retrieve_external_payloads(
+                                            &mut response,
+                                            rpc_client.data_converter(),
+                                            &context_data,
+                                        )
+                                        .await?;
+                                        Ok(ListWorkflowsPageOutput::new(
+                                            response.executions,
+                                            response.next_page_token,
+                                        ))
+                                    })
                                 }
-                            }
-                            buffer = output
-                                .executions
-                                .into_iter()
-                                .map(|raw| {
-                                    WorkflowExecution::new_with_data_converter(
-                                        raw,
-                                        data_converter.clone(),
-                                    )
-                                })
-                                .collect();
+                            }),
+                        )
+                        .await;
 
-                            if let Some(exec) = buffer.pop_front() {
-                                yielded += 1;
-                                Some((Ok(exec), (new_token, buffer, yielded, new_exhausted)))
-                            } else {
-                                None
+                        match response {
+                            Ok(mut output) => {
+                                let new_exhausted = output.next_page_token.is_empty();
+                                let new_token = output.next_page_token;
+
+                                let data_converter = client.data_converter().clone();
+                                for execution in &mut output.executions {
+                                    if let Some(memo) = execution.memo.as_mut()
+                                        && let Err(err) = decode_payloads(
+                                            memo,
+                                            data_converter.codec(),
+                                            &SerializationContextData::Workflow(
+                                                WorkflowSerializationContext::new(),
+                                            ),
+                                        )
+                                        .await
+                                    {
+                                        return Some((
+                                            Err(ClientError::from(err)),
+                                            (new_token, buffer, yielded, true),
+                                        ));
+                                    }
+                                }
+                                buffer = output
+                                    .executions
+                                    .into_iter()
+                                    .map(|raw| {
+                                        WorkflowExecution::new_with_data_converter(
+                                            raw,
+                                            data_converter.clone(),
+                                        )
+                                    })
+                                    .collect();
+
+                                next_page_token = new_token;
+                                exhausted = new_exhausted;
+                            }
+                            Err(e) => {
+                                return Some((Err(e), (next_page_token, buffer, yielded, true)));
                             }
                         }
-                        Err(e) => Some((Err(e), (next_page_token, buffer, yielded, true))),
                     }
+
+                    buffer.pop_front().map(|exec| {
+                        yielded += 1;
+                        (Ok(exec), (next_page_token, buffer, yielded, exhausted))
+                    })
                 }
             },
         );
@@ -4900,6 +4898,7 @@ mod tests {
             call_count: Arc<AtomicUsize>,
             // Returns this many workflows per page
             page_size: usize,
+            empty_first_page: bool,
             // Total workflows available
             total_workflows: usize,
             data_converter: DataConverter,
@@ -4949,8 +4948,22 @@ mod tests {
                 '_,
                 Result<Response<ListWorkflowExecutionsResponse>, tonic::Status>,
             > {
-                self.call_count.fetch_add(1, Ordering::SeqCst);
+                let call = self.call_count.fetch_add(1, Ordering::SeqCst);
                 let req = request.into_inner();
+
+                if self.empty_first_page {
+                    if call == 0 {
+                        assert!(req.next_page_token.is_empty());
+                        return async {
+                            Ok(Response::new(ListWorkflowExecutionsResponse {
+                                executions: vec![],
+                                next_page_token: b"0".to_vec(),
+                            }))
+                        }
+                        .boxed();
+                    }
+                    assert_eq!(req.next_page_token, b"0");
+                }
 
                 // Determine offset from page token
                 let offset: usize = if req.next_page_token.is_empty() {
@@ -5006,6 +5019,7 @@ mod tests {
             let client = MockListWorkflowsClient {
                 call_count: call_count.clone(),
                 page_size: 3,
+                empty_first_page: false,
                 total_workflows: 10,
                 data_converter: DataConverter::default(),
                 memo_payload: None,
@@ -5029,11 +5043,33 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn list_workflows_continues_after_empty_page() {
+            let call_count = Arc::new(AtomicUsize::new(0));
+            let client = MockListWorkflowsClient {
+                call_count: call_count.clone(),
+                page_size: 2,
+                empty_first_page: true,
+                total_workflows: 2,
+                data_converter: DataConverter::default(),
+                memo_payload: None,
+                interceptors: Vec::new(),
+            };
+
+            let opts = WorkflowListOptions::builder().limit(1).build();
+            let mut stream = client.list_workflows("", opts);
+
+            assert_eq!(stream.next().await.unwrap().unwrap().id(), "wf-0");
+            assert!(stream.next().await.is_none());
+            assert_eq!(call_count.load(Ordering::SeqCst), 2);
+        }
+
+        #[tokio::test]
         async fn list_workflows_respects_limit() {
             let call_count = Arc::new(AtomicUsize::new(0));
             let client = MockListWorkflowsClient {
                 call_count: call_count.clone(),
                 page_size: 3,
+                empty_first_page: false,
                 total_workflows: 10,
                 data_converter: DataConverter::default(),
                 memo_payload: None,
@@ -5059,6 +5095,7 @@ mod tests {
             let client = MockListWorkflowsClient {
                 call_count: call_count.clone(),
                 page_size: 10,
+                empty_first_page: false,
                 total_workflows: 100,
                 data_converter: DataConverter::default(),
                 memo_payload: None,
@@ -5080,6 +5117,7 @@ mod tests {
             let client = MockListWorkflowsClient {
                 call_count: call_count.clone(),
                 page_size: 10,
+                empty_first_page: false,
                 total_workflows: 0,
                 data_converter: DataConverter::default(),
                 memo_payload: None,
@@ -5110,6 +5148,7 @@ mod tests {
             let client = MockListWorkflowsClient {
                 call_count: Arc::new(AtomicUsize::new(0)),
                 page_size: 1,
+                empty_first_page: false,
                 total_workflows: 1,
                 data_converter,
                 memo_payload: Some(memo_payload),
@@ -5134,6 +5173,7 @@ mod tests {
             let client = MockListWorkflowsClient {
                 call_count: Arc::new(AtomicUsize::new(0)),
                 page_size: 1,
+                empty_first_page: false,
                 total_workflows: 1,
                 data_converter: DataConverter::new(
                     PayloadConverter::default(),
