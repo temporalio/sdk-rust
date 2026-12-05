@@ -41,6 +41,7 @@ pub(crate) use activities::{
 
 #[allow(unreachable_pub)] // re-exported in test_help::integ_helpers
 pub use workflow::LEGACY_QUERY_ID;
+pub(crate) use workflow::streams::{self, StreamRuntimes};
 
 use crate::{
     ActivityHeartbeat,
@@ -282,6 +283,21 @@ pub struct WorkerConfig {
     #[builder(default)]
     pub storage_drivers: HashSet<StorageDriverInfo>,
 
+    /// The Stream runtimes of this Worker, by Store name, and the retry settings of its Stream
+    /// calls. A live call with no Store name uses the runtime under `""`, or the only runtime if
+    /// there's just one. If Core finds no runtime for a call, the Workflow Task fails.
+    ///
+    /// A replay makes no Store call for an append. For a ref with no Store name, it uses the Store
+    /// that History recorded. An explicit Store name must match the one in History.
+    ///
+    /// Register each Store under one name only, so that all appends to a Stream go through one
+    /// queue. The Worker doesn't start if a runtime has two names or a Store name is longer than
+    /// 4096 bytes. Core can't tell that two different runtimes use the same Store.
+    ///
+    /// Experimental.
+    #[builder(default)]
+    pub stream_runtimes: StreamRuntimes,
+
     /// If set, the worker won't enforce server payload/memo error limits on outbound completions —
     /// oversized payloads are still warned about, and the server still rejects them. When unset, an
     /// oversized completion is proactively failed as a WFT/activity rather than sent.
@@ -391,6 +407,7 @@ impl<S: worker_config_builder::IsComplete> WorkerConfigBuilder<S> {
         {
             return Err("max_outstanding_* fields are mutually exclusive with `tuner`".to_string());
         }
+        config.stream_runtimes.check()?;
 
         match &config.versioning_strategy {
             WorkerVersioningStrategy::None { .. } => {}
@@ -736,6 +753,9 @@ impl Worker {
         worker_heartbeat_options: Option<WorkerHeartbeatOptions>,
         shared_namespace_worker: bool,
     ) -> Result<Worker, anyhow::Error> {
+        // A config can change `stream_runtimes` and its settings after its builder checked them,
+        // because they're public fields. So the Worker checks them again here.
+        (config.stream_runtimes.check()).map_err(anyhow::Error::msg)?;
         let (metrics, meter) = if let Some(wt) = worker_telemetry.as_ref() {
             (
                 MetricsContext::top_level_with_meter(
