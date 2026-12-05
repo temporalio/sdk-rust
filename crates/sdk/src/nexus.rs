@@ -1408,21 +1408,30 @@ mod tests {
                     if workflow_id == "unscoped-client" {
                         assert!(request.links.is_empty());
                     } else {
+                        let caller_link = |reference| Link {
+                            variant: Some(link::Variant::WorkflowEvent(link::WorkflowEvent {
+                                namespace: "test".to_owned(),
+                                workflow_id: format!("caller-{workflow_id}"),
+                                run_id: "caller-run".to_owned(),
+                                reference: Some(reference),
+                            })),
+                        };
                         assert_eq!(
                             request.links,
-                            [Link {
-                                variant: Some(link::Variant::WorkflowEvent(link::WorkflowEvent {
-                                    namespace: "test".to_owned(),
-                                    workflow_id: format!("caller-{workflow_id}"),
-                                    run_id: "caller-run".to_owned(),
-                                    reference: Some(link::workflow_event::Reference::EventRef(
-                                        link::workflow_event::EventReference {
-                                            event_id: 7,
-                                            event_type: EventType::NexusOperationScheduled as i32,
-                                        },
-                                    )),
-                                })),
-                            }],
+                            [
+                                caller_link(link::workflow_event::Reference::EventRef(
+                                    link::workflow_event::EventReference {
+                                        event_id: 7,
+                                        event_type: EventType::NexusOperationScheduled as i32,
+                                    },
+                                )),
+                                caller_link(link::workflow_event::Reference::RequestIdRef(
+                                    link::workflow_event::RequestIdReference {
+                                        request_id: "caller+request /&=".to_owned(),
+                                        event_type: EventType::WorkflowExecutionSignaled as i32,
+                                    },
+                                )),
+                            ],
                         );
                     }
                     let link = (request.signal_name != "no-backlink").then(|| Link {
@@ -1523,10 +1532,18 @@ mod tests {
                                 service: Payments::name().to_owned(),
                                 operation: "quote".to_owned(),
                                 request_id: mode.to_owned(),
-                                links: vec![proto::Link {
-                                    url: format!("temporal:///namespaces/test/workflows/caller-{mode}/caller-run/history?eventID=7&eventType=NexusOperationScheduled"),
+                                links: [
+                                    "eventID=7&eventType=NexusOperationScheduled",
+                                    "requestID=caller%2Brequest+%2F%26%3D&eventType=WorkflowExecutionSignaled&referenceType=RequestIdReference",
+                                    "eventID=7&eventType=WorkflowExecutionSignaled&referenceType=RequestIdReference",
+                                    "eventID=7&eventType=WorkflowExecutionSignaled&referenceType=UnknownReference",
+                                ]
+                                .into_iter()
+                                .map(|query| proto::Link {
+                                    url: format!("temporal:///namespaces/test/workflows/caller-{mode}/caller-run/history?{query}"),
                                     r#type: link_type.clone(),
-                                }],
+                                })
+                                .collect(),
                                 payload: Some(payload),
                                 ..Default::default()
                             },
