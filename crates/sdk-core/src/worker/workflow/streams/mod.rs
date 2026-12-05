@@ -233,7 +233,8 @@ impl Streams {
         }
     }
 
-    /// Waits until the appends of the Workflows that ended are written, or have run out of time.
+    /// Waits until the chains of appends of the Workflows that ended are done, for at most one try
+    /// deadline.
     pub(super) async fn wait_for_finishing(&self) {
         self.manager.wait_for_finishing().await;
     }

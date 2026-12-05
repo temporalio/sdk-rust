@@ -124,7 +124,8 @@ pub(crate) struct StreamManager {
     /// The chains of each run whose last command the server hasn't accepted yet. If it never
     /// does, Core evicts the run, and another run sends those appends again.
     pending: Mutex<HashMap<String, Vec<Chain>>>,
-    /// The chains of Workflows that ended. An eviction doesn't stop them.
+    /// The chains of Workflows that ended. An eviction doesn't stop them, and the drop of the
+    /// manager does.
     finishing: Mutex<JoinSet<()>>,
     /// The number of chains that haven't ended.
     open_chains: Arc<watch::Sender<usize>>,
@@ -312,8 +313,8 @@ impl StreamManager {
                     let send = runtime.append_records(request.clone(), request_id.clone());
                     let error = match tokio::time::timeout(deadline, send).await {
                         Ok(Ok(_)) => continue,
-                        // Each later append of the Stream has the same attempt, so a fenced one
-                        // stops the chain too.
+                        // A fenced answer means that the Store has a newer attempt of this run,
+                        // so another writer is active and the chain stops.
                         Ok(Err(error))
                             if !is_outage(&error) && error.reason != AppendReason::Fenced =>
                         {
@@ -335,12 +336,23 @@ impl StreamManager {
         );
     }
 
-    /// Waits until the chains of the Workflows that ended are done. Each call of a chain waits up
-    /// to `try_deadline`, and a chain stops at the first try that gets no final answer or is
-    /// fenced.
+    /// Waits until the chains of the Workflows that ended are done, for at most `try_deadline`. A
+    /// long chain could otherwise hold a Worker shutdown for one try deadline per append. A chain
+    /// that still runs then stops when the manager is dropped.
     pub(crate) async fn wait_for_finishing(&self) {
         let mut open = self.open_chains.subscribe();
-        let _ = open.wait_for(|count| *count == 0).await;
+        let deadline = self.runtimes.settings.try_deadline;
+        if tokio::time::timeout(deadline, open.wait_for(|count| *count == 0))
+            .await
+            .is_err()
+        {
+            let count = *open.borrow();
+            warn!(
+                count,
+                "Shutdown stops waiting for the chains of Stream appends after the end of \
+                  a Workflow, and they stop when the Worker is freed"
+            );
+        }
     }
 
     fn runtime(&self, call: &Call) -> Arc<StreamRuntime> {
@@ -534,14 +546,15 @@ fn cut(text: String) -> String {
 mod tests {
     use super::*;
     use crate::test_help::stream_store::{MemoryStore, Op as StoreOp, Request as StoreRequest};
+    use futures_util::future::BoxFuture;
     use prost::Message;
     use prost_types::Timestamp;
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     use temporalio_streams::{
-        AnyError, StreamStore,
+        AnyError, AppendError, CreateError, DescribeError, ReadError, StreamStore,
         proto::{
-            AppendRecord, CreateStreamRequest, Producer, StreamErrorDetails, WorkflowProducer,
-            WorkflowTaskAttempt, producer::Kind, sdk::StreamRef,
+            self as store_proto, AppendRecord, CreateStreamRequest, Producer, StreamErrorDetails,
+            WorkflowProducer, WorkflowTaskAttempt, producer::Kind, sdk::StreamRef,
         },
         record::StoreLimits,
     };
@@ -551,18 +564,69 @@ mod tests {
 
     /// Returns a manager of a Store that has the Stream `s`.
     async fn manager() -> (Arc<MemoryStore>, StreamManager, Results) {
+        let store = memory_store().await;
+        let (manager, results) = manager_of(store.clone());
+        (store, manager, results)
+    }
+
+    /// Returns a Store in memory that has the Stream `s`.
+    async fn memory_store() -> Arc<MemoryStore> {
         let store = Arc::new(MemoryStore::default());
         let create = CreateStreamRequest {
             stream_id: "s".to_string(),
             ..Default::default()
         };
         store.create_stream(create, "c".to_string()).await.unwrap();
-        let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
+        store
+    }
+
+    fn manager_of(store: Arc<dyn StreamStore>) -> (StreamManager, Results) {
+        let runtime = StreamRuntime::new(store, StoreLimits::default());
         let runtimes = StreamRuntimes::new([("mem".to_string(), Arc::new(runtime))]);
         let (tx, rx) = mpsc::unbounded_channel();
         let sink = move |run_id, resolution| tx.send((run_id, resolution)).unwrap();
-        let manager = StreamManager::new(runtimes, Handle::current(), sink);
-        (store, manager, rx)
+        (StreamManager::new(runtimes, Handle::current(), sink), rx)
+    }
+
+    /// A Store that answers each append after `delay`.
+    struct SlowStore {
+        inner: Arc<MemoryStore>,
+        delay: Duration,
+    }
+
+    impl StreamStore for SlowStore {
+        fn create_stream(
+            &self,
+            request: CreateStreamRequest,
+            request_id: String,
+        ) -> BoxFuture<'_, Result<store_proto::CreateStreamResponse, CreateError>> {
+            self.inner.create_stream(request, request_id)
+        }
+
+        fn append_records(
+            &self,
+            request: store_proto::AppendRecordsRequest,
+            request_id: String,
+        ) -> BoxFuture<'_, Result<store_proto::AppendRecordsResponse, AppendError>> {
+            Box::pin(async move {
+                tokio::time::sleep(self.delay).await;
+                self.inner.append_records(request, request_id).await
+            })
+        }
+
+        fn read_records(
+            &self,
+            request: store_proto::ReadRecordsRequest,
+        ) -> BoxFuture<'_, Result<store_proto::ReadRecordsResponse, ReadError>> {
+            self.inner.read_records(request)
+        }
+
+        fn describe_stream(
+            &self,
+            request: store_proto::DescribeStreamRequest,
+        ) -> BoxFuture<'_, Result<store_proto::DescribeStreamResponse, DescribeError>> {
+            self.inner.describe_stream(request)
+        }
     }
 
     fn stream() -> StreamRef {
@@ -673,8 +737,101 @@ mod tests {
         manager.dispatch("r", vec![Request::Finish(vec![chain])]);
         manager.completion_accepted("r");
         manager.wait_for_finishing().await;
+        // The wait and the try of call 1 end at the same moment, and the test runs first.
+        tokio::time::sleep(Duration::from_millis(10)).await;
         // That try may still take effect, so the later append of the Stream doesn't go.
         assert_eq!(request_ids(&store), ["r1"]);
+    }
+
+    /// Finishes calls 1 and 2 of the Stream `s` at the end of a run, and returns the request ids
+    /// that the Store got.
+    async fn finish_two(store: &MemoryStore, manager: &StreamManager) -> Vec<String> {
+        let chain = Chain {
+            running: None,
+            queued: vec![call(1), call(2)],
+        };
+        manager.dispatch("r", vec![Request::Finish(vec![chain])]);
+        manager.completion_accepted("r");
+        manager.wait_for_finishing().await;
+        request_ids(store)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_chain_stops_at_an_outage() {
+        let (store, manager, _results) = manager().await;
+        store.fail(
+            StoreOp::Append,
+            AnyError::store_unavailable("The Store is down"),
+            1,
+        );
+        // The Store may still write call 1, so call 2 can't go before it.
+        assert_eq!(finish_two(&store, &manager).await, ["r1"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_chain_stops_at_a_fenced_append() {
+        let (store, manager, _results) = manager().await;
+        let Some(Producer {
+            kind: Some(Kind::Workflow(mut newer)),
+        }) = producer()
+        else {
+            unreachable!("The test Producer is a Workflow");
+        };
+        newer.attempt.as_mut().unwrap().started_event_id = 9;
+        let write = store_proto::AppendRecordsRequest {
+            stream_id: "s".to_string(),
+            producer: Some(Producer {
+                kind: Some(Kind::Workflow(newer)),
+            }),
+            records: vec![AppendRecord {
+                body: Some(Payload::default()),
+            }],
+        };
+        store
+            .append_records(write, "newer".to_string())
+            .await
+            .unwrap();
+        // A newer attempt of the run wrote, so another writer is active.
+        assert_eq!(finish_two(&store, &manager).await, ["newer", "r1"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_chain_goes_on_after_a_final_refusal() {
+        let (store, manager, _results) = manager().await;
+        store.fail(
+            StoreOp::Append,
+            AnyError::invalid_argument("The Store refuses it"),
+            1,
+        );
+        assert_eq!(finish_two(&store, &manager).await, ["r1", "r2"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_waits_for_a_slow_chain_up_to_the_try_deadline_and_a_drop_stops_it() {
+        let store = memory_store().await;
+        let slow = SlowStore {
+            inner: store.clone(),
+            delay: Duration::from_secs(3),
+        };
+        let (manager, _results) = manager_of(Arc::new(slow));
+        let chain = Chain {
+            running: None,
+            queued: vec![call(1), call(2), call(3)],
+        };
+        manager.dispatch("r", vec![Request::Finish(vec![chain])]);
+        manager.completion_accepted("r");
+        let started = tokio::time::Instant::now();
+        manager.wait_for_finishing().await;
+        // Each append takes 3 s, so the wait ends at the 5 s try deadline, after the first one.
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+        assert_eq!(store.records("s").len(), 1);
+        // The chain goes on while the manager lives.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(store.records("s").len(), 2);
+        // Call 3 runs until 9 s, but the drop stops it.
+        drop(manager);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(store.records("s").len(), 2);
     }
 
     #[tokio::test(start_paused = true)]

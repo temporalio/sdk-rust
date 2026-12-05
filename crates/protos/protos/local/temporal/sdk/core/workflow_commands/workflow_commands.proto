@@ -445,8 +445,11 @@ message RequestCancelNexusOperation {
 //   Others can read the Stream, so once the server accepts that command, Core still sends each
 //   append that has no result. The appends of a Stream go in command order, with one try each
 //   that waits up to the try deadline, and a try with no final answer, or a fenced one, stops
-//   the later ones. A graceful Worker shutdown waits for them. History records no marker for
-//   them. This is best effort: if Core gets no answer to the completion, it sends none of them.
+//   the later ones. A graceful Worker shutdown waits up to the try deadline for them, and the
+//   rest stop when the Worker is freed. History records no marker for them. This is best effort:
+//   if Core gets no answer to the completion, it sends none of them. Order across runs isn't kept,
+//   so after continue-as-new or a Workflow retry, these appends can reach the Stream after the
+//   first appends of the next run.
 // * Results nobody waits for. Before the end, lang must accept a result that it no longer waits
 //   for, such as the result of an append whose future Workflow code dropped.
 message AppendToStream {

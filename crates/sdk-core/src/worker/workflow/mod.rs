@@ -782,8 +782,8 @@ impl Workflows {
                 anyhow!("Error joining workflow processing thread: {as_str:?}")
             })?;
         }
-        // The runs are gone, so no new append starts. Each one that is still finishing waits up to
-        // its try deadline.
+        // The runs are gone, so no new append starts. The appends that are still finishing get up
+        // to one try deadline, and the drop of the manager stops the rest.
         self.streams.wait_for_finishing().await;
         Ok(())
     }
