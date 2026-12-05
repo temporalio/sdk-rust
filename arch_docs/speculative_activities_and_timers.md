@@ -52,6 +52,24 @@ StartChildWorkflowExecutionInitiated
 History writes one `WorkflowTaskCompleted` event for the task. It preserves the placement of the
 speculative prefix and sets the prefix command events' references to that completion.
 
+`defer_server_commands_during_speculation` lets workers include `CancelTimer` and
+`RequestCancelActivityTask` for previously recorded work, and Update acceptance and completion,
+in that prefix. It is off by default. Each command needs support advertised on the Workflow
+Task, and the namespace's speculative execution setting must allow it. The Server applies
+the cancellation at commit
+using its normal cancellation rules, including when the Timer or Activity finished while the
+Workflow Task was open. The worker can proceed with eligible speculative commands without
+waiting for a Server round trip, but an Activity cancellation acknowledgment is still delivered
+from History.
+
+Update responses remain protocol commands; the Server writes the events and resolves the
+caller only after the transaction commits. `speculative_update_checkpoint_timeout` overrides
+the default five-second budget for deferred Updates. It is measured from Workflow Task receipt,
+not reset by each response. When the budget expires,
+the worker checkpoints and hands off pending work. The task's existing time and event limits
+and requests to checkpoint can still cut the wait short. Rejection is not deferred. Other
+Server-only commands still force a checkpoint.
+
 The first recorded Workflow Task completion selects the execution's history format. Later
 tasks keep that format, even when they have no speculative work. Legacy executions do not
 switch formats on an SDK upgrade. For a new execution, Core selects the ordered format only

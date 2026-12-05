@@ -31,7 +31,7 @@ fsm! {
     Created --(Schedule, on_schedule) --> StartCommandCreated;
 
     StartCommandCreated --(CommandStartTimer) --> StartCommandCreated;
-    StartCommandCreated --(TimerStarted(HistoryEventId), on_timer_started) --> StartCommandRecorded;
+    StartCommandCreated --(TimerStarted(HistoryEventId), shared on_timer_started) --> StartCommandRecorded;
     StartCommandCreated --(Cancel, shared on_cancel) --> Canceled;
 
     StartCommandRecorded --(TimerFired(TimerFiredEventAttributes), shared on_timer_fired) --> Fired;
@@ -60,6 +60,7 @@ pub(super) enum TimerMachineCommand {
 #[derive(Default, Clone)]
 pub(super) struct SharedState {
     attrs: StartTimer,
+    started_event_id: i64,
     cancelled_before_sent: bool,
     annotations: CommandAnnotations,
 }
@@ -77,6 +78,10 @@ pub(super) fn new_timer(
 }
 
 impl TimerMachine {
+    pub(super) fn started_event_id(&self) -> i64 {
+        self.shared_state.started_event_id
+    }
+
     pub(super) fn local_schedule(&self) -> Option<(u32, std::time::Duration)> {
         self.shared_state
             .attrs
@@ -108,6 +113,7 @@ impl TimerMachine {
             Created {}.into(),
             SharedState {
                 attrs: attribs,
+                started_event_id: 0,
                 cancelled_before_sent: false,
                 annotations,
             },
@@ -215,8 +221,10 @@ pub(super) struct StartCommandCreated {}
 impl StartCommandCreated {
     pub(super) fn on_timer_started(
         self,
-        _id: HistoryEventId,
+        dat: &mut SharedState,
+        id: HistoryEventId,
     ) -> TimerMachineTransition<StartCommandRecorded> {
+        dat.started_event_id = id;
         TransitionResult::default()
     }
 

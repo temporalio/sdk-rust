@@ -441,6 +441,14 @@ message PollWorkflowTaskQueueResponse {
     // Experimental. Do not start new speculative Activities or Timers on this task.
     // This does not change the workflow history format or how recorded work is replayed.
     bool speculative_execution_disabled = 22;
+
+    // Experimental. The worker may defer cancellation of previously recorded Timers and
+    // Activities and interleave those commands with speculative work in the ordered completion.
+    bool supports_deferred_cancellations = 23;
+
+    // Experimental. The worker may interleave Update acceptance and completion with
+    // speculative work in this task's ordered completion.
+    bool supports_deferred_updates = 24;
 }
 
 message RespondWorkflowTaskCompletedRequest {
@@ -3871,6 +3879,15 @@ message WorkflowTaskCommandOrEvent {
     // command and leave the command's scheduled_event_id unset. An Activity scheduled
     // in a previous Workflow Task is addressed by its history event ID as usual.
     int64 cancel_activity_scheduled_command_position = 4;
+
+    // A CancelTimer or RequestCancelActivityTask targeting work recorded in a previous
+    // Workflow Task. Record the cancellation command's event here, before the current
+    // WorkflowTaskCompleted. The server applies the cancellation only when this task commits.
+    bool deferred_cancellation = 5;
+
+    // A ProtocolMessage command recording Update acceptance or completion at this position
+    // before WorkflowTaskCompleted. The Update is acknowledged only after commit.
+    bool deferred_update = 6;
 }
 
 // An unfinished speculative Activity scheduled by a command in the same completion.

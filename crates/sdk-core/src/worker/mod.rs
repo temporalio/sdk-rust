@@ -155,6 +155,14 @@ pub struct WorkerConfig {
     /// are still sent. Defaults to false.
     #[builder(default)]
     pub omit_completed_speculative_activity_inputs: bool,
+    /// Experimental: let cancellations of previously recorded Timers and Activities, and
+    /// Update acceptance and completion, commit with speculative work on compatible Servers.
+    #[builder(default)]
+    pub defer_server_commands_during_speculation: bool,
+    /// Experimental: with [`Self::defer_server_commands_during_speculation`] enabled, do not wait for
+    /// speculative work past this Workflow Task age when an Update response is deferred.
+    /// Defaults to five seconds. Setting this alone does not enable deferral.
+    pub speculative_update_checkpoint_timeout: Option<Duration>,
     /// If set nonzero, workflows will be cached and sticky task queues will be used, meaning that
     /// history updates are applied incrementally to suspended instances of workflow execution.
     /// Workflows are evicted according to a least-recently-used policy once the cache maximum is
@@ -346,6 +354,9 @@ impl<S: worker_config_builder::IsComplete> WorkerConfigBuilder<S> {
             || config.max_workflow_task_lease_duration == Some(Duration::ZERO)
         {
             return Err("Workflow Task lease limits must be positive".to_string());
+        }
+        if config.speculative_update_checkpoint_timeout == Some(Duration::ZERO) {
+            return Err("Speculative Update checkpoint timeout must be positive".to_string());
         }
         let task_types = &config.task_types;
         if task_types.is_empty() {

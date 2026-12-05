@@ -62,6 +62,8 @@ pub(crate) struct ValidPollWFTQResponse {
     pub(crate) workflow_history_format: i32,
     pub(crate) workflow_task_lease_enabled: bool,
     pub(crate) speculative_execution_disabled: bool,
+    pub(crate) supports_deferred_cancellations: bool,
+    pub(crate) supports_deferred_updates: bool,
     /// If this is present, `history` will be empty. This is not a very "tight" design, but it's
     /// enforced at construction time. From the `query` field.
     pub(crate) legacy_query: Option<WorkflowQuery>,
@@ -115,6 +117,8 @@ impl TryFrom<PollWorkflowTaskQueueResponse> for ValidPollWFTQResponse {
                 workflow_history_format,
                 workflow_task_lease_enabled,
                 speculative_execution_disabled,
+                supports_deferred_cancellations,
+                supports_deferred_updates,
                 query,
                 queries,
                 messages,
@@ -143,6 +147,8 @@ impl TryFrom<PollWorkflowTaskQueueResponse> for ValidPollWFTQResponse {
                     workflow_history_format,
                     workflow_task_lease_enabled,
                     speculative_execution_disabled,
+                    supports_deferred_cancellations,
+                    supports_deferred_updates,
                     legacy_query: query,
                     query_requests,
                     messages,

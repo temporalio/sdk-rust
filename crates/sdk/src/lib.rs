@@ -258,6 +258,14 @@ pub struct WorkerOptions {
     /// result commits in the same Workflow Task that scheduled them. Defaults to false.
     #[builder(default)]
     pub omit_completed_speculative_activity_inputs: bool,
+    /// Experimental: let cancellations of previously recorded Timers and Activities, and
+    /// Update acceptance and completion, commit with speculative work on compatible Servers.
+    #[builder(default)]
+    pub defer_server_commands_during_speculation: bool,
+    /// Experimental: with [`Self::defer_server_commands_during_speculation`] enabled, do not wait for
+    /// speculative work past this Workflow Task age when an Update response is deferred.
+    /// Defaults to five seconds. Setting this alone does not enable deferral.
+    pub speculative_update_checkpoint_timeout: Option<Duration>,
     /// If set nonzero, workflows will be cached and sticky task queues will be used, meaning that
     /// history updates are applied incrementally to suspended instances of workflow execution.
     /// Workflows are evicted according to a least-recently-used policy once the cache maximum is
@@ -815,6 +823,8 @@ impl WorkerOptions {
             .omit_completed_speculative_activity_inputs(
                 self.omit_completed_speculative_activity_inputs,
             )
+            .defer_server_commands_during_speculation(self.defer_server_commands_during_speculation)
+            .maybe_speculative_update_checkpoint_timeout(self.speculative_update_checkpoint_timeout)
             .tuner(tuner)
             .maybe_workflow_task_poller_behavior(
                 self.workflow_task_poller_behavior

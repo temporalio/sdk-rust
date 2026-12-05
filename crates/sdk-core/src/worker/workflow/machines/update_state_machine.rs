@@ -203,18 +203,16 @@ enum UpdateMsg {
     Reject(Rejection),
     Response(Response),
 }
+pub(super) const ACCEPTANCE_TYPE_URL: &str =
+    "type.googleapis.com/temporal.api.update.v1.Acceptance";
+pub(super) const RESPONSE_TYPE_URL: &str = "type.googleapis.com/temporal.api.update.v1.Response";
+
 impl UpdateMsg {
     fn pack(self) -> Result<prost_types::Any, EncodeError> {
         match self {
-            UpdateMsg::Accept(m) => pack_any(
-                "type.googleapis.com/temporal.api.update.v1.Acceptance".to_string(),
-                &m,
-            ),
+            UpdateMsg::Accept(m) => pack_any(ACCEPTANCE_TYPE_URL.to_string(), &m),
             UpdateMsg::Reject(m) => pack_any(REJECTION_TYPE_URL.to_string(), &m),
-            UpdateMsg::Response(m) => pack_any(
-                "type.googleapis.com/temporal.api.update.v1.Response".to_string(),
-                &m,
-            ),
+            UpdateMsg::Response(m) => pack_any(RESPONSE_TYPE_URL.to_string(), &m),
         }
     }
 }

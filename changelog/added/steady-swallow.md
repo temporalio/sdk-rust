@@ -1,0 +1,1 @@
+The `defer_server_commands_during_speculation` worker option batches Update acceptance and completion as well as cancellations with speculative work. Deferred Update responses have a configurable Workflow Task age limit that defaults to five seconds.

@@ -181,6 +181,8 @@ impl HistoryPaginator {
             workflow_history_format: wft.workflow_history_format,
             workflow_task_lease_enabled: wft.workflow_task_lease_enabled,
             speculative_execution_disabled: wft.speculative_execution_disabled,
+            supports_deferred_cancellations: wft.supports_deferred_cancellations,
+            supports_deferred_updates: wft.supports_deferred_updates,
             execution: wft.workflow_execution,
             workflow_type: wft.workflow_type,
             legacy_query: wft.legacy_query,
@@ -886,6 +888,11 @@ fn find_end_index_of_next_wft_seq_chunked(
                     // for update accepted sequencing lookups.
                     wft_started_event_id_to_index.pop();
                     continue;
+                } else if ordered_format && next_event.is_command_event() {
+                    // Commands can precede completion in an ordered task. Yield its start
+                    // even if the preceding sequence had no command, so replay can produce
+                    // these commands before consuming the prefix and split at its results.
+                    return NextWFTSeqEndIndex::Complete(ix);
                 } else if next_event_type == EventType::WorkflowTaskCompleted {
                     if let Some(next_next_event) = events.get(ix + 2) {
                         if !saw_command
@@ -959,6 +966,65 @@ fn disables_chunking(event: &HistoryEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordered_history_exposes_task_start_before_its_command_prefix() {
+        let event = |id, event_type: EventType| HistoryEvent {
+            event_id: id,
+            event_type: event_type as i32,
+            ..Default::default()
+        };
+        let completed = |id, started_event_id| HistoryEvent {
+            attributes: Some(Attributes::WorkflowTaskCompletedEventAttributes(
+                WorkflowTaskCompletedEventAttributes {
+                    started_event_id,
+                    ..Default::default()
+                },
+            )),
+            ..event(id, EventType::WorkflowTaskCompleted)
+        };
+        let (mut update, extra) = HistoryUpdate::from_events(
+            vec![
+                event(1, EventType::WorkflowExecutionStarted),
+                event(2, EventType::WorkflowTaskScheduled),
+                event(3, EventType::WorkflowTaskStarted),
+                event(4, EventType::TimerStarted),
+                event(5, EventType::TimerFired),
+                completed(6, 3),
+                event(7, EventType::WorkflowTaskScheduled),
+                event(8, EventType::WorkflowTaskStarted),
+                completed(9, 8),
+                event(10, EventType::WorkflowTaskScheduled),
+                event(11, EventType::WorkflowTaskStarted),
+                event(12, EventType::WorkflowExecutionUpdateAccepted),
+                event(13, EventType::ActivityTaskScheduled),
+                event(14, EventType::ActivityTaskStarted),
+                event(15, EventType::ActivityTaskCompleted),
+                event(16, EventType::WorkflowExecutionUpdateCompleted),
+                completed(17, 11),
+                event(18, EventType::WorkflowTaskScheduled),
+                event(19, EventType::WorkflowTaskStarted),
+            ],
+            0,
+            19,
+            true,
+            false,
+            true,
+        );
+        assert!(extra.is_empty());
+        let sequences: Vec<_> = [0, 3, 3, 11, 11]
+            .into_iter()
+            .map(|started_id| {
+                update
+                    .take_next_wft_sequence(started_id)
+                    .unwrap_events()
+                    .last()
+                    .unwrap()
+                    .event_id
+            })
+            .collect();
+        assert_eq!(sequences, [3, 5, 11, 15, 19]);
+    }
 
     #[test]
     fn ordered_history_exposes_each_local_result_before_later_commands() {

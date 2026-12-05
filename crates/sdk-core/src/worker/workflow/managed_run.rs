@@ -273,6 +273,8 @@ impl ManagedRun {
             workflow_history_format,
             workflow_task_lease_enabled: work.workflow_task_lease_enabled,
             speculative_execution_disabled: work.speculative_execution_disabled,
+            supports_deferred_cancellations: work.supports_deferred_cancellations,
+            supports_deferred_updates: work.supports_deferred_updates,
             previous_started_event_id: work.update.previous_wft_started_id,
             task_token: work.task_token,
             wf_id: work.execution.workflow_id.clone(),
@@ -327,6 +329,7 @@ impl ManagedRun {
             pending_queries,
             start_time,
             _lease_timer: lease_timer,
+            update_checkpoint_timer: None,
             permit: pwft.permit,
         });
         if let Some(waiting) = self.waiting_on_la.as_mut() {
@@ -890,16 +893,50 @@ impl ManagedRun {
         self.update_to_acts(res.map(Into::into))
     }
 
-    fn record_checkpoint_metadata(&mut self, task_started: SystemTime) -> Result<()> {
-        // Keep metadata in command order so optimistic event IDs and replay still agree.
+    fn task_with_deferred_commands(&self) -> Option<&OutstandingTask> {
+        self.wft.as_ref().filter(|task| {
+            self.config.defer_server_commands_during_speculation
+                && !task.info.speculative_execution_disabled
+        })
+    }
+
+    fn update_checkpoint_deadline(&self) -> Option<Instant> {
+        let task = self
+            .task_with_deferred_commands()
+            .filter(|task| task.info.supports_deferred_updates)?;
+        task.start_time.checked_add(
+            self.config
+                .speculative_update_checkpoint_timeout
+                .unwrap_or(Duration::from_secs(5)),
+        )
+    }
+
+    fn deferred_commands(&self) -> speculation::DeferredCommands {
+        speculation::DeferredCommands {
+            cancellation_before: self
+                .task_with_deferred_commands()
+                .filter(|task| task.info.supports_deferred_cancellations)
+                .map(|task| task.info.started_event_id),
+            updates: self
+                .update_checkpoint_deadline()
+                .is_some_and(|deadline| Instant::now() < deadline),
+        }
+    }
+
+    fn record_checkpoint_prefix(
+        &mut self,
+        task_started: SystemTime,
+        deferred: speculation::DeferredCommands,
+    ) -> Result<()> {
+        // Keep command order so optimistic event IDs and replay still agree.
         loop {
-            let Some(command) = self.wfm.machines.pending_commands().next() else {
+            let Some((command, prefix)) = self.wfm.machines.next_checkpoint_command(deferred)
+            else {
                 return Ok(());
             };
-            let Some(metadata) = speculation::CheckpointMetadata::from_command(command) else {
-                return Ok(());
-            };
-            let (event_type, attributes) = metadata.event();
+            let deferred_cancellation = prefix.is_deferred_cancellation();
+            let deferred_update = prefix.is_deferred_update();
+            let (event_type, attributes) = prefix.event();
             self.ordered_journal.push(WorkflowTaskCommandOrEvent {
                 value: Some(workflow_task_command_or_event::Value::Command(
                     command.clone(),
@@ -909,6 +946,8 @@ impl ManagedRun {
                         .try_into()
                         .expect("Workflow Task elapsed time fits protobuf duration"),
                 ),
+                deferred_cancellation,
+                deferred_update,
                 ..Default::default()
             });
             self.wfm.machines.apply_optimistic_event(HistoryEvent {
@@ -918,6 +957,26 @@ impl ManagedRun {
                 attributes: Some(attributes),
                 ..Default::default()
             })?;
+            if deferred_update
+                && let Some(deadline) = self.update_checkpoint_deadline()
+                && let Some(task) = self.wft.as_mut()
+                && task.update_checkpoint_timer.is_none()
+            {
+                let tx = self.local_tx.clone();
+                let flush = CheckpointRequest {
+                    run_id: self.wfm.machines.run_id.clone(),
+                    task_token: task.info.task_token.clone(),
+                };
+                task.update_checkpoint_timer = Some(tokio_util::task::AbortOnDropHandle::new(
+                    tokio::spawn(async move {
+                        tokio::time::sleep_until(deadline.into()).await;
+                        let _ = tx.send(LocalInput {
+                            input: LocalInputs::CheckpointRequested(flush),
+                            span: Span::current(),
+                        });
+                    }),
+                ));
+            }
         }
     }
 
@@ -937,7 +996,8 @@ impl ManagedRun {
         let Some(handle) = self.activity_tasks_handle.as_ref() else {
             return Ok(false);
         };
-        let Some(commands) = self.wfm.machines.speculative_activity_commands() else {
+        let deferred = self.deferred_commands();
+        let Some(commands) = self.wfm.machines.speculative_activity_commands(deferred) else {
             return Ok(false);
         };
         if commands.is_empty()
@@ -1001,7 +1061,7 @@ impl ManagedRun {
             });
         }
         for ((attrs, command), permit) in commands.into_iter().zip(permits) {
-            self.record_checkpoint_metadata(task_started)?;
+            self.record_checkpoint_prefix(task_started, deferred)?;
             let Some(command::Attributes::ScheduleActivityTaskCommandAttributes(api_attrs)) =
                 command.attributes.as_ref()
             else {
@@ -1014,6 +1074,8 @@ impl ManagedRun {
             let event_time: Timestamp = (task_started + self.activation_offset).into();
             self.ordered_journal.push(WorkflowTaskCommandOrEvent {
                 cancel_activity_scheduled_command_position: 0,
+                deferred_cancellation: false,
+                deferred_update: false,
                 value: Some(workflow_task_command_or_event::Value::Command(
                     command.clone(),
                 )),
@@ -1116,7 +1178,7 @@ impl ManagedRun {
                 resp: poll_response,
             }]);
         }
-        self.record_checkpoint_metadata(task_started)?;
+        self.record_checkpoint_prefix(task_started, deferred)?;
         Ok(true)
     }
 
@@ -1134,7 +1196,8 @@ impl ManagedRun {
         {
             return Ok(false);
         }
-        let Some(commands) = self.wfm.machines.speculative_timer_commands() else {
+        let deferred = self.deferred_commands();
+        let Some(commands) = self.wfm.machines.speculative_timer_commands(deferred) else {
             return Ok(false);
         };
         if commands.is_empty() {
@@ -1182,7 +1245,7 @@ impl ManagedRun {
             });
         }
         for (_, duration, command) in commands {
-            self.record_checkpoint_metadata(task_started)?;
+            self.record_checkpoint_prefix(task_started, deferred)?;
             let Some(command::Attributes::StartTimerCommandAttributes(attrs)) =
                 command.attributes.as_ref()
             else {
@@ -1196,6 +1259,8 @@ impl ManagedRun {
             let event_time: Timestamp = (task_started + self.activation_offset).into();
             self.ordered_journal.push(WorkflowTaskCommandOrEvent {
                 cancel_activity_scheduled_command_position: 0,
+                deferred_cancellation: false,
+                deferred_update: false,
                 value: Some(workflow_task_command_or_event::Value::Command(
                     command.clone(),
                 )),
@@ -1238,7 +1303,7 @@ impl ManagedRun {
                 tokio_util::task::AbortOnDropHandle::new(timer),
             );
         }
-        self.record_checkpoint_metadata(task_started)?;
+        self.record_checkpoint_prefix(task_started, deferred)?;
         Ok(true)
     }
 
@@ -1286,6 +1351,8 @@ impl ManagedRun {
         };
         self.ordered_journal.push(WorkflowTaskCommandOrEvent {
             cancel_activity_scheduled_command_position: 0,
+            deferred_cancellation: false,
+            deferred_update: false,
             value: Some(workflow_task_command_or_event::Value::Event(HistoryEvent {
                 event_id: request_position,
                 event_type: EventType::TimerFired as i32,
@@ -1325,7 +1392,7 @@ impl ManagedRun {
         };
         let task_token = task.info.task_token.clone();
         loop {
-            self.record_checkpoint_metadata(task_started)?;
+            self.record_checkpoint_prefix(task_started, self.deferred_commands())?;
             let Some(mut command) = self.wfm.machines.pending_commands().next().cloned() else {
                 break;
             };
@@ -1362,6 +1429,8 @@ impl ManagedRun {
                         .expect("Workflow Task elapsed time fits protobuf duration"),
                 ),
                 cancel_activity_scheduled_command_position: scheduled_position,
+                deferred_cancellation: false,
+                deferred_update: false,
             });
             self.wfm.machines.apply_optimistic_event(HistoryEvent {
                 event_id: request_id,
@@ -1557,6 +1626,8 @@ impl ManagedRun {
         let started_id = self.wfm.machines.last_processed_event + 1;
         self.ordered_journal.push(WorkflowTaskCommandOrEvent {
             cancel_activity_scheduled_command_position: 0,
+            deferred_cancellation: false,
+            deferred_update: false,
             value: Some(workflow_task_command_or_event::Value::Event(HistoryEvent {
                 event_id: started_position,
                 event_type: EventType::ActivityTaskStarted as i32,
@@ -1693,6 +1764,8 @@ impl ManagedRun {
                     .try_into()
                     .expect("Workflow Task elapsed time fits protobuf duration"),
             ),
+            deferred_cancellation: false,
+            deferred_update: false,
         });
         self.wfm.machines.apply_optimistic_event(HistoryEvent {
             event_id: self.wfm.machines.last_processed_event + 1,

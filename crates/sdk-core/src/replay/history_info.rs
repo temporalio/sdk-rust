@@ -95,7 +95,10 @@ impl HistoryInfo {
                             | EventType::ActivityTaskCancelRequested
                             | EventType::ActivityTaskCanceled
                             | EventType::TimerStarted
+                            | EventType::TimerCanceled
                             | EventType::TimerFired
+                            | EventType::WorkflowExecutionUpdateAccepted
+                            | EventType::WorkflowExecutionUpdateCompleted
                             | EventType::UpsertWorkflowSearchAttributes
                             | EventType::WorkflowPropertiesModified => false,
                             EventType::MarkerRecorded => !matches!(

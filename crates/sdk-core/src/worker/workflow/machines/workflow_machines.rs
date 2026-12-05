@@ -34,11 +34,13 @@ use crate::{
                 child_workflow_state_machine::ChildWorkflowMachine,
                 modify_workflow_properties_state_machine::modify_workflow_properties,
                 nexus_operation_state_machine::NexusOperationMachine,
-                update_state_machine::{REJECTION_TYPE_URL, UpdateMachine},
+                update_state_machine::{
+                    ACCEPTANCE_TYPE_URL, REJECTION_TYPE_URL, RESPONSE_TYPE_URL, UpdateMachine,
+                },
                 upsert_search_attributes_state_machine::upsert_search_attrs_internal,
             },
             nondeterminism,
-            speculation::CheckpointMetadata,
+            speculation::{CheckpointCommand, DeferredCommands},
         },
     },
 };
@@ -549,12 +551,13 @@ impl WorkflowMachines {
 
     pub(crate) fn speculative_timer_commands(
         &self,
+        deferred: DeferredCommands,
     ) -> Option<Vec<(u32, std::time::Duration, ProtoCommand)>> {
         self.commands
             .iter()
             .filter(|command| {
                 !self.machine(command.machine).is_final_state()
-                    && CheckpointMetadata::from_command(&command.command).is_none()
+                    && self.checkpoint_command(command, deferred).is_none()
             })
             .map(|command| {
                 if let Machines::TimerMachine(timer) = self.machine(command.machine)
@@ -574,12 +577,13 @@ impl WorkflowMachines {
 
     pub(crate) fn speculative_activity_commands(
         &self,
+        deferred: DeferredCommands,
     ) -> Option<Vec<(ScheduleActivity, ProtoCommand)>> {
         self.commands
             .iter()
             .filter(|command| {
                 !self.machine(command.machine).is_final_state()
-                    && CheckpointMetadata::from_command(&command.command).is_none()
+                    && self.checkpoint_command(command, deferred).is_none()
             })
             .map(
                 |command| match (self.machine(command.machine), &command.command.attributes) {
@@ -594,6 +598,69 @@ impl WorkflowMachines {
                 },
             )
             .collect()
+    }
+
+    pub(in crate::worker::workflow) fn next_checkpoint_command(
+        &self,
+        deferred: DeferredCommands,
+    ) -> Option<(&ProtoCommand, CheckpointCommand<'_>)> {
+        let command = self
+            .commands
+            .iter()
+            .find(|cmd| !self.machine(cmd.machine).is_final_state())?;
+        Some((
+            &command.command,
+            self.checkpoint_command(command, deferred)?,
+        ))
+    }
+
+    fn checkpoint_command<'a>(
+        &self,
+        command: &'a CommandAndMachine,
+        deferred: DeferredCommands,
+    ) -> Option<CheckpointCommand<'a>> {
+        if let Some(metadata) = CheckpointCommand::from_command(&command.command) {
+            return Some(metadata);
+        }
+        if deferred.updates
+            && let Some(ProtoCmdAttrs::ProtocolMessageCommandAttributes(attrs)) =
+                &command.command.attributes
+        {
+            let body = self
+                .message_outbox
+                .iter()
+                .find(|message| message.id == attrs.message_id)?
+                .body
+                .as_ref()?;
+            return match body.type_url.as_str() {
+                ACCEPTANCE_TYPE_URL => Some(CheckpointCommand::AcceptUpdate),
+                RESPONSE_TYPE_URL => Some(CheckpointCommand::CompleteUpdate),
+                _ => None,
+            };
+        }
+        let before = deferred.cancellation_before?;
+        match (
+            command.command.attributes.as_ref()?,
+            self.machine(command.machine),
+        ) {
+            (ProtoCmdAttrs::CancelTimerCommandAttributes(attrs), Machines::TimerMachine(timer))
+                if timer.started_event_id() > 0 && timer.started_event_id() < before =>
+            {
+                Some(CheckpointCommand::CancelTimer {
+                    timer_id: &attrs.timer_id,
+                    started_event_id: timer.started_event_id(),
+                })
+            }
+            (
+                ProtoCmdAttrs::RequestCancelActivityTaskCommandAttributes(attrs),
+                Machines::ActivityMachine(_),
+            ) if attrs.scheduled_event_id > 0 && attrs.scheduled_event_id < before => {
+                Some(CheckpointCommand::CancelActivity {
+                    scheduled_event_id: attrs.scheduled_event_id,
+                })
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn apply_optimistic_event(&mut self, event: HistoryEvent) -> Result<()> {

@@ -475,6 +475,8 @@ impl Workflows {
                     journal.extend(std::mem::take(&mut commands).into_iter().map(|command| {
                         WorkflowTaskCommandOrEvent {
                             cancel_activity_scheduled_command_position: 0,
+                            deferred_cancellation: false,
+                            deferred_update: false,
                             value: Some(workflow_task_command_or_event::Value::Command(command)),
                             elapsed_since_task_delivery: Some(
                                 activation_offset
@@ -1390,6 +1392,8 @@ struct PreparedWFT {
     workflow_history_format: i32,
     workflow_task_lease_enabled: bool,
     speculative_execution_disabled: bool,
+    supports_deferred_cancellations: bool,
+    supports_deferred_updates: bool,
     execution: WorkflowExecution,
     workflow_type: String,
     legacy_query: Option<WorkflowQuery>,
@@ -1432,6 +1436,7 @@ struct OutstandingTask {
     pending_queries: Vec<QueryWorkflow>,
     start_time: Instant,
     _lease_timer: Option<tokio_util::task::AbortOnDropHandle<()>>,
+    update_checkpoint_timer: Option<tokio_util::task::AbortOnDropHandle<()>>,
     /// The WFT permit owned by this task, ensures we don't exceed max concurrent WFT, and makes
     /// sure the permit is automatically freed when we delete the task.
     permit: UsedMeteredSemPermit<WorkflowSlotKind>,
@@ -1471,6 +1476,8 @@ struct WorkflowTaskInfo {
     workflow_history_format: i32,
     workflow_task_lease_enabled: bool,
     speculative_execution_disabled: bool,
+    supports_deferred_cancellations: bool,
+    supports_deferred_updates: bool,
     /// The started event id of the run's last completed task, from the poll response.
     previous_started_event_id: i64,
     /// Exists to allow easy tagging of spans with workflow ids. Is duplicative of info inside the

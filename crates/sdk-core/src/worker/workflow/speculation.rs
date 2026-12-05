@@ -10,7 +10,8 @@ use temporalio_common::protos::{
         },
         enums::v1::{EventType, WorkflowHistoryFormat},
         history::v1::{
-            MarkerRecordedEventAttributes, UpsertWorkflowSearchAttributesEventAttributes,
+            ActivityTaskCancelRequestedEventAttributes, MarkerRecordedEventAttributes,
+            TimerCanceledEventAttributes, UpsertWorkflowSearchAttributesEventAttributes,
             WorkflowPropertiesModifiedEventAttributes,
             history_event::{self, Attributes},
         },
@@ -54,13 +55,28 @@ pub(super) fn omit_terminal_activity_inputs(journal: &mut [WorkflowTaskCommandOr
     }
 }
 
-pub(super) enum CheckpointMetadata<'a> {
+pub(super) enum CheckpointCommand<'a> {
     Marker(&'a RecordMarkerCommandAttributes),
     SearchAttributes(&'a UpsertWorkflowSearchAttributesCommandAttributes),
     Memo(&'a ModifyWorkflowPropertiesCommandAttributes),
+    CancelTimer {
+        timer_id: &'a str,
+        started_event_id: i64,
+    },
+    CancelActivity {
+        scheduled_event_id: i64,
+    },
+    AcceptUpdate,
+    CompleteUpdate,
 }
 
-impl<'a> CheckpointMetadata<'a> {
+#[derive(Clone, Copy)]
+pub(super) struct DeferredCommands {
+    pub(super) cancellation_before: Option<i64>,
+    pub(super) updates: bool,
+}
+
+impl<'a> CheckpointCommand<'a> {
     pub(super) fn from_command(command: &'a Command) -> Option<Self> {
         match command.attributes.as_ref()? {
             command::Attributes::RecordMarkerCommandAttributes(attrs)
@@ -79,6 +95,14 @@ impl<'a> CheckpointMetadata<'a> {
             }
             _ => None,
         }
+    }
+
+    pub(super) fn is_deferred_cancellation(&self) -> bool {
+        matches!(self, Self::CancelTimer { .. } | Self::CancelActivity { .. })
+    }
+
+    pub(super) fn is_deferred_update(&self) -> bool {
+        matches!(self, Self::AcceptUpdate | Self::CompleteUpdate)
     }
 
     pub(super) fn event(self) -> (EventType, history_event::Attributes) {
@@ -109,6 +133,34 @@ impl<'a> CheckpointMetadata<'a> {
                 history_event::Attributes::WorkflowPropertiesModifiedEventAttributes(
                     WorkflowPropertiesModifiedEventAttributes {
                         upserted_memo: attrs.upserted_memo.clone(),
+                        ..Default::default()
+                    },
+                ),
+            ),
+            Self::CancelTimer {
+                timer_id,
+                started_event_id,
+            } => (
+                EventType::TimerCanceled,
+                Attributes::TimerCanceledEventAttributes(TimerCanceledEventAttributes {
+                    timer_id: timer_id.to_owned(),
+                    started_event_id,
+                    ..Default::default()
+                }),
+            ),
+            Self::AcceptUpdate => (
+                EventType::WorkflowExecutionUpdateAccepted,
+                Attributes::WorkflowExecutionUpdateAcceptedEventAttributes(Default::default()),
+            ),
+            Self::CompleteUpdate => (
+                EventType::WorkflowExecutionUpdateCompleted,
+                Attributes::WorkflowExecutionUpdateCompletedEventAttributes(Default::default()),
+            ),
+            Self::CancelActivity { scheduled_event_id } => (
+                EventType::ActivityTaskCancelRequested,
+                Attributes::ActivityTaskCancelRequestedEventAttributes(
+                    ActivityTaskCancelRequestedEventAttributes {
+                        scheduled_event_id,
                         ..Default::default()
                     },
                 ),
