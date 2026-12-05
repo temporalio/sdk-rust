@@ -14975,6 +14975,11 @@ components:
           allOf:
             - $ref: '#/components/schemas/PropagatedSerializationContext'
           description: Serialization context propagated from the Nexus caller that started this activity.
+        scheduledEventId:
+          type: string
+          description: |-
+            For a workflow activity, the id of its `ACTIVITY_TASK_SCHEDULED` event. Each attempt of the
+             activity has the same value. Zero for a standalone activity, or if the server does not set it.
     PollNexusOperationExecutionResponse:
       type: object
       properties:

@@ -673,6 +673,9 @@ message PollActivityTaskQueueResponse {
     temporal.api.taskqueue.v1.PollerGroupsInfo poller_groups_info = 22;
     // Serialization context propagated from the Nexus caller that started this activity.
     temporal.api.nexus.v1.PropagatedSerializationContext propagated_nexus_serialization_context = 23;
+    // For a workflow activity, the id of its `ACTIVITY_TASK_SCHEDULED` event. Each attempt of the
+    // activity has the same value. Zero for a standalone activity, or if the server does not set it.
+    int64 scheduled_event_id = 24;
 }
 
 message RecordActivityTaskHeartbeatRequest {

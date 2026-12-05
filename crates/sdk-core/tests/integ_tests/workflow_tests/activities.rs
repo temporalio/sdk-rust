@@ -1050,7 +1050,7 @@ async fn activity_workflow() {
         }
     );
     core.complete_execution(&task.run_id).await;
-    // Mock tokens cannot check compatibility with the server's private token format.
+    // Mock tasks cannot check what the Server sends.
     let history = starter.get_history().await;
     let scheduled: Vec<i64> = history
         .events

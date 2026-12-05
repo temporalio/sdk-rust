@@ -18718,6 +18718,11 @@
         "propagatedNexusSerializationContext": {
           "$ref": "#/definitions/v1PropagatedSerializationContext",
           "description": "Serialization context propagated from the Nexus caller that started this activity."
+        },
+        "scheduledEventId": {
+          "type": "string",
+          "format": "int64",
+          "description": "For a workflow activity, the id of its `ACTIVITY_TASK_SCHEDULED` event. Each attempt of the\nactivity has the same value. Zero for a standalone activity, or if the server does not set it."
         }
       }
     },
