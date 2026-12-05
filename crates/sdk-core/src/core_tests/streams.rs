@@ -999,7 +999,7 @@ async fn the_last_command_of_a_workflow_finishes_each_append_with_no_result(#[ca
         })
     };
     worker.drain_pollers_and_shutdown_ref().await;
-    // In an outage the Store refuses each try at once, so nothing waits for the release.
+    // In an outage the Store refuses each try immediately, so nothing waits for the release.
     assert!(
         down || release.is_finished(),
         "The shutdown didn't wait for the appends"

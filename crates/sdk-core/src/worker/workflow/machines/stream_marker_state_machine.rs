@@ -5,6 +5,11 @@
 //! The appends have their own machines, which the run's `WorkflowStreamState` owns. This machine
 //! owns the marker command, so that each command that Core sends has one machine. It gives the
 //! command and the marker event to the appends that the marker records.
+//!
+//! A replay sends no marker command, so it creates no marker machine. The lookahead of each
+//! Workflow Task finds the marker and gives its results to the appends, and the marker event is
+//! then matched by its event id. So a replay doesn't check the place of a marker among the command
+//! events.
 
 use super::{
     EventInfo, HistEventData, NewMachineWithCommand, StateMachine, TransitionResult,

@@ -16,7 +16,7 @@
 //! # States
 //!
 //! As for a Local Activity, a machine starts in `Executing` or `Replaying`, and `Schedule` moves
-//! it at once. `Executing` is for a run that can make Store calls now. `Replaying` is for a run
+//! it immediately. `Executing` is for a run that can make Store calls now. `Replaying` is for a run
 //! that can't, as during a replay, when Core doesn't know yet if History has a result.
 //!
 //! An append with no result in History is live. It takes these steps.
