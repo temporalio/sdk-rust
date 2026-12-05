@@ -54,6 +54,7 @@ relevant information.
 * Eligible speculative Activities and Timers can start together in a single Workflow activation.
 
 ### Fixed
+* Canceling a speculative Activity in retry backoff no longer causes the Server to reject the Workflow Task checkpoint.
 * Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,
   matching live execution.
 * A cancellation request for an already terminated Child Workflow no longer fails the parent Workflow Task.

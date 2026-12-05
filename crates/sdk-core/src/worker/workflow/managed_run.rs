@@ -1355,6 +1355,29 @@ impl ManagedRun {
             return Ok(());
         };
         let task_token = task.info.task_token.clone();
+        let cancel_targets: HashSet<_> = self
+            .wfm
+            .machines
+            .pending_commands()
+            .filter_map(|cmd| match &cmd.attributes {
+                Some(command::Attributes::RequestCancelActivityTaskCommandAttributes(attrs)) => {
+                    Some(attrs.scheduled_event_id)
+                }
+                _ => None,
+            })
+            .collect();
+        if !cancel_targets.is_empty() {
+            // Leave idle cancellations to History. Removing the route under the same lock
+            // the retry uses to start aborts the retry and keeps it out of the handoff.
+            self.speculative_activities.lock().retain(|_, route| {
+                route.workflow_task_token != task_token
+                    || !matches!(
+                        route.phase,
+                        SpeculativeActivityPhase::RetryDelay | SpeculativeActivityPhase::IdleRetry
+                    )
+                    || !cancel_targets.contains(&route.optimistic_scheduled_event_id)
+            });
+        }
         loop {
             self.record_checkpoint_prefix(task_started, self.deferred_commands())?;
             let Some(mut command) = self.wfm.machines.pending_commands().next().cloned() else {
