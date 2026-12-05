@@ -51,6 +51,8 @@ relevant information.
 ### Fixed
 * A failed History fetch for an uncached legacy query no longer sends its token to the Workflow
   Task failure RPC, which the server rejects.
+* Avoid an extra task poll when shutdown races with a task slot becoming available.
+
 * Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,
   matching live execution.
 * A cancellation request for an already terminated Child Workflow no longer fails the parent Workflow Task.
