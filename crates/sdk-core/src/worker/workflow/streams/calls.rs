@@ -173,16 +173,28 @@ impl WorkflowStreamState {
         } = command;
         next_seq("append", seq, &mut self.last_append)?;
         let call = CallKey::Append(seq);
-        let mut append = StreamAppendMachine::new(seq, valid_stream(call, stream)?, bodies);
-        if let Some(entry) = self.replay.unmatched_appends.remove(&seq) {
+        let stream = valid_stream(call, stream)?;
+        let recorded = self.replay.unmatched_appends.remove(&seq);
+        let append = if let Some(entry) = recorded {
             // Lookahead found the result before Workflow code issued the command.
+            let mut append = StreamAppendMachine::replaying(seq, stream, bodies);
             let index = append.peek(entry)?;
             self.replay.ready.insert((index, call));
-        } else if !replaying {
-            append.non_replay_task(self.task.task(), &self.runtimes)?;
+            append
+        } else if replaying {
+            StreamAppendMachine::replaying(seq, stream, bodies)
+        } else {
+            let append = StreamAppendMachine::executing(
+                seq,
+                stream,
+                bodies,
+                self.task.task(),
+                &self.runtimes,
+            )?;
             let queue = self.queues.entry(key(append.stream())).or_default();
             queue.push_back(call);
-        }
+            append
+        };
         let queue = key(append.stream());
         self.appends.insert(seq, append);
         self.start_head(&queue);
@@ -310,7 +322,7 @@ impl WorkflowStreamState {
         // A command with a Store name and one without can be for the same Stream, so the appends
         // enter the queues in seq order.
         for (&seq, append) in &mut self.appends {
-            if append.non_replay_task(self.task.task(), &self.runtimes)? {
+            if append.encountered_non_replay_wft(self.task.task(), &self.runtimes)? {
                 self.queues
                     .entry(key(append.stream()))
                     .or_default()
