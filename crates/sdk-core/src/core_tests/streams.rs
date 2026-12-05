@@ -608,6 +608,17 @@ fn entries(completion: &WorkflowTaskCompletion) -> Vec<Vec<(u32, u64)>> {
     markers(completion).iter().map(entries).collect()
 }
 
+/// Returns the seq of each result of each Stream marker of `completion`, with the Local Activity
+/// result that it goes right before.
+fn places(completion: &WorkflowTaskCompletion) -> Vec<Vec<(u32, Option<u32>)>> {
+    let places = |marker: &StreamAppendMarkerData| {
+        (marker.appends.iter())
+            .map(|entry| (entry.seq, entry.before_local_activity))
+            .collect()
+    };
+    markers(completion).iter().map(places).collect()
+}
+
 fn command_types(completion: &WorkflowTaskCompletion) -> Vec<CommandType> {
     (completion.commands.iter())
         .map(|command| command.command_type())
@@ -1683,16 +1694,21 @@ async fn an_update_whose_append_has_its_result_in_its_task_replays_as_its_first_
     assert_eq!(store.requests().len(), writes);
 }
 
+/// Returns the jobs of `activation`.
+fn variants(activation: &WorkflowActivation) -> Vec<Job> {
+    (activation.jobs.iter())
+        .filter_map(|job| job.variant.clone())
+        .collect()
+}
+
 // A Stream result and a Local Activity result that arrive while one activation is outstanding go
-// in the next activation with one index. The Stream result goes first, and a replay with chunking
-// on or off gives the same activations.
+// in the next activation with one index, in the order that they arrived. Here the Stream result
+// arrives first, and a replay with chunking on or off gives the same activations.
 #[rstest::rstest]
 #[case::with_chunking(true)]
 #[case::with_no_chunking(false)]
 #[tokio::test]
-async fn a_stream_result_goes_before_a_local_activity_result_of_its_activation(
-    #[case] chunking: bool,
-) {
+async fn a_stream_result_that_arrives_first_goes_first(#[case] chunking: bool) {
     let store = store(&["a", "b"]).await;
     store.hold_stream("b");
     let mut opts = StartOpts::new(&store);
@@ -1703,11 +1719,6 @@ async fn a_stream_result_goes_before_a_local_activity_result_of_its_activation(
         Some(Job::InitializeWorkflow(_)) => vec![local_activity(1), append(1, "a"), append(2, "b")],
         _ if activation.jobs.len() == 2 => vec![complete()],
         _ => vec![],
-    };
-    let variants = |activation: &WorkflowActivation| -> Vec<Job> {
-        (activation.jobs.iter())
-            .filter_map(|job| job.variant.clone())
-            .collect()
     };
     let mut live = vec![];
     let init = worker.poll_workflow_activation().await.unwrap();
@@ -1739,6 +1750,141 @@ async fn a_stream_result_goes_before_a_local_activity_result_of_its_activation(
     ];
     assert_eq!(live, expected);
     assert_eq!(entries(&run.sent()[0]), [[(1, 1)], [(2, 2)]]);
+    assert_eq!(places(&run.sent()[0]), [[(1, None)], [(2, Some(1))]]);
+    assert_eq!(with_events(&run.replay(workflow).await), live);
+}
+
+// The reverse order: the Local Activity result arrives first, so it goes first. The append result
+// names no Local Activity result in its marker.
+#[rstest::rstest]
+#[case::with_chunking(true)]
+#[case::with_no_chunking(false)]
+#[tokio::test]
+async fn a_local_activity_result_that_arrives_first_goes_first(#[case] chunking: bool) {
+    let store = store(&["a", "b"]).await;
+    store.hold_stream("b");
+    let mut opts = StartOpts::new(&store);
+    opts.chunking_off = !chunking;
+    let run = start(history(Duration::from_secs(60)), opts);
+    let worker = &run.worker;
+    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![local_activity(1), append(1, "a"), append(2, "b")],
+        _ if activation.jobs.len() == 2 => vec![complete()],
+        _ => vec![],
+    };
+    let mut live = vec![];
+    let init = worker.poll_workflow_activation().await.unwrap();
+    live.push(variants(&init));
+    respond(worker, &init, workflow).await;
+    let local = worker.poll_activity_task().await.unwrap();
+    let first = worker.poll_workflow_activation().await.unwrap();
+    live.push(variants(&first));
+    // Both results arrive while that activation is outstanding, in the order that they're sent.
+    let result = ActivityTaskCompletion {
+        task_token: local.task_token,
+        result: Some(ActivityExecutionResult::ok(vec![1].into())),
+    };
+    worker.complete_activity_task(result).await.unwrap();
+    store.release_stream("b");
+    wait_until(|| !store.records("b").is_empty()).await;
+    respond(worker, &first, workflow).await;
+    live.extend(run.drive(workflow).await);
+    run.worker.drain_pollers_and_shutdown_ref().await;
+
+    let live = with_events(&live);
+    let expected = [
+        vec!["InitializeWorkflow".to_string()],
+        vec!["append 1".to_string()],
+        vec!["local 1".to_string(), "append 2".to_string()],
+    ];
+    assert_eq!(live, expected);
+    assert_eq!(entries(&run.sent()[0]), [[(1, 1)], [(2, 2)]]);
+    assert_eq!(places(&run.sent()[0]), [[(1, None)], [(2, None)]]);
+    assert_eq!(with_events(&run.replay(workflow).await), live);
+}
+
+// Results of both kinds interleave in the order that they arrive. Each append result names the
+// Local Activity result that arrived right after it.
+#[rstest::rstest]
+#[case::with_chunking(true)]
+#[case::with_no_chunking(false)]
+#[tokio::test]
+async fn results_interleave_in_the_order_that_they_arrive(#[case] chunking: bool) {
+    let store = store(&["a", "b", "c"]).await;
+    store.hold_stream("b");
+    store.hold_stream("c");
+    let mut opts = StartOpts::new(&store);
+    opts.chunking_off = !chunking;
+    let run = start(history(Duration::from_secs(60)), opts);
+    let worker = &run.worker;
+    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![
+            local_activity(1),
+            local_activity(2),
+            append(1, "a"),
+            append(2, "b"),
+            append(3, "c"),
+        ],
+        _ if activation.jobs.len() == 4 => vec![complete()],
+        _ => vec![],
+    };
+    let mut live = vec![];
+    let init = worker.poll_workflow_activation().await.unwrap();
+    live.push(variants(&init));
+    respond(worker, &init, workflow).await;
+    let mut locals = HashMap::new();
+    for _ in 0..2 {
+        let task = worker.poll_activity_task().await.unwrap();
+        let Some(activity_task::Variant::Start(start)) = &task.variant else {
+            panic!("expected a Local Activity start");
+        };
+        locals.insert(start.activity_id.clone(), task.task_token.clone());
+    }
+    let first = worker.poll_workflow_activation().await.unwrap();
+    live.push(variants(&first));
+    let done = |token: &Vec<u8>| ActivityTaskCompletion {
+        task_token: token.clone(),
+        result: Some(ActivityExecutionResult::ok(vec![1].into())),
+    };
+    // The results arrive in the order that they're sent: append 3, Local Activity 2, append 2,
+    // Local Activity 1.
+    store.release_stream("c");
+    wait_until(|| !store.records("c").is_empty()).await;
+    worker
+        .complete_activity_task(done(&locals["2"]))
+        .await
+        .unwrap();
+    store.release_stream("b");
+    wait_until(|| !store.records("b").is_empty()).await;
+    worker
+        .complete_activity_task(done(&locals["1"]))
+        .await
+        .unwrap();
+    respond(worker, &first, workflow).await;
+    live.extend(run.drive(workflow).await);
+    run.worker.drain_pollers_and_shutdown_ref().await;
+
+    let live = with_events(&live);
+    let expected = [
+        vec!["InitializeWorkflow".to_string()],
+        vec!["append 1".to_string()],
+        vec![
+            "append 3".to_string(),
+            "local 2".to_string(),
+            "append 2".to_string(),
+            "local 1".to_string(),
+        ],
+    ];
+    assert_eq!(live, expected);
+    assert_eq!(
+        entries(&run.sent()[0]),
+        [vec![(1, 1)], vec![(2, 2), (3, 2)]]
+    );
+    // A marker lists its results by seq, and each one names its place.
+    assert_eq!(
+        places(&run.sent()[0]),
+        [vec![(1, None)], vec![(2, Some(1)), (3, Some(2))]]
+    );
     assert_eq!(with_events(&run.replay(workflow).await), live);
 }
 
