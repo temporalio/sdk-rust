@@ -3839,7 +3839,7 @@ async fn lang_internal_flag_with_update() {
     core.complete_workflow_activation(completion).await.unwrap();
 }
 
-// Verify we send all core internal flags on the first non-replay WFT
+// Verify we send all default-enabled core internal flags on the first non-replay WFT
 #[tokio::test]
 async fn core_internal_flags() {
     let mut t = TestHistoryBuilder::default();
@@ -3861,8 +3861,9 @@ async fn core_internal_flags() {
                 .collect::<HashSet<_>>(),
             CoreInternalFlags::all_except_too_high()
                 .filter(|f| {
-                    *f != CoreInternalFlags::DisableWorkflowTaskChunking
-                        || cfg!(feature = "disable_workflow_task_chunking")
+                    f.allows_new_adoption()
+                        && (*f != CoreInternalFlags::DisableWorkflowTaskChunking
+                            || cfg!(feature = "disable_workflow_task_chunking"))
                 })
                 .map(|f| f as u32)
                 .collect()

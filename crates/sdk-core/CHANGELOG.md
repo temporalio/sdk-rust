@@ -43,6 +43,9 @@ relevant information.
 ### Changed
 * The error logged when worker shutdown times out waiting for slots to be released now names the
   task queue and how many workflow, activity, and local activity slots were still held.
+* New Core workflow compatibility flags become eligible for automatic adoption two Core minor
+  versions after introduction; patch releases do not count. Flags that require a build-time
+  opt-in still require it, and replay continues to honor flags already recorded in history.
 
 ### Fixed
 * A failed History fetch for an uncached legacy query no longer sends its token to the Workflow
