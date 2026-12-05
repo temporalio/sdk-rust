@@ -33,6 +33,8 @@ mod rpc_options;
 pub mod schedules;
 #[cfg(test)]
 mod test_helpers;
+#[cfg(test)]
+mod tls_tests;
 pub mod worker;
 mod workflow_handle;
 mod workflow_status;
@@ -145,6 +147,8 @@ use futures_util::{
 };
 use http::Uri;
 use parking_lot::RwLock;
+#[cfg(feature = "dynamic-tls")]
+use rustls::{ClientConfig, RootCertStore, crypto};
 use std::{
     collections::{HashMap, VecDeque},
     error::Error,
@@ -741,31 +745,9 @@ fn build_custom_rustls_config(
     tls_cfg: &TlsOptions,
     client_cert_resolver: Option<Arc<dyn tokio_rustls::rustls::client::ResolvesClientCert>>,
 ) -> Result<tokio_rustls::rustls::ClientConfig, ClientConnectError> {
-    use tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto};
-
-    // Get or install a crypto provider
     let provider = crypto::CryptoProvider::get_default()
         .cloned()
-        .or_else(|| {
-            // Try ring first, then aws-lc, matching tonic's behavior
-            #[cfg(feature = "tls-ring")]
-            {
-                return Some(Arc::new(crypto::ring::default_provider()));
-            }
-            #[cfg(feature = "tls-aws-lc")]
-            #[allow(unreachable_code)]
-            {
-                return Some(Arc::new(crypto::aws_lc_rs::default_provider()));
-            }
-            #[allow(unreachable_code)]
-            None
-        })
-        .ok_or_else(|| {
-            ClientConnectError::InvalidConfig(
-                "No TLS crypto provider available. Enable the `tls-ring` or `tls-aws-lc` feature."
-                    .to_owned(),
-            )
-        })?;
+        .unwrap_or_else(|| Arc::new(crypto::aws_lc_rs::default_provider()));
 
     let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

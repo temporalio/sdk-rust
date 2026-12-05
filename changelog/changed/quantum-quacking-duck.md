@@ -1,0 +1,1 @@
+TLS now uses AWS-LC and prefers hybrid post-quantum key exchange (`X25519MLKEM768`), retaining classical fallback for compatibility. Building from source requires a native C/C++ toolchain; see the AWS-LC build prerequisites for your target.

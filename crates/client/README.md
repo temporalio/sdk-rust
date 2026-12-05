@@ -7,6 +7,17 @@ This crate provides a Rust client for interacting with the Temporal service. It 
 standalone to start and manage workflows, or together with the
 [`temporalio-sdk`](https://crates.io/crates/temporalio-sdk) crate to run workers.
 
+## TLS and source-build requirements
+
+TLS uses AWS-LC and prefers hybrid post-quantum `X25519MLKEM768` when supported by
+the server, with classical key exchange and TLS 1.2 fallback. Existing certificates
+remain supported. ML-DSA post-quantum certificates are also supported, but Temporal
+Cloud does not yet support them; post-quantum key exchange does not require them.
+
+**Building from source requires a native C/C++ toolchain**, including when this crate is
+used as a dependency. See the [AWS-LC build requirements](https://aws.github.io/aws-lc-rs/requirements/),
+including additional prerequisites for FIPS builds.
+
 ## Quick Start
 
 ### Connecting and Starting Workflows with Environment Configuration
