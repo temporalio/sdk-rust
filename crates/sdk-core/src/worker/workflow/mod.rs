@@ -2,6 +2,7 @@
 //! lion's share of the complexity in Core). See the `ARCHITECTURE.md` file in the repo root for
 //! a diagram of the internals.
 
+mod activation_order;
 mod driven_workflow;
 mod history_update;
 mod machines;
@@ -38,6 +39,7 @@ use crate::{
             history_update::HistoryPaginator,
             machines::MachineError,
             managed_run::RunUpdateAct,
+            streams::{StreamResolution, Streams},
             wft_extraction::{HistoryFetchReq, WFTExtractor, WFTStreamIn},
             wft_poller::validate_wft,
             workflow_stream::{LocalInput, LocalInputs, WFStream},
@@ -148,6 +150,8 @@ pub(crate) struct Workflows {
     default_versioning_behavior: Option<VersioningBehavior>,
     namespace_capabilities: Arc<NamespaceCapabilities>,
     shutdown_token: CancellationToken,
+    /// The Stream manager of the Worker. Shutdown waits for the appends of Workflows that ended.
+    streams: Arc<Streams>,
 }
 
 pub(crate) struct WorkflowBasics {
@@ -189,6 +193,8 @@ impl Workflows {
     ) -> Self {
         let (local_tx, local_rx) = unbounded_channel();
         let (fetch_tx, fetch_rx) = unbounded_channel();
+        let streams = Arc::new(Streams::new(&basics.worker_config, local_tx.clone()));
+        let processing_streams = streams.clone();
         let shutdown_tok = basics.shutdown_token.clone();
         let task_queue = basics.worker_config.task_queue.clone();
         let max_eager_activity_reservations_per_workflow_task = basics
@@ -250,6 +256,7 @@ impl Workflows {
                         extracted_wft_stream,
                         locals_stream,
                         local_activity_request_sink,
+                        processing_streams,
                     );
 
                     while let Some(output) = stream.next().await {
@@ -294,6 +301,7 @@ impl Workflows {
             default_versioning_behavior,
             namespace_capabilities,
             shutdown_token,
+            streams,
         }
     }
 
@@ -444,6 +452,7 @@ impl Workflows {
                             if let Some(record) = maybe_record_terminal_metric.take() {
                                 record(&run_metrics);
                             }
+                            self.streams.completion_accepted(run_id);
                             if response.reset_history_event_id > 0 {
                                 reset_last_started_to = Some(response.reset_history_event_id);
                             }
@@ -773,6 +782,9 @@ impl Workflows {
                 anyhow!("Error joining workflow processing thread: {as_str:?}")
             })?;
         }
+        // The runs are gone, so no new append starts. Each one that is still finishing waits up to
+        // its try deadline.
+        self.streams.wait_for_finishing().await;
         Ok(())
     }
 
@@ -1535,13 +1547,16 @@ impl ValidatedCompletion {
 }
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum LocalResolution {
     LocalActivity(LocalActivityResolution),
+    Stream(StreamResolution),
 }
 impl LocalResolution {
     fn seq(&self) -> u32 {
         match self {
             LocalResolution::LocalActivity(lar) => lar.seq,
+            LocalResolution::Stream(resolution) => resolution.seq,
         }
     }
 
@@ -1550,6 +1565,7 @@ impl LocalResolution {
             LocalResolution::LocalActivity(lar) => {
                 matches!(lar.result, LocalActivityExecutionResult::Cancelled(_))
             }
+            LocalResolution::Stream(_) => false,
         }
     }
 }
@@ -1646,6 +1662,7 @@ enum WFCommandVariant {
     UpdateResponse(UpdateResponse),
     ScheduleNexusOperation(ScheduleNexusOperation),
     RequestCancelNexusOperation(RequestCancelNexusOperation),
+    AppendToStream(AppendToStream),
 }
 
 impl TryFrom<WorkflowCommand> for WFCommand {
@@ -1707,6 +1724,7 @@ impl TryFrom<WorkflowCommand> for WFCommand {
             workflow_command::Variant::RequestCancelNexusOperation(s) => {
                 WFCommandVariant::RequestCancelNexusOperation(s)
             }
+            workflow_command::Variant::AppendToStream(s) => WFCommandVariant::AppendToStream(s),
         };
         Ok(Self {
             variant,
@@ -1777,11 +1795,16 @@ impl From<OutgoingJob> for WorkflowActivationJob {
 
 /// Errors thrown inside of workflow machines
 #[derive(thiserror::Error, Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) enum WFMachinesError {
     #[error("[TMPRL1100] Nondeterminism error: {0}")]
     Nondeterminism(String),
     #[error("Fatal error in workflow machines: {0}")]
     Fatal(String),
+    /// A Stream call that this Worker can't serve, or a Stream marker over its size limit. The
+    /// Workflow Task fails with this message as-is.
+    #[error("{0}")]
+    Stream(String),
 }
 
 /// Helper macro to create Nondeterminism errors
@@ -1816,7 +1839,7 @@ impl WFMachinesError {
     fn evict_reason(&self) -> EvictionReason {
         match self {
             WFMachinesError::Nondeterminism(_) => EvictionReason::Nondeterminism,
-            WFMachinesError::Fatal(_) => EvictionReason::Fatal,
+            WFMachinesError::Fatal(_) | WFMachinesError::Stream(_) => EvictionReason::Fatal,
         }
     }
 
@@ -1895,7 +1918,7 @@ impl LocalActivityRequestSink for LAReqSink {
 /// 3. random-seed-updates
 /// 4. signals/updates
 /// 5. all others
-/// 6. local activity resolutions
+/// 6. Stream and Local Activity results, in recorded activation order
 /// 7. queries
 /// 8. evictions
 ///
@@ -1934,6 +1957,7 @@ fn prepare_to_ship_activation(wfa: &mut WorkflowActivation) {
                 workflow_activation_job::Variant::SignalWorkflow(_) => 3,
                 workflow_activation_job::Variant::DoUpdate(_) => 3,
                 workflow_activation_job::Variant::ResolveActivity(ra) if ra.is_local => 5,
+                workflow_activation_job::Variant::ResolveStreamAppend(_) => 5,
                 // In principle we should never actually need to sort these with the others, since
                 // queries always get their own activation, but, maintaining the semantic is
                 // reasonable.
@@ -2073,6 +2097,11 @@ mod tests {
         let mut act = WorkflowActivation {
             jobs: vec![
                 WorkflowActivationJob {
+                    variant: Some(workflow_activation_job::Variant::ResolveStreamAppend(
+                        Default::default(),
+                    )),
+                },
+                WorkflowActivationJob {
                     variant: Some(workflow_activation_job::Variant::SignalWorkflow(
                         SignalWorkflow {
                             signal_name: "1".to_string(),
@@ -2132,6 +2161,7 @@ mod tests {
                 workflow_activation_job::Variant::SignalWorkflow(ref s2),
                 workflow_activation_job::Variant::FireTimer(_),
                 workflow_activation_job::Variant::ResolveActivity(_),
+                workflow_activation_job::Variant::ResolveStreamAppend(_),
             ] if s1.signal_name == "1" && s2.signal_name == "2"
         )
     }

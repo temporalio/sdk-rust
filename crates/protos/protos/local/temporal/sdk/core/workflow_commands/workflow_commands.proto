@@ -16,6 +16,7 @@ import "temporal/api/enums/v1/workflow.proto";
 import "temporal/api/failure/v1/message.proto";
 import "temporal/api/sdk/v1/user_metadata.proto";
 import "temporal/api/sdk/v1/event_group_marker.proto";
+import "temporal/api/sdk/v1/stream.proto";
 import "temporal/api/workflow/v1/message.proto";
 import "temporal/sdk/core/child_workflow/child_workflow.proto";
 import "temporal/sdk/core/nexus/nexus.proto";
@@ -55,6 +56,7 @@ message WorkflowCommand {
         UpdateResponse update_response = 20;
         ScheduleNexusOperation schedule_nexus_operation = 21;
         RequestCancelNexusOperation request_cancel_nexus_operation = 22;
+        AppendToStream append_to_stream = 23;
     }
 }
 
@@ -422,4 +424,35 @@ message ScheduleNexusOperation {
 message RequestCancelNexusOperation {
     // Lang's incremental sequence number as passed to `ScheduleNexusOperation`
     uint32 seq = 1;
+}
+
+// Appends Records to a Stream. Core writes them as the Workflow Producer of the run and gives
+// the result in a `ResolveStreamAppend` job.
+//
+// * Order. The appends to one Stream reach the Store one at a time, in command order.
+// * Store. A `stream` with no Store name uses the Stream runtime that the Worker has under the
+//   empty name. If the Worker has none, it uses the Worker's only runtime.
+// * Failures. An append that the Store refuses resolves with a failure. These fail the Workflow
+//   Task instead:
+//   - a `seq` or `stream` that isn't valid;
+//   - a Worker with no runtime for the Store;
+//   - a Store that is still unavailable at the heartbeat of the Workflow Task.
+// * Retries. When a Workflow Task fails or times out before History has the result of an append,
+//   its retry sends the append again.
+// * Replay. Core gives the result that History has for the `seq`, and doesn't make any Store
+//   call. A command for another Stream than the one in History is a nondeterminism error.
+// * End of the Workflow. After the command that ends the Workflow, lang gets no more results.
+//   Others can read the Stream, so once the server accepts that command, Core still sends each
+//   append that has no result. The appends of a Stream go in command order, with one try each
+//   that waits up to the try deadline, and a try with no final answer, or a fenced one, stops
+//   the later ones. A graceful Worker shutdown waits for them. History records no marker for
+//   them. This is best effort: if Core gets no answer to the completion, it sends none of them.
+// * Results nobody waits for. Before the end, lang must accept a result that it no longer waits
+//   for, such as the result of an append whose future Workflow code dropped.
+message AppendToStream {
+    // Lang's incremental sequence number for appends. It starts at 1.
+    uint32 seq = 1;
+    temporal.api.sdk.v1.StreamRef stream = 2;
+    // The bodies of the Records, one Record for each body.
+    repeated temporal.api.common.v1.Payload bodies = 3;
 }
