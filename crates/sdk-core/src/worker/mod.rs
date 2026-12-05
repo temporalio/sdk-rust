@@ -103,6 +103,7 @@ use temporalio_common::{
             namespace::v1::namespace_info::Capabilities as ApiNamespaceCapabilities,
             session::v1::{
                 MultiSessionOptions as ApiMultiSessionOptions,
+                SingleSessionOptions as ApiSingleSessionOptions,
                 WorkerSessionOptions as ApiWorkerSessionOptions, worker_session_options,
             },
             taskqueue::v1::{StickyExecutionAttributes, TaskQueue},
@@ -133,11 +134,28 @@ use {
 };
 
 /// Experimental options enabling activity polling on the workflow worker's sticky queue.
-/// Fixed-size activity slot suppliers need at least two slots, one for each queue. Custom suppliers
-/// are not supported yet.
+/// Fixed-size activity slot suppliers need at least two slots, one for each queue, or one for a
+/// single-session worker, which polls only its sticky queue. Custom suppliers are not supported yet.
 #[derive(Clone, Debug, Default, bon::Builder)]
 #[non_exhaustive]
-pub struct WorkerSessionOptions {}
+pub struct WorkerSessionOptions {
+    /// If set, the worker serves exactly one session and polls only for that session's work. If
+    /// unset, it may serve any number of sessions.
+    pub single_session: Option<SingleSessionOptions>,
+}
+
+/// Experimental: serve exactly one session for the worker's lifetime, including across process
+/// restarts with the same `stable_identity`. The server binds the worker to the first session
+/// that needs a worker and dispatches no other work to it, even after that session completes.
+#[derive(Clone, Debug, bon::Builder)]
+#[non_exhaustive]
+pub struct SingleSessionOptions {
+    /// Required, non-empty identity the server stores the binding under. Core also uses it as the
+    /// worker's sticky queue name, so it must differ from the task queue. Reuse it across restarts
+    /// of the same session, not across concurrently running workers.
+    #[builder(into)]
+    pub stable_identity: String,
+}
 
 /// Defines per-worker configuration options
 #[derive(Clone, bon::Builder)]
@@ -315,11 +333,30 @@ impl WorkerConfig {
     pub(crate) fn poll_session_options(&self) -> Option<ApiWorkerSessionOptions> {
         self.session_worker_options
             .as_ref()
-            .map(|_| ApiWorkerSessionOptions {
-                admission: Some(worker_session_options::Admission::MultiSession(
-                    ApiMultiSessionOptions {},
-                )),
+            .map(|options| ApiWorkerSessionOptions {
+                admission: Some(match &options.single_session {
+                    Some(single) => {
+                        worker_session_options::Admission::SingleSession(ApiSingleSessionOptions {
+                            stable_identity: single.stable_identity.clone(),
+                        })
+                    }
+                    None => {
+                        worker_session_options::Admission::MultiSession(ApiMultiSessionOptions {})
+                    }
+                }),
             })
+    }
+
+    pub(crate) fn is_single_session(&self) -> bool {
+        self.session_worker_options
+            .as_ref()
+            .is_some_and(|options| options.single_session.is_some())
+    }
+
+    pub(crate) fn is_multi_session(&self) -> bool {
+        self.session_worker_options
+            .as_ref()
+            .is_some_and(|options| options.single_session.is_none())
     }
 
     /// Returns true if the configuration specifies we should fail a workflow on a certain error
@@ -375,19 +412,54 @@ impl<S: worker_config_builder::IsComplete> WorkerConfigBuilder<S> {
         {
             return Err("`session_worker_options` requires workflows, remote activities, and a nonzero workflow cache".to_string());
         }
-        // The server does not support worker versioning for multi-session workers yet, and would
-        // reject every poll.
+        // The server does not support worker versioning for multi-session workers yet, nor legacy
+        // build-ID versioning for single-session workers, and would reject every poll.
         let uses_worker_versioning = match &config.versioning_strategy {
             WorkerVersioningStrategy::None { .. } => false,
             WorkerVersioningStrategy::WorkerDeploymentBased(d) => d.use_worker_versioning,
             WorkerVersioningStrategy::LegacyBuildIdBased { .. } => true,
         };
-        if config.session_worker_options.is_some() && uses_worker_versioning {
-            return Err("Session workers do not support worker versioning yet".to_string());
+        if config.is_multi_session() && uses_worker_versioning {
+            return Err("Multi-session workers do not support worker versioning yet".to_string());
+        }
+        if config.is_single_session() && config.versioning_strategy.uses_build_id_based() {
+            return Err(
+                "Single-session workers do not support legacy build-ID versioning".to_string(),
+            );
+        }
+        // The server fails every workflow task of an auto-upgrade workflow bound to a
+        // single-session worker, since the binding keeps it from moving to a new version.
+        if config.is_single_session()
+            && config.versioning_strategy.default_versioning_behavior()
+                == Some(VersioningBehavior::AutoUpgrade)
+        {
+            return Err(
+                "Single-session workers cannot default to auto-upgrade versioning; use pinned"
+                    .to_string(),
+            );
+        }
+        // Nexus tasks come from the shared task queue, which a single-session worker must not poll.
+        if config.is_single_session() && task_types.enable_nexus {
+            return Err("Single-session workers cannot poll for Nexus tasks".to_string());
         }
 
         if let Some(b) = config.workflow_task_poller_behavior {
             b.validate()?;
+        }
+        if let Some(single) = config
+            .session_worker_options
+            .as_ref()
+            .and_then(|options| options.single_session.as_ref())
+        {
+            if single.stable_identity.is_empty() {
+                return Err("Single-session stable_identity must be non-empty".to_string());
+            }
+            // The server rejects a sticky queue with the same name as the normal task queue.
+            if single.stable_identity == config.task_queue {
+                return Err(
+                    "Single-session stable_identity must differ from the task queue".to_string(),
+                );
+            }
         }
         if let Some(b) = config.activity_task_poller_behavior {
             b.validate()?;
@@ -426,7 +498,9 @@ impl<S: worker_config_builder::IsComplete> WorkerConfigBuilder<S> {
                         .to_string(),
                 );
             }
-            if matches!(config.workflow_task_poller_behavior, Some(PollerBehavior::SimpleMaximum(u)) if u < 2)
+            // A single-session worker has no normal workflow poller to pair with its sticky one.
+            if !config.is_single_session()
+                && matches!(config.workflow_task_poller_behavior, Some(PollerBehavior::SimpleMaximum(u)) if u < 2)
             {
                 return Err("`max_cached_workflows` > 0 requires `workflow_task_poller_behavior` to be at least 2".to_string());
             }
@@ -785,12 +859,14 @@ impl Worker {
         shared_namespace_worker: bool,
     ) -> Result<Worker, anyhow::Error> {
         let worker_instance_key = client.worker_instance_key();
-        // The server requires a multi-session worker's sticky queue to be named after its
-        // worker instance key, which it receives on every poll.
-        let sticky_queue_name = if config.session_worker_options.is_some() {
-            Some(worker_instance_key.to_string())
-        } else {
-            sticky_queue_name
+        // The server requires a session worker's sticky queue to be named after its stable
+        // identity (single-session) or its worker instance key (multi-session).
+        let sticky_queue_name = match &config.session_worker_options {
+            Some(options) => Some(match &options.single_session {
+                Some(single) => single.stable_identity.clone(),
+                None => worker_instance_key.to_string(),
+            }),
+            None => sticky_queue_name,
         };
         let (metrics, meter) = if let Some(wt) = worker_telemetry.as_ref() {
             (
@@ -949,6 +1025,7 @@ impl Worker {
 
         let client_worker_registrator = Arc::new(ClientWorkerRegistrator {
             worker_instance_key,
+            accepts_eager_workflows: !config.is_single_session(),
             slot_provider: provider,
             heartbeat_manager: worker_heartbeat,
             cancel_activity_slot: cancel_activity_slot.clone(),
@@ -2267,6 +2344,7 @@ impl WorkerVersioningStrategy {
 
 struct ClientWorkerRegistrator {
     worker_instance_key: Uuid,
+    accepts_eager_workflows: bool,
     slot_provider: SlotProvider,
     heartbeat_manager: Option<WorkerHeartbeatManager>,
     /// Slot filled by the deferred poller build with the activity cancellation callback. Shared
@@ -2287,6 +2365,10 @@ impl ClientWorker for ClientWorkerRegistrator {
     }
 
     fn try_reserve_wft_slot(&self) -> Option<Box<dyn SlotTrait + Send>> {
+        // Eager workflow starts would bypass the server's single-session binding.
+        if !self.accepts_eager_workflows {
+            return None;
+        }
         self.slot_provider.try_reserve_wft_slot()
     }
 
@@ -2612,14 +2694,16 @@ pub(crate) fn validate_session_heartbeats(
     config: &WorkerConfig,
     heartbeat_interval: Option<Duration>,
 ) -> Result<(), anyhow::Error> {
-    if config.session_worker_options.is_some() && heartbeat_interval.is_none() {
+    // A single-session worker's binding never moves, so it does not need them.
+    if config.is_multi_session() && heartbeat_interval.is_none() {
         bail!("Session workers require worker heartbeats; set a runtime heartbeat interval");
     }
     Ok(())
 }
 
-/// Session workers need an activity slot for each queue they poll. This checks the supplier itself,
-/// so it covers `max_outstanding_activities` and fixed-size suppliers configured through a tuner.
+/// Session workers need an activity slot for each queue they poll: two, or one for a single-session
+/// worker. This checks the supplier itself, so it covers `max_outstanding_activities` and
+/// fixed-size suppliers configured through a tuner.
 fn validate_session_activity_slots(
     config: &WorkerConfig,
     tuner: &(dyn WorkerTuner + Send + Sync),
@@ -2627,10 +2711,11 @@ fn validate_session_activity_slots(
     if config.session_worker_options.is_none() {
         return Ok(());
     }
+    let required = if config.is_single_session() { 1 } else { 2 };
     if let Some(slots) = tuner.activity_task_slot_supplier().available_slots()
-        && slots < 2
+        && slots < required
     {
-        bail!("Session workers need at least 2 activity slots, but the supplier has {slots}");
+        bail!("This session worker needs at least {required} activity slots, but has {slots}");
     }
     Ok(())
 }
@@ -2694,6 +2779,7 @@ mod tests {
         /// Session options sent on the polls; every poll sends the same ones.
         session_options: Option<ApiWorkerSessionOptions>,
         heartbeat_session_options: Option<ApiWorkerSessionOptions>,
+        accepts_eager_workflows: bool,
     }
 
     /// Starts a worker with `session_options` against a mock server that never answers, records its
@@ -2758,6 +2844,8 @@ mod tests {
             .clone();
         worker.mark_started();
         let heartbeat_session_options = heartbeat().unwrap().session_options;
+        let registrator = &worker.client_worker_registrator;
+        let accepts_eager_workflows = registrator.try_reserve_wft_slot().is_some();
         let polling = tokio::spawn({
             let worker = worker.clone();
             async move {
@@ -2809,24 +2897,35 @@ mod tests {
             workflow_queues: queues("workflow"),
             session_options,
             heartbeat_session_options,
+            accepts_eager_workflows,
         }
     }
 
-    /// Which queues each kind of worker polls, and the session options it sends on polls and
-    /// heartbeats. Queues are sorted, `None` is the normal queue, and [KEY] is the worker's instance
-    /// key.
+    /// Which queues each kind of worker polls, the session options it sends on polls and heartbeats,
+    /// and whether it accepts eager workflow starts. Queues are sorted, `None` is the normal queue,
+    /// and [KEY] is the worker's instance key.
     #[rstest::rstest]
     #[case::non_session_polls_activities_only_on_normal_queue(
         None,
         [None, None],
         [None, Some("default-sticky")],
-        None
+        None,
+        true
     )]
     #[case::multi_session_polls_activities_on_instance_key_queue(
         Some(WorkerSessionOptions::default()),
         [None, Some(KEY)],
         [None, Some(KEY)],
-        Some(multi_session_options())
+        Some(multi_session_options()),
+        true
+    )]
+    // Eager workflow starts would bypass the server's single-session binding.
+    #[case::single_session_polls_only_stable_identity_queue(
+        Some(single_session("ACS-123")),
+        [Some("ACS-123"); 2],
+        [Some("ACS-123"); 2],
+        Some(single_session_options("ACS-123")),
+        false
     )]
     #[tokio::test]
     async fn worker_polls_queues_for_session_mode(
@@ -2834,6 +2933,7 @@ mod tests {
         #[case] activity_queues: [Option<&str>; 2],
         #[case] workflow_queues: [Option<&str>; 2],
         #[case] sent_session_options: Option<ApiWorkerSessionOptions>,
+        #[case] accepts_eager_workflows: bool,
     ) {
         let polls = record_polls(session_options).await;
         assert_eq!(
@@ -2846,6 +2946,17 @@ mod tests {
         );
         assert_eq!(polls.session_options, sent_session_options);
         assert_eq!(polls.heartbeat_session_options, sent_session_options);
+        assert_eq!(polls.accepts_eager_workflows, accepts_eager_workflows);
+    }
+
+    fn single_session_options(stable_identity: &str) -> ApiWorkerSessionOptions {
+        ApiWorkerSessionOptions {
+            admission: Some(worker_session_options::Admission::SingleSession(
+                ApiSingleSessionOptions {
+                    stable_identity: stable_identity.to_owned(),
+                },
+            )),
+        }
     }
 
     fn multi_session_options() -> ApiWorkerSessionOptions {
@@ -2964,7 +3075,7 @@ mod tests {
         )),
         true
     )]
-    #[case::deployment_versioning(deployment_versioning(), false)]
+    #[case::deployment_versioning(deployment_versioning(None), false)]
     #[case::legacy_build_id(legacy_build_id_versioning(), false)]
     fn multi_session_worker_rejects_worker_versioning(
         #[case] versioning: WorkerVersioningStrategy,
@@ -2980,7 +3091,7 @@ mod tests {
             .build();
         assert_eq!(
             result.err().as_deref(),
-            (!valid).then_some("Session workers do not support worker versioning yet")
+            (!valid).then_some("Multi-session workers do not support worker versioning yet")
         );
     }
 
@@ -2990,7 +3101,9 @@ mod tests {
         }
     }
 
-    fn deployment_versioning() -> WorkerVersioningStrategy {
+    fn deployment_versioning(
+        default_behavior: Option<VersioningBehavior>,
+    ) -> WorkerVersioningStrategy {
         WorkerVersioningStrategy::WorkerDeploymentBased(
             WorkerDeploymentOptions::new(
                 WorkerDeploymentVersion::builder()
@@ -2999,6 +3112,7 @@ mod tests {
                     .build(),
             )
             .use_worker_versioning(true)
+            .maybe_default_versioning_behavior(default_behavior.map(Into::into))
             .build(),
         )
     }
@@ -3006,6 +3120,7 @@ mod tests {
     #[rstest::rstest]
     #[case::one_fixed_slot(Some(WorkerSessionOptions::default()), 1, false)]
     #[case::two_fixed_slots(Some(WorkerSessionOptions::default()), 2, true)]
+    #[case::single_session_one_fixed_slot(Some(single_session("identity")), 1, true)]
     #[case::not_a_session_worker(None, 1, true)]
     fn session_worker_requires_activity_slot_per_queue(
         #[case] session_options: Option<WorkerSessionOptions>,
@@ -3027,6 +3142,7 @@ mod tests {
         true
     )]
     #[case::no_session_without_heartbeats(None, None, true)]
+    #[case::single_session_without_heartbeats(Some(single_session("identity")), None, true)]
     fn multi_session_worker_requires_heartbeats(
         #[case] session_options: Option<WorkerSessionOptions>,
         #[case] heartbeat_interval: Option<Duration>,
@@ -3050,6 +3166,60 @@ mod tests {
             .maybe_session_worker_options(session_options)
             .build()
             .unwrap()
+    }
+
+    fn single_session(stable_identity: &str) -> WorkerSessionOptions {
+        WorkerSessionOptions::builder()
+            .single_session(
+                SingleSessionOptions::builder()
+                    .stable_identity(stable_identity)
+                    .build(),
+            )
+            .build()
+    }
+
+    /// The versioning cases verify current server limitations for single-session workers; remove
+    /// them once the server supports these modes.
+    #[rstest::rstest]
+    #[case::empty_stable_identity(single_session(""), deployment_versioning(None), false, false)]
+    #[case::identity_is_task_queue(
+        single_session("queue"),
+        deployment_versioning(None),
+        false,
+        false
+    )]
+    #[case::nexus(single_session("id"), deployment_versioning(None), true, false)]
+    #[case::auto_upgrade_default(
+        single_session("id"),
+        deployment_versioning(Some(VersioningBehavior::AutoUpgrade)),
+        false,
+        false
+    )]
+    #[case::legacy_build_id(single_session("id"), legacy_build_id_versioning(), false, false)]
+    #[case::pinned_default(
+        single_session("id"),
+        deployment_versioning(Some(VersioningBehavior::Pinned)),
+        false,
+        true
+    )]
+    fn single_session_worker_rejects_unsupported_config(
+        #[case] session_options: WorkerSessionOptions,
+        #[case] versioning: WorkerVersioningStrategy,
+        #[case] enable_nexus: bool,
+        #[case] valid: bool,
+    ) {
+        let result = WorkerConfig::builder()
+            .namespace("default")
+            .task_queue("queue")
+            .versioning_strategy(versioning)
+            .task_types(WorkerTaskTypes {
+                enable_nexus,
+                ..WorkerTaskTypes::all()
+            })
+            .max_cached_workflows(2_usize)
+            .session_worker_options(session_options)
+            .build();
+        assert_eq!(result.is_ok(), valid, "{:?}", result.err());
     }
 
     fn default_versioning_strategy() -> WorkerVersioningStrategy {

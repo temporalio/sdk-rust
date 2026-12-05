@@ -38,6 +38,43 @@ pub(crate) fn make_activity_poller(
         .max_worker_activities_per_second
         .map(|rate| Arc::new(PollRateLimiter::new(rate)));
     let act_metrics = metrics.with_new_attrs([activity_poller()]);
+    let single_session = config.is_single_session();
+    let sticky_poller = sticky_queue.map(|sqn| {
+        let sticky_metrics = metrics.with_new_attrs([activity_sticky_poller()]);
+        LongPollBuffer::new_activity_task(
+            client.clone(),
+            config.task_queue.clone(),
+            Some(sqn.to_owned()),
+            if single_session {
+                effective_behavior
+            } else {
+                sticky_poller_behavior(
+                    effective_behavior,
+                    ACTIVITY_NONSTICKY_TO_STICKY_POLL_RATIO,
+                    true,
+                )
+            },
+            act_slots.clone().into_sticky(),
+            shutdown_token.child_token(),
+            Some(move |np| sticky_metrics.record_num_pollers(np)),
+            ActivityTaskOptions {
+                rate_limiter: rate_limiter.clone(),
+                // The server keeps a separate rate limit for each queue, set by that queue's polls.
+                // This sticky queue is this worker's own, so the task-queue-wide limit only goes
+                // on normal polls.
+                max_tps: None,
+                poller_shared: poller_shared.clone(),
+                session_options: config.poll_session_options(),
+            },
+            sticky_heartbeat_state,
+            capabilities.clone(),
+        )
+    });
+    if single_session {
+        // A single-session worker polls only its sticky queue.
+        let sticky_poller = sticky_poller.expect("single-session workers have a sticky queue");
+        return StickyTaskPoller::new(sticky_poller, None);
+    }
     let normal_poller = LongPollBuffer::new_activity_task(
         client.clone(),
         config.task_queue.clone(),
@@ -55,41 +92,14 @@ pub(crate) fn make_activity_poller(
         shutdown_token.child_token(),
         Some(move |np| act_metrics.record_num_pollers(np)),
         ActivityTaskOptions {
-            rate_limiter: rate_limiter.clone(),
+            rate_limiter,
             max_tps: config.max_task_queue_activities_per_second,
-            poller_shared: poller_shared.clone(),
+            poller_shared,
             session_options: config.poll_session_options(),
         },
         heartbeat_state,
-        capabilities.clone(),
+        capabilities,
     );
-    let sticky_poller = sticky_queue.map(|sqn| {
-        let sticky_metrics = metrics.with_new_attrs([activity_sticky_poller()]);
-        LongPollBuffer::new_activity_task(
-            client.clone(),
-            config.task_queue.clone(),
-            Some(sqn.to_owned()),
-            sticky_poller_behavior(
-                effective_behavior,
-                ACTIVITY_NONSTICKY_TO_STICKY_POLL_RATIO,
-                true,
-            ),
-            act_slots.clone().into_sticky(),
-            shutdown_token.child_token(),
-            Some(move |np| sticky_metrics.record_num_pollers(np)),
-            ActivityTaskOptions {
-                rate_limiter,
-                // The server keeps a separate rate limit for each queue, set by that queue's polls.
-                // This sticky queue is this worker's own, so the task-queue-wide limit only goes
-                // on normal polls.
-                max_tps: None,
-                poller_shared,
-                session_options: config.poll_session_options(),
-            },
-            sticky_heartbeat_state,
-            capabilities,
-        )
-    });
     StickyTaskPoller::new(normal_poller, sticky_poller)
 }
 
