@@ -174,6 +174,9 @@ struct StartOpts {
     chunking_off: bool,
     /// The number of Workflow Task failures that the test expects.
     fails: usize,
+    /// The mock server answers `NotFound` to each completion with `CompleteWorkflowExecution`, and
+    /// writes no event for it.
+    reject_last: bool,
     configure: fn(&mut WorkerConfig),
 }
 
@@ -189,6 +192,7 @@ impl StartOpts {
             replay: false,
             chunking_off: false,
             fails: 0,
+            reject_last: false,
             configure: |_| {},
         }
     }
@@ -218,6 +222,7 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
         replay,
         mut chunking_off,
         fails,
+        reject_last,
         configure,
     } = opts;
     let sent = Arc::new(Mutex::new(vec![]));
@@ -247,6 +252,10 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
     let (kept, written) = (sent.clone(), history.clone());
     let complete = move |completion: &WorkflowTaskCompletion| {
         kept.lock().push(completion.clone());
+        let last = CommandType::CompleteWorkflowExecution;
+        if reject_last && command_types(completion).contains(&last) {
+            return Err(tonic::Status::not_found("Workflow Task not found"));
+        }
         let number = kept.lock().len();
         let mut history = written.lock();
         write(&mut history, completion);
@@ -1048,6 +1057,7 @@ async fn the_last_command_of_a_workflow_finishes_each_append_with_no_result(#[ca
         assert_eq!(bodies, expected, "{id}");
     }
 
+    let requests = store.requests().len();
     let mut number = 0;
     let replayed = run
         .replay(|_| {
@@ -1056,6 +1066,7 @@ async fn the_last_command_of_a_workflow_finishes_each_append_with_no_result(#[ca
         })
         .await;
     assert_eq!(replayed, live, "{ending:?}");
+    assert_eq!(store.requests().len(), requests, "{ending:?}");
 }
 
 /// Returns the Streams that the Store got a request for, in order, each one once.
@@ -1070,6 +1081,52 @@ fn calls_at(store: &MemoryStore) -> Vec<String> {
 
 fn written(store: &MemoryStore, call: &EndingCall) -> bool {
     !store.records(&call.stream).is_empty()
+}
+
+// The server can refuse the completion with the last command. Then the Workflow didn't end, so no
+// append of that completion may write, and the run is evicted like after any other refusal.
+#[tokio::test]
+async fn a_refused_last_completion_finishes_no_append() {
+    let store = store(&["a", "b"]).await;
+    store.hold_stream("a");
+    store.hold_stream("b");
+    let mut opts = StartOpts::new(&store);
+    opts.reject_last = true;
+    opts.configure = long_try_deadline;
+    let run = start(history(Duration::from_secs(60)), opts);
+    let worker = &run.worker;
+    let init = worker.poll_workflow_activation().await.unwrap();
+    let commands = vec![append(1, "a"), local_activity(1)];
+    let completion = WorkflowActivationCompletion::from_cmds(init.run_id.clone(), commands);
+    worker
+        .complete_workflow_activation(completion)
+        .await
+        .unwrap();
+    let local = worker.poll_activity_task().await.unwrap();
+    wait_until(|| store.requests().len() == 1).await;
+    let result = ActivityTaskCompletion {
+        task_token: local.task_token,
+        result: Some(ActivityExecutionResult::ok(vec![1].into())),
+    };
+    worker.complete_activity_task(result).await.unwrap();
+    let second = worker.poll_workflow_activation().await.unwrap();
+    // Append 1 runs, append 2 waits behind it, and append 3 comes with the last command.
+    let commands = vec![append(2, "a"), append(3, "b"), complete()];
+    let completion = WorkflowActivationCompletion::from_cmds(second.run_id.clone(), commands);
+    worker
+        .complete_workflow_activation(completion)
+        .await
+        .unwrap();
+    let (jobs, evicted) = drive_until_evicted(worker, |_| vec![]).await;
+    assert_eq!(evicted, Some(EvictionReason::TaskNotFound), "{jobs:?}");
+    store.release_stream("a");
+    store.release_stream("b");
+    worker.drain_pollers_and_shutdown_ref().await;
+    // Nothing outside Core shows that an append stopped, so give one that still runs time to write.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(calls_at(&store), ["a"]);
+    assert!(store.records("a").is_empty());
+    assert!(store.records("b").is_empty());
 }
 
 /// An append that waits at a hold of the Store must not count as a try with no answer.
