@@ -291,6 +291,7 @@ impl Writing {
             store: data.stream.store.clone(),
             activation_index: 0,
             result: Some(result),
+            before_local_activity: None,
         };
         TransitionResult::ok([], StoreResultReady(entry))
     }
@@ -450,6 +451,17 @@ impl StreamAppendMachine {
         self.on_event_mut(StreamAppendMachineEvents::StoreResult(result))
             .expect("A running append takes its Store result");
         true
+    }
+
+    /// Returns the `seq` of the Local Activity result that History puts the result of a replayed
+    /// append right before, if any.
+    pub(crate) fn recorded_before_local_activity(&self) -> Option<u32> {
+        match self.state() {
+            StreamAppendMachineState::RecordedResult(RecordedResult(entry)) => {
+                entry.before_local_activity
+            }
+            _ => None,
+        }
     }
 
     /// Returns the job that gives Workflow code the result, in the activation with the index

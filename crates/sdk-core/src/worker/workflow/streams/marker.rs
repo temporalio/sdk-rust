@@ -223,6 +223,7 @@ mod tests {
             stream_id: stream_id.to_string(),
             store: "redis".to_string(),
             activation_index: 1,
+            before_local_activity: None,
             result: Some(result),
         };
         let origin = StreamAppendOrigin {
@@ -234,9 +235,11 @@ mod tests {
                 nanos: 500,
             }),
         };
+        let mut first = entry(3, "orders", appended);
+        first.before_local_activity = Some(2);
         let marker = StreamAppendMarkerData {
             pending_origin: Some(origin),
-            appends: vec![entry(3, "orders", appended), entry(4, "audit", failed)],
+            appends: vec![first, entry(4, "audit", failed)],
         };
 
         let details = marker_details(&marker).unwrap();
@@ -249,6 +252,7 @@ mod tests {
         assert_eq!(data.metadata, encoding("json/plain"));
         let json = [
             r#"{"appends":[{"seq":3,"stream_id":"orders","store":"redis","activation_index":1,"#,
+            r#""before_local_activity":2,"#,
             r#""result":{"appended":{"first_offset":"AAAAAAAAACo=","#,
             r#""last_offset":"AAAAAAAAACs="}}},"#,
             r#"{"seq":4,"stream_id":"audit","store":"redis","activation_index":1,"#,
@@ -274,6 +278,7 @@ mod tests {
                 stream_id: "s".to_string(),
                 store: "redis".to_string(),
                 activation_index: 0,
+                before_local_activity: None,
                 result: Some(stream_append_result::Result::Failure(StreamFailure {
                     reason: "STREAM_ERROR_REASON_INVALID_ARGUMENT".to_string(),
                     message: "x".repeat(message),
@@ -333,6 +338,7 @@ mod tests {
                 stream_id: "é\n\"".into(),
                 store: "mem".into(),
                 activation_index: MAX_ACTIVATION,
+                before_local_activity: None,
                 result: Some(stream_append_result::Result::Appended(
                     StreamAppendOffsets {
                         first_offset: vec![],

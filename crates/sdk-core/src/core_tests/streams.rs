@@ -406,6 +406,7 @@ fn appended(seq: u32, id: &str, offset: Vec<u8>, activation: u64) -> StreamAppen
         stream_id: id.to_string(),
         store: STORE.to_string(),
         activation_index: activation,
+        before_local_activity: None,
         result: Some(stream_append_result::Result::Appended(offsets)),
     }
 }
@@ -1741,8 +1742,9 @@ async fn a_stream_result_goes_before_a_local_activity_result_of_its_activation(
     assert_eq!(with_events(&run.replay(workflow).await), live);
 }
 
-/// The kind of a call of a first run that [`replay_calls`] replays. In one activation the first
-/// run gave the results of appends before those of Local Activities.
+/// The kind of a call of a first run that [`replay_calls`] replays. Its markers record no place
+/// for an append result, so in one activation the first run gave the results of Local Activities
+/// before those of appends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
     Append,
@@ -1762,13 +1764,14 @@ struct Call {
 }
 
 /// Returns the seqs of the results of each activation of the first run of `calls`, in the order
-/// of its jobs.
+/// of its jobs. The markers of the test record no place for a Stream result, so it comes after the
+/// Local Activity results of its activation.
 fn first_run(calls: &[Call]) -> Vec<Vec<u32>> {
     let mut results: Vec<(u64, Kind, u32)> = (1..)
         .zip(calls)
         .map(|(seq, call)| (call.activation, call.kind, seq))
         .collect();
-    results.sort_unstable();
+    results.sort_unstable_by_key(|(at, kind, seq)| (*at, *kind == Kind::Append, *seq));
     let activations = results.chunk_by(|a, b| a.0 == b.0);
     activations
         .map(|results| results.iter().map(|result| result.2).collect())
@@ -1899,7 +1902,7 @@ async fn stream_markers_preserve_recorded_result_groups() {
             1 => (false, 0, vec![(append, 0, None), (local, 1, None)]),
             2 => (true, 1, vec![(append, 0, None), (local, 1, None)]),
             // Workflow code makes Local Activity 4 at the result of call 1, and the first run got
-            // its result after the one of append 2, in one activation after the one of append 3.
+            // its result before the one of append 2, in one activation after the one of append 3.
             3 => (
                 true,
                 1,
@@ -1911,7 +1914,7 @@ async fn stream_markers_preserve_recorded_result_groups() {
                 ],
             ),
             // Workflow code makes append 4 at the result of call 1, and the first run got its
-            // result before the one of Local Activity 2, in one activation after the one of
+            // result after the one of Local Activity 2, in one activation after the one of
             // Local Activity 3.
             4 => (
                 true,

@@ -163,6 +163,7 @@ mod tests {
                 stream_id: "s".to_string(),
                 store: "mem".to_string(),
                 activation_index: 0,
+                before_local_activity: None,
                 result: Some(stream_append_result::Result::Appended(
                     StreamAppendOffsets {
                         first_offset: vec![1],
