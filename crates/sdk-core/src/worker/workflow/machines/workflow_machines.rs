@@ -1929,7 +1929,7 @@ impl WorkflowMachines {
         // Wipe out any pending / executing local activity data since we're about to terminate
         // and there's nothing to be done with them.
         self.local_activity_data.indicate_terminating();
-        self.streams.stop();
+        self.streams.finish();
     }
 
     /// Add a new command/machines for that command to the current workflow task

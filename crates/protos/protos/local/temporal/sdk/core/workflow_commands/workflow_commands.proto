@@ -441,8 +441,14 @@ message RequestCancelNexusOperation {
 //   its retry sends the append again.
 // * Replay. Core gives the result that History has for the `seq`, and doesn't make any Store
 //   call. A command for another Stream than the one in History is a nondeterminism error.
-// * End of the Workflow. The command that ends the Workflow drops the appends that have no result
-//   yet. Lang must also accept a result that it no longer waits for.
+// * End of the Workflow. After the command that ends the Workflow, lang gets no more results.
+//   Others can read the Stream, so once the server accepts that command, Core still sends each
+//   append that has no result. The appends of a Stream go in command order, with one try each
+//   that waits up to the try deadline, and a try with no final answer, or a fenced one, stops
+//   the later ones. A graceful Worker shutdown waits for them. History records no marker for
+//   them. This is best effort: if Core gets no answer to the completion, it sends none of them.
+// * Results nobody waits for. Before the end, lang must accept a result that it no longer waits
+//   for, such as the result of an append whose future Workflow code dropped.
 message AppendToStream {
     // Lang's incremental sequence number for appends. It starts at 1.
     uint32 seq = 1;

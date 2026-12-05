@@ -7,7 +7,7 @@
 
 use super::{
     MAX_STORE_NAME_BYTES, StreamRuntimes, TaskState, WorkflowTask,
-    manager::{Outcome, Request, StreamResolution},
+    manager::{Chain, Outcome, Request, StreamResolution},
     marker::PeekedMarker,
 };
 use crate::worker::workflow::{
@@ -93,7 +93,8 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     /// The ids of the run. Each append adds the Workflow Task in which it started.
     producer: WorkflowProducer,
     runtimes: StreamRuntimes,
-    /// True once a command ended the Workflow. The run then starts no call and gives no result.
+    /// True once a command ended the Workflow or Core evicts the run. The run then starts no call
+    /// and gives no result.
     stopped: bool,
     task: TaskState,
     /// The appends whose result Workflow code doesn't have yet, by seq.
@@ -112,7 +113,8 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     marker: StreamAppendMarkerData,
     /// True once the current Workflow Task has a Stream marker.
     marked: bool,
-    /// The calls to start and to stop, until the run gives them to the manager.
+    /// The calls to start and to stop, and the appends to finish, until the run gives them to the
+    /// manager.
     requests: Vec<Request>,
 }
 
@@ -333,11 +335,54 @@ impl WorkflowStreamState {
         Ok(())
     }
 
-    /// Drops each call that has no result, because a command ended the Workflow. Core drops a
-    /// running Local Activity in the same way. The results that Workflow code got before stay in
-    /// their markers.
+    /// Hands each append that has no result to the manager to finish, because a command ended the
+    /// Workflow. Others can read the Stream, so once the server accepts that command, Core still
+    /// writes those Records, the appends of each Stream one at a time in command order. Workflow
+    /// code gets no result and History records no marker for them, as for a Local Activity that
+    /// is still running at the end.
+    pub(crate) fn finish(&mut self) {
+        // A call that Core didn't send yet goes into its chain instead.
+        let mut unsent = HashMap::new();
+        for request in std::mem::take(&mut self.requests) {
+            match request {
+                Request::Run(call) => {
+                    unsent.insert(call.call_id, call);
+                }
+                other => self.requests.push(other),
+            }
+        }
+        let mut chains = vec![];
+        for (_, calls) in self.queues.drain() {
+            let mut chain = Chain::default();
+            for CallKey::Append(seq) in calls {
+                let Some(append) = self.appends.get_mut(&seq) else {
+                    continue;
+                };
+                match append.call_id() {
+                    Some(call_id) => match unsent.remove(&call_id) {
+                        Some(call) => chain.queued.push(call),
+                        None => chain.running = Some(call_id),
+                    },
+                    None => chain.queued.extend(append.start(&self.producer)),
+                }
+            }
+            chains.push(chain);
+        }
+        debug_assert!(unsent.is_empty(), "Each unsent call is the head of a queue");
+        if !chains.is_empty() {
+            self.requests.push(Request::Finish(chains));
+        }
+        self.appends.clear();
+        self.stopped = true;
+        self.done.clear();
+    }
+
+    /// Drops each call that has no result, because Core evicts the run and another run replays it.
+    /// The other run sends those appends again, as the same requests if a marker recorded the
+    /// Workflow Task that started them.
     pub(crate) fn stop(&mut self) {
-        // A call that Core didn't send yet must not start.
+        // A call that Core didn't send yet must not start, and a finish doesn't go either, because
+        // the other run sends those appends.
         self.requests
             .retain(|request| matches!(request, Request::Stop(_)));
         let running = std::mem::take(&mut self.appends)
@@ -682,6 +727,7 @@ mod tests {
                         ..
                     }) => (CallKey::Append(seq), r.r#ref, r.producer),
                     Request::Stop(_) => return "stop".to_string(),
+                    Request::Finish(_) => return "finish".to_string(),
                 };
                 let Some(Kind::Workflow(workflow)) = producer.unwrap().kind else {
                     panic!("{call} has no Workflow Producer");
@@ -700,7 +746,7 @@ mod tests {
         (calls.take_requests().into_iter())
             .map(|request| match request {
                 Request::Run(call) => (call.seq, call.store),
-                Request::Stop(_) => panic!("Nothing stops"),
+                Request::Stop(_) | Request::Finish(_) => panic!("Nothing stops"),
             })
             .collect()
     }
@@ -745,12 +791,17 @@ mod tests {
         )
     }
 
-    /// Moves the calls that the run starts into `in_flight`, and drops the ones that it stops.
+    /// Moves the calls that the run starts into `in_flight`, and drops the ones that it stops or
+    /// hands over to finish.
     fn dispatch(calls: &mut TestCalls, in_flight: &mut Vec<Call>) {
         for request in calls.take_requests() {
             match request {
                 Request::Run(call) => in_flight.push(call),
                 Request::Stop(call_id) => in_flight.retain(|call| call.call_id != call_id),
+                Request::Finish(chains) => {
+                    let running: Vec<_> = chains.iter().filter_map(|c| c.running).collect();
+                    in_flight.retain(|call| !running.contains(&call.call_id));
+                }
             }
         }
     }
@@ -939,7 +990,7 @@ mod tests {
                 match command {
                     Command::Append(append) => self.calls.append(append.clone())?,
                     Command::Terminal => {
-                        self.calls.stop();
+                        self.calls.finish();
                         self.ended = true;
                     }
                 }
@@ -1036,7 +1087,7 @@ mod tests {
         heartbeats: usize,
         failed_tasks: usize,
         /// The last commands that Workflow code sent while a call had no result in a marker.
-        dropped: usize,
+        ended_with_open_calls: usize,
         /// The commands with a Stream id or a Store name out of range.
         invalid: usize,
         bad_seqs: usize,
@@ -1197,7 +1248,7 @@ mod tests {
                         self.unresolved.insert(CallKey::Append(append.seq));
                     }
                     Command::Terminal => {
-                        self.seen.dropped += usize::from(!self.unresolved.is_empty());
+                        self.seen.ended_with_open_calls += usize::from(!self.unresolved.is_empty());
                         self.unresolved.clear();
                     }
                 }
@@ -1421,11 +1472,17 @@ mod tests {
         let Seen {
             heartbeats,
             failed_tasks,
-            dropped,
+            ended_with_open_calls,
             invalid,
             bad_seqs,
         } = seen;
-        let counts = [heartbeats, failed_tasks, dropped, invalid, bad_seqs];
+        let counts = [
+            heartbeats,
+            failed_tasks,
+            ended_with_open_calls,
+            invalid,
+            bad_seqs,
+        ];
         assert!(counts.iter().all(|count| *count > 0), "{counts:?}");
     }
 
@@ -1452,7 +1509,7 @@ mod tests {
                             .push_back(CallKey::Append(appends));
                     }
                     16 => {
-                        calls.stop();
+                        calls.finish();
                         queues.clear();
                         ended = true;
                     }
@@ -1601,7 +1658,7 @@ mod tests {
         let mut replay = calls(Phase::Replaying, 3);
         replay.append(append(1, "s")).unwrap();
         replay.peeked(marker(1, 1, "s")).unwrap();
-        replay.stop();
+        replay.finish();
         assert!(jobs(&mut replay, 1).is_empty());
         assert!(matches!(
             replay.marker_recorded(&marker(1, 1, "s")),
