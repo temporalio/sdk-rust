@@ -27,7 +27,7 @@ use crate::{
             CommandAnnotations, CommandID, DrivenWorkflow, HistoryUpdate, InternalFlagsRef,
             LocalResolution, OutgoingJob, ProtoCommandExt, RunBasics, WFCommand, WFCommandVariant,
             WFMachinesError, WorkflowStartedInfo,
-            activation_order::ActivationOrder,
+            activation_order::{ActivationOrder, Arrival, place},
             fatal,
             history_update::NextWFT,
             machines::{
@@ -41,7 +41,10 @@ use crate::{
                 upsert_search_attributes_state_machine::upsert_search_attrs_internal,
             },
             nondeterminism,
-            streams::{PeekedMarker, StreamRequest, TaskState, WorkflowStreamState, peeked_marker},
+            streams::{
+                PeekedMarker, Place, StreamJob, StreamRequest, TaskState, WorkflowStreamState,
+                peeked_marker,
+            },
         },
     },
 };
@@ -438,6 +441,8 @@ impl WorkflowMachines {
                     )?;
                     if resps.is_empty() {
                         result_important = false;
+                    } else {
+                        self.activation_order.arrived(Arrival::Local(seq));
                     }
                     self.process_machine_responses(mk, resps)?;
                 } else {
@@ -449,7 +454,11 @@ impl WorkflowMachines {
                 self.local_activity_data.done_executing(seq);
             }
             LocalResolution::Stream(resolution) => {
-                result_important = self.streams.resolve(resolution)
+                let seq = resolution.seq;
+                result_important = self.streams.resolve(resolution);
+                if result_important {
+                    self.activation_order.arrived(Arrival::Stream(seq));
+                }
             }
         }
         Ok(result_important)
@@ -628,11 +637,9 @@ impl WorkflowMachines {
     /// Fails if the activation's Stream marker is over its size limit.
     pub(crate) fn get_wf_activation(&mut self) -> Result<WorkflowActivation> {
         let jobs = if self.activation_needed() {
-            // The sort of the outgoing activation is stable, so the Stream results stay ahead of
-            // the Local Activity results.
             let results = self.streams.take_jobs(self.result_activation());
-            let mut jobs: Vec<OutgoingJob> = results.into_iter().map(Into::into).collect();
-            jobs.extend(self.drive_me.drain_jobs());
+            let jobs = self.drive_me.drain_jobs();
+            let jobs = self.place_stream_results(jobs, results)?;
             self.activation_order.results_given();
             // The marker command goes before the commands that Workflow code issues in this
             // activation, so that a replay finds the results before those commands.
@@ -696,6 +703,42 @@ impl WorkflowMachines {
                 .to_owned(),
             suggest_continue_as_new_reasons: self.suggest_continue_as_new_reasons.clone(),
             target_worker_deployment_version_changed: self.target_worker_deployment_version_changed,
+        })
+    }
+
+    /// Puts each Stream result right before the first Local Activity result of the activation that
+    /// Core got after it, or that History records for it. The sort of the outgoing activation is
+    /// stable, so this order stays. The same rule live and on replay gives Workflow code the
+    /// results in the same order, also when it races them.
+    fn place_stream_results(
+        &mut self,
+        jobs: Vec<OutgoingJob>,
+        results: Vec<StreamJob>,
+    ) -> Result<Vec<OutgoingJob>> {
+        let locals: Vec<u32> = jobs.iter().filter_map(local_result_seq).collect();
+        if results.is_empty() {
+            self.activation_order.forget(&[], &locals);
+            return Ok(jobs);
+        }
+        let mut placed = Vec::with_capacity(results.len());
+        for StreamJob { seq, place, job } in results {
+            let before = match place {
+                Place::Live => {
+                    let before = self.activation_order.live_place(seq, &locals);
+                    self.streams.place_live(seq, before);
+                    before
+                }
+                Place::Recorded(before) => before,
+            };
+            placed.push((seq, before, OutgoingJob::from(job)));
+        }
+        let streams: Vec<u32> = placed.iter().map(|(seq, ..)| *seq).collect();
+        self.activation_order.forget(&streams, &locals);
+        place(jobs, local_result_seq, placed).map_err(|(seq, local)| {
+            nondeterminism!(
+                "History puts the result of Stream append {seq} right before the result of Local \
+                 Activity {local}, which this activation doesn't have"
+            )
         })
     }
 
@@ -2130,6 +2173,16 @@ impl MachinesWFTResponseContent<'_> {
         self.me
             .end_stream_calls_of_task()
             .expect("A Stream marker with no result takes its command");
+    }
+}
+
+/// Returns the `seq` of a Local Activity result job.
+fn local_result_seq(job: &OutgoingJob) -> Option<u32> {
+    match &job.variant {
+        workflow_activation_job::Variant::ResolveActivity(result) if result.is_local => {
+            Some(result.seq)
+        }
+        _ => None,
     }
 }
 

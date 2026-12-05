@@ -82,6 +82,10 @@ message StreamAppendResult {
     StreamAppendOffsets appended = 5;
     StreamFailure failure = 6;
   }
+  // The `seq` of the first local activity result that Core got after this result, in the same
+  // activation. Workflow code gets this result right before that one. Unset if Core got no local
+  // activity result of the activation after this one, so this result comes after them.
+  optional uint32 before_local_activity = 7;
 }
 
 // The offsets of the first and the last Record that an append wrote.

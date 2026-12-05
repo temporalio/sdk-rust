@@ -51,8 +51,10 @@ import "temporal/sdk/core/nexus/nexus.proto";
 // * Stream results go in the same slot as local activity resolutions, for the same reason. Core
 //  records both kinds in markers. A marker entry has the index of the activation that gave the
 //  result, counted from 0 in its workflow task. When replaying a workflow task that has a Stream
-//  marker, Core gives each result in the activation with that index. Inside one activation,
-//  Stream results come first, in `seq` order, and local activity resolutions follow.
+//  marker, Core gives each result in the activation with that index. Inside one activation, each
+//  Stream result comes right before the first local activity resolution that Core got after it,
+//  as its marker records, and the Stream results with the same place go in `seq` order. A Stream
+//  result that Core got after every local activity resolution of the activation comes after them.
 // * Queries always go last (and, in fact, always come in their own activation)
 // * Evictions also always come in their own activation
 //

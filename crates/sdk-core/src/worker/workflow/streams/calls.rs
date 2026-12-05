@@ -42,6 +42,24 @@ impl fmt::Display for CallKey {
     }
 }
 
+/// A Stream result for an activation, with what decides its place among the Local Activity
+/// results of that activation.
+pub(in crate::worker::workflow) struct StreamJob {
+    pub(in crate::worker::workflow) seq: u32,
+    pub(in crate::worker::workflow) place: Place,
+    pub(in crate::worker::workflow) job: workflow_activation_job::Variant,
+}
+
+/// What decides the place of a Stream result among the Local Activity results of its activation.
+pub(in crate::worker::workflow) enum Place {
+    /// A live result. The order in which Core got the results decides its place, and the marker
+    /// of the activation records it.
+    Live,
+    /// A result from History. It goes right before the result of this Local Activity, or after
+    /// the Local Activity results.
+    Recorded(Option<u32>),
+}
+
 /// The results that Core found in the markers of History, until an activation gives them.
 #[derive(Default)]
 struct ReplayResults {
@@ -238,12 +256,9 @@ impl WorkflowStreamState {
                 || (self.task.is_open() && !self.done.is_empty()))
     }
 
-    /// Returns the Stream results for the activation with the index `activation`. The results
-    /// from History come first, and the live results follow.
-    pub(in crate::worker::workflow) fn take_jobs(
-        &mut self,
-        activation: u64,
-    ) -> Vec<workflow_activation_job::Variant> {
+    /// Returns the Stream results for the activation with the index `activation`, each with what
+    /// decides its place among the Local Activity results of the activation.
+    pub(in crate::worker::workflow) fn take_jobs(&mut self, activation: u64) -> Vec<StreamJob> {
         // Another job can need an activation after a command ended the Workflow.
         if self.stopped {
             return vec![];
@@ -414,6 +429,14 @@ impl WorkflowStreamState {
         self.replay.ready.first().map(|(at, _)| *at)
     }
 
+    /// Records in the marker of the activation that the live result of append `seq` goes right
+    /// before the result of Local Activity `before`, if any.
+    pub(in crate::worker::workflow) fn place_live(&mut self, seq: u32, before: Option<u32>) {
+        if let Some(entry) = (self.marker.appends.iter_mut()).find(|entry| entry.seq == seq) {
+            entry.before_local_activity = before;
+        }
+    }
+
     /// Returns the marker of the live results that the last [`Self::take_jobs`] gave, if it gave
     /// any.
     pub(crate) fn take_marker(&mut self) -> Option<StreamAppendMarkerData> {
@@ -452,18 +475,27 @@ impl WorkflowStreamState {
         std::mem::take(&mut self.requests)
     }
 
-    fn deliver_append(&mut self, seq: u32, index: u64) -> workflow_activation_job::Variant {
+    fn deliver_append(&mut self, seq: u32, index: u64) -> StreamJob {
         let mut append = self
             .appends
             .remove(&seq)
             .expect("A ready append has a machine");
+        let recorded = append.recorded_before_local_activity();
         let (job, entry) = append.deliver(index);
         self.notified_appends.insert(seq, append);
-        if let Some(entry) = entry {
-            self.marker.appends.push(entry);
-            self.marked = true;
+        let place = match entry {
+            Some(entry) => {
+                self.marker.appends.push(entry);
+                self.marked = true;
+                Place::Live
+            }
+            None => Place::Recorded(recorded),
+        };
+        StreamJob {
+            seq,
+            place,
+            job: job.into(),
         }
-        job.into()
     }
 
     /// Starts the first append of each queue. The run does this when a Workflow Task opens and
@@ -696,6 +728,7 @@ mod tests {
             stream_id: id.to_string(),
             store: "mem".to_string(),
             activation_index: activation,
+            before_local_activity: None,
             result: Some(appended(seq)),
         };
         PeekedMarker::Append(StreamAppendMarkerData {
@@ -771,7 +804,7 @@ mod tests {
     /// Returns the results of the activation at `activation`, as `append 1` or `append 2: <text>`.
     fn jobs(calls: &mut TestCalls, activation: u64) -> Vec<String> {
         (calls.take_jobs(activation).into_iter())
-            .map(|job| match job {
+            .map(|job| match job.job {
                 Variant::ResolveStreamAppend(ResolveStreamAppend {
                     seq,
                     status: Some(resolve_stream_append::Status::Failed(failure)),
@@ -983,7 +1016,9 @@ mod tests {
             &mut self,
             commands: &[Command],
         ) -> Result<(Vec<Variant>, Option<PeekedMarker>), WFMachinesError> {
-            let jobs = self.calls.take_jobs(self.activation);
+            let jobs = (self.calls.take_jobs(self.activation).into_iter())
+                .map(|job| job.job)
+                .collect();
             let marker = self.calls.take_marker().map(PeekedMarker::Append);
             self.activation += 1;
             for command in commands {

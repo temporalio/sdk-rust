@@ -5,7 +5,7 @@ mod calls;
 pub(super) mod manager;
 pub(super) mod marker;
 
-pub(in crate::worker::workflow) use calls::WorkflowStreamState;
+pub(in crate::worker::workflow) use calls::{Place, StreamJob, WorkflowStreamState};
 pub(in crate::worker::workflow) use manager::Request as StreamRequest;
 pub(crate) use manager::{StreamManager, StreamResolution};
 pub(crate) use marker::{PeekedMarker, is_stream_marker, marker_details, peeked_marker};
