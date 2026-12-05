@@ -40,8 +40,9 @@ relevant information.
 * [lang-internal] The experimental `temporalio-streams` crate provides the `StreamStore` trait,
   a validating `StreamRuntime` and `StoreLimits` for checking batches before dispatch.
 * [lang-internal] Activity task `Start.scheduled_event_id` identifies the Workflow's
-  `ActivityTaskScheduled` event. Local and standalone Activities report zero, as does a
-  Workflow Activity whose task token has no valid event ID.
+  `ActivityTaskScheduled` event. Core takes it from the poll response, or from the task token
+  of a Server that doesn't set it there. Local and standalone Activities report zero, as does a
+  Workflow Activity for which neither has a valid event ID.
 
 ### Changed
 * The error logged when worker shutdown times out waiting for slots to be released now names the
