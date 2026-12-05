@@ -74,11 +74,9 @@ message StreamAppendResult {
   // The `seq` of the `AppendToStream` command.
   uint32 seq = 1;
   string stream_id = 2;
-  // The name of the Store that the append used. For a command with no Store name, it's the name
-  // that Core chose (see `AppendToStream`).
+  // The name of the Store that the append used.
   string store = 3;
-  // The activation that gave Workflow code the result. Activations count from 0 in each Workflow
-  // Task.
+  // The activation that gave Workflow code the result.
   uint64 activation_index = 4;
   oneof result {
     StreamAppendOffsets appended = 5;
@@ -86,8 +84,7 @@ message StreamAppendResult {
   }
 }
 
-// The offsets of the first and the last Record that an append wrote. They're Base64 in the marker
-// JSON.
+// The offsets of the first and the last Record that an append wrote.
 message StreamAppendOffsets {
   bytes first_offset = 1;
   bytes last_offset = 2;

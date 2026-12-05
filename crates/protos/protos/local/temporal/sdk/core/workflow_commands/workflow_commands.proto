@@ -432,14 +432,16 @@ message RequestCancelNexusOperation {
 // * Order. The appends to one Stream reach the Store one at a time, in command order.
 // * Store. A `stream` with no Store name uses the Stream runtime that the Worker has under the
 //   empty name. If the Worker has none, it uses the Worker's only runtime.
-// * Failures. An append that the Store refuses resolves with a failure. A `seq` or `stream` that
-//   isn't valid fails the Workflow Task. So does a Worker with no runtime for the Store, and a
-//   Store that is still unavailable at the heartbeat of the Workflow Task.
+// * Failures. An append that the Store refuses resolves with a failure. These fail the Workflow
+//   Task instead:
+//   - a `seq` or `stream` that isn't valid;
+//   - a Worker with no runtime for the Store;
+//   - a Store that is still unavailable at the heartbeat of the Workflow Task.
 // * Retries. When a Workflow Task fails or times out before History has the result of an append,
 //   its retry sends the append again.
-// * Replay. Core gives the result that History has for the `seq`, and makes no Store call. A
-//   command for another Stream than History has is a nondeterminism error.
-// * End of the Workflow. The command that ends the Workflow drops each append that has no result
+// * Replay. Core gives the result that History has for the `seq`, and doesn't make any Store
+//   call. A command for another Stream than the one in History is a nondeterminism error.
+// * End of the Workflow. The command that ends the Workflow drops the appends that have no result
 //   yet. Lang must also accept a result that it no longer waits for.
 message AppendToStream {
     // Lang's incremental sequence number for appends. It starts at 1.
