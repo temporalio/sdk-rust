@@ -40,7 +40,7 @@ use crate::{
                 upsert_search_attributes_state_machine::upsert_search_attrs_internal,
             },
             nondeterminism,
-            speculation::{CheckpointCommand, DeferredCommands},
+            speculation::{CheckpointCommand, DeferredCommands, SpeculativeStart},
         },
     },
 };
@@ -65,9 +65,7 @@ use temporalio_common::{
             workflow_activation::{
                 self, NotifyHasPatch, UpdateRandomSeed, WorkflowActivation, workflow_activation_job,
             },
-            workflow_commands::{
-                ContinueAsNewWorkflowExecution, ScheduleActivity, update_response,
-            },
+            workflow_commands::{ContinueAsNewWorkflowExecution, update_response},
         },
         temporal::api::{
             command::v1::{Command as ProtoCommand, command::Attributes as ProtoCmdAttrs},
@@ -549,10 +547,10 @@ impl WorkflowMachines {
             .map(|c| &c.command)
     }
 
-    pub(crate) fn speculative_timer_commands(
+    pub(in crate::worker::workflow) fn speculative_start_commands(
         &self,
         deferred: DeferredCommands,
-    ) -> Option<Vec<(u32, std::time::Duration, ProtoCommand)>> {
+    ) -> Option<Vec<(SpeculativeStart, ProtoCommand)>> {
         self.commands
             .iter()
             .filter(|command| {
@@ -560,43 +558,19 @@ impl WorkflowMachines {
                     && self.checkpoint_command(command, deferred).is_none()
             })
             .map(|command| {
-                if let Machines::TimerMachine(timer) = self.machine(command.machine)
-                    && matches!(
-                        command.command.attributes,
-                        Some(ProtoCmdAttrs::StartTimerCommandAttributes(_))
-                    )
-                {
-                    return timer
-                        .local_schedule()
-                        .map(|(seq, duration)| (seq, duration, command.command.clone()));
-                }
-                None
-            })
-            .collect()
-    }
-
-    pub(crate) fn speculative_activity_commands(
-        &self,
-        deferred: DeferredCommands,
-    ) -> Option<Vec<(ScheduleActivity, ProtoCommand)>> {
-        self.commands
-            .iter()
-            .filter(|command| {
-                !self.machine(command.machine).is_final_state()
-                    && self.checkpoint_command(command, deferred).is_none()
-            })
-            .map(
-                |command| match (self.machine(command.machine), &command.command.attributes) {
+                let start = match (self.machine(command.machine), &command.command.attributes) {
                     (
                         Machines::ActivityMachine(activity),
                         Some(ProtoCmdAttrs::ScheduleActivityTaskCommandAttributes(_)),
-                    ) => activity
-                        .local_schedule()
-                        .cloned()
-                        .map(|attrs| (attrs, command.command.clone())),
-                    _ => None,
-                },
-            )
+                    ) => SpeculativeStart::Activity(Box::new(activity.local_schedule()?.clone())),
+                    (
+                        Machines::TimerMachine(timer),
+                        Some(ProtoCmdAttrs::StartTimerCommandAttributes(_)),
+                    ) => SpeculativeStart::Timer(timer.local_schedule()?),
+                    _ => return None,
+                };
+                Some((start, command.command.clone()))
+            })
             .collect()
     }
 

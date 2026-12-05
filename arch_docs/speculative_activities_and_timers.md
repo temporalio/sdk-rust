@@ -93,6 +93,11 @@ ordinary Activity.
 
 ## Timers
 
+One activation can start both speculative Activities and speculative Timers, for example
+to race an Activity against a Timer. Core preserves command order and starts the batch locally
+only if all starts are eligible and all required Activity slots are available. An ineligible
+start, including a Timer outside the local time budget, still forces a checkpoint.
+
 | Timer path | At runtime and in history |
 | --- | --- |
 | Fires speculatively | Core resolves the Timer locally and resumes workflow code in the same Workflow Task. `TimerStarted` and `TimerFired` are recorded before `WorkflowTaskCompleted`. |

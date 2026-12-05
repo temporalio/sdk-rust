@@ -19,7 +19,7 @@ use crate::{
             WorkflowTaskInfo,
             history_update::HistoryPaginator,
             machines::{MachinesWFTResponseContent, WorkflowMachines},
-            speculation,
+            speculation::{self, SpeculativeStart},
         },
     },
 };
@@ -48,7 +48,7 @@ use temporalio_common::protos::{
         workflow_completion,
     },
     temporal::api::{
-        command::v1::command,
+        command::v1::{Command as ProtoCommand, command},
         common::v1::{ActivityType, Payloads, WorkflowExecution, WorkflowType},
         enums::v1::{
             CommandType, EventType, RetryState, VersioningBehavior, WorkflowHistoryFormat,
@@ -980,7 +980,7 @@ impl ManagedRun {
         }
     }
 
-    fn try_start_speculative_activities(&mut self) -> Result<bool> {
+    fn try_start_speculative_commands(&mut self) -> Result<bool> {
         let Some(task) = self.wft.as_ref() else {
             return Ok(false);
         };
@@ -993,22 +993,11 @@ impl ManagedRun {
         ) {
             return Ok(false);
         }
-        let Some(handle) = self.activity_tasks_handle.as_ref() else {
-            return Ok(false);
-        };
         let deferred = self.deferred_commands();
-        let Some(commands) = self.wfm.machines.speculative_activity_commands(deferred) else {
+        let Some(commands) = self.wfm.machines.speculative_start_commands(deferred) else {
             return Ok(false);
         };
-        if commands.is_empty()
-            || commands.iter().any(|(attrs, _)| {
-                !speculation::speculative_activity_command_allowed(
-                    &attrs.task_queue,
-                    &self.config.task_queue,
-                    attrs.do_not_eagerly_execute,
-                )
-            })
-        {
+        if commands.is_empty() {
             return Ok(false);
         }
         let Some(started_info) = self.wfm.machines.get_started_info() else {
@@ -1025,22 +1014,39 @@ impl ManagedRun {
         } else {
             timeout.mul_f32(WFT_HEARTBEAT_TIMEOUT_FRACTION)
         };
-        let Some(budget) =
-            speculation::speculative_activity_budget(budget, task.start_time.elapsed())
-        else {
+        let elapsed = task.start_time.elapsed();
+        let Some(budget) = speculation::speculative_activity_budget(budget, elapsed) else {
             return Ok(false);
         };
         let Some(task_started) = task.info.started_time else {
             return Ok(false);
         };
+        if commands.iter().any(|(start, _)| match start {
+            SpeculativeStart::Activity(attrs) => {
+                !speculation::speculative_activity_command_allowed(
+                    &attrs.task_queue,
+                    &self.config.task_queue,
+                    attrs.do_not_eagerly_execute,
+                )
+            }
+            SpeculativeStart::Timer(duration) => {
+                *duration > speculation::speculative_timer_remaining(budget, elapsed)
+            }
+        }) {
+            return Ok(false);
+        }
+        // Reserve every necessary slot before recording any starts. If any command cannot
+        // run speculatively, leave the whole batch for the Server in its original order.
+        let handle = self.activity_tasks_handle.clone();
         let Some(permits) = commands
             .iter()
-            .map(|_| handle.reserve_slot())
+            .filter(|(start, _)| matches!(start, SpeculativeStart::Activity(_)))
+            .map(|_| handle.as_ref()?.reserve_slot())
             .collect::<Option<Vec<_>>>()
         else {
             return Ok(false);
         };
-        let handle = handle.clone();
+        let mut permits = permits.into_iter();
         let run_id = self.run_id().to_owned();
         let workflow_id = task.info.wf_id.clone();
         let workflow_type = self.wfm.machines.workflow_type.clone();
@@ -1060,8 +1066,21 @@ impl ManagedRun {
                 });
             });
         }
-        for ((attrs, command), permit) in commands.into_iter().zip(permits) {
+        for (start, command) in commands {
             self.record_checkpoint_prefix(task_started, deferred)?;
+            let attrs = match start {
+                SpeculativeStart::Timer(duration) => {
+                    self.start_speculative_timer(
+                        task_started,
+                        duration,
+                        command,
+                        &run_id,
+                        &task_token,
+                    )?;
+                    continue;
+                }
+                SpeculativeStart::Activity(attrs) => attrs,
+            };
             let Some(command::Attributes::ScheduleActivityTaskCommandAttributes(api_attrs)) =
                 command.attributes.as_ref()
             else {
@@ -1173,138 +1192,83 @@ impl ManagedRun {
                     last_heartbeat: None,
                 },
             );
-            handle.add_tasks([TrackedPermittedTqResp {
-                permit,
-                resp: poll_response,
-            }]);
+            handle
+                .as_ref()
+                .expect("Activity slot reserved")
+                .add_tasks([TrackedPermittedTqResp {
+                    permit: permits.next().expect("Activity slot reserved"),
+                    resp: poll_response,
+                }]);
         }
         self.record_checkpoint_prefix(task_started, deferred)?;
         Ok(true)
     }
 
-    fn try_start_speculative_timers(&mut self) -> Result<bool> {
-        let Some(task) = self.wft.as_ref() else {
-            return Ok(false);
-        };
-        if !speculation::speculative_start_allowed(
-            task.info.workflow_history_format,
-            task.info.speculative_execution_disabled,
-            self.wfm.machines.replaying,
-            self.checkpoint_pending,
-            self.wfm.machines.outstanding_local_activity_count(),
-        ) || task.info.started_time.is_none()
-        {
-            return Ok(false);
-        }
-        let deferred = self.deferred_commands();
-        let Some(commands) = self.wfm.machines.speculative_timer_commands(deferred) else {
-            return Ok(false);
-        };
-        if commands.is_empty() {
-            return Ok(false);
-        }
-        let Some(timeout) = self
-            .wfm
-            .machines
-            .get_started_info()
-            .and_then(|s| s.workflow_task_timeout)
+    fn start_speculative_timer(
+        &mut self,
+        task_started: SystemTime,
+        duration: Duration,
+        command: ProtoCommand,
+        run_id: &str,
+        task_token: &TaskToken,
+    ) -> Result<()> {
+        let Some(command::Attributes::StartTimerCommandAttributes(attrs)) =
+            command.attributes.as_ref()
         else {
-            return Ok(false);
+            return Err(WFMachinesError::Fatal(
+                "speculative timer command has no start attributes".into(),
+            ));
         };
-        let budget = if task.info.workflow_task_lease_enabled {
-            self.config
-                .max_workflow_task_lease_duration
-                .unwrap_or(Duration::MAX)
-        } else {
-            timeout.mul_f32(WFT_HEARTBEAT_TIMEOUT_FRACTION)
+        let timer_id = attrs.timer_id.clone();
+        let command_position = self.ordered_journal.len() as i64 + 1;
+        let started_event_id = self.wfm.machines.last_processed_event + 1;
+        let event_time: Timestamp = (task_started + self.activation_offset).into();
+        self.ordered_journal.push(WorkflowTaskCommandOrEvent {
+            cancel_activity_scheduled_command_position: 0,
+            deferred_cancellation: false,
+            deferred_update: false,
+            value: Some(workflow_task_command_or_event::Value::Command(
+                command.clone(),
+            )),
+            elapsed_since_task_delivery: Some(
+                self.activation_offset
+                    .try_into()
+                    .expect("Workflow Task elapsed time fits protobuf duration"),
+            ),
+        });
+        self.wfm.machines.apply_optimistic_event(HistoryEvent {
+            event_id: started_event_id,
+            event_type: EventType::TimerStarted as i32,
+            event_time: Some(event_time),
+            attributes: Some(history_event::Attributes::TimerStartedEventAttributes(
+                TimerStartedEventAttributes {
+                    timer_id: timer_id.clone(),
+                    start_to_fire_timeout: attrs.start_to_fire_timeout,
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        })?;
+        let tx = self.local_tx.clone();
+        let fired = SpeculativeTimerFiredMsg {
+            run_id: run_id.to_owned(),
+            task_token: task_token.clone(),
+            timer_id,
+            started_event_id,
+            command_position,
         };
-        let remaining = speculation::speculative_timer_remaining(budget, task.start_time.elapsed());
-        if commands
-            .iter()
-            .any(|(_, duration, _)| *duration > remaining)
-        {
-            return Ok(false);
-        }
-
-        let task_token = task.info.task_token.clone();
-        let task_started = task.info.started_time.expect("checked above");
-        let run_id = self.run_id().to_string();
-        let start_time = task.start_time;
-        if !task.info.workflow_task_lease_enabled && self.ordered_journal.is_empty() {
-            let tx = self.local_tx.clone();
-            let flush = CheckpointRequest {
-                run_id: run_id.clone(),
-                task_token: task_token.clone(),
-            };
-            tokio::spawn(async move {
-                tokio::time::sleep_until((start_time + budget).into()).await;
-                let _ = tx.send(LocalInput {
-                    input: LocalInputs::CheckpointRequested(flush),
-                    span: Span::current(),
-                });
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(duration).await;
+            let _ = tx.send(LocalInput {
+                input: LocalInputs::SpeculativeTimerFired(fired),
+                span: Span::current(),
             });
-        }
-        for (_, duration, command) in commands {
-            self.record_checkpoint_prefix(task_started, deferred)?;
-            let Some(command::Attributes::StartTimerCommandAttributes(attrs)) =
-                command.attributes.as_ref()
-            else {
-                return Err(WFMachinesError::Fatal(
-                    "speculative timer command has no start attributes".into(),
-                ));
-            };
-            let timer_id = attrs.timer_id.clone();
-            let command_position = self.ordered_journal.len() as i64 + 1;
-            let started_event_id = self.wfm.machines.last_processed_event + 1;
-            let event_time: Timestamp = (task_started + self.activation_offset).into();
-            self.ordered_journal.push(WorkflowTaskCommandOrEvent {
-                cancel_activity_scheduled_command_position: 0,
-                deferred_cancellation: false,
-                deferred_update: false,
-                value: Some(workflow_task_command_or_event::Value::Command(
-                    command.clone(),
-                )),
-                elapsed_since_task_delivery: Some(
-                    self.activation_offset
-                        .try_into()
-                        .expect("Workflow Task elapsed time fits protobuf duration"),
-                ),
-            });
-            self.wfm.machines.apply_optimistic_event(HistoryEvent {
-                event_id: started_event_id,
-                event_type: EventType::TimerStarted as i32,
-                event_time: Some(event_time),
-                attributes: Some(history_event::Attributes::TimerStartedEventAttributes(
-                    TimerStartedEventAttributes {
-                        timer_id: timer_id.clone(),
-                        start_to_fire_timeout: attrs.start_to_fire_timeout,
-                        ..Default::default()
-                    },
-                )),
-                ..Default::default()
-            })?;
-            let tx = self.local_tx.clone();
-            let fired = SpeculativeTimerFiredMsg {
-                run_id: run_id.clone(),
-                task_token: task_token.clone(),
-                timer_id,
-                started_event_id,
-                command_position,
-            };
-            let timer = tokio::spawn(async move {
-                tokio::time::sleep(duration).await;
-                let _ = tx.send(LocalInput {
-                    input: LocalInputs::SpeculativeTimerFired(fired),
-                    span: Span::current(),
-                });
-            });
-            self.speculative_timers.insert(
-                command_position,
-                tokio_util::task::AbortOnDropHandle::new(timer),
-            );
-        }
-        self.record_checkpoint_prefix(task_started, deferred)?;
-        Ok(true)
+        });
+        self.speculative_timers.insert(
+            command_position,
+            tokio_util::task::AbortOnDropHandle::new(timer),
+        );
+        Ok(())
     }
 
     pub(super) fn speculative_timer_fired(
@@ -1891,8 +1855,7 @@ impl ManagedRun {
             )));
         }
 
-        let mut speculative_timers_started = false;
-        let mut speculative_activities_started = false;
+        let mut speculation_started = false;
         let outcome = (|| {
             // Send commands from lang into the machines then check if the workflow run needs
             // another activation and mark it if so
@@ -1915,8 +1878,7 @@ impl ManagedRun {
             if !self.wfm.machines.replaying && !self.ordered_journal.is_empty() {
                 self.cancel_speculative_activities()?;
             }
-            speculative_activities_started = self.try_start_speculative_activities()?;
-            speculative_timers_started = self.try_start_speculative_timers()?;
+            speculation_started = self.try_start_speculative_commands()?;
 
             if self.wfm.machines.outstanding_local_activity_count() == 0 {
                 Ok(None)
@@ -1957,10 +1919,8 @@ impl ManagedRun {
                 if self.workflow_task_lease_event_limit_reached() {
                     self.begin_checkpoint();
                 }
-                let wait = !self.checkpoint_pending
-                    && (speculative_timers_started
-                        || speculative_activities_started
-                        || waiting_on_speculation);
+                let wait =
+                    !self.checkpoint_pending && (speculation_started || waiting_on_speculation);
                 if wait {
                     return Ok(Some(FulfillableActivationComplete {
                         result: ActivationCompleteResult {

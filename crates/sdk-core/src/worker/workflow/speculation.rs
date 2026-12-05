@@ -3,6 +3,7 @@ use std::time::Duration;
 use temporalio_common::protos::{
     TaskToken,
     constants::{LOCAL_ACTIVITY_MARKER_NAME, PATCH_MARKER_NAME},
+    coresdk::workflow_commands::ScheduleActivity,
     temporal::api::{
         command::v1::{
             Command, ModifyWorkflowPropertiesCommandAttributes, RecordMarkerCommandAttributes,
@@ -53,6 +54,11 @@ pub(super) fn omit_terminal_activity_inputs(journal: &mut [WorkflowTaskCommandOr
             attrs.input = None;
         }
     }
+}
+
+pub(super) enum SpeculativeStart {
+    Activity(Box<ScheduleActivity>),
+    Timer(Duration),
 }
 
 pub(super) enum CheckpointCommand<'a> {

@@ -51,6 +51,7 @@ relevant information.
 * Core stops speculative Activity retries past Schedule-to-Close and records why retries stopped, using the Server's case-sensitive failure classification.
 * Workers can opt in to omitting inputs from checkpoints for speculative Activities whose terminal result commits in the same Workflow Task as their schedule.
 * On compatible Servers, one worker option enables deferral of recorded Timer and Activity cancellations and Update acceptance and completion. The Update checkpoint budget defaults to five seconds from Workflow Task receipt.
+* Eligible speculative Activities and Timers can start together in a single Workflow activation.
 
 ### Fixed
 * Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,

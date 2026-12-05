@@ -82,7 +82,7 @@ impl TimerMachine {
         self.shared_state.started_event_id
     }
 
-    pub(super) fn local_schedule(&self) -> Option<(u32, std::time::Duration)> {
+    pub(super) fn local_schedule(&self) -> Option<std::time::Duration> {
         self.shared_state
             .attrs
             .try_execute_locally
@@ -91,7 +91,6 @@ impl TimerMachine {
                     .attrs
                     .start_to_fire_timeout
                     .and_then(|timeout| timeout.try_into().ok())
-                    .map(|timeout| (self.shared_state.attrs.seq, timeout))
             })
             .flatten()
     }
