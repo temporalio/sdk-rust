@@ -117,19 +117,29 @@ pub(super) fn progress_deadline_allows(
     heartbeat: Option<Duration>,
     flush_margin: Duration,
 ) -> bool {
-    let deadlines = [
-        schedule_to_close.map(|timeout| (timeout, schedule_elapsed)),
-        start_to_close.map(|timeout| (timeout, activity_elapsed)),
-        heartbeat.map(|timeout| (timeout, heartbeat_elapsed)),
-    ];
     let mut has_deadline = false;
-    for (timeout, elapsed) in deadlines.into_iter().flatten() {
-        if timeout.is_zero() {
-            continue;
+    if let Some(timeout) = schedule_to_close {
+        if !timeout.is_zero() {
+            has_deadline = true;
+            if timeout.saturating_sub(schedule_elapsed) <= flush_margin {
+                return false;
+            }
         }
-        has_deadline = true;
-        if timeout.saturating_sub(elapsed) <= flush_margin {
-            return false;
+    }
+    if let Some(timeout) = start_to_close {
+        if !timeout.is_zero() {
+            has_deadline = true;
+            if timeout.saturating_sub(activity_elapsed) <= flush_margin {
+                return false;
+            }
+        }
+    }
+    if let Some(timeout) = heartbeat {
+        if !timeout.is_zero() {
+            has_deadline = true;
+            if timeout.saturating_sub(heartbeat_elapsed) <= flush_margin {
+                return false;
+            }
         }
     }
     has_deadline
