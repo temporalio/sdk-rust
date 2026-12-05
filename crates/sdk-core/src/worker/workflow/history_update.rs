@@ -78,7 +78,7 @@ impl HistoryUpdate {
 
     pub(crate) fn skip_events_through(&mut self, event_id: i64) {
         let mut remaining = Vec::new();
-        while let Some(event) = self.events.next() {
+        for event in self.events.by_ref() {
             if event.event_id > event_id {
                 remaining.push(event);
             }
@@ -156,8 +156,10 @@ impl HistoryPaginator {
             npt,
             client,
         );
-        paginator.ordered_format =
-            wft.workflow_history_format == WorkflowHistoryFormat::CommandsAndEvents as i32;
+        paginator.ordered_format = matches!(
+            WorkflowHistoryFormat::try_from(wft.workflow_history_format),
+            Ok(WorkflowHistoryFormat::CommandsAndEvents | WorkflowHistoryFormat::EventDriven)
+        );
         if empty_hist && wft.legacy_query.is_none() && wft.query_requests.is_empty() {
             return Err(EMPTY_TASK_ERR.clone());
         }
@@ -841,6 +843,23 @@ fn find_end_index_of_next_wft_seq_chunked(
             continue;
         }
 
+        if ordered_format
+            && e.is_command_event()
+            && ix > 0
+            && events[ix - 1].event_id > from_event_id
+            && e.last_processed_event_id == events[ix - 1].event_id
+            && matches!(
+                events[ix - 1].event_type(),
+                EventType::ActivityTaskCompleted
+                    | EventType::ActivityTaskFailed
+                    | EventType::ActivityTaskTimedOut
+                    | EventType::ActivityTaskCanceled
+                    | EventType::TimerFired
+            )
+        {
+            return NextWFTSeqEndIndex::Complete(ix - 1);
+        }
+
         if ordered_completion_index.is_some_and(|completion_ix| ix < completion_ix)
             && matches!(
                 e.event_type(),
@@ -1029,6 +1048,60 @@ mod tests {
                 .event_id,
             12
         );
+    }
+
+    #[test]
+    fn event_driven_history_exposes_progress_results_without_workflow_tasks() {
+        let event = |event_id: i64, event_type: EventType| HistoryEvent {
+            event_id,
+            event_type: event_type as i32,
+            ..Default::default()
+        };
+        let mut completed = event(5, EventType::WorkflowTaskCompleted);
+        completed.attributes = Some(Attributes::WorkflowTaskCompletedEventAttributes(
+            WorkflowTaskCompletedEventAttributes {
+                started_event_id: 3,
+                ..Default::default()
+            },
+        ));
+        let mut schedule_a = event(4, EventType::ActivityTaskScheduled);
+        schedule_a.last_processed_event_id = 3;
+        let mut schedule_b = event(8, EventType::ActivityTaskScheduled);
+        schedule_b.last_processed_event_id = 7;
+        let mut close = event(11, EventType::WorkflowExecutionCompleted);
+        close.last_processed_event_id = 10;
+        let (mut update, extra) = HistoryUpdate::from_events(
+            vec![
+                event(1, EventType::WorkflowExecutionStarted),
+                event(2, EventType::WorkflowTaskScheduled),
+                event(3, EventType::WorkflowTaskStarted),
+                schedule_a,
+                completed,
+                event(6, EventType::ActivityTaskStarted),
+                event(7, EventType::ActivityTaskCompleted),
+                schedule_b,
+                event(9, EventType::ActivityTaskStarted),
+                event(10, EventType::ActivityTaskCompleted),
+                close,
+            ],
+            0,
+            3,
+            true,
+            false,
+            true,
+        );
+        assert!(extra.is_empty());
+        for (from_event_id, expected) in [(0, 3), (3, 7), (3, 10), (3, 11)] {
+            assert_eq!(
+                update
+                    .take_next_wft_sequence(from_event_id)
+                    .unwrap_events()
+                    .last()
+                    .unwrap()
+                    .event_id,
+                expected
+            );
+        }
     }
     use crate::{
         replay::{HistoryInfo, TestHistoryBuilder, canned_histories},

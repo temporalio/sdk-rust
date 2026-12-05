@@ -105,6 +105,7 @@ impl WFStream {
                 basics.worker_config.clone(),
                 (basics.sdk_name.clone(), basics.sdk_version.clone()),
                 basics.server_capabilities,
+                basics.namespace_capabilities,
                 local_tx,
                 activity_tasks_handle,
                 precommit_activities,
@@ -160,6 +161,21 @@ impl WFStream {
                                 .runs
                                 .get_mut(&completed.run_id)
                                 .and_then(|run| run.precommit_activity_completed(completed)),
+                            LocalInputs::TryProgressActivity(msg) => {
+                                let (accepted, activation) = state
+                                    .runs
+                                    .get_mut(&msg.completed.run_id)
+                                    .map(|run| {
+                                        run.begin_progress(
+                                            &msg.completed,
+                                            msg.server_token,
+                                            msg.permit,
+                                        )
+                                    })
+                                    .unwrap_or((false, None));
+                                let _ = msg.response_tx.send(accepted);
+                                activation
+                            }
                             LocalInputs::LocalTimerFlush(flush) => state
                                 .runs
                                 .get_mut(&flush.run_id)
@@ -399,6 +415,10 @@ impl WFStream {
 
     fn process_post_activation(&mut self, report: PostActivationMsg) -> RunUpdateAct {
         let run_id = &report.run_id;
+        let progress_committed = report
+            .progress_result
+            .as_ref()
+            .is_some_and(|(committed, _)| *committed);
         let wft_from_complete = report.wft_from_complete;
         if let Some(WFTWithPaginator { wft, .. }) = &wft_from_complete {
             debug!(run_id=%wft.execution.run_id, "New WFT from completion");
@@ -473,6 +493,18 @@ impl WFStream {
             }
         }
 
+        if let Some((committed, tasks)) = report.progress_result
+            && let Some(run) = self.runs.get_mut(run_id)
+        {
+            let progress_act = run.progress_reported(committed);
+            if committed {
+                run.bind_progress_activities(tasks);
+            }
+            if res.is_none() {
+                res = progress_act;
+            }
+        }
+
         if res.is_none()
             && let Some(rh) = self.runs.get_mut(run_id)
         {
@@ -481,7 +513,8 @@ impl WFStream {
             // If there's no more work and we reported workflow completion to server, evict.
             if res.is_none()
                 && rh.workflow_is_finished()
-                && matches!(report.wft_report_status, WFTReportStatus::Reported { .. })
+                && (matches!(report.wft_report_status, WFTReportStatus::Reported { .. })
+                    || progress_committed)
             {
                 res = rh
                     .request_eviction(RequestEvictMsg {
@@ -723,6 +756,7 @@ pub(super) enum LocalInputs {
     LocalResolution(LocalResolutionMsg),
     LocalTimerFired(LocalTimerFiredMsg),
     PrecommitActivityCompleted(PrecommitActivityCompletedMsg),
+    TryProgressActivity(TryProgressActivityMsg),
     LocalTimerFlush(LocalTimerFlushMsg),
     PostActivation(Box<PostActivationMsg>),
     RequestEviction(RequestEvictMsg),
@@ -741,6 +775,7 @@ impl LocalInputs {
             LocalInputs::LocalResolution(lr) => &lr.run_id,
             LocalInputs::LocalTimerFired(fired) => &fired.run_id,
             LocalInputs::PrecommitActivityCompleted(completed) => &completed.run_id,
+            LocalInputs::TryProgressActivity(msg) => &msg.completed.run_id,
             LocalInputs::LocalTimerFlush(flush) => &flush.run_id,
             LocalInputs::PostActivation(pa) => &pa.run_id,
             LocalInputs::RequestEviction(re) => &re.run_id,

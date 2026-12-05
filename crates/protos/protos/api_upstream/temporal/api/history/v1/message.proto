@@ -1231,6 +1231,10 @@ message HistoryEvent {
     temporal.api.common.v1.Principal principal = 303;
     // Event group markers attached to this event.
     repeated temporal.api.sdk.v1.EventGroupMarker event_group_markers = 304;
+    // Largest event ID delivered when the activation that produced this command began.
+    int64 last_processed_event_id = 305;
+    // SDK flags first used by the activation started by this input event.
+    temporal.api.sdk.v1.WorkflowTaskCompletedMetadata workflow_progress_metadata = 306;
     // The event details. The type must match that in `event_type`.
     oneof attributes {
         WorkflowExecutionStartedEventAttributes workflow_execution_started_event_attributes = 6;

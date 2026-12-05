@@ -1284,7 +1284,9 @@ pub(crate) fn integ_dev_server_config(
     mut extra_args: Vec<String>,
     ui: bool,
 ) -> TemporalDevServerConfig {
-    let cli_version = if let Ok(ver_override) = env::var(CLI_VERSION_OVERRIDE_ENV_VAR) {
+    let cli_version = if let Ok(path) = env::var("TEMPORAL_CLI_PATH") {
+        EphemeralExe::ExistingPath(path)
+    } else if let Ok(ver_override) = env::var(CLI_VERSION_OVERRIDE_ENV_VAR) {
         EphemeralExe::CachedDownload {
             version: EphemeralExeVersion::Fixed(ver_override.to_owned()),
             dest_dir: None,

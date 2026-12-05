@@ -1,0 +1,1 @@
+Pinned workers can commit a completed activity result and the workflow commands it produces in one atomic progress request when the server supports workflow progress and the namespace enables it. Eligible follow-on activities may execute locally within the configured progress window.

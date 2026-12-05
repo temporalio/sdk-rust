@@ -782,6 +782,7 @@ const BLOB_FIELDS: &[&str] = &[
     "temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest.details",
     "temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdRequest.result",
     "temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest.result",
+    "temporal.api.workflowservice.v1.CommitWorkflowProgressRequest.completed_result",
     "temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest.input",
     "temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest.signal_input",
     "temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest.input",
@@ -814,6 +815,7 @@ const BLOB_WARN_FIELDS: &[&str] = &[
 
 const NOT_VALIDATED_FIELDS: &[&str] = &[
     "temporal.api.workflowservice.v1.WorkflowTaskCommandOrEvent.event",
+    "temporal.api.workflowservice.v1.WorkflowProgressItem.event",
     // Headers: server records a HeaderSize metric only.
     "temporal.api.batch.v1.BatchOperationSignal.header",
     "temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes.header",

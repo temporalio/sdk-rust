@@ -519,8 +519,8 @@ message RespondWorkflowTaskCompletedRequest {
     google.protobuf.Duration elapsed_since_task_delivery_at_send = 25;
 
     // The worker's choice of history format for this execution. On its first
-    // successful Workflow Task completion, COMMANDS_AND_EVENTS selects the
-    // ordered stream and LEGACY selects commands. Unspecified means LEGACY for
+    // successful Workflow Task completion, COMMANDS_AND_EVENTS and EVENT_DRIVEN
+    // select the ordered stream, while LEGACY selects commands. Unspecified means LEGACY for
     // older SDKs. Later completions must use the selected format; upgrading a
     // worker does not change an existing execution's history ordering.
     temporal.api.enums.v1.WorkflowHistoryFormat workflow_history_format = 26;
@@ -549,6 +549,61 @@ message RespondWorkflowTaskCompletedResponse {
     // Will be the event ID of the last workflow task started event in the history before the new workflow task.
     // Server is only expected to discard a workflow task if it could not have modified the workflow state.
     int64 reset_history_event_id = 3;
+}
+
+// Conditionally records an activity result and the workflow progress it triggered.
+// The activity task token authorizes the first result. No Workflow Task is created
+// for the local activation represented by this request.
+message CommitWorkflowProgressRequest {
+    // Namespace of the workflow execution.
+    string namespace = 1;
+    // Server-issued token for the initiating activity attempt.
+    bytes activity_task_token = 2;
+    // Successful outcome of the initiating activity.
+    oneof activity_outcome {
+        temporal.api.common.v1.Payloads completed_result = 3;
+    }
+    // Identity of the reporting worker.
+    string identity = 4;
+    // Resource routing identifier.
+    string resource_id = 5;
+    // Next history event ID observed before executing the local activation.
+    int64 expected_next_event_id = 6;
+    // WorkflowTaskStarted event used as the time anchor.
+    int64 time_anchor_event_id = 7;
+    // Elapsed time from anchor delivery when the initiating activity completed.
+    google.protobuf.Duration activity_completed_offset = 8;
+    // Commands and later local results in causal order.
+    repeated WorkflowProgressItem items = 9;
+    // Still-running activities scheduled by commands in items.
+    repeated PendingActivityHandoff pending_activities = 10;
+    // Elapsed time from anchor delivery when the request was sent.
+    google.protobuf.Duration elapsed_since_anchor_at_send = 11;
+    // SDK flags and identity first used while processing the initiating result.
+    temporal.api.sdk.v1.WorkflowTaskCompletedMetadata sdk_metadata = 12;
+    // Deployment used by the reporting worker.
+    temporal.api.deployment.v1.WorkerDeploymentOptions deployment_options = 13;
+    // Legacy worker version stamp used by the reporting worker.
+    temporal.api.common.v1.WorkerVersionStamp worker_version_stamp = 14;
+}
+
+// One command or locally produced result in a progress commit.
+message WorkflowProgressItem {
+    // Value appended at this point in the ordered stream.
+    oneof value {
+        temporal.api.command.v1.Command command = 1;
+        temporal.api.history.v1.HistoryEvent event = 2;
+    }
+    // Elapsed time from anchor delivery when this item occurred.
+    google.protobuf.Duration elapsed_since_anchor = 3;
+    // SDK flags first used by the activation started by this terminal result.
+    temporal.api.sdk.v1.WorkflowTaskCompletedMetadata sdk_metadata = 4;
+}
+
+// Returns server-issued tokens for activities adopted by the progress commit.
+message CommitWorkflowProgressResponse {
+    // Activities still running locally after the batch was committed.
+    repeated PollActivityTaskQueueResponse activity_tasks = 1;
 }
 
 message RespondWorkflowTaskFailedRequest {
@@ -1478,6 +1533,9 @@ message GetSystemInfoResponse {
         // The server supports worker-selected workflow history format and
         // ordered commands_and_events completions with local timing.
         bool workflow_commands_and_events = 14;
+        // The server supports activity-initiated conditional workflow progress commits.
+        // DescribeNamespace reports whether they are enabled for a namespace.
+        bool workflow_progress_commit = 15;
 
     }
 }
@@ -3846,6 +3904,9 @@ message WorkflowTaskCommandOrEvent {
     // Offsets in the stream must be nonnegative and nondecreasing; zero is a
     // valid offset and is represented by a present zero Duration.
     google.protobuf.Duration elapsed_since_task_delivery = 3;
+    // SDK flags first used by an activation started by this terminal result.
+    // Used only by EVENT_DRIVEN history.
+    temporal.api.sdk.v1.WorkflowTaskCompletedMetadata sdk_metadata = 4;
 }
 
 // An unfinished activity scheduled by a command in the same completion.

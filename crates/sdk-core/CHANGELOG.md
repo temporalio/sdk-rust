@@ -37,6 +37,7 @@ relevant information.
 ## Unreleased
 
 ### Added
+* Workers pinned to a versioned deployment can commit a completed activity result and subsequent workflow commands without a new Workflow Task when the server supports workflow progress and the namespace enables it. Core falls back to ordinary activity completion when the cached run is unavailable or the progress commit is rejected.
 * Opted-in ordinary activities can run before Workflow Task completion with ordered command and event reporting. Core retries within the Workflow Task budget and hands unfinished attempts to the server.
 
 ### Fixed

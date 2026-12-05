@@ -8,7 +8,8 @@ pub(super) fn local_start_allowed(
     flush_pending: bool,
     outstanding_local_activities: usize,
 ) -> bool {
-    history_format == WorkflowHistoryFormat::CommandsAndEvents as i32
+    (history_format == WorkflowHistoryFormat::CommandsAndEvents as i32
+        || history_format == WorkflowHistoryFormat::EventDriven as i32)
         && !replaying
         && !flush_pending
         && outstanding_local_activities == 0
@@ -102,5 +103,89 @@ pub(super) fn heartbeat_server_token(phase: &PrecommitActivityPhase) -> Option<T
     match phase {
         PrecommitActivityPhase::Bound(token) => Some(token.clone()),
         _ => None,
+    }
+}
+
+/// Keep enough time to submit the ordinary result if a local progress activation stalls.
+/// All active server timeouts must have more than the flush margin left.
+pub(super) fn progress_deadline_allows(
+    schedule_elapsed: Duration,
+    activity_elapsed: Duration,
+    heartbeat_elapsed: Duration,
+    schedule_to_close: Option<Duration>,
+    start_to_close: Option<Duration>,
+    heartbeat: Option<Duration>,
+    flush_margin: Duration,
+) -> bool {
+    let deadlines = [
+        schedule_to_close.map(|timeout| (timeout, schedule_elapsed)),
+        start_to_close.map(|timeout| (timeout, activity_elapsed)),
+        heartbeat.map(|timeout| (timeout, heartbeat_elapsed)),
+    ];
+    let mut has_deadline = false;
+    for (timeout, elapsed) in deadlines.into_iter().flatten() {
+        if timeout.is_zero() {
+            continue;
+        }
+        has_deadline = true;
+        if timeout.saturating_sub(elapsed) <= flush_margin {
+            return false;
+        }
+    }
+    has_deadline
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_uses_earliest_server_activity_deadline() {
+        let seconds = Duration::from_secs;
+        assert!(progress_deadline_allows(
+            seconds(4),
+            seconds(3),
+            seconds(1),
+            Some(seconds(30)),
+            Some(seconds(20)),
+            Some(seconds(12)),
+            seconds(5)
+        ));
+        assert!(!progress_deadline_allows(
+            seconds(9),
+            seconds(8),
+            seconds(1),
+            Some(seconds(30)),
+            Some(seconds(12)),
+            Some(seconds(20)),
+            seconds(5)
+        ));
+        assert!(!progress_deadline_allows(
+            seconds(8),
+            seconds(2),
+            seconds(1),
+            Some(seconds(12)),
+            Some(seconds(30)),
+            Some(seconds(30)),
+            seconds(5)
+        ));
+        assert!(!progress_deadline_allows(
+            seconds(4),
+            seconds(3),
+            seconds(8),
+            Some(seconds(30)),
+            Some(seconds(20)),
+            Some(seconds(12)),
+            seconds(5)
+        ));
+        assert!(!progress_deadline_allows(
+            seconds(2),
+            seconds(1),
+            seconds(1),
+            None,
+            None,
+            None,
+            seconds(5)
+        ));
     }
 }

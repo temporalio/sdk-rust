@@ -2,9 +2,12 @@ use super::workflow_stream::LocalInput;
 use crate::{
     MetricsContext, WorkerConfig,
     telemetry::metrics::workflow_type,
-    worker::workflow::{
-        HistoryUpdate, LocalActivityRequestSink, PermittedWFT, RequestEvictMsg, RunBasics,
-        managed_run::{ManagedRun, RunUpdateAct},
+    worker::{
+        NamespaceCapabilities,
+        workflow::{
+            HistoryUpdate, LocalActivityRequestSink, PermittedWFT, RequestEvictMsg, RunBasics,
+            managed_run::{ManagedRun, RunUpdateAct},
+        },
     },
 };
 use lru::LruCache;
@@ -19,6 +22,7 @@ pub(super) struct RunCache {
     worker_config: Arc<WorkerConfig>,
     sdk_name_and_version: (String, String),
     server_capabilities: get_system_info_response::Capabilities,
+    namespace_capabilities: Arc<NamespaceCapabilities>,
     /// Run id -> Data
     runs: LruCache<String, ManagedRun>,
     local_activity_request_sink: Option<Rc<dyn LocalActivityRequestSink>>,
@@ -35,6 +39,7 @@ impl RunCache {
         worker_config: Arc<WorkerConfig>,
         sdk_name_and_version: (String, String),
         server_capabilities: get_system_info_response::Capabilities,
+        namespace_capabilities: Arc<NamespaceCapabilities>,
         local_tx: UnboundedSender<LocalInput>,
         activity_tasks_handle: Option<crate::worker::activities::ActivitiesFromWFTsHandle>,
         precommit_activities: super::PrecommitActivityRoutes,
@@ -52,6 +57,7 @@ impl RunCache {
             worker_config,
             sdk_name_and_version,
             server_capabilities,
+            namespace_capabilities,
             local_tx,
             activity_tasks_handle,
             precommit_activities,
@@ -79,6 +85,9 @@ impl RunCache {
         let metrics = self
             .metrics
             .with_new_attrs([workflow_type(pwft.work.workflow_type.clone())]);
+        let mut capabilities = self.server_capabilities;
+        capabilities.workflow_progress_commit &=
+            self.namespace_capabilities.workflow_progress_commit();
         let (mrh, rur) = ManagedRun::new(
             RunBasics {
                 worker_config: self.worker_config.clone(),
@@ -87,7 +96,7 @@ impl RunCache {
                 run_id: run_id.clone(),
                 history: HistoryUpdate::dummy(),
                 metrics,
-                capabilities: &self.server_capabilities,
+                capabilities: &capabilities,
                 sdk_name: &self.sdk_name_and_version.0,
                 sdk_version: &self.sdk_name_and_version.1,
             },

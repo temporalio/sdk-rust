@@ -231,6 +231,16 @@ pub struct WorkerConfig {
     #[builder(default = Duration::from_secs(5))]
     pub local_timeout_buffer_for_activities: Duration,
 
+    /// Time reserved to submit an activity result before its server timeout when
+    /// an EVENT_DRIVEN cached run tries a progress commit.
+    #[builder(default = Duration::from_secs(5))]
+    pub activity_result_flush_margin: Duration,
+
+    /// Maximum local processing time after an activity result before a progress
+    /// commit is sent. Later activities are handed off when this window ends.
+    #[builder(default = Duration::from_secs(5))]
+    pub workflow_progress_local_window: Duration,
+
     /// Any error types listed here will cause any workflow being processed by this worker to fail,
     /// rather than simply failing the workflow task.
     #[builder(default)]
@@ -523,6 +533,12 @@ impl NamespaceCapabilities {
     pub fn workflow_task_completion_pagination(&self) -> bool {
         self.capabilities()
             .is_some_and(|capabilities| capabilities.workflow_task_completion_pagination)
+    }
+
+    /// Returns true if this namespace accepts activity-initiated workflow progress commits.
+    pub fn workflow_progress_commit(&self) -> bool {
+        self.capabilities()
+            .is_some_and(|capabilities| capabilities.workflow_progress_commit)
     }
 
     /// The namespace's limit on the recombined size of a paginated workflow task completion, if one

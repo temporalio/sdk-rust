@@ -78,19 +78,23 @@ impl InternalFlags {
 
     pub(crate) fn add_from_complete(&mut self, e: &WorkflowTaskCompletedEventAttributes) {
         if let Some(metadata) = e.sdk_metadata.as_ref() {
-            self.core.extend(
-                metadata
-                    .core_used_flags
-                    .iter()
-                    .map(|u| CoreInternalFlags::from_u32(*u)),
-            );
-            self.lang.extend(metadata.lang_used_flags.iter());
-            if !metadata.sdk_name.is_empty() {
-                self.last_sdk_name = metadata.sdk_name.clone();
-            }
-            if !metadata.sdk_version.is_empty() {
-                self.last_sdk_version = metadata.sdk_version.clone();
-            }
+            self.add_from_metadata(metadata);
+        }
+    }
+
+    pub(crate) fn add_from_metadata(&mut self, metadata: &WorkflowTaskCompletedMetadata) {
+        self.core.extend(
+            metadata
+                .core_used_flags
+                .iter()
+                .map(|u| CoreInternalFlags::from_u32(*u)),
+        );
+        self.lang.extend(metadata.lang_used_flags.iter());
+        if !metadata.sdk_name.is_empty() {
+            self.last_sdk_name = metadata.sdk_name.clone();
+        }
+        if !metadata.sdk_version.is_empty() {
+            self.last_sdk_version = metadata.sdk_version.clone();
         }
     }
 

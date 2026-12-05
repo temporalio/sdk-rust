@@ -604,6 +604,24 @@ impl WorkflowMachines {
         Ok(())
     }
 
+    /// The successful response confirms this server-owned event, which lies between
+    /// the ordered local prefix and any later activity-initiated progress batch.
+    pub(crate) fn apply_confirmed_wft_completion(&mut self, event_time: SystemTime) -> Result<()> {
+        self.apply_optimistic_event(HistoryEvent {
+            event_id: self.last_processed_event + 1,
+            event_type: EventType::WorkflowTaskCompleted as i32,
+            event_time: Some(event_time.into()),
+            attributes: Some(history_event::Attributes::WorkflowTaskCompletedEventAttributes(
+                temporalio_common::protos::temporal::api::history::v1::WorkflowTaskCompletedEventAttributes {
+                    scheduled_event_id: self.last_wft.scheduled_event_id,
+                    started_event_id: self.last_wft.started_event_id,
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        })
+    }
+
     /// Returns the next activation that needs to be performed by the lang sdk. Things like unblock
     /// timer, etc. This does *not* cause any advancement of the state machines, it merely drains
     /// from the outgoing queue of activation jobs.
@@ -1155,6 +1173,20 @@ impl WorkflowMachines {
                     skip_next_event: false,
                 })
             };
+        }
+
+        if matches!(
+            event.event_type(),
+            EventType::ActivityTaskCompleted
+                | EventType::ActivityTaskFailed
+                | EventType::ActivityTaskTimedOut
+                | EventType::ActivityTaskCanceled
+                | EventType::TimerFired
+        ) && let Some(metadata) = event.workflow_progress_metadata.as_ref()
+        {
+            (*self.observed_internal_flags)
+                .borrow_mut()
+                .add_from_metadata(metadata);
         }
 
         if event.is_command_event() {
