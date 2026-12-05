@@ -43,6 +43,10 @@ relevant information.
 ### Changed
 * The error logged when worker shutdown times out waiting for slots to be released now names the
   task queue and how many workflow, activity, and local activity slots were still held.
+* [lang-internal] A Local Activity's `DoBackoff` resolution has a `local_activity_origin`. When
+  lang schedules the attempt after the backoff timer, it must pass that origin as
+  `ScheduleLocalActivity.local_activity_origin`, so every attempt keeps the origin of the first
+  one. Activity tasks report it in `Start.local_activity_origin`.
 
 ### Fixed
 * A failed History fetch for an uncached legacy query no longer sends its token to the Workflow
