@@ -758,9 +758,6 @@ impl WFMachinesAdapter for ChildWorkflowMachine {
                         attrs: RequestCancelExternalWorkflowExecutionCommandAttributes {
                             namespace: self.shared_state.namespace.clone(),
                             workflow_id: self.shared_state.workflow_id.clone(),
-                            // Left empty so the server cancels the child's latest run: the run
-                            // recorded at start is stale if the child continued-as-new.
-                            run_id: String::new(),
                             child_workflow_only: true,
                             reason,
                             ..Default::default()
