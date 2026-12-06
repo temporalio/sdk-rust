@@ -1,3 +1,5 @@
+#[cfg(feature = "experimental")]
+use crate::__internal::{capture_nexus_response_link, forward_nexus_request_links};
 use crate::{
     CancelWorkflowInput, DescribeWorkflowInput, DescribeWorkflowOutput,
     FetchWorkflowHistoryPageInput, FetchWorkflowHistoryPageOutput, HistoryEventFilterType,
@@ -807,6 +809,8 @@ where
                             header: options.header,
                             ..Default::default()
                         };
+                        #[cfg(feature = "experimental")]
+                        forward_nexus_request_links(&client, &mut request.links);
                         let target = request.workflow_execution.as_ref().map(|execution| {
                             StoreTarget::workflow(
                                 &request.namespace,
@@ -818,9 +822,13 @@ where
                         store_external_payloads(&mut request, &data_converter, &context_data, &client.namespace(), target).await?;
                         let mut request = request.into_request();
                         options.rpc_options.apply_to(&mut request);
-                        WorkflowService::signal_workflow_execution(&mut client, request)
+                        let response = WorkflowService::signal_workflow_execution(&mut client, request)
                             .await
                             .map_err(WorkflowInteractionError::from_status)?;
+                        #[cfg(feature = "experimental")]
+                        capture_nexus_response_link(&client, response.into_inner().link);
+                        #[cfg(not(feature = "experimental"))]
+                        let _ = response;
                         Ok(())
                     })
                 }
