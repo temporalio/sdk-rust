@@ -79,6 +79,18 @@ impl StreamRuntime {
         request: sdk::AppendRecordsRequest,
         request_id: String,
     ) -> Result<AppendRecordsResponse, AppendError> {
+        self.append_records_with_start(request, request_id, || {})
+            .await
+    }
+
+    /// Calls `on_start` after validation, immediately before the Store gets the request, so that a
+    /// caller counts only the requests that reach the Store.
+    pub async fn append_records_with_start(
+        &self,
+        request: sdk::AppendRecordsRequest,
+        request_id: String,
+        on_start: impl FnOnce(),
+    ) -> Result<AppendRecordsResponse, AppendError> {
         let sdk::AppendRecordsRequest {
             r#ref,
             producer,
@@ -90,6 +102,7 @@ impl StreamRuntime {
             records,
         };
         self.limits.validate_append(&request)?;
+        on_start();
         let appended = self.store.append_records(request, request_id).await?;
         for offset in [&appended.first_offset, &appended.last_offset] {
             if offset.is_empty() {
@@ -118,7 +131,9 @@ impl StreamRuntime {
         &self,
         request: sdk::ReadRecordsRequest,
     ) -> Result<ReadRecordsResponse, ReadError> {
-        let page = self.read(request, false).await?;
+        let page = self
+            .read_records_observed(request, false, || {}, |_| {})
+            .await?;
         Ok(page.response)
     }
 
@@ -129,13 +144,20 @@ impl StreamRuntime {
         &self,
         request: sdk::ReadRecordsRequest,
     ) -> Result<ReadPage, ReadError> {
-        self.read(request, true).await
+        self.read_records_observed(request, true, || {}, |_| {})
+            .await
     }
 
-    async fn read(
+    /// With `one_more`, asks the Store for one Record more, as [`Self::read_records_with_more`]
+    /// does. Calls `on_start` after validation, immediately before the Store gets the request, and
+    /// `on_records` with the number of Records that the Store gave, before the runtime trims the
+    /// page. So a caller counts what the Store did, not what the caller got.
+    pub async fn read_records_observed(
         &self,
         request: sdk::ReadRecordsRequest,
         one_more: bool,
+        on_start: impl FnOnce(),
+        on_records: impl FnOnce(usize),
     ) -> Result<ReadPage, ReadError> {
         let sdk::ReadRecordsRequest {
             r#ref,
@@ -196,7 +218,9 @@ impl StreamRuntime {
             },
             false => request,
         };
+        on_start();
         let page = self.store.read_records(request).await?;
+        on_records(page.records.len());
         fit_page(
             page,
             &after_offset,
