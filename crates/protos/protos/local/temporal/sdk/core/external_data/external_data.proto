@@ -107,3 +107,55 @@ message StreamFailure {
   // The failure message. Core cuts it to 4096 bytes.
   string message = 2;
 }
+
+// The JSON data of a `core_stream_read` marker. Core records one marker for each activation that
+// gives Workflow code the result of a read. A page can be far larger than a History event may be,
+// so the marker doesn't hold the Records of its pages. For each page, it holds the offset that the
+// page starts after, the number of its Records and a digest of them. A replay reads the Records
+// from the Store again and checks them against the digest. The `bytes` fields are Base64 in the
+// JSON.
+//
+// A marker can have no result. Core records one when a Workflow Task completes with no other
+// event while Workflow code waits for a read. Without an event, a replay can't see where that
+// task ended.
+message StreamReadMarkerData {
+  // The results that Workflow code got in the activation.
+  repeated StreamReadResult reads = 1;
+}
+
+// The result of one read, as Workflow code got it, without the Records.
+message StreamReadResult {
+  // The `seq` of the `ReadStream` command.
+  uint32 seq = 1;
+  string stream_id = 2;
+  // The name of the Store that the read used. For a command with no Store name, it's the name
+  // that Core chose (see `AppendToStream`).
+  string store = 3;
+  // The activation that gave Workflow code the result. Activations count from 0 in each Workflow
+  // Task.
+  uint64 activation_index = 4;
+  // The `after_offset` of the command. A replay reads the Records of the page after it.
+  bytes after_offset = 5;
+  oneof result {
+    StreamReadPage page = 6;
+    StreamFailure failure = 7;
+  }
+  // The `seq` of the first local activity result that Core got after this result, in the same
+  // activation. Workflow code gets this result right before that one. Unset if Core got no local
+  // activity result of the activation after this one, so this result comes after them.
+  optional uint32 before_local_activity = 8;
+}
+
+// A page that a read gave Workflow code, without its Records.
+message StreamReadPage {
+  // The number of Records in the page.
+  uint32 record_count = 1;
+  // A digest of the Records. It's a version byte, which is 1, and the first 16 bytes of a SHA-256
+  // hash of the Records in an encoding that Core owns. It's empty for a page with no Record.
+  bytes digest = 2;
+  // The size of the Records in bytes, counted as the `max_bytes` of a read counts them. A replay
+  // asks the Store for that many bytes.
+  uint64 record_bytes = 3;
+  // The `wait_cut` that Workflow code got with the page.
+  bool wait_cut = 5;
+}

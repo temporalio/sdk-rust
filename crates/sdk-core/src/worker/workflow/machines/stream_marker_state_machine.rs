@@ -5,7 +5,8 @@
 //! example, if Workflow code gets the results of appends 1 and 2 in one activation and of append 3
 //! in the next, the completion has two markers: one for 1 and 2, and one for 3. A replay then gives
 //! 1 and 2 together and 3 after them, as the first run did. A burst of results adds one event to
-//! History, not one per append.
+//! History, not one per append. A `core_stream_read` marker records the read results of an
+//! activation in the same way.
 //!
 //! Core also records a marker with no result when a Workflow Task completes while an append still
 //! waits for its result, unless the task already has a Stream marker and no append that started in
@@ -13,13 +14,13 @@
 //! another Worker sends them again as the same requests. Like any Stream marker, it also makes a
 //! replay of the task give each result in its recorded activation. See `StreamAppendMachine`.
 //!
-//! Each append has its own machine, which the run's `WorkflowStreamState` owns, but one marker
-//! command can cover several appends. This machine owns the command, so each command that Core
-//! sends has one machine. It passes the command, and later the marker event, to the appends that
-//! the marker holds.
+//! The run's `WorkflowStreamState` owns the calls: a machine for each append, and the state of
+//! each read. One marker command can cover several calls. This machine owns the command, so each
+//! command that Core sends has one machine. It passes the command, and later the marker event, to
+//! the calls that the marker holds.
 //!
 //! A replay sends no marker command, so it creates no marker machine. Lookahead finds the marker
-//! and gives its results to the appends, and Core matches the marker event by its event id. So a
+//! and gives its results to the calls, and Core matches the marker event by its event id. So a
 //! replay doesn't check where a marker sits among the command events.
 
 use super::{
@@ -31,7 +32,7 @@ use crate::worker::workflow::{
     streams::{PeekedMarker, marker_details, peeked_marker},
 };
 use temporalio_common::protos::{
-    constants::STREAM_APPEND_MARKER_NAME,
+    constants::{STREAM_APPEND_MARKER_NAME, STREAM_READ_MARKER_NAME},
     temporal::api::{command::v1::RecordMarkerCommandAttributes, enums::v1::CommandType},
 };
 
@@ -51,6 +52,7 @@ fsm! {
 pub(super) fn stream_marker(data: PeekedMarker) -> Result<NewMachineWithCommand, WFMachinesError> {
     let (name, details) = match &data {
         PeekedMarker::Append(append) => (STREAM_APPEND_MARKER_NAME, marker_details(append)?),
+        PeekedMarker::Read(read) => (STREAM_READ_MARKER_NAME, marker_details(read)?),
     };
     let attrs = RecordMarkerCommandAttributes {
         marker_name: name.to_owned(),
@@ -65,10 +67,10 @@ pub(super) fn stream_marker(data: PeekedMarker) -> Result<NewMachineWithCommand,
 
 #[derive(Debug, derive_more::Display)]
 pub(super) enum StreamMarkerCommand {
-    /// Give the marker command to the appends that the marker holds.
+    /// Give the marker command to the calls that the marker holds.
     #[display("Issued")]
     Issued(PeekedMarker),
-    /// History has the marker, so its appends are done.
+    /// History has the marker, so its calls are done.
     #[display("Recorded")]
     Recorded(PeekedMarker),
 }
@@ -99,10 +101,9 @@ impl CommandIssued {
     ) -> StreamMarkerMachineTransition<MarkerCommandRecorded> {
         if recorded != *sent {
             return TransitionResult::Err(WFMachinesError::Nondeterminism(format!(
-                "History has a Stream marker for appends {:?}, and this run sent one for appends \
-                 {:?}",
-                seqs(&recorded),
-                seqs(sent)
+                "History has a Stream marker for {}, and this run sent one for {}",
+                calls(&recorded),
+                calls(sent)
             )));
         }
         TransitionResult::ok(
@@ -112,10 +113,18 @@ impl CommandIssued {
     }
 }
 
-/// Returns the seqs of the appends that a marker records, to name them in an error.
-fn seqs(marker: &PeekedMarker) -> Vec<u32> {
-    let PeekedMarker::Append(data) = marker;
-    data.appends.iter().map(|append| append.seq).collect()
+/// Names the calls that a marker records, as `appends [1, 2]` or `reads [3]`, for an error.
+fn calls(marker: &PeekedMarker) -> String {
+    match marker {
+        PeekedMarker::Append(data) => {
+            let seqs: Vec<u32> = data.appends.iter().map(|append| append.seq).collect();
+            format!("appends {seqs:?}")
+        }
+        PeekedMarker::Read(data) => {
+            let seqs: Vec<u32> = data.reads.iter().map(|read| read.seq).collect();
+            format!("reads {seqs:?}")
+        }
+    }
 }
 
 impl WFMachinesAdapter for StreamMarkerMachine {
@@ -164,7 +173,8 @@ mod tests {
     use crate::worker::workflow::machines::Machines;
     use temporalio_common::protos::{
         coresdk::external_data::{
-            StreamAppendMarkerData, StreamAppendOffsets, StreamAppendResult, stream_append_result,
+            StreamAppendMarkerData, StreamAppendOffsets, StreamAppendResult, StreamReadMarkerData,
+            StreamReadResult, stream_append_result, stream_read_result,
         },
         temporal::api::{
             enums::v1::EventType,
@@ -191,11 +201,26 @@ mod tests {
         })
     }
 
+    fn read_marker(seq: u32) -> PeekedMarker {
+        PeekedMarker::Read(StreamReadMarkerData {
+            reads: vec![StreamReadResult {
+                seq,
+                stream_id: "s".to_string(),
+                store: "mem".to_string(),
+                result: Some(stream_read_result::Result::Page(Default::default())),
+                ..Default::default()
+            }],
+        })
+    }
+
     fn recorded(data: &PeekedMarker) -> HistEventData {
-        let PeekedMarker::Append(append) = data;
+        let (marker_name, details) = match data {
+            PeekedMarker::Append(append) => (STREAM_APPEND_MARKER_NAME, marker_details(append)),
+            PeekedMarker::Read(read) => (STREAM_READ_MARKER_NAME, marker_details(read)),
+        };
         let attrs = MarkerRecordedEventAttributes {
-            marker_name: STREAM_APPEND_MARKER_NAME.to_string(),
-            details: marker_details(append).unwrap(),
+            marker_name: marker_name.to_string(),
+            details: details.unwrap(),
             ..Default::default()
         };
         event(EventType::MarkerRecorded, Some(attrs.into()))
@@ -227,13 +252,26 @@ mod tests {
 
     #[test]
     fn the_marker_event_that_was_sent_completes_the_marker() {
+        for sent in [marker(1), read_marker(1)] {
+            let mut machine = issued(sent.clone());
+            let responses = machine.handle_event(recorded(&sent)).unwrap();
+            assert!(matches!(
+                responses.as_slice(),
+                [MachineResponse::StreamMarkerRecorded(got)] if *got == sent
+            ));
+            assert!(machine.is_final_state());
+        }
+    }
+
+    // A read marker and an append marker for calls with the same seq are two markers.
+    #[test]
+    fn a_marker_of_the_other_kind_in_history_is_a_nondeterminism_error() {
         let mut machine = issued(marker(1));
-        let responses = machine.handle_event(recorded(&marker(1))).unwrap();
-        assert!(matches!(
-            responses.as_slice(),
-            [MachineResponse::StreamMarkerRecorded(got)] if *got == marker(1)
-        ));
-        assert!(machine.is_final_state());
+        let error = machine.handle_event(recorded(&read_marker(1))).unwrap_err();
+        assert!(
+            matches!(error, WFMachinesError::Nondeterminism(_)),
+            "{error:?}"
+        );
     }
 
     #[test]

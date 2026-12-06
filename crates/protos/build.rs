@@ -182,6 +182,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "#[serde(skip_serializing_if = \"Option::is_none\")]",
         )
         .field_attribute(
+            "coresdk.external_data.StreamReadResult.before_local_activity",
+            "#[serde(skip_serializing_if = \"Option::is_none\")]",
+        )
+        .field_attribute(
             "coresdk.external_data.StreamAppendOrigin.started_time",
             "#[serde(with = \"sdk_helpers::opt_timestamp\")]",
         )
@@ -193,6 +197,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "coresdk.external_data.StreamAppendOffsets.last_offset",
             "#[serde(with = \"sdk_helpers::base64_bytes\")]",
         )
+        .field_attribute(
+            "coresdk.external_data.StreamReadResult.after_offset",
+            "#[serde(with = \"sdk_helpers::base64_bytes\")]",
+        )
+        .field_attribute(
+            "coresdk.external_data.StreamReadPage.digest",
+            "#[serde(with = \"sdk_helpers::base64_bytes\")]",
+        )
         .skip_debug(["temporal.api.common.v1.Payload"]);
 
     for prefix in SERDE_DERIVE_PREFIXES {
@@ -202,6 +214,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // serde derive that the loop above adds, or rustc warns.
     builder = builder.type_attribute(
         "coresdk.external_data.StreamAppendResult.result",
+        "#[serde(rename_all = \"snake_case\")]",
+    );
+    builder = builder.type_attribute(
+        "coresdk.external_data.StreamReadResult.result",
         "#[serde(rename_all = \"snake_case\")]",
     );
 

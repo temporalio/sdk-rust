@@ -13,7 +13,8 @@
 //!
 //! Any other answer is final. Workflow code gets it as the result, and a marker records it.
 
-use super::{StreamRuntimes, StreamSettings};
+use super::{StreamRuntimes, StreamSettings, read::ReadDone};
+use crate::worker::workflow::WFMachinesError;
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
 use parking_lot::Mutex;
 use std::{
@@ -35,10 +36,13 @@ use temporalio_common::protos::{
     },
 };
 use temporalio_streams::{
-    AnyReason, StreamError, StreamRuntime,
-    proto::{StreamErrorReason, sdk::AppendRecordsRequest},
+    AnyReason, ReadError, ReadPage, StreamError, StreamRuntime,
+    proto::{
+        StreamErrorReason,
+        sdk::{AppendRecordsRequest, ReadRecordsRequest},
+    },
 };
-use tokio::{runtime::Handle, task::AbortHandle};
+use tokio::{runtime::Handle, task::AbortHandle, time::Instant};
 
 /// Maximum length in bytes of a failure message, as Workflow code gets it and a marker records it.
 /// A Store can return error text of any size, and the marker must stay under its size limit.
@@ -47,6 +51,10 @@ const MAX_FAILURE_MESSAGE_BYTES: usize = 4096;
 /// Maximum jitter of a retry wait, as a fraction of the wait. Client call retries use the same
 /// value.
 const RETRY_RANDOMIZATION: f64 = 0.2;
+
+/// The shortest time between two Store calls of a read, when the Store answers with no Record
+/// before the wait of the read is over.
+pub(super) const MIN_ASK_AGAIN: Duration = Duration::from_millis(100);
 
 /// A request to start or stop a call of a run.
 #[derive(Debug)]
@@ -80,9 +88,26 @@ impl Call {
 pub(crate) enum Op {
     /// An append, with the request id that every try sends.
     Append(AppendRecordsRequest, String),
+    Read(ReadCall),
 }
 
 /// The result of a call, for the run that started it.
+#[derive(Debug)]
+pub(crate) struct ReadCall {
+    /// The request of each try, with the `after_offset` and the page size of the read.
+    pub(crate) request: ReadRecordsRequest,
+    /// How long the read waits for a Record.
+    pub(crate) wait: Duration,
+    /// True for a check, which is one try with no wait.
+    pub(crate) check: bool,
+    pub(crate) last_try: LastTry,
+}
+
+/// The failure of the last try of a read, while the read waits to try again. The run fails its
+/// Workflow Task if a read has one when the read time is over, at the completion or at the
+/// heartbeat.
+pub(crate) type LastTry = Arc<Mutex<Option<StreamFailure>>>;
+
 #[derive(Debug)]
 pub(crate) struct StreamResolution {
     pub(crate) call_id: u64,
@@ -93,6 +118,7 @@ pub(crate) struct StreamResolution {
 #[derive(Debug)]
 pub(crate) enum Outcome {
     Append(stream_append_result::Result),
+    Read(ReadDone),
 }
 
 type Sink = Arc<dyn Fn(String, StreamResolution) + Send + Sync>;
@@ -100,7 +126,10 @@ type Sink = Arc<dyn Fn(String, StreamResolution) + Send + Sync>;
 /// The running calls, keyed by run id and call id.
 type Tasks = Arc<Mutex<HashMap<String, HashMap<u64, Task>>>>;
 
+const TASK_ENDED: &str = "StreamStoreUnavailable: A Stream Store task ended without a result";
+
 struct Task {
+    is_read: bool,
     abort: AbortHandle,
     /// The failure of the last try, while the call waits to try again.
     outage: Option<String>,
@@ -140,11 +169,13 @@ impl StreamManager {
             match request {
                 Request::Run(call) => {
                     let call_id = call.call_id;
+                    let is_read = matches!(call.op, Op::Read(_));
                     let abort = self.spawn(run_id, call);
                     let run = tasks.entry(run_id.to_string()).or_default();
                     run.insert(
                         call_id,
                         Task {
+                            is_read,
                             abort,
                             outage: None,
                         },
@@ -183,10 +214,22 @@ impl StreamManager {
             .filter(|(_, task)| task.outage.is_some() || task.abort.is_finished())
             .min_by_key(|(call_id, _)| *call_id)
             .map(|(_, task)| {
-                task.outage.clone().unwrap_or_else(|| {
-                    "StreamStoreUnavailable: A Stream Store task ended without a result".to_string()
-                })
+                task.outage
+                    .clone()
+                    .unwrap_or_else(|| TASK_ENDED.to_string())
             })
+    }
+
+    pub(super) fn check_read_tasks(&self, run_id: &str) -> Result<(), WFMachinesError> {
+        // A read whose task ended with no result must not turn into a page with no Record when the
+        // read time is over.
+        if self.tasks.lock().get(run_id).is_some_and(|run| {
+            run.values()
+                .any(|task| task.is_read && task.abort.is_finished())
+        }) {
+            return Err(WFMachinesError::Stream(TASK_ENDED.to_string()));
+        }
+        Ok(())
     }
 
     fn spawn(&self, run_id: &str, call: Call) -> AbortHandle {
@@ -196,8 +239,11 @@ impl StreamManager {
             store,
             op,
         } = call;
-        let Op::Append(request, _) = &op;
-        let stream_id = request.r#ref.as_ref().map_or("", |stream| &stream.id);
+        let (what, stream) = match &op {
+            Op::Append(request, _) => ("append", &request.r#ref),
+            Op::Read(read) => ("read", &read.request.r#ref),
+        };
+        let stream_id = stream.as_ref().map_or("", |stream| &stream.id);
         let runtime = (self.runtimes.get(&store).cloned())
             .expect("The run starts no call on a Store with no runtime");
         let settings = self.runtimes.settings;
@@ -205,11 +251,11 @@ impl StreamManager {
             tasks: self.tasks.clone(),
             run_id: run_id.to_string(),
             call_id,
-            what: format!("append of Stream \"{stream_id}\" on Store \"{store}\""),
+            what: format!("{what} of Stream \"{stream_id}\" on Store \"{store}\""),
         };
         let sink = self.sink.clone();
         let task = self.handle.spawn(async move {
-            let outcome = run(&runtime, op, settings, &note).await;
+            let outcome = run(&runtime, seq, op, settings, &note).await;
             if note.end() {
                 sink(
                     note.run_id,
@@ -235,7 +281,13 @@ impl Drop for StreamManager {
     }
 }
 
-async fn run(runtime: &StreamRuntime, op: Op, settings: StreamSettings, note: &Note) -> Outcome {
+async fn run(
+    runtime: &StreamRuntime,
+    seq: u32,
+    op: Op,
+    settings: StreamSettings,
+    note: &Note,
+) -> Outcome {
     match op {
         Op::Append(request, request_id) => {
             let send = || runtime.append_records(request.clone(), request_id.clone());
@@ -247,6 +299,104 @@ async fn run(runtime: &StreamRuntime, op: Op, settings: StreamSettings, note: &N
                 }),
                 Err(error) => stream_append_result::Result::Failure(recorded(&error)),
             })
+        }
+        Op::Read(read) => {
+            let stream = (read.request.r#ref.clone()).expect("A read has the ref of its command");
+            let after_offset = read.request.after_offset.clone();
+            let page = read_page(runtime, read, settings).await;
+            let page = page
+                .and_then(|page| {
+                    // The runtime gives one Record also when it's over the `max_bytes` of the
+                    // request. A Record over the limit of a Workflow Task fits in no task.
+                    if super::read::record_bytes(&page.response.records)
+                        > super::MAX_TASK_RECORD_BYTES
+                    {
+                        return Err(ReadError::new(
+                            AnyReason::Unsupported,
+                            format!(
+                                "A Stream Record exceeds the {}-byte Workflow Task limit",
+                                super::MAX_TASK_RECORD_BYTES
+                            ),
+                        ));
+                    }
+                    Ok(page)
+                })
+                .map_err(|error| recorded(&error));
+            Outcome::Read(ReadDone::new(&stream, seq, after_offset, page))
+        }
+    }
+}
+
+/// Reads one page for a live read. A check makes one Store call with no wait. Any other read
+/// asks the Store again, no sooner than [`MIN_ASK_AGAIN`] after the last call, until a Record
+/// comes or the wait is over. It also tries again after an outage, and keeps the failure of that
+/// try in `last_try`, where the run checks it.
+async fn read_page(
+    runtime: &StreamRuntime,
+    read: ReadCall,
+    settings: StreamSettings,
+) -> Result<ReadPage, ReadError> {
+    let ReadCall {
+        mut request,
+        wait,
+        check,
+        last_try,
+    } = read;
+    if check {
+        request.wait = None;
+        let deadline = settings.read_check_deadline;
+        return match tokio::time::timeout(deadline, runtime.read_records_with_more(request)).await {
+            Ok(answer) => answer,
+            Err(_) => Err(StreamError::store_unavailable(format!(
+                "The Store gave no answer in {deadline:?}"
+            ))),
+        };
+    }
+    // A time past the end of the clock never ends the wait.
+    let wait_until = Instant::now().checked_add(wait);
+    let mut waits = retry_waits(&settings);
+    let longest = prost_types::Duration {
+        seconds: i64::MAX,
+        nanos: 0,
+    };
+    loop {
+        let wait = wait_until.map_or(wait, |at| at.saturating_duration_since(Instant::now()));
+        request.wait = (!wait.is_zero()).then(|| wait.try_into().unwrap_or(longest));
+        // The Store can take the whole wait to answer, so the deadline of the try adds it.
+        let deadline = settings.try_deadline.saturating_add(wait);
+        let asked = Instant::now();
+        let read = runtime.read_records_with_more(request.clone());
+        let answer = match tokio::time::timeout(deadline, read).await {
+            Ok(Err(error)) if !is_outage(&error) => {
+                *last_try.lock() = None;
+                return Err(error);
+            }
+            Ok(answer) => answer,
+            Err(_) => Err(StreamError::store_unavailable(format!(
+                "The Store gave no answer in {deadline:?}"
+            ))),
+        };
+        match answer {
+            Ok(page) => {
+                *last_try.lock() = None;
+                let left = wait_until.map(|at| at.saturating_duration_since(Instant::now()));
+                if !page.response.records.is_empty() || left.is_some_and(|left| left.is_zero()) {
+                    return Ok(page);
+                }
+                let next = asked + MIN_ASK_AGAIN;
+                match wait_until {
+                    Some(at) if next >= at => {
+                        tokio::time::sleep_until(at).await;
+                        return Ok(page);
+                    }
+                    _ => tokio::time::sleep_until(next).await,
+                }
+                waits = retry_waits(&settings);
+            }
+            Err(error) => {
+                *last_try.lock() = Some(recorded(&error));
+                tokio::time::sleep(next_wait(&mut waits)).await;
+            }
         }
     }
 }
@@ -280,7 +430,7 @@ where
 
 /// Returns the waits between tries, which double from `retry_initial_interval` up to
 /// `retry_max_interval`.
-fn retry_waits(settings: &StreamSettings) -> ExponentialBackoff {
+pub(super) fn retry_waits(settings: &StreamSettings) -> ExponentialBackoff {
     ExponentialBuilder::new()
         .with_min_delay(settings.retry_initial_interval)
         .with_factor(2.0)
@@ -291,7 +441,7 @@ fn retry_waits(settings: &StreamSettings) -> ExponentialBackoff {
 
 /// Returns the next wait, with random jitter of up to [`RETRY_RANDOMIZATION`], so that many runs
 /// don't retry at the same moment.
-fn next_wait(waits: &mut ExponentialBackoff) -> Duration {
+pub(super) fn next_wait(waits: &mut ExponentialBackoff) -> Duration {
     jittered(waits.next().unwrap_or_default(), RETRY_RANDOMIZATION)
 }
 
@@ -384,7 +534,7 @@ pub(super) fn failure_of(recorded: &StreamFailure) -> Failure {
 
 /// Cuts `text` on a character boundary to at most [`MAX_FAILURE_MESSAGE_BYTES`], with `...` at the
 /// end.
-fn cut(text: String) -> String {
+pub(super) fn cut(text: String) -> String {
     if text.len() <= MAX_FAILURE_MESSAGE_BYTES {
         return text;
     }
@@ -397,18 +547,26 @@ fn cut(text: String) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        super::{
+            read::After,
+            test_store::{Entry, Fault, Model, ModelStore, client},
+        },
+        *,
+    };
     use crate::test_help::stream_store::{MemoryStore, Op as StoreOp, Request as StoreRequest};
     use prost::Message;
     use prost_types::Timestamp;
     use rand::{RngExt, SeedableRng, rngs::StdRng};
+    use temporalio_common::protos::coresdk::external_data::stream_read_result;
     use temporalio_streams::{
-        AnyError, StreamStore,
+        AnyError, ReadReason, StreamStore,
         proto::{
-            AppendRecord, CreateStreamRequest, Producer, StreamErrorDetails, WorkflowProducer,
-            WorkflowTaskAttempt, producer::Kind, sdk::StreamRef,
+            AppendRecord, CreateStreamRequest, Producer, ReadRecordsRequest as StoreRead,
+            StreamErrorDetails, StreamRecord, WorkflowProducer, WorkflowTaskAttempt,
+            producer::Kind, sdk::StreamRef,
         },
-        record::StoreLimits,
+        record::{StoreLimits, field_len},
     };
     use tokio::sync::mpsc;
 
@@ -504,9 +662,14 @@ mod tests {
         assert!(manager.outage("a").is_some());
         manager.dispatch("a", vec![Request::Stop(3)]);
         let tries_of_3 = || {
-            let requests = store.requests().into_iter();
-            requests
-                .filter(|StoreRequest::Append(_, id)| id == "r3")
+            let of_3 = |request: &StoreRequest| match request {
+                StoreRequest::Append(_, id) => id == "r3",
+                StoreRequest::Read(_) => false,
+            };
+            store
+                .requests()
+                .iter()
+                .filter(|request| of_3(request))
                 .count()
         };
         let tries = tries_of_3();
@@ -608,5 +771,222 @@ mod tests {
             };
             assert_eq!(read_back, expected, "seed {seed}: {reason:?}");
         }
+    }
+
+    /// The read that a test runs. The Store checks each request against it.
+    #[derive(Default)]
+    struct Reading {
+        after_offset: Vec<u8>,
+        max_records: i32,
+        /// When the wait of the read is over, unless it never is.
+        wait_until: Option<Instant>,
+        /// The tries of the read that the Store answered.
+        answers: usize,
+        violations: Vec<String>,
+    }
+
+    /// Returns up to 40 Records that arrive over time.
+    fn entries(rng: &mut StdRng) -> Vec<Entry> {
+        let mut at = Duration::ZERO;
+        (0..rng.random_range(0..40u16))
+            .map(|index| {
+                at += Duration::from_millis(rng.random_range(0..30));
+                let offset = (index * 2 + 1).to_be_bytes().to_vec();
+                let record = StreamRecord {
+                    offset,
+                    body: Some(Payload {
+                        data: vec![0; rng.random_range(0..100)],
+                        ..Default::default()
+                    }),
+                    producer: Some(client()),
+                };
+                Entry { at, record }
+            })
+            .collect()
+    }
+
+    // A Store may return before its requested wait. Core polls again from the same offset to
+    // avoid making Workflow code schedule another read while the wait is still open.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_gives_one_answer_of_the_store_at_once_or_none_once_its_wait_is_over() {
+        let (mut ends, mut outages, mut early, mut loops, mut more, mut again) =
+            ([0; 2], 0, 0, 0, 0, 0);
+        for seed in 0..300 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let entries = entries(&mut rng);
+            let after_offset = match rng.random_range(0..=entries.len()) {
+                0 => vec![],
+                at => entries[at - 1].record.offset.clone(),
+            };
+            let wait = match rng.random_range(0..4) {
+                0 => Duration::ZERO,
+                // Core bounds a wait by the read limit of its task, so no wait is endless.
+                1 => Duration::from_secs(100),
+                _ => Duration::from_millis(rng.random_range(1..300)),
+            };
+            let settings = StreamSettings {
+                retry_initial_interval: Duration::from_millis(1),
+                retry_max_interval: Duration::from_millis(5),
+                try_deadline: Duration::from_millis(20),
+                ..Default::default()
+            };
+            let fails = rng.random_bool(0.3);
+            let reading = Arc::new(Mutex::new(Reading::default()));
+            let checked = reading.clone();
+            let fault = move |rng: &mut StdRng, request: &StoreRead| {
+                let mut reading = checked.lock();
+                // The Store waits at most the time that the read has left.
+                let left = (reading.wait_until).map_or(Duration::MAX, |until| {
+                    until.saturating_duration_since(Instant::now())
+                });
+                let wait = (request.wait).map_or(Duration::ZERO, |wait| wait.try_into().unwrap());
+                // The runtime asks for one Record more than the page holds. An empty answer leaves
+                // the lower bound unchanged for every retry.
+                let rules = [
+                    request.max_records == reading.max_records + 1,
+                    request.after_offset == reading.after_offset,
+                    wait <= left,
+                ];
+                if let Some(rule) = rules.iter().position(|kept| !kept) {
+                    let violation = format!("seed {seed}: rule {rule} of a request");
+                    reading.violations.push(violation);
+                }
+                let fault = match rng.random_range(0..100) {
+                    0..=4 => Some(Fault::Fails(StreamError::store_unavailable("Down"))),
+                    5..=7 => Some(Fault::Silent),
+                    8 if fails => {
+                        let gone = ReadError::operation(ReadReason::NotFound, "Gone");
+                        Some(Fault::Fails(gone))
+                    }
+                    _ => None,
+                };
+                reading.answers += usize::from(fault.is_none());
+                fault
+            };
+            let ignores_wait = rng.random_bool(0.3);
+            let store = Arc::new(ModelStore::new(Model {
+                ignores_wait,
+                ..Model::new(seed, entries, fault)
+            }));
+            let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
+            let mut runtimes = StreamRuntimes::new([("mem".to_string(), Arc::new(runtime))]);
+            runtimes.settings = settings;
+            let (tx, mut results) = mpsc::unbounded_channel();
+            let sink = move |_, resolution: StreamResolution| tx.send(resolution).unwrap();
+            let manager = StreamManager::new(runtimes, Handle::current(), sink);
+            let (mut cursor, mut got) = (after_offset.clone(), vec![]);
+            for call_id in 1.. {
+                let max_records = rng.random_range(1..=10);
+                let max_bytes = rng.random_range(1..2000);
+                let started = Instant::now();
+                {
+                    let mut reading = reading.lock();
+                    reading.after_offset.clone_from(&cursor);
+                    reading.max_records = max_records;
+                    reading.wait_until = started.checked_add(wait);
+                    reading.answers = 0;
+                }
+                let request = ReadRecordsRequest {
+                    r#ref: Some(stream()),
+                    after_offset: cursor.clone(),
+                    max_records,
+                    max_bytes,
+                    wait: None,
+                };
+                let last_try = LastTry::default();
+                let read = ReadCall {
+                    request,
+                    wait,
+                    check: false,
+                    last_try: last_try.clone(),
+                };
+                let call = Call {
+                    call_id,
+                    seq: call_id as u32,
+                    store: "mem".to_string(),
+                    op: Op::Read(read),
+                };
+                manager.dispatch("r", vec![Request::Run(call)]);
+                let resolution = loop {
+                    let look = Duration::from_millis(rng.random_range(1..40));
+                    tokio::select! {
+                        resolution = results.recv() => break resolution.unwrap(),
+                        () = tokio::time::sleep(look) => {
+                            // While a read waits for its next try, it keeps the failure of its
+                            // last try. It reports no outage through the manager, which is how
+                            // an append fails its Workflow Task at the heartbeat.
+                            assert_eq!(manager.outage("r"), None, "seed {seed}");
+                            outages += usize::from(last_try.lock().is_some());
+                        }
+                    }
+                };
+                let Outcome::Read(done) = resolution.outcome else {
+                    panic!("seed {seed}: a read gives the result of a read");
+                };
+                let answers = reading.lock().answers;
+                match &done.entry.result {
+                    Some(stream_read_result::Result::Page(_)) => {}
+                    // A read ends with a failure only if its Store can fail a read.
+                    other => {
+                        assert!(fails, "seed {seed}: {other:?}");
+                        ends[0] += 1;
+                        break;
+                    }
+                };
+                // The page is the last answer of the Store. Only a read with a wait polls the Store
+                // again, and it waits at least `MIN_ASK_AGAIN` between two polls.
+                assert!(answers == 1 || !wait.is_zero(), "seed {seed}");
+                let spaced = MIN_ASK_AGAIN * u32::try_from(answers - 1).unwrap();
+                assert!(started.elapsed() >= spaced, "seed {seed}");
+                again += usize::from(answers > 1);
+                let records = done.records;
+                let bytes: usize = (records.iter())
+                    .map(|record| field_len(record.encoded_len()))
+                    .sum();
+                assert!(records.len() <= max_records as usize, "seed {seed}");
+                assert!(
+                    bytes <= max_bytes as usize || records.len() == 1,
+                    "seed {seed}"
+                );
+                if let Some(last) = records.last() {
+                    cursor.clone_from(&last.offset);
+                }
+                if done.after == After::More {
+                    assert!(!records.is_empty(), "seed {seed}");
+                    assert!(!store.records_after(&cursor).is_empty(), "seed {seed}");
+                    more += 1;
+                }
+                let came = !records.is_empty();
+                got.extend(records);
+                let all = store.records_after(&after_offset);
+                assert!(all.starts_with(&got), "seed {seed}");
+                // A page with no Record arrives only when the wait is over, also if the Store
+                // answered earlier.
+                if !came {
+                    assert!(started.elapsed() >= wait, "seed {seed}");
+                    if !ignores_wait {
+                        let came = store.records_came_after(&after_offset);
+                        assert_eq!(got, came, "seed {seed}");
+                    }
+                    ends[1] += 1;
+                    break;
+                }
+                loops += usize::from(call_id > 1);
+            }
+            let violations = [
+                reading.lock().violations.clone(),
+                store.model.lock().violations.clone(),
+            ];
+            assert_eq!(violations.concat(), Vec::<String>::new(), "seed {seed}");
+            early += store.model.lock().answered_early;
+        }
+        // The scripts cover each way that a read ends. They also cover an outage, a Store that
+        // answers before the wait is over, a Stream that needs several reads, a page with more
+        // Records after it, and a read that polls the Store again.
+        let reached = [outages, early, loops, more, again];
+        assert!(
+            ends.iter().chain(&reached).all(|count| *count > 0),
+            "{ends:?} {reached:?}"
+        );
     }
 }

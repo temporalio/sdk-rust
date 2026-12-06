@@ -289,7 +289,9 @@ pub struct WorkerConfig {
     ///
     /// Core makes no Store call when it replays an append, because History holds the result. For a
     /// ref with no Store name, the replay uses the Store that History recorded. A ref with a Store
-    /// name must name the Store in History, or the replay fails as nondeterministic.
+    /// name must name the Store in History, or the replay fails as nondeterministic. A replay of a
+    /// read needs that Store's runtime, and the Store must still keep the Records, so that Core can
+    /// check their digest.
     ///
     /// Register each Store under one name. Core keeps the appends to a Stream in order per Store
     /// name, so a Store under two names could get two appends to one Stream out of order. The
@@ -1876,6 +1878,13 @@ pub enum CompleteNexusError {
 pub enum WorkflowErrorType {
     /// A nondeterminism error
     Nondeterminism,
+    /// A replay whose Store has lost the Records that a Stream read of the Workflow got, or has
+    /// other ones. It fails the Workflow on the first attempt of the Workflow Task. A later
+    /// attempt reports nothing, as for [`WorkflowErrorType::Nondeterminism`]. A query of such a
+    /// Workflow fails, and the Workflow doesn't. A Store that gives no answer, or a Worker with no
+    /// runtime for the Store, fails only the Workflow Task.
+    /// NOTE: Experimental
+    StreamReplay,
 }
 
 /// This trait allows users to customize the performance characteristics of workers dynamically.

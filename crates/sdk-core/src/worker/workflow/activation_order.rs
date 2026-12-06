@@ -13,10 +13,11 @@
 //! order. Live, Core places each Stream result by when it arrived: right before the first Local
 //! Activity result that arrived after it. Its marker entry records that Local Activity's `seq` as
 //! `before_local_activity`, and a replay puts the result back in the same place. Stream results
-//! with the same place go in `seq` order. For example, if Core gets Local Activity 1, then append
-//! 1, then Local Activity 2, Workflow code gets them in that order, and the marker entry of append
-//! 1 records 2.
+//! with the same place go appends first, then reads, each kind in `seq` order. For example, if Core
+//! gets Local Activity 1, then append 1, then Local Activity 2, Workflow code gets them in that
+//! order, and the marker entry of append 1 records 2.
 
+use super::streams::CallKey;
 use std::collections::HashMap;
 
 /// Counts the activations of the current Workflow Task, and keeps the order in which live results
@@ -35,11 +36,12 @@ pub(super) struct ActivationOrder {
     arrivals: Vec<Arrival>,
 }
 
-/// A live result that Core got, by the kind and the `seq` of its command.
+/// A live result that Core got, by the kind and the `seq` of its command. A read and an append
+/// can have the same `seq`, so a Stream result has its whole call.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Arrival {
     Local(u32),
-    Stream(u32),
+    Stream(CallKey),
 }
 
 impl ActivationOrder {
@@ -108,9 +110,15 @@ impl ActivationOrder {
         self.arrivals.push(arrival);
     }
 
+    /// Returns true if Core got the live result of the Stream call `stream`, and no activation
+    /// gave it yet.
+    pub(super) fn has_arrival(&self, stream: CallKey) -> bool {
+        self.arrivals.contains(&Arrival::Stream(stream))
+    }
+
     /// Returns the `seq` of the first Local Activity result in `locals` that Core got after the
-    /// live result of Stream append `stream`, if any.
-    pub(super) fn live_place(&self, stream: u32, locals: &[u32]) -> Option<u32> {
+    /// live result of the Stream call `stream`, if any.
+    pub(super) fn live_place(&self, stream: CallKey, locals: &[u32]) -> Option<u32> {
         let at = (self.arrivals.iter()).position(|arrival| *arrival == Arrival::Stream(stream))?;
         self.arrivals[at + 1..]
             .iter()
@@ -120,32 +128,38 @@ impl ActivationOrder {
             })
     }
 
-    /// Forgets the arrivals of the results that an activation gave.
-    pub(super) fn forget(&mut self, streams: &[u32], locals: &[u32]) {
+    /// Forgets the arrivals of the results that an activation gave, or that no activation gives.
+    pub(super) fn forget(&mut self, streams: &[CallKey], locals: &[u32]) {
         self.arrivals.retain(|arrival| match arrival {
             Arrival::Local(seq) => !locals.contains(seq),
-            Arrival::Stream(seq) => !streams.contains(seq),
+            Arrival::Stream(call) => !streams.contains(call),
         });
+    }
+
+    /// Forgets the arrivals of all the Stream results, because the run stopped its Stream calls
+    /// and no activation gives their results.
+    pub(super) fn forget_streams(&mut self) {
+        (self.arrivals).retain(|arrival| matches!(arrival, Arrival::Local(_)));
     }
 }
 
 /// Puts each Stream result in `results` right before the Local Activity result whose `seq` it
 /// names, or after the Local Activity results of `jobs` if it names none. Stream results with the
-/// same place go in `seq` order. The other jobs keep their order. Fails with the Stream `seq` and
-/// the Local Activity `seq` of a result that names a Local Activity result that `jobs` doesn't
-/// have.
-pub(super) fn place<J>(
+/// same place go in the order of their keys. The other jobs keep their order. Fails with the key
+/// of a result that names a Local Activity result that `jobs` doesn't have, and the `seq` of that
+/// Local Activity.
+pub(super) fn place<K: Copy + Ord, J>(
     jobs: Vec<J>,
     local_seq: impl Fn(&J) -> Option<u32>,
-    mut results: Vec<(u32, Option<u32>, J)>,
-) -> Result<Vec<J>, (u32, u32)> {
-    results.sort_by_key(|(seq, ..)| *seq);
+    mut results: Vec<(K, Option<u32>, J)>,
+) -> Result<Vec<J>, (K, u32)> {
+    results.sort_by_key(|(key, ..)| *key);
     let mut out = Vec::with_capacity(jobs.len() + results.len());
-    let mut before: HashMap<u32, Vec<(u32, J)>> = HashMap::new();
+    let mut before: HashMap<u32, Vec<(K, J)>> = HashMap::new();
     let mut last = vec![];
-    for (seq, place, job) in results {
+    for (key, place, job) in results {
         match place {
-            Some(local) => before.entry(local).or_default().push((seq, job)),
+            Some(local) => before.entry(local).or_default().push((key, job)),
             None => last.push(job),
         }
     }
@@ -155,11 +169,11 @@ pub(super) fn place<J>(
         }
         out.push(job);
     }
-    if let Some((seq, local)) = (before.into_iter())
+    if let Some((key, local)) = (before.into_iter())
         .map(|(local, group)| (group[0].0, local))
         .min()
     {
-        return Err((seq, local));
+        return Err((key, local));
     }
     out.extend(last);
     Ok(out)
@@ -169,8 +183,8 @@ pub(super) fn place<J>(
 mod tests {
     use super::*;
 
-    /// Returns the `seq` of a Local Activity job. A test names a Local Activity result `L<seq>` and
-    /// a Stream result `S<seq>`.
+    /// Returns the `seq` of a Local Activity job. A test names a Local Activity result `L<seq>`,
+    /// and a Stream result with any other letter.
     fn local(job: &&str) -> Option<u32> {
         job.strip_prefix('L').map(|seq| seq.parse().unwrap())
     }
@@ -178,15 +192,21 @@ mod tests {
     #[test]
     fn each_stream_result_goes_before_the_local_activity_result_that_it_names() {
         let jobs = vec!["signal", "L1", "L2"];
-        let results = vec![(3, None, "S3"), (2, Some(2), "S2"), (1, Some(2), "S1")];
+        let append = CallKey::Append;
+        let results = vec![
+            (append(3), None, "S3"),
+            (append(2), Some(2), "S2"),
+            (append(1), Some(2), "S1"),
+        ];
         let placed = place(jobs, local, results).unwrap();
         assert_eq!(placed, ["signal", "L1", "S1", "S2", "L2", "S3"]);
     }
 
     #[test]
     fn a_place_that_the_activation_does_not_have_fails() {
-        let error = place(vec!["L1"], local, vec![(4, Some(9), "S4")]).unwrap_err();
-        assert_eq!(error, (4, 9));
+        let results = vec![(CallKey::Read(4), Some(9), "S4")];
+        let error = place(vec!["L1"], local, results).unwrap_err();
+        assert_eq!(error, (CallKey::Read(4), 9));
     }
 
     #[test]
@@ -199,24 +219,72 @@ mod tests {
     }
 
     #[test]
+    fn an_append_result_goes_before_a_read_result_with_the_same_place() {
+        let results = vec![
+            (CallKey::Read(1), Some(1), "R1"),
+            (CallKey::Append(2), None, "A2"),
+            (CallKey::Append(1), Some(1), "A1"),
+        ];
+        let placed = place(vec!["L1"], local, results).unwrap();
+        assert_eq!(placed, ["A1", "R1", "L1", "A2"]);
+    }
+
+    #[test]
     fn a_live_stream_result_goes_before_the_next_local_activity_result_of_its_activation() {
         let mut order = ActivationOrder::default();
+        let append = CallKey::Append;
         for arrival in [
             Arrival::Local(1),
-            Arrival::Stream(1),
+            Arrival::Stream(append(1)),
             Arrival::Local(2),
-            Arrival::Stream(2),
-            Arrival::Stream(3),
+            Arrival::Stream(append(2)),
+            Arrival::Stream(append(3)),
             Arrival::Local(3),
         ] {
             order.arrived(arrival);
         }
         // Local Activity 3 is in a later activation.
         let locals = [1, 2];
-        assert_eq!(order.live_place(1, &locals), Some(2));
-        assert_eq!(order.live_place(2, &locals), None);
-        order.forget(&[1, 2], &locals);
-        assert_eq!(order.arrivals, [Arrival::Stream(3), Arrival::Local(3)]);
-        assert_eq!(order.live_place(3, &[3]), Some(3));
+        assert_eq!(order.live_place(append(1), &locals), Some(2));
+        assert_eq!(order.live_place(append(2), &locals), None);
+        order.forget(&[append(1), append(2)], &locals);
+        assert_eq!(
+            order.arrivals,
+            [Arrival::Stream(append(3)), Arrival::Local(3)]
+        );
+        assert_eq!(order.live_place(append(3), &[3]), Some(3));
+    }
+
+    // Reads and appends count their seqs apart, so read 1 and append 1 are two calls.
+    #[test]
+    fn a_read_and_an_append_with_the_same_seq_each_get_their_own_place() {
+        let mut order = ActivationOrder::default();
+        let (read, append) = (CallKey::Read(1), CallKey::Append(1));
+        for arrival in [
+            Arrival::Stream(read),
+            Arrival::Local(1),
+            Arrival::Stream(append),
+        ] {
+            order.arrived(arrival);
+        }
+        assert_eq!(order.live_place(read, &[1]), Some(1));
+        assert_eq!(order.live_place(append, &[1]), None);
+        order.forget(&[read], &[]);
+        assert_eq!(order.arrivals, [Arrival::Local(1), Arrival::Stream(append)]);
+    }
+
+    #[test]
+    fn a_stop_of_the_stream_calls_forgets_only_their_arrivals() {
+        let mut order = ActivationOrder::default();
+        for arrival in [
+            Arrival::Stream(CallKey::Read(1)),
+            Arrival::Local(1),
+            Arrival::Stream(CallKey::Append(1)),
+        ] {
+            order.arrived(arrival);
+        }
+        order.forget_streams();
+        assert_eq!(order.arrivals, [Arrival::Local(1)]);
+        assert!(!order.has_arrival(CallKey::Read(1)));
     }
 }
