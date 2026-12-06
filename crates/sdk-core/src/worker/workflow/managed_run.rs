@@ -844,8 +844,9 @@ impl ManagedRun {
             if self.wfm.machines.outstanding_local_work() == 0 {
                 Ok(None)
             } else {
-                // Forcing a task while a call waits out a Store outage would only add events. So
-                // the task fails at its heartbeat and the server retries it.
+                // Completing the task at its heartbeat would force a new task, which only adds
+                // events to History while a call waits out a Store outage. So fail the task, and
+                // let the server retry it.
                 if heartbeat_timeout_pending && let Some(outage) = self.streams.outage() {
                     return Err(WFMachinesError::Stream(outage));
                 }
@@ -1022,8 +1023,8 @@ impl ManagedRun {
     }
 
     /// Returns true if `work` doesn't continue the History that the run has, and has a Stream
-    /// marker. The run must then replay from History, because a cached run can't take a result
-    /// that another Worker recorded.
+    /// marker. That marker came from another attempt or Worker, and a cached run can't take its
+    /// results, so the run must replay from History. The docs of `streams::calls` say why.
     pub(super) fn stream_work_is_stale_for(&self, work: &PreparedWFT) -> bool {
         let machines = &self.wfm.machines;
         let update = &work.update;
@@ -1060,8 +1061,8 @@ impl ManagedRun {
         // it before it's evicted.
         if !self.pending_work_is_legacy_query() {
             self.stop_streams();
-            // A replay that went on with no Stream result would end in a false nondeterminism
-            // error.
+            // The run is broken: if it went on without the recorded Stream results, it would end
+            // in a false nondeterminism error.
             self.am_broken = true;
         }
         self.task_buffer.buffer(work);

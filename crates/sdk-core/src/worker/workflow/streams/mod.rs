@@ -1,5 +1,8 @@
 //! Runs the Stream calls of Workflow code against a Stream Store. A call runs while its Workflow
 //! Task is open, as a Local Activity does, and its result comes back to the run as a local input.
+//!
+//! `calls` decides what runs and which activation gets each result, `manager` makes the Store
+//! calls, and `marker` encodes the History marker that records the results.
 
 mod calls;
 pub(super) mod manager;
@@ -181,7 +184,7 @@ impl StreamSettings {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct WorkflowTask {
     /// The started event id of the last completed Workflow Task. Each attempt of a task has the
-    /// same one.
+    /// same one, so all the attempts write as one Producer.
     pub(super) workflow_task_id: i64,
     pub(super) attempt: WorkflowTaskAttempt,
 }

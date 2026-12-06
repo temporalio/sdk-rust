@@ -1,4 +1,17 @@
 //! Runs the Store calls of a Worker. Each call is a separate tokio task.
+//!
+//! # Outages
+//!
+//! A try hits an outage when the Store reports `StoreUnavailable` or gives no answer within
+//! `try_deadline`. The call then waits and sends the same request again, so the Store can tell the
+//! resend from a new write. It has no time limit of its own, because the Workflow Task sets one.
+//! At the heartbeat of the task, if a call still waits out an outage, the run fails the Workflow
+//! Task with `StreamStoreUnavailable` instead of completing it. Completing the task would force a
+//! new task, which only adds events to History while the Store is down. The server then retries
+//! the task, and its new attempt sends the append again. A call whose task ended with no answer,
+//! as after a panic, counts as an outage at the heartbeat too.
+//!
+//! Any other answer is final. Workflow code gets it as the result, and a marker records it.
 
 use super::{StreamRuntimes, StreamSettings};
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
@@ -28,7 +41,7 @@ use temporalio_streams::{
 use tokio::{runtime::Handle, task::AbortHandle};
 
 /// Maximum length in bytes of a failure message, as Workflow code gets it and a marker records it.
-/// A Store can return error text of any size.
+/// A Store can return error text of any size, and the marker must stay under its size limit.
 const MAX_FAILURE_MESSAGE_BYTES: usize = 4096;
 
 /// Maximum jitter of a retry wait, as a fraction of the wait. Client call retries use the same
@@ -120,8 +133,8 @@ impl StreamManager {
 
     /// Starts and stops calls of the run `run_id`.
     pub(crate) fn dispatch(&self, run_id: &str, requests: Vec<Request>) {
-        // The lock stays held across each spawn, so the entry of a call is there even if the call
-        // ends immediately.
+        // Hold the lock across each spawn. A call that ends immediately removes its entry, so the
+        // entry must be there first.
         let mut tasks = self.tasks.lock();
         for request in requests {
             match request {
@@ -161,7 +174,7 @@ impl StreamManager {
     }
 
     /// Returns the failure of the run's call that waits to retry after an outage. If several do,
-    /// it's the one with the lowest call id.
+    /// it's the one with the lowest call id, so the message doesn't depend on the order of a map.
     pub(crate) fn outage(&self, run_id: &str) -> Option<String> {
         let tasks = self.tasks.lock();
         let run = tasks.get(run_id)?;
@@ -306,7 +319,7 @@ impl Note {
         }
     }
 
-    /// Removes the task. Returns false for a call that was stopped, which gives no result.
+    /// Removes the task. Returns false for a call that the run stopped, which gives no result.
     fn end(&self) -> bool {
         let mut tasks = self.tasks.lock();
         let Some(run) = tasks.get_mut(&self.run_id) else {
@@ -334,7 +347,8 @@ pub(super) fn recorded<R: Copy + Into<StreamErrorReason>>(error: &StreamError<R>
 }
 
 /// Returns the failure that Workflow code gets for a recorded one. Its type is the reason's
-/// token, and its details hold the encoded `StreamErrorDetails`.
+/// token, and its details hold the encoded `StreamErrorDetails`. Core builds it only from what the
+/// marker holds, so a replay gives the same failure as the first run.
 pub(super) fn failure_of(recorded: &StreamFailure) -> Failure {
     let reason = StreamErrorReason::from_str_name(&recorded.reason)
         .expect("The decode of a marker checks the reason of each failure");
@@ -530,8 +544,8 @@ mod tests {
         message
     }
 
-    // The failure is built from what a marker records, so a replay gives the same one as the
-    // first run. A long message is cut on a character boundary.
+    // Core builds the failure from what a marker records, so a replay gives the same failure as the
+    // first run. Core cuts a long message on a character boundary, so the text stays valid UTF-8.
     #[test]
     fn a_failure_reads_back_as_the_failure_of_its_call() {
         let reasons: Vec<StreamErrorReason> = (0..)
@@ -563,7 +577,7 @@ mod tests {
                 assert!(kept.len() + next.len_utf8() > 4096, "seed {seed}");
             }
             // The type of the failure is the token of the reason, its details hold the reason,
-            // and only an outage may be tried again.
+            // and only an outage leaves `non_retryable` unset.
             let details = StreamErrorDetails {
                 reason: reason as i32,
             };

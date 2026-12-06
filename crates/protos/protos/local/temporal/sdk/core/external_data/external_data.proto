@@ -46,17 +46,20 @@ message PatchedMarkerData {
 
 // The JSON data of a `core_stream_append` marker. Core records one marker for each activation that
 // gives Workflow code append results, and one marker can hold the results of several appends. A
-// replay takes the results from the marker and gives them in the same activation.
+// replay takes the results from the marker and gives them in the same activation, so Workflow code
+// sees the same results together as in the first run.
 //
-// A marker can have no result. Core records one when a Workflow Task completes while an append is
-// still running. See `pending_origin`.
+// A marker can have no result. Core records one when a Workflow Task completes while an append
+// still waits for its result, unless the task already has a Stream marker and no append that
+// started in it still waits. See `pending_origin`.
 message StreamAppendMarkerData {
   // The results that Workflow code got in the activation.
   repeated StreamAppendResult appends = 1;
-  // Set when the Workflow Task completed before Workflow code got the result of an append that
-  // started in it. If another Worker takes over the run, it sends that append again with the same
-  // Producer attempt and the same request id. The Store can then recognize a write that it
-  // already has.
+  // Core sets this when the Workflow Task completed before Workflow code got the result of an
+  // append that started in it. If another Worker takes over the run, it sends that append again
+  // with the same Producer attempt and the same request id. If the first write reached the Store
+  // and the Store still keeps that batch, it answers with the first offsets instead of writing the
+  // Records twice.
   StreamAppendOrigin pending_origin = 2;
 }
 
@@ -76,15 +79,17 @@ message StreamAppendResult {
   string stream_id = 2;
   // The name of the Store that the append used.
   string store = 3;
-  // The activation that gave Workflow code the result.
+  // The index of the activation that gave Workflow code the result, counted from 0 in its
+  // Workflow Task. A replay gives the result in the activation with this index.
   uint64 activation_index = 4;
   oneof result {
     StreamAppendOffsets appended = 5;
     StreamFailure failure = 6;
   }
   // The `seq` of the first local activity result that Core got after this result, in the same
-  // activation. Workflow code gets this result right before that one. Unset if Core got no local
-  // activity result of the activation after this one, so this result comes after them.
+  // activation. Workflow code gets this result right before that one, live and on replay, so code
+  // that races the two sees one order. Unset if Core got no local activity result of the
+  // activation after this one, so this result comes after them.
   optional uint32 before_local_activity = 7;
 }
 

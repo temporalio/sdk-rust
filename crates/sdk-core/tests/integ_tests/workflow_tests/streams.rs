@@ -1,5 +1,6 @@
-//! The Stream calls of Workflow code against a dev server, which writes the History and gives out
-//! the Workflow Tasks.
+//! Tests of the Stream calls of Workflow code on a dev server. The server writes the History and
+//! gives out the Workflow Tasks, so these tests check the Producer and attempt rules against the
+//! attempts that a real server counts.
 
 use crate::common::CoreWfStarter;
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -222,6 +223,7 @@ async fn workflow_task_producers_survive_eviction_and_replace_only_failed_attemp
 // The server counts the attempts of a Workflow Task that fails. A Signal between two attempts
 // makes the next attempt a normal task, and the count starts at 1 again. That task has a later
 // started event than the attempt before it, so its Producer attempt still sorts after that one.
+// If it sorted before, a Store that fences would refuse its writes.
 #[tokio::test]
 async fn workflow_task_attempt_order_survives_a_transient_attempt_counter_reset() {
     let mut starter = CoreWfStarter::new("stream_transient_task_attempt_reset");

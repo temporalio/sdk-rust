@@ -1,5 +1,6 @@
 //! The `core_stream_append` marker, which records the append results that Workflow code got in one
-//! activation.
+//! activation. History keeps a marker as long as it keeps the run, so a later Core must still
+//! decode the JSON that this one writes.
 
 use super::manager::failure_of;
 use crate::worker::workflow::WFMachinesError;
@@ -268,7 +269,7 @@ mod tests {
         );
     }
 
-    // The server rejects an event over 2 MB, so marker data is limited to 1 MiB.
+    // The server rejects an event over 2 MB, so Core limits marker data to 1 MiB.
     #[test]
     fn a_marker_with_more_than_1_mib_of_data_fails_its_task() {
         let marker = |message: usize| StreamAppendMarkerData {
@@ -298,7 +299,8 @@ mod tests {
         );
     }
 
-    // A marker records a failed call by its reason name, which replay reads back.
+    // A marker records a failed call by its reason name, and a replay reads the name back. A
+    // renamed reason would break the replay of every marker that has the old name.
     #[test]
     fn the_names_of_the_reasons_never_change() {
         let names: Vec<&str> = (0..)

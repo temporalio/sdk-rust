@@ -3,56 +3,88 @@
 //! An append writes Records to a Stream in a Store. It works like a Local Activity. The command
 //! has no event of its own in History. Core makes the Store call while the Workflow Task is open,
 //! gives Workflow code the result in an activation, and records the result in a
-//! `core_stream_append` marker. A replay takes the result from the marker and makes no Store call.
+//! `core_stream_append` marker. A replay takes the result from the marker and makes no Store call,
+//! so it never writes the Records a second time.
+//!
+//! # Producer and attempt
+//!
+//! The Store keeps the Producer of each Record, which says who wrote it. The Producer of an append
+//! is the run, plus the Workflow Task in which the append started. Core names that task by the
+//! started event id of the last task that completed before it. Every attempt of the task has that
+//! same id, so all the attempts are one Producer. The attempt (its started event id, number and
+//! start time) tells them apart, and later attempts sort after earlier ones.
+//!
+//! A Store may fence: once a later attempt of a Producer writes to a Stream, it answers FENCED to
+//! the earlier attempts. So a Worker that lost its task to a retry can't write after the retry
+//! did.
+//!
+//! # Request id
+//!
+//! Each append sends a request id: the run id, the attempt key of its Producer, and its `seq`, as
+//! in `run-1/<attempt key>/3`. When the Store is down or gives no answer, Core sends the request
+//! again. The first try may have written even though its answer got lost, so the resend has the
+//! same request id. A Store keeps the last few batches of each Producer on each Stream, and
+//! answers a resend of one of them with the first offsets instead of writing the Records twice. A
+//! resend of an older batch can write again.
+//!
+//! # Markers
 //!
 //! One marker holds all the append results of one activation. So the marker command, and later
 //! the marker event, go to every machine that has a result in that marker. A `StreamMarkerMachine`
-//! owns the marker command and passes them on.
+//! owns the marker command and passes both on.
 //!
 //! The run's `WorkflowStreamState` owns the machines and sends them their events. It decides when
 //! an append starts, because the appends to one Stream run one at a time, in command order. A
 //! machine keeps the state of one append and builds its Store request.
 //!
+//! # Lookahead
+//!
+//! In History, the markers of a Workflow Task come after its completed event, but Workflow code got
+//! their results during the task. So before the first activation of a task, the replay looks ahead
+//! at the task's events and gives each marker result to its append. The result then waits for the
+//! activation that the marker names. If Workflow code hasn't issued the command yet, the result
+//! waits for the command.
+//!
 //! # States
 //!
 //! As for a Local Activity, a machine starts in `Executing` or `Replaying`, and `Schedule` moves
-//! it immediately. `Executing` is for a run that can make Store calls now. `Replaying` is for a run
-//! that can't, as during a replay, when Core doesn't know yet if History has a result.
+//! it on immediately. `Executing` is for a run that can make Store calls now. `Replaying` is for a
+//! run that can't yet, because Core doesn't know if History has a result.
 //!
-//! An append with no result in History is live. It takes these steps.
+//! An append with no result in History is live. It takes these steps:
 //!
 //! 1. `Queued`. It waits for the earlier appends to its Stream.
 //! 2. `Writing`. The Store call runs.
 //! 3. `StoreResultReady`. The Store answered, and the result waits for the next activation.
-//! 4. `ResultNotified`. An activation gave Workflow code the result. The marker of that
-//!    activation has the result too.
+//! 4. `ResultNotified`. An activation gave Workflow code the result, and the marker of that
+//!    activation holds it.
 //! 5. `WaitingMarkerEvent`. Core sent the marker command with the completion of the Workflow
 //!    Task.
 //! 6. `MarkerRecorded`. History has the marker event, and the machine is done.
 //!
-//! An append with its result in a marker of History takes these steps, with no Store call.
+//! An append with its result in a marker of History takes these steps, with no Store call:
 //!
 //! 1. `WaitingResolveFromMarkerLookAhead`. The replay hasn't found the result yet.
-//! 2. `RecordedResult`. Core found the result when it looked ahead in History.
-//! 3. `ResolvedFromMarkerLookAheadWaitingMarkerEvent`. The activation that the marker records
-//!    gave Workflow code the result.
+//! 2. `RecordedResult`. Lookahead found the result.
+//! 3. `ResolvedFromMarkerLookAheadWaitingMarkerEvent`. The activation that the marker names gave
+//!    Workflow code the result.
 //! 4. `MarkerRecorded`. The replay reached the marker event, and the machine is done.
 //!
-//! If the replay reaches a new Workflow Task and History has no result, the append leaves
-//! `WaitingResolveFromMarkerLookAhead` for `Queued`, as a Local Activity starts to execute then.
+//! If the replay reaches a new Workflow Task and History has no result, the append moves from
+//! `WaitingResolveFromMarkerLookAhead` to `Queued`, as a Local Activity starts to run then.
 //!
 //! # An append that runs past the end of its Workflow Task
 //!
 //! A Workflow Task can complete while an append is `Queued` or `Writing`, for example at a
-//! heartbeat. On the same Worker the append goes on, and gives its result in the next Workflow
-//! Task. The completion records the task in a marker with no result, as the `pending_origin` of
-//! the append.
+//! heartbeat. On the same Worker the append goes on, and its result comes in a later Workflow
+//! Task. The completion holds a marker with no result, which records the task as the
+//! `pending_origin` of the append.
 //!
-//! When another Worker replays the run, its machine for that append waits in
-//! `WaitingResolveFromMarkerLookAhead`. The marker gives the machine the recorded task as its
-//! origin. Once the run is live, the machine takes the live steps and sends the request with the
-//! same Producer attempt and the same request id as before. The Store can then recognize a write
-//! that it already has.
+//! If another Worker takes over the run, it replays, and its machine for that append waits in
+//! `WaitingResolveFromMarkerLookAhead`. The marker gives the machine its origin. Once the run is
+//! live, the machine writes as the Producer attempt of that origin, so it sends the same request
+//! id as the first Worker. If the first write reached the Store and the Store still keeps that
+//! batch, it answers with the first offsets and doesn't write the Records again.
 
 use super::{OnEventWrapper, StateMachine, TransitionResult, WFMachinesError, fsm};
 use crate::worker::workflow::streams::{
@@ -82,8 +114,8 @@ fsm! {
     error WFMachinesError;
     shared_state AppendData;
 
-    // A machine is created in either executing or replaying, by whether the run can make Store
-    // calls now, and is then immediately scheduled.
+    // Core creates the machine in one of these two states, by whether the run can make Store
+    // calls now, and schedules it immediately.
     Executing --(Schedule, shared on_schedule) --> Queued;
     Replaying --(Schedule) --> WaitingResolveFromMarkerLookAhead;
 
@@ -100,8 +132,8 @@ fsm! {
     RecordedResult --(Deliver(u64), deliver) --> ResolvedFromMarkerLookAheadWaitingMarkerEvent;
     ResolvedFromMarkerLookAheadWaitingMarkerEvent --(MarkerRecorded) --> MarkerRecorded;
 
-    // The replay reached a new Workflow Task, and History has no result for the append. It then
-    // goes live, as the Producer attempt of the Workflow Task that the marker recorded, if any.
+    // The replay reached a new Workflow Task, and History has no result for the append. It goes
+    // live, and writes as the attempt that a marker recorded as its origin, if any.
     WaitingResolveFromMarkerLookAhead --(StartedNonReplayWFT(LiveTask),
                                          shared on_started_non_replay_wft) --> Queued;
 }
@@ -453,8 +485,8 @@ impl StreamAppendMachine {
         true
     }
 
-    /// Returns the `seq` of the Local Activity result that History puts the result of a replayed
-    /// append right before, if any.
+    /// Returns the `seq` of the Local Activity result that the recorded result goes right before,
+    /// if any.
     pub(crate) fn recorded_before_local_activity(&self) -> Option<u32> {
         match self.state() {
             StreamAppendMachineState::RecordedResult(RecordedResult(entry)) => {
@@ -512,8 +544,8 @@ impl StreamAppendMachine {
     }
 }
 
-/// Returns what an append needs to go live. A run goes live only in a Workflow Task, so a missing
-/// task fails that task and not the Worker.
+/// Returns what an append needs to go live. A run goes live only in a Workflow Task. If the task is
+/// missing anyway, the error fails one Workflow Task instead of panicking the Worker.
 fn live_task(
     data: &AppendData,
     task: Option<WorkflowTask>,
@@ -540,7 +572,8 @@ pub(crate) fn producer(run: &WorkflowProducer, task: WorkflowTask) -> Producer {
     }
 }
 
-// A retry keeps the original attempt and seq so the Store can recognize the same write.
+// Each try of an append, and a resend by another Worker, builds the same id, so the Store can tell
+// a resend from a new write. See the module docs.
 fn request_id(run_id: &str, producer: &Producer, seq: u32) -> String {
     let key: String = (attempt_key(producer.kind.as_ref()).iter())
         .map(|byte| format!("{byte:02x}"))

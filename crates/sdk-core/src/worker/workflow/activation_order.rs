@@ -1,8 +1,26 @@
+//! The activation index, and the place of each result among the Local Activity results of its
+//! activation.
+//!
+//! Core counts the activations of each Workflow Task from 0. Only an activation that leaves a trace
+//! in History counts, so empty and query-only ones don't. When an activation gives Workflow code a
+//! Local Activity result or a Stream result, the marker of that result records the index. A replay
+//! holds each result until the activation with that index. When nothing else needs an activation,
+//! Core moves the index up to the next held result in a Workflow Task that has a Stream marker, or
+//! when chunking is off, so Workflow code gets the same results together as in the first run. In
+//! any other task, it releases every held Local Activity result into the current activation.
+//!
+//! Inside one activation, Stream results and Local Activity results share one slot of the job
+//! order. Live, Core places each Stream result by when it arrived: right before the first Local
+//! Activity result that arrived after it. Its marker entry records that Local Activity's `seq` as
+//! `before_local_activity`, and a replay puts the result back in the same place. Stream results
+//! with the same place go in `seq` order. For example, if Core gets Local Activity 1, then append
+//! 1, then Local Activity 2, Workflow code gets them in that order, and the marker entry of append
+//! 1 records 2.
+
 use std::collections::HashMap;
 
-/// Counts the activations of the current Workflow Task, and keeps the order of the live results.
-/// A marker records the index of the activation that gave Workflow code a Local Activity result or
-/// a Stream result. A replay gives the result in the activation with the same index.
+/// Counts the activations of the current Workflow Task, and keeps the order in which live results
+/// arrive. See the module docs.
 #[derive(Default)]
 pub(super) struct ActivationOrder {
     /// The index of the next activation of the Workflow Task. The first one has index 0.
@@ -151,7 +169,8 @@ pub(super) fn place<J>(
 mod tests {
     use super::*;
 
-    /// A job of the test, `L` for a Local Activity result and `S` for a Stream result.
+    /// Returns the `seq` of a Local Activity job. A test names a Local Activity result `L<seq>` and
+    /// a Stream result `S<seq>`.
     fn local(job: &&str) -> Option<u32> {
         job.strip_prefix('L').map(|seq| seq.parse().unwrap())
     }

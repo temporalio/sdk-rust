@@ -965,7 +965,7 @@ async fn the_last_command_of_a_workflow_drops_each_call_with_no_result(#[case] d
             .await
             .unwrap();
     }
-    // A call that the last command didn't stop would now write, unless the Store is down.
+    // A call that the last command didn't stop would write at this point, unless the Store is down.
     for call in &ending.calls {
         store.release_stream(&call.stream);
     }
@@ -1060,6 +1060,8 @@ enum Outage {
     FailsWithNoLocalActivityManager,
 }
 
+// Completing the Workflow Task at its heartbeat would force a new task, which only adds events to
+// History while the Store is down. So the run fails the task, and the server retries it later.
 #[rstest::rstest]
 #[case(Outage::Fails)]
 #[case(Outage::Panics)]
@@ -1216,6 +1218,8 @@ async fn a_heartbeat_completion_while_appends_run_replays_as_the_first_run() {
     assert_eq!(run.replay(workflow).await, live);
 }
 
+// An evicted run completes the Workflow Task that its append keeps open, so the task doesn't time
+// out on the server.
 #[tokio::test]
 async fn an_eviction_completes_a_task_that_a_running_append_keeps_open() {
     let store = store(&["s"]).await;
@@ -1303,7 +1307,8 @@ async fn the_retry_of_a_failed_task_writes_above_the_failed_attempt() {
         .map(|record| writer(record.producer))
         .collect();
     assert_eq!(writers, [(id.clone(), 3, 1), (id, 6, 2)]);
-    // A request id is unique to one append call, and the append of a later attempt is another call.
+    // Each request id belongs to one attempt, so the Store can't take the append of the retry for a
+    // resend of the failed attempt's append.
     let mut attempts = HashMap::new();
     for Request::Append(append, request_id) in store.requests() {
         let (_, task, attempt) = writer(append.producer);
@@ -1425,6 +1430,8 @@ async fn respond(worker: &Worker, activation: &WorkflowActivation, workflow: Wor
         .unwrap();
 }
 
+// A cached run can't take the results that another attempt or Worker recorded, because its live
+// appends wait for their own Store calls. So it replays from History.
 #[rstest::rstest]
 #[case(OtherTask::WithNoActivationOut)]
 #[case(OtherTask::AtTheSameStartedEventId)]
@@ -1520,6 +1527,8 @@ async fn a_cached_run_that_meets_another_workers_task_replays_from_history(
     assert_eq!(store.records("s"), []);
 }
 
+// A task that follows the run's own completion holds no marker from anyone else, so the cached run
+// goes on without a replay.
 #[tokio::test]
 async fn a_task_that_comes_while_core_reports_a_completion_keeps_the_run() {
     let store = store(&["s"]).await;
@@ -1697,8 +1706,9 @@ async fn a_stream_result_that_arrives_first_goes_first(#[case] chunking: bool) {
     // result yet.
     let first = worker.poll_workflow_activation().await.unwrap();
     live.push(variants(&first));
-    // Both results arrive while that activation is outstanding. Each input reaches the run in the
-    // order that it was sent, and the Store sends its answer as soon as it writes.
+    // Both results arrive while that activation is outstanding. The run gets them in the order that
+    // the Store and the Local Activity send them, and the Store sends its answer as soon as it
+    // writes.
     store.release_stream("b");
     wait_until(|| !store.records("b").is_empty()).await;
     let result = ActivityTaskCompletion {
@@ -1747,7 +1757,8 @@ async fn a_local_activity_result_that_arrives_first_goes_first(#[case] chunking:
     let local = worker.poll_activity_task().await.unwrap();
     let first = worker.poll_workflow_activation().await.unwrap();
     live.push(variants(&first));
-    // Both results arrive while that activation is outstanding, in the order that they're sent.
+    // Both results arrive while that activation is outstanding, in the order that the Store and the
+    // Local Activity send them.
     let result = ActivityTaskCompletion {
         task_token: local.task_token,
         result: Some(ActivityExecutionResult::ok(vec![1].into())),
@@ -1814,8 +1825,8 @@ async fn results_interleave_in_the_order_that_they_arrive(#[case] chunking: bool
         task_token: token.clone(),
         result: Some(ActivityExecutionResult::ok(vec![1].into())),
     };
-    // The results arrive in the order that they're sent: append 3, Local Activity 2, append 2,
-    // Local Activity 1.
+    // The results arrive in the order that the Store and the Local Activities send them: append 3,
+    // Local Activity 2, append 2, Local Activity 1.
     store.release_stream("c");
     wait_until(|| !store.records("c").is_empty()).await;
     worker
@@ -2516,8 +2527,8 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
             let history = run.history.lock().clone();
             run = start(history, opts(false));
         };
-        // The Store has each append once, in call order, also after a new Worker sent again the
-        // appends that had no result. The body of a Record is the seq of its append.
+        // The Store has each append once, in call order, also after a new Worker sent the appends
+        // that had no result again. The body of a Record is the seq of its append.
         for id in ids {
             let seqs: Vec<u8> = (store.records(id).iter())
                 .map(|record| record.body.as_ref().unwrap().data[0])

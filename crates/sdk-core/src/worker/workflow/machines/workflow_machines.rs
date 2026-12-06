@@ -195,11 +195,10 @@ pub(crate) struct WorkflowMachines {
 
     /// Contains extra local-activity related data
     local_activity_data: LocalActivityData,
-    /// The Stream calls of the run.
     streams: WorkflowStreamState,
     /// The Stream markers that Core found when it looked ahead in History, by event id. When the
     /// replay reaches one of these events, the event goes to its appends and takes no command
-    /// from the queue.
+    /// from the queue, because a replay sends no marker command.
     peeked_stream_markers: HashMap<i64, PeekedMarker>,
     /// Counts the activations of the current Workflow Task, to place the results of markers.
     activation_order: ActivationOrder,
@@ -270,7 +269,7 @@ pub(super) enum MachineResponse {
     #[display("UpdateWFTime({_0:?})")]
     UpdateWFTime(Option<SystemTime>),
 
-    /// A Stream marker command was issued. The appends that the marker records take it.
+    /// Core issued a Stream marker command, and the appends that the marker holds take it.
     #[display("StreamMarkerIssued")]
     StreamMarkerIssued(PeekedMarker),
     /// History has a Stream marker that this run sent, so the appends that it records are done.
@@ -629,8 +628,9 @@ impl WorkflowMachines {
     }
 
     /// Returns the next activation that needs to be performed by the lang sdk. Things like unblock
-    /// timer, etc. It drains the outgoing queue of activation jobs. It also gives the Stream
-    /// results that are due and queues their marker, and it advances no other state machine.
+    /// timer, etc. It drains the outgoing queue of activation jobs, adds the Stream results that
+    /// are due, and queues the marker command that records them. It advances no other state
+    /// machine.
     ///
     /// The job list may be empty, in which case it is expected the caller handles what to do in a
     /// "no work" situation. Possibly, it may know about some work the machines don't, like queries.
@@ -707,9 +707,9 @@ impl WorkflowMachines {
     }
 
     /// Puts each Stream result right before the first Local Activity result of the activation that
-    /// Core got after it, or that History records for it. The sort of the outgoing activation is
-    /// stable, so this order stays. The same rule live and on replay gives Workflow code the
-    /// results in the same order, also when it races them.
+    /// Core got after it, or that its marker names on replay. Core sorts the jobs of an activation
+    /// with a stable sort, so this order stays. Live and replay use the same rule, so Workflow code
+    /// that races the results sees the same order in both.
     fn place_stream_results(
         &mut self,
         jobs: Vec<OutgoingJob>,

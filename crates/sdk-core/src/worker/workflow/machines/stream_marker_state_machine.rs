@@ -1,15 +1,26 @@
 //! The state machine of one Stream marker command.
 //!
-//! A `core_stream_append` marker records the append results that Workflow code got in one
-//! activation, or the origin of an append that is still running when its Workflow Task completes.
-//! The appends have their own machines, which the run's `WorkflowStreamState` owns. This machine
-//! owns the marker command, so that each command that Core sends has one machine. It gives the
-//! command and the marker event to the appends that the marker records.
+//! Core records one `core_stream_append` marker for each activation that gives Workflow code
+//! append results. The marker holds all of them, each with the index of its activation. For
+//! example, if Workflow code gets the results of appends 1 and 2 in one activation and of append 3
+//! in the next, the completion has two markers: one for 1 and 2, and one for 3. A replay then gives
+//! 1 and 2 together and 3 after them, as the first run did. A burst of results adds one event to
+//! History, not one per append.
 //!
-//! A replay sends no marker command, so it creates no marker machine. The lookahead of each
-//! Workflow Task finds the marker and gives its results to the appends, and the marker event is
-//! then matched by its event id. So a replay doesn't check the place of a marker among the command
-//! events.
+//! Core also records a marker with no result when a Workflow Task completes while an append still
+//! waits for its result, unless the task already has a Stream marker and no append that started in
+//! it still waits. The marker records the task as the origin of the appends that started in it, so
+//! another Worker sends them again as the same requests. Like any Stream marker, it also makes a
+//! replay of the task give each result in its recorded activation. See `StreamAppendMachine`.
+//!
+//! Each append has its own machine, which the run's `WorkflowStreamState` owns, but one marker
+//! command can cover several appends. This machine owns the command, so each command that Core
+//! sends has one machine. It passes the command, and later the marker event, to the appends that
+//! the marker holds.
+//!
+//! A replay sends no marker command, so it creates no marker machine. Lookahead finds the marker
+//! and gives its results to the appends, and Core matches the marker event by its event id. So a
+//! replay doesn't check where a marker sits among the command events.
 
 use super::{
     EventInfo, HistEventData, NewMachineWithCommand, StateMachine, TransitionResult,
@@ -54,7 +65,7 @@ pub(super) fn stream_marker(data: PeekedMarker) -> Result<NewMachineWithCommand,
 
 #[derive(Debug, derive_more::Display)]
 pub(super) enum StreamMarkerCommand {
-    /// Give the marker command to the appends of the marker.
+    /// Give the marker command to the appends that the marker holds.
     #[display("Issued")]
     Issued(PeekedMarker),
     /// History has the marker, so its appends are done.

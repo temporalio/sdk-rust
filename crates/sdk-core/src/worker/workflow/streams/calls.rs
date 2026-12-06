@@ -2,8 +2,33 @@
 //!
 //! [`WorkflowStreamState`] owns the state machine of each append. It decides which append to a
 //! Stream starts next, which activation gets each result, and what the marker of an activation
-//! records. It does no I/O. The Worker's [`StreamManager`](super::StreamManager) runs the Store
-//! calls that it asks for.
+//! records. It does no I/O, so a test can drive it step by step. The Worker's
+//! [`StreamManager`](super::StreamManager) runs the Store calls that it asks for.
+//!
+//! # Order
+//!
+//! The appends to one Stream go to the Store one at a time, in command order. Each Stream, named by
+//! its Store and its id, has a queue, and only the first append of a queue runs. The appends to
+//! different Streams run side by side.
+//!
+//! # Activation index
+//!
+//! A replay must give each result in the same activation as the first run, or a Workflow that
+//! races two appends could take another branch. So each marker entry records the index of its
+//! activation. The `activation_order` module says how Core counts the index and places each result
+//! among the Local Activity results.
+//!
+//! # Replay
+//!
+//! Before the first activation of a Workflow Task, Core looks ahead in History for the markers of
+//! the task and gives them to [`WorkflowStreamState::peeked`]. A result whose command Workflow code
+//! hasn't issued yet waits for the command. When the replay is over, each append that has no
+//! result in History goes live, in `seq` order.
+//!
+//! A cached run can't take a result that another attempt or Worker recorded. Its live appends wait
+//! for the answers of their own Store calls, and only a replaying append takes a result from
+//! History. So when a new Workflow Task brings a marker that this run didn't write, Core evicts the
+//! run, and the run that replaces it replays from History.
 
 use super::{
     MAX_STORE_NAME_BYTES, StreamRuntimes, TaskState, WorkflowTask,
@@ -122,7 +147,7 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     notified_appends: BTreeMap<u32, StreamAppendMachine>,
     /// The live appends to each Stream, in command order. Only the first one of a queue runs.
     queues: HashMap<(String, String), VecDeque<CallKey>>,
-    /// The seq of the last append command.
+    /// The seq of the last append command. `next_seq` refuses a seq that isn't above it.
     last_append: u32,
     /// The live calls whose result waits for an activation.
     done: BTreeSet<CallKey>,
@@ -411,8 +436,10 @@ impl WorkflowStreamState {
 
     /// Returns the marker with no result that a completion of the Workflow Task needs while a
     /// live append has no result. The marker records the task as the origin of the appends that
-    /// started in it, so that another Worker can send them again as the same requests. It also
-    /// gives the completion an event, so that a replay sees where the task ended.
+    /// started in it, so that another Worker can send them again as the same requests. Like any
+    /// Stream marker, it also makes a replay of the task give each result in its recorded
+    /// activation. Returns `None` if the task already has a Stream marker and no append that
+    /// started in it still waits for its result.
     pub(crate) fn take_completion_marker(&mut self) -> Option<PeekedMarker> {
         if self.done.is_empty() && self.outstanding() == 0 {
             return None;
@@ -831,6 +858,8 @@ mod tests {
         assert!(replacement.resolve(answer(&new[0], None)));
     }
 
+    // A replay sends each append that ran past its Workflow Task with the request of the first
+    // run, so the Store can answer it as a resend instead of writing it twice.
     #[test]
     fn pending_appends_from_two_completed_tasks_resume_with_their_original_requests() {
         let requests = |calls: &mut TestCalls| -> BTreeMap<_, _> {
