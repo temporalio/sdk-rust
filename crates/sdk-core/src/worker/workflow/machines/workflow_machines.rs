@@ -42,8 +42,8 @@ use crate::{
             },
             nondeterminism,
             streams::{
-                PeekedMarker, Place, READ_WAIT_SHARE, ReplayReads, StreamJob, StreamRequest,
-                StreamSettings, TaskState, WorkflowStreamState, peeked_marker,
+                CallKey, PeekedMarker, Place, READ_WAIT_SHARE, ReplayReads, StreamJob,
+                StreamRequest, StreamSettings, TaskState, WorkflowStreamState, peeked_marker,
             },
         },
     },
@@ -468,11 +468,8 @@ impl WorkflowMachines {
                 self.local_activity_data.done_executing(seq);
             }
             LocalResolution::Stream(resolution) => {
-                let seq = resolution.seq;
                 result_important = self.streams.resolve(resolution)?;
-                if result_important {
-                    self.activation_order.arrived(Arrival::Stream(seq));
-                }
+                self.note_stream_arrivals();
             }
         }
         Ok(result_important)
@@ -519,8 +516,11 @@ impl WorkflowMachines {
         self.streams.take_requests()
     }
 
+    /// Drops each Stream call that has no result, and the arrivals of the results that no
+    /// activation gave yet, since no activation gives them now.
     pub(in crate::worker::workflow) fn stop_streams(&mut self) {
         self.streams.stop();
+        self.activation_order.forget_streams();
     }
 
     pub(in crate::worker::workflow) fn outstanding_stream_operations(&self) -> usize {
@@ -544,11 +544,32 @@ impl WorkflowMachines {
         self.streams.read_runs()
     }
 
+    /// Ends the read time of the Workflow Task. [`Self::cut_stream_reads`] then ends the waits of
+    /// the reads.
     pub(in crate::worker::workflow) fn end_stream_read_wait(&mut self) -> Result<()> {
         if self.can_execute_local_work() {
             self.streams.read_limit()?;
         }
         Ok(())
+    }
+
+    /// Ends the wait of each read that runs with a wait once the read time is over, and records
+    /// the arrival of each result.
+    pub(in crate::worker::workflow) fn cut_stream_reads(&mut self) {
+        if self.can_execute_local_work() {
+            self.streams.cut_reads();
+            self.note_stream_arrivals();
+        }
+    }
+
+    /// Records the order in which live Stream calls ended with a result, among the Local Activity
+    /// results. A call ends with a result when a Store answer ends it, or when the read time cuts
+    /// its wait. A Store answer that doesn't end its call, such as a check that finds no Record,
+    /// adds nothing.
+    fn note_stream_arrivals(&mut self) {
+        for call in self.streams.take_arrivals() {
+            self.activation_order.arrived(Arrival::Stream(call));
+        }
     }
 
     pub(in crate::worker::workflow) fn check_stream_read_outage(&self) -> Result<()> {
@@ -580,7 +601,8 @@ impl WorkflowMachines {
             return Ok(());
         }
         if !forced {
-            self.streams.stop_idle_reads();
+            let dropped = self.streams.stop_idle_reads();
+            self.activation_order.forget(&dropped, &[]);
         }
         let has_command_event = (self.commands.iter())
             .any(|c| !self.machine(c.machine).is_final_state())
@@ -787,7 +809,8 @@ impl WorkflowMachines {
     }
 
     /// Puts each Stream result right before the first Local Activity result of the activation that
-    /// Core got after it, or that its marker names on replay. Core sorts the jobs of an activation
+    /// Core got after it, or that its marker names on replay. Stream results with the same place
+    /// go appends first, then reads, each kind in `seq` order. Core sorts the jobs of an activation
     /// with a stable sort, so this order stays. Live and replay use the same rule, so Workflow code
     /// that races the results sees the same order in both.
     fn place_stream_results(
@@ -801,22 +824,26 @@ impl WorkflowMachines {
             return Ok(jobs);
         }
         let mut placed = Vec::with_capacity(results.len());
-        for StreamJob { seq, place, job } in results {
+        for StreamJob { call, place, job } in results {
             let before = match place {
                 Place::Live => {
-                    let before = self.activation_order.live_place(seq, &locals);
-                    self.streams.place_live(seq, before);
+                    debug_assert!(
+                        self.activation_order.has_arrival(call),
+                        "The live result of Stream {call} has no arrival"
+                    );
+                    let before = self.activation_order.live_place(call, &locals);
+                    self.streams.place_live(call, before);
                     before
                 }
                 Place::Recorded(before) => before,
             };
-            placed.push((seq, before, OutgoingJob::from(job)));
+            placed.push((call, before, OutgoingJob::from(job)));
         }
-        let streams: Vec<u32> = placed.iter().map(|(seq, ..)| *seq).collect();
+        let streams: Vec<CallKey> = placed.iter().map(|(call, ..)| *call).collect();
         self.activation_order.forget(&streams, &locals);
-        place(jobs, local_result_seq, placed).map_err(|(seq, local)| {
+        place(jobs, local_result_seq, placed).map_err(|(call, local)| {
             nondeterminism!(
-                "History puts the result of Stream append {seq} right before the result of Local \
+                "History puts the result of Stream {call} right before the result of Local \
                  Activity {local}, which this activation doesn't have"
             )
         })
@@ -2057,7 +2084,7 @@ impl WorkflowMachines {
         // Wipe out any pending / executing local activity data since we're about to terminate
         // and there's nothing to be done with them.
         self.local_activity_data.indicate_terminating();
-        self.streams.stop();
+        self.stop_streams();
     }
 
     /// Add a new command/machines for that command to the current workflow task

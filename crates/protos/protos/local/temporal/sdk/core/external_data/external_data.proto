@@ -139,6 +139,10 @@ message StreamReadResult {
     StreamReadPage page = 6;
     StreamFailure failure = 7;
   }
+  // The `seq` of the first local activity result that Core got after this result, in the same
+  // activation. Workflow code gets this result right before that one. Unset if Core got no local
+  // activity result of the activation after this one, so this result comes after them.
+  optional uint32 before_local_activity = 8;
 }
 
 // A page that a read gave Workflow code, without its Records.

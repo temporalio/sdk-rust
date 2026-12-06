@@ -148,17 +148,26 @@ fn records_of(jobs: &[Vec<Job>]) -> Vec<StreamRecord> {
         .collect()
 }
 
-// A read result goes before a Local Activity result of the same activation, as an append result
-// does in `a_stream_result_goes_before_a_local_activity_result_of_its_activation`. Here both
-// results arrive while one activation is outstanding, so both go in the next activation, with one
+/// Returns the seq of each result of each read marker of `completion`, with the Local Activity
+/// result that it goes right before.
+fn read_places(completion: &WorkflowTaskCompletion) -> Vec<Vec<(u32, Option<u32>)>> {
+    let places = |marker: &StreamReadMarkerData| {
+        (marker.reads.iter())
+            .map(|entry| (entry.seq, entry.before_local_activity))
+            .collect()
+    };
+    read_markers(completion).iter().map(places).collect()
+}
+
+// A read result that arrives before a Local Activity result of the same activation goes first, as
+// an append result does in `a_stream_result_that_arrives_first_goes_first`. Here both results
+// arrive while one activation is outstanding, so both go in the next activation, with one
 // activation index. A replay with chunking on or off gives the same activations.
 #[rstest::rstest]
 #[case::with_chunking(true)]
 #[case::with_no_chunking(false)]
 #[tokio::test]
-async fn a_read_result_goes_before_a_local_activity_result_of_its_activation(
-    #[case] chunking: bool,
-) {
+async fn a_read_result_that_arrives_first_goes_first(#[case] chunking: bool) {
     let store = store(&["a", "s"]).await;
     fill(&store, "s", 1).await;
     store.gate_reads(true);
@@ -229,6 +238,151 @@ async fn a_read_result_goes_before_a_local_activity_result_of_its_activation(
         .flat_map(|marker| marker.reads.iter().map(|read| read.activation_index))
         .collect();
     assert_eq!(indexes, [2]);
+    assert_eq!(read_places(&sent[0]), [[(1, Some(1))]]);
+    assert_eq!(with_events(&run.replay(workflow).await), live);
+}
+
+// The read time cuts a read while an activation is outstanding, and Local Activity 1 finishes in
+// that time too. Core holds both inputs until the activation completes, and then takes them in the
+// order in which they came. So the cut read goes right before Local Activity 1 if the read time
+// ended first, and after it otherwise. A replay gives the same activations.
+#[rstest::rstest]
+#[case::read_time_first(true)]
+#[case::local_activity_first(false)]
+#[tokio::test]
+async fn a_read_that_the_read_time_cuts_keeps_the_order_of_the_inputs(
+    #[case] read_time_first: bool,
+) {
+    let store = store(&["a", "s"]).await;
+    // The Store holds the read, so only the read time ends it.
+    store.hold(Op::Read);
+    // The read time leaves a wide margin, so that the Local Activity finishes before it in the
+    // second case.
+    let read_time = Duration::from_secs(2);
+    let mut opts = StartOpts::new(&store);
+    opts.configure = Box::new(move |wc| {
+        wc.stream_runtimes.settings.read_time = Some(read_time);
+    });
+    let begin = Instant::now();
+    let run = start(history(Duration::from_secs(60)), opts);
+    let worker = &run.worker;
+    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![
+            local_activity(1),
+            append(1, "a"),
+            read(1, "s", &[], Duration::from_secs(30)).into(),
+        ],
+        _ if activation.jobs.len() == 2 => vec![complete()],
+        _ => vec![],
+    };
+    let mut live = vec![];
+    let init = worker.poll_workflow_activation().await.unwrap();
+    live.push(jobs_of(&init));
+    respond(worker, &init, workflow).await;
+    let local = worker.poll_activity_task().await.unwrap();
+    // The Store answers the append immediately. This activation stays outstanding while the read
+    // time ends and the Local Activity finishes.
+    let first = worker.poll_workflow_activation().await.unwrap();
+    live.push(jobs_of(&first));
+    let finished = ActivityTaskCompletion {
+        task_token: local.task_token,
+        result: Some(ActivityExecutionResult::ok(vec![1].into())),
+    };
+    let read_time_over = begin + read_time + Duration::from_secs(1);
+    if read_time_first {
+        tokio::time::sleep(read_time_over.saturating_duration_since(Instant::now())).await;
+        worker.complete_activity_task(finished).await.unwrap();
+    } else {
+        worker.complete_activity_task(finished).await.unwrap();
+        tokio::time::sleep(read_time_over.saturating_duration_since(Instant::now())).await;
+    }
+    respond(worker, &first, workflow).await;
+    live.extend(run.drive(workflow).await);
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    store.release();
+
+    let live = with_events(&live);
+    let (cut, local) = ("read 1 0 []".to_string(), "local 1".to_string());
+    let last = if read_time_first {
+        vec![cut, local]
+    } else {
+        vec![local, cut]
+    };
+    let expected = [
+        vec!["InitializeWorkflow".to_string()],
+        vec!["append 1".to_string()],
+        last,
+    ];
+    assert_eq!(live, expected);
+    let place = read_time_first.then_some(1);
+    assert_eq!(read_places(&run.sent()[0]), [[(1, place)]]);
+    assert_eq!(with_events(&run.replay(workflow).await), live);
+}
+
+// Reads and appends count their seqs apart, so read 1 and append 1 are two calls, and each result
+// gets its own place among the Local Activity results. Here read 1 arrives, then Local Activity
+// 1, then append 1, all while one activation is outstanding. Read 1 goes right before Local
+// Activity 1, and append 1 goes after it. A replay with chunking on or off gives the same
+// activations.
+#[rstest::rstest]
+#[case::with_chunking(true)]
+#[case::with_no_chunking(false)]
+#[tokio::test]
+async fn a_read_and_an_append_with_the_same_seq_each_get_their_own_place(#[case] chunking: bool) {
+    let store = store(&["a", "b", "s"]).await;
+    fill(&store, "s", 1).await;
+    store.hold_stream("a");
+    store.gate_reads(true);
+    let mut opts = StartOpts::new(&store);
+    opts.chunking_off = !chunking;
+    let run = start(history(Duration::from_secs(60)), opts);
+    let worker = &run.worker;
+    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![
+            local_activity(1),
+            append(1, "a"),
+            append(2, "b"),
+            read(1, "s", &[], Duration::ZERO).into(),
+        ],
+        _ if activation.jobs.len() == 3 => vec![complete()],
+        _ => vec![],
+    };
+    let mut live = vec![];
+    let init = worker.poll_workflow_activation().await.unwrap();
+    live.push(jobs_of(&init));
+    respond(worker, &init, workflow).await;
+    let local = worker.poll_activity_task().await.unwrap();
+    // The Store answers append 2 immediately. It holds append 1, and the read waits at its gate.
+    let first = worker.poll_workflow_activation().await.unwrap();
+    live.push(jobs_of(&first));
+    // The three results arrive while that activation is outstanding, in the order that they're
+    // sent.
+    wait_until(|| !store.reads().is_empty()).await;
+    store.let_go(0..store.requests().len());
+    wait_until(|| store.reads_let_go() > 0).await;
+    let result = ActivityTaskCompletion {
+        task_token: local.task_token,
+        result: Some(ActivityExecutionResult::ok(vec![1].into())),
+    };
+    worker.complete_activity_task(result).await.unwrap();
+    store.release_stream("a");
+    wait_until(|| !store.records("a").is_empty()).await;
+    respond(worker, &first, workflow).await;
+    live.extend(run.drive(workflow).await);
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    store.gate_reads(false);
+
+    let live = with_events(&live);
+    let page = format!("read 1 1 {:?}", store.records("s")[0].offset);
+    let expected = [
+        vec!["InitializeWorkflow".to_string()],
+        vec!["append 2".to_string()],
+        vec![page, "local 1".to_string(), "append 1".to_string()],
+    ];
+    assert_eq!(live, expected);
+    let sent = run.sent();
+    assert_eq!(places(&sent[0]), [[(2, None)], [(1, None)]]);
+    assert_eq!(read_places(&sent[0]), [[(1, Some(1))]]);
     assert_eq!(with_events(&run.replay(workflow).await), live);
 }
 

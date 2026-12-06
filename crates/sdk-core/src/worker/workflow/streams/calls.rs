@@ -120,9 +120,12 @@ pub(crate) fn is_stream_replay_failure(failure: &workflow_completion::Failure) -
         if info.r#type == STREAM_REPLAY_ERROR_TYPE)
 }
 
-/// The kind and seq of a call. Core gives the results of one activation in this order.
+/// The kind and seq of a call. Reads and appends count their seqs apart, so a read and an append
+/// can have the same seq, and only this key tells their results apart. Stream results with the
+/// same place in an activation go in this order, appends before reads. Recorded Histories rely on
+/// that order, so the variants must keep it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum CallKey {
+pub(in crate::worker::workflow) enum CallKey {
     Append(u32),
     Read(u32),
 }
@@ -139,7 +142,7 @@ impl fmt::Display for CallKey {
 /// A Stream result for an activation, with what decides its place among the Local Activity
 /// results of that activation.
 pub(in crate::worker::workflow) struct StreamJob {
-    pub(in crate::worker::workflow) seq: u32,
+    pub(in crate::worker::workflow) call: CallKey,
     pub(in crate::worker::workflow) place: Place,
     pub(in crate::worker::workflow) job: workflow_activation_job::Variant,
 }
@@ -180,6 +183,9 @@ enum ReadState {
     /// The Store call with this id runs. The second value is the failure of its last try, while
     /// it waits to try again. The third value is true for a check.
     Running(u64, LastTry, bool),
+    /// The read limit stopped the Store call with this id, and the read waits for its cut (see
+    /// `cut_reads`). An answer of that call that came before the read limit still counts.
+    Cut(u64),
     /// The Store answered, and the result waits for an activation.
     Done(ReadDone),
     /// History has the result, which waits for the activation that the marker records.
@@ -322,6 +328,9 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     more_after: HashMap<(String, String), Vec<u8>>,
     /// The live calls whose result waits for an activation.
     done: BTreeSet<CallKey>,
+    /// The live calls that ended with a result since the run last took them with
+    /// [`Self::take_arrivals`], in the order that they ended.
+    arrived: Vec<CallKey>,
     replay: ReplayResults,
     /// The live results of the current activation, which its markers record.
     marker: StreamAppendMarkerData,
@@ -363,6 +372,7 @@ impl WorkflowStreamState {
             held_pages: BTreeSet::new(),
             more_after: HashMap::new(),
             done: BTreeSet::new(),
+            arrived: vec![],
             replay: ReplayResults::default(),
             marker: StreamAppendMarkerData::default(),
             read_marker: StreamReadMarkerData::default(),
@@ -382,6 +392,12 @@ impl WorkflowStreamState {
         if !matches!(state, TaskState::Completing(_)) {
             self.read_limit_passed = false;
             self.hold_checks = false;
+            // The read time of the task that stopped these calls is over, so they start again.
+            for read in self.reads.values_mut() {
+                if matches!(read.state, ReadState::Cut(_)) {
+                    read.state = ReadState::Waiting;
+                }
+            }
         }
         if state.is_open() {
             self.held_pages.clear();
@@ -524,8 +540,12 @@ impl WorkflowStreamState {
                 let Some(read) = self.reads.get_mut(&seq) else {
                     return Ok(false);
                 };
-                let ReadState::Running(id, _, check) = read.state else {
-                    return Ok(false);
+                let (id, check) = match read.state {
+                    ReadState::Running(id, _, check) => (id, check),
+                    // Core takes the inputs in the order in which they came. So this answer came
+                    // before the read limit stopped the call, and it wins over the cut.
+                    ReadState::Cut(id) => (id, false),
+                    _ => return Ok(false),
                 };
                 if id != call_id {
                     return Ok(false);
@@ -551,7 +571,7 @@ impl WorkflowStreamState {
                     self.held_pages.insert(seq);
                 }
                 read.state = ReadState::Done(result);
-                self.done.insert(CallKey::Read(seq));
+                self.result_came(CallKey::Read(seq));
                 return Ok(true);
             }
             Outcome::Append(result) => {
@@ -564,7 +584,7 @@ impl WorkflowStreamState {
                 (CallKey::Append(seq), key(append.stream()))
             }
         };
-        self.done.insert(call);
+        self.result_came(call);
         // Only the first append of a queue runs, so this one is the first.
         if let Some(calls) = self.queues.get_mut(&queue) {
             calls.pop_front();
@@ -596,8 +616,8 @@ impl WorkflowStreamState {
             let job = match ready {
                 Ready::Append(seq) => self.deliver_append(seq, index),
                 Ready::Read(entry, records) => StreamJob {
-                    seq: entry.seq,
-                    place: Place::Recorded(None),
+                    call,
+                    place: Place::Recorded(entry.before_local_activity),
                     job: read_job(&entry, records).into(),
                 },
             };
@@ -765,6 +785,7 @@ impl WorkflowStreamState {
         self.reads.clear();
         self.queues.clear();
         self.done.clear();
+        self.arrived.clear();
     }
 
     /// Returns true if the run needs another Workflow Task immediately. That's when Workflow code
@@ -782,7 +803,7 @@ impl WorkflowStreamState {
         match &read.state {
             ReadState::Done(done) => !done.records.is_empty(),
             ReadState::Waiting if self.budget_holds(read) => true,
-            ReadState::Waiting | ReadState::Running(..) => {
+            ReadState::Waiting | ReadState::Running(..) | ReadState::Cut(_) => {
                 (self.more_after.get(&key(&read.stream)))
                     .is_some_and(|after| *after == read.request.after_offset)
             }
@@ -802,8 +823,9 @@ impl WorkflowStreamState {
 
     /// Stops each live read that has no result for the next Workflow Task, before the current
     /// task completes. The read starts again when the next task opens. So a read of a Stream with
-    /// no new Record asks the server for no task.
-    pub(crate) fn stop_idle_reads(&mut self) {
+    /// no new Record asks the server for no task. Returns the reads whose result this drops, so
+    /// that their arrivals go too.
+    pub(crate) fn stop_idle_reads(&mut self) -> Vec<CallKey> {
         let idle: Vec<u32> = (self.reads.iter())
             .filter(|(_, read)| !self.knows_more(read))
             .filter(|(_, read)| {
@@ -814,14 +836,18 @@ impl WorkflowStreamState {
             })
             .map(|(seq, _)| *seq)
             .collect();
+        let mut dropped = vec![];
         for seq in idle {
             let read = self.reads.get_mut(&seq).expect("The read was just listed");
             if let ReadState::Running(call_id, ..) = read.state {
                 stop_call(&mut self.requests, call_id);
             }
             read.state = ReadState::Waiting;
-            self.done.remove(&CallKey::Read(seq));
+            if self.done.remove(&CallKey::Read(seq)) {
+                dropped.push(CallKey::Read(seq));
+            }
         }
+        dropped
     }
 
     /// Records, if `hold`, that the current Workflow Task completes with a command for the
@@ -898,9 +924,11 @@ impl WorkflowStreamState {
             && (self.reads.values()).any(|read| matches!(read.state, ReadState::Running(..)))
     }
 
-    /// Ends the waiting reads of the Workflow Task when its read time is over. A read that waits
-    /// to try again after a failed try fails the task. From then on only a check keeps the task
-    /// open, and each new read of the task is a check.
+    /// Ends the read time of the Workflow Task. A read that waits to try again after a failed try
+    /// fails the task. From then on only a check keeps the task open, and each new read of the task
+    /// is a check. The read limit also stops the Store call of each read that waits for a Record,
+    /// so that no Store call of a read goes on past the read time. [`Self::cut_reads`] then ends
+    /// those reads.
     pub(crate) fn read_limit(&mut self) -> Result<(), WFMachinesError> {
         if !self.task.is_open() {
             return Ok(());
@@ -910,9 +938,32 @@ impl WorkflowStreamState {
         let mut reads: Vec<u32> = self.reads.keys().copied().collect();
         reads.sort_unstable();
         for seq in reads {
-            self.end_read(seq);
+            let read = self.reads.get_mut(&seq).expect("The read was just listed");
+            // Only the Store can say that a Stream has no Record after the offset of a read with
+            // no wait, so such a read goes on.
+            if let ReadState::Running(call_id, _, false) = read.state
+                && !read.sent_wait.is_zero()
+            {
+                stop_call(&mut self.requests, call_id);
+                read.state = ReadState::Cut(call_id);
+            }
         }
         Ok(())
+    }
+
+    /// Ends each read whose Store call the read limit stopped with a page that has no Record. The
+    /// run calls this when the end of the read time takes its turn among the local results, so a
+    /// cut read arrives in the order in which the inputs came. The read time stays over while the
+    /// task completes, so a heartbeat that closes the task doesn't keep a read from its cut.
+    pub(crate) fn cut_reads(&mut self) {
+        if self.task.task().is_none() || !self.read_limit_passed {
+            return;
+        }
+        let mut reads: Vec<u32> = self.reads.keys().copied().collect();
+        reads.sort_unstable();
+        for seq in reads {
+            self.end_read(seq);
+        }
     }
 
     /// Returns the index of the first activation that has a result from History to give.
@@ -920,12 +971,26 @@ impl WorkflowStreamState {
         self.replay.ready.keys().next().map(|(at, _)| *at)
     }
 
-    /// Records in the marker of the activation that the live result of append `seq` goes right
-    /// before the result of Local Activity `before`, if any.
-    pub(in crate::worker::workflow) fn place_live(&mut self, seq: u32, before: Option<u32>) {
-        if let Some(entry) = (self.marker.appends.iter_mut()).find(|entry| entry.seq == seq) {
-            entry.before_local_activity = before;
+    /// Records in the marker of the activation that the live result of `call` goes right before
+    /// the result of Local Activity `before`, if any.
+    pub(in crate::worker::workflow) fn place_live(&mut self, call: CallKey, before: Option<u32>) {
+        let place = match call {
+            CallKey::Append(seq) => (self.marker.appends.iter_mut())
+                .find(|entry| entry.seq == seq)
+                .map(|entry| &mut entry.before_local_activity),
+            CallKey::Read(seq) => (self.read_marker.reads.iter_mut())
+                .find(|entry| entry.seq == seq)
+                .map(|entry| &mut entry.before_local_activity),
+        };
+        if let Some(place) = place {
+            *place = before;
         }
+    }
+
+    /// Returns the live calls that ended with a result since the last [`Self::take_arrivals`], in
+    /// the order that they ended.
+    pub(in crate::worker::workflow) fn take_arrivals(&mut self) -> Vec<CallKey> {
+        mem::take(&mut self.arrived)
     }
 
     /// Returns the append marker of the live results that the last [`Self::take_jobs`] gave, if it
@@ -1054,23 +1119,18 @@ impl WorkflowStreamState {
         self.requests.push(Request::Run(call));
     }
 
-    /// Ends the read `seq` with a page that has no Record, if the read waits for a Record and has
-    /// no answer. A read with no wait goes on, because only the Store can say that the Stream has
-    /// no Record after its offset.
+    /// Ends the read `seq` with a page that has no Record, if the read limit stopped its Store
+    /// call and no answer of that call came first.
     fn end_read(&mut self, seq: u32) {
         let Some(read) = self.reads.get_mut(&seq) else {
             return;
         };
-        let ReadState::Running(call_id, _, false) = read.state else {
+        let ReadState::Cut(_) = read.state else {
             return;
         };
-        if read.sent_wait.is_zero() {
-            return;
-        }
-        stop_call(&mut self.requests, call_id);
         let after_offset = read.request.after_offset.clone();
         read.state = ReadState::Done(ReadDone::cut(&read.stream, seq, after_offset));
-        self.done.insert(CallKey::Read(seq));
+        self.result_came(CallKey::Read(seq));
     }
 
     /// Returns true if the current Workflow Task has room for the live result of `call`. A task
@@ -1125,8 +1185,8 @@ impl WorkflowStreamState {
                 let job = read_job(&entry, done.records).into();
                 self.read_marker.reads.push(entry);
                 StreamJob {
-                    seq,
-                    place: Place::Recorded(None),
+                    call,
+                    place: Place::Live,
                     job,
                 }
             }
@@ -1191,10 +1251,18 @@ impl WorkflowStreamState {
             None => Place::Recorded(recorded),
         };
         StreamJob {
-            seq,
+            call: CallKey::Append(seq),
             place,
             job: job.into(),
         }
+    }
+
+    /// Readies the result of the live `call` for an activation, and records that the call ended
+    /// with it. A call ends with a result when a Store answer ends it, or when the read time cuts
+    /// its wait.
+    fn result_came(&mut self, call: CallKey) {
+        self.done.insert(call);
+        self.arrived.push(call);
     }
 
     fn leave(&mut self, call: CallKey) {
@@ -1610,9 +1678,7 @@ mod tests {
     }
 
     fn answer_read(calls: &mut TestCalls, seq: u32, done: ReadDone) {
-        let ReadState::Running(call_id, ..) = calls.reads[&seq].state else {
-            panic!("read {seq} doesn't run");
-        };
+        let call_id = call_of(calls, seq);
         calls
             .resolve(StreamResolution {
                 call_id,
@@ -1776,6 +1842,145 @@ mod tests {
         assert_eq!(entries(live.take_marker()), [(3, 2)]);
     }
 
+    /// Returns a read of the Stream `id` from its start that waits up to a second for a Record.
+    fn waiting_read(seq: u32, id: &str) -> ReadStream {
+        ReadStream {
+            wait: Some(prost_types::Duration {
+                seconds: 1,
+                nanos: 0,
+            }),
+            ..read(seq, id, b"")
+        }
+    }
+
+    /// Returns the id of the running Store call of read `seq`.
+    fn call_of(calls: &TestCalls, seq: u32) -> u64 {
+        let ReadState::Running(call_id, ..) = calls.reads[&seq].state else {
+            panic!("read {seq} doesn't run");
+        };
+        call_id
+    }
+
+    // At the read limit, Core stops the Store call of each read that waits for a Record. Core takes
+    // the inputs in the order in which they came, so an answer of that call that came before the
+    // read limit still wins over the cut. An answer that comes after the cut is too late.
+    #[test]
+    fn the_read_limit_stops_the_call_and_an_earlier_answer_wins() {
+        let mut live = calls(Phase::Live, 3);
+        live.read(waiting_read(1, "s")).unwrap();
+        live.read(waiting_read(2, "t")).unwrap();
+        started(&mut live);
+        let (first, second) = (call_of(&live, 1), call_of(&live, 2));
+        live.read_limit().unwrap();
+        assert_eq!(started(&mut live), ["stop", "stop"]);
+        let answer = |seq, call_id, id| StreamResolution {
+            call_id,
+            seq,
+            outcome: Outcome::Read(page(seq, id, b"", records(b"", 1, 1), false)),
+        };
+        assert!(live.resolve(answer(1, first, "s")).unwrap());
+        live.cut_reads();
+        assert!(!live.resolve(answer(2, second, "t")).unwrap());
+        assert_eq!(live.take_arrivals(), [CallKey::Read(1), CallKey::Read(2)]);
+        assert_eq!(jobs(&mut live, 0), ["read 1 of 1", "read 2 of 0"]);
+    }
+
+    // The read time stays over until the next Workflow Task. A heartbeat closes the task while lang
+    // still works on an activation, and the cut that waits for that activation still ends the read.
+    // Once a new task opens, a late cut does nothing, and a read whose call the last read limit
+    // stopped starts again.
+    #[test]
+    fn the_read_time_stays_over_until_the_next_task() {
+        let mut live = calls(Phase::Live, 3);
+        live.read(waiting_read(1, "s")).unwrap();
+        started(&mut live);
+        live.read_limit().unwrap();
+        live.set_task(TaskState::Completing(task_attempt(3)));
+        live.cut_reads();
+        assert_eq!(started(&mut live), ["stop"]);
+        assert_eq!(live.take_arrivals(), [CallKey::Read(1)]);
+
+        next_task(&mut live, 7);
+        live.read(waiting_read(2, "t")).unwrap();
+        started(&mut live);
+        live.read_limit().unwrap();
+        assert_eq!(started(&mut live), ["stop"]);
+        next_task(&mut live, 11);
+        live.cut_reads();
+        assert_eq!(live.take_arrivals(), []);
+        assert_eq!(started(&mut live), ["read 2 of t"]);
+    }
+
+    // A live call arrives when it ends with a result: a Store answer that ends it, or the read time
+    // cutting its wait. A check that finds no Record parks its read, so nothing arrives.
+    #[test]
+    fn a_live_call_arrives_when_it_ends_with_a_result() {
+        let mut live = calls(Phase::Live, 3);
+        live.append(append(1, "s")).unwrap();
+        live.read(read(1, "s", b"")).unwrap();
+        live.read(waiting_read(2, "t")).unwrap();
+        started(&mut live);
+        answer_read(&mut live, 1, page(1, "s", b"", records(b"", 1, 1), false));
+        finish(&mut live, 1, None);
+        assert_eq!(live.take_arrivals(), [CallKey::Read(1), CallKey::Append(1)]);
+        live.read_limit().unwrap();
+        live.cut_reads();
+        assert_eq!(started(&mut live), ["stop"]);
+        assert_eq!(live.take_arrivals(), [CallKey::Read(2)]);
+        let given = jobs(&mut live, 0);
+        assert_eq!(given, ["append 1", "read 1 of 1", "read 2 of 0"]);
+        next_task(&mut live, 7);
+        live.read(waiting_read(3, "u")).unwrap();
+        live.check_open_reads().unwrap();
+        assert_eq!(started(&mut live), ["read 3 of u"]);
+        answer_read(&mut live, 3, page(3, "u", b"", vec![], false));
+        assert_eq!(live.take_arrivals(), []);
+    }
+
+    // Only a Store answer that ends its call adds an arrival. A check of an earlier Workflow Task
+    // that meets an outage starts its read again, and an answer for a call that a completion
+    // stopped is too late. A completion that drops a result returns it, so that its arrival goes.
+    #[test]
+    fn only_an_answer_that_ends_its_call_adds_an_arrival() {
+        let mut live = calls(Phase::Live, 3);
+        live.read(read(1, "s", b"")).unwrap();
+        live.check_open_reads().unwrap();
+        assert_eq!(started(&mut live), ["read 1 of s"]);
+        next_task(&mut live, 7);
+        let down = StreamFailure {
+            reason: StreamErrorReason::StoreUnavailable
+                .as_str_name()
+                .to_string(),
+            message: "Down".to_string(),
+        };
+        answer_read(
+            &mut live,
+            1,
+            ReadDone::new(&stream("s"), 1, vec![], Err(down)),
+        );
+        assert_eq!(started(&mut live), ["read 1 of s"]);
+        assert_eq!(live.take_arrivals(), []);
+
+        live.read(read(2, "t", b"")).unwrap();
+        started(&mut live);
+        let call_id = call_of(&live, 2);
+        live.stop_idle_reads();
+        let outcome = Outcome::Read(page(2, "t", b"", records(b"", 1, 1), false));
+        let late = StreamResolution {
+            call_id,
+            seq: 2,
+            outcome,
+        };
+        assert!(!live.resolve(late).unwrap());
+        assert_eq!(live.take_arrivals(), []);
+
+        live.set_task(TaskState::Open(task_attempt(11)));
+        started(&mut live);
+        answer_read(&mut live, 2, page(2, "t", b"", vec![], false));
+        assert_eq!(live.take_arrivals(), [CallKey::Read(2)]);
+        assert!(live.stop_idle_reads().contains(&CallKey::Read(2)));
+    }
+
     #[test]
     fn a_read_needs_the_next_task_only_when_its_stream_has_more_for_it() {
         let mut live = calls(Phase::Live, 3);
@@ -1824,6 +2029,7 @@ mod tests {
         // At the read limit, Core ends read 4 with an empty page. Core still knows that the Stream
         // has Records after that offset, so the next read from it needs the next Workflow Task.
         live.read_limit().unwrap();
+        live.cut_reads();
         live.reads.remove(&3);
         let empty = jobs(&mut live, 0);
         assert_eq!(empty, ["read 4 of 0"]);
@@ -2261,7 +2467,7 @@ mod tests {
                     }
                     39..=42 => {
                         self.seen.read_limits += 1;
-                        self.check_outage(|calls| calls.read_limit())?;
+                        self.check_outage(|calls| calls.read_limit().map(|()| calls.cut_reads()))?;
                         self.dispatch();
                     }
                     43..=46 => self.fail_a_try(),

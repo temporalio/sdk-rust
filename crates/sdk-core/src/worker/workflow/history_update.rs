@@ -1999,6 +1999,7 @@ mod tests {
             store: "mem".to_string(),
             activation_index,
             after_offset: (seq - 1).to_be_bytes().to_vec(),
+            before_local_activity: None,
             result: Some(stream_read_result::Result::Page(page)),
         };
         let data = StreamReadMarkerData { reads: vec![read] };

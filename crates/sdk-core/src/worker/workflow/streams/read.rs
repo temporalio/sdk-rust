@@ -113,6 +113,7 @@ impl ReadDone {
             store: stream.store.clone(),
             activation_index: 0,
             after_offset,
+            before_local_activity: None,
             result: Some(result),
         };
         Self {

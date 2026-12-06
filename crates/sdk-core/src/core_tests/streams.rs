@@ -1368,6 +1368,50 @@ async fn a_panicked_waiting_read_fails_its_task_at_the_read_limit() {
     run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
+// A read whose Store task ended with no result fails its Workflow Task at the read limit, also
+// while lang works on an activation. The cut of the reads then waits for that activation, and a
+// read with no result must not turn into a page with no Record.
+#[tokio::test]
+async fn a_panicked_waiting_read_fails_its_task_at_the_read_limit_while_lang_holds_an_activation() {
+    let store = store(&["a", "s"]).await;
+    store.panic_once(Op::Read);
+    let mut opts = StartOpts::new(&store);
+    opts.fails = 1;
+    opts.configure = Box::new(|wc| {
+        wc.stream_runtimes.settings.read_time = Some(Duration::from_millis(200));
+    });
+    let run = start(history(Duration::from_secs(60)), opts);
+    let worker = &run.worker;
+    let init = worker.poll_workflow_activation().await.unwrap();
+    let read = ReadStream {
+        seq: 1,
+        stream: Some(stream("s")),
+        wait: Some(Duration::from_secs(30).try_into().unwrap()),
+        ..Default::default()
+    };
+    respond(worker, &init, |_| vec![read.into(), append(1, "a")]).await;
+    // The Store answers the append immediately, and the Store task of the read panics. Lang holds
+    // the activation of the append result well past the read limit.
+    let out = worker.poll_workflow_activation().await.unwrap();
+    assert!(resolves_append(&out, 1));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let completion = WorkflowActivationCompletion::from_cmds(out.run_id.clone(), vec![]);
+    let _ = worker.complete_workflow_activation(completion).await;
+    let drive = run.drive(|_| vec![]);
+    tokio::time::timeout(Duration::from_secs(10), drive)
+        .await
+        .expect("The read limit did not fail the task");
+    assert_eq!(
+        run.failed.lock()[0],
+        (
+            WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure,
+            "StreamStoreUnavailable: A Stream Store task ended without a result".to_string(),
+        )
+    );
+    assert!(run.sent().is_empty());
+    run.worker.drain_pollers_and_shutdown_ref().await;
+}
+
 #[tokio::test]
 async fn a_terminal_command_drops_a_panicked_read() {
     let store = store(&["s"]).await;

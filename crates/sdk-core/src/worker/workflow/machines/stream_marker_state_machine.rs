@@ -14,13 +14,13 @@
 //! another Worker sends them again as the same requests. Like any Stream marker, it also makes a
 //! replay of the task give each result in its recorded activation. See `StreamAppendMachine`.
 //!
-//! Each append has its own machine, which the run's `WorkflowStreamState` owns, but one marker
-//! command can cover several appends. This machine owns the command, so each command that Core
-//! sends has one machine. It passes the command, and later the marker event, to the appends that
-//! the marker holds.
+//! The run's `WorkflowStreamState` owns the calls: a machine for each append, and the state of
+//! each read. One marker command can cover several calls. This machine owns the command, so each
+//! command that Core sends has one machine. It passes the command, and later the marker event, to
+//! the calls that the marker holds.
 //!
 //! A replay sends no marker command, so it creates no marker machine. Lookahead finds the marker
-//! and gives its results to the appends, and Core matches the marker event by its event id. So a
+//! and gives its results to the calls, and Core matches the marker event by its event id. So a
 //! replay doesn't check where a marker sits among the command events.
 
 use super::{
@@ -173,7 +173,8 @@ mod tests {
     use crate::worker::workflow::machines::Machines;
     use temporalio_common::protos::{
         coresdk::external_data::{
-            StreamAppendMarkerData, StreamAppendOffsets, StreamAppendResult, stream_append_result,
+            StreamAppendMarkerData, StreamAppendOffsets, StreamAppendResult, StreamReadMarkerData,
+            StreamReadResult, stream_append_result, stream_read_result,
         },
         temporal::api::{
             enums::v1::EventType,
@@ -200,13 +201,26 @@ mod tests {
         })
     }
 
+    fn read_marker(seq: u32) -> PeekedMarker {
+        PeekedMarker::Read(StreamReadMarkerData {
+            reads: vec![StreamReadResult {
+                seq,
+                stream_id: "s".to_string(),
+                store: "mem".to_string(),
+                result: Some(stream_read_result::Result::Page(Default::default())),
+                ..Default::default()
+            }],
+        })
+    }
+
     fn recorded(data: &PeekedMarker) -> HistEventData {
-        let PeekedMarker::Append(append) = data else {
-            panic!("The tests record append markers");
+        let (marker_name, details) = match data {
+            PeekedMarker::Append(append) => (STREAM_APPEND_MARKER_NAME, marker_details(append)),
+            PeekedMarker::Read(read) => (STREAM_READ_MARKER_NAME, marker_details(read)),
         };
         let attrs = MarkerRecordedEventAttributes {
-            marker_name: STREAM_APPEND_MARKER_NAME.to_string(),
-            details: marker_details(append).unwrap(),
+            marker_name: marker_name.to_string(),
+            details: details.unwrap(),
             ..Default::default()
         };
         event(EventType::MarkerRecorded, Some(attrs.into()))
@@ -238,13 +252,26 @@ mod tests {
 
     #[test]
     fn the_marker_event_that_was_sent_completes_the_marker() {
+        for sent in [marker(1), read_marker(1)] {
+            let mut machine = issued(sent.clone());
+            let responses = machine.handle_event(recorded(&sent)).unwrap();
+            assert!(matches!(
+                responses.as_slice(),
+                [MachineResponse::StreamMarkerRecorded(got)] if *got == sent
+            ));
+            assert!(machine.is_final_state());
+        }
+    }
+
+    // A read marker and an append marker for calls with the same seq are two markers.
+    #[test]
+    fn a_marker_of_the_other_kind_in_history_is_a_nondeterminism_error() {
         let mut machine = issued(marker(1));
-        let responses = machine.handle_event(recorded(&marker(1))).unwrap();
-        assert!(matches!(
-            responses.as_slice(),
-            [MachineResponse::StreamMarkerRecorded(got)] if *got == marker(1)
-        ));
-        assert!(machine.is_final_state());
+        let error = machine.handle_event(recorded(&read_marker(1))).unwrap_err();
+        assert!(
+            matches!(error, WFMachinesError::Nondeterminism(_)),
+            "{error:?}"
+        );
     }
 
     #[test]

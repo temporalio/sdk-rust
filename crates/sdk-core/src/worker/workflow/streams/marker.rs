@@ -334,12 +334,16 @@ mod tests {
             store: "redis".to_string(),
             activation_index: 2,
             after_offset,
+            before_local_activity: None,
             result: Some(result),
         };
         let marker = StreamReadMarkerData {
             reads: vec![
                 entry(5, offset(41), page),
-                entry(6, vec![], failed),
+                StreamReadResult {
+                    before_local_activity: Some(2),
+                    ..entry(6, vec![], failed)
+                },
                 // Workflow code read on after the page of read 5, and Core cut that wait.
                 StreamReadResult {
                     activation_index: 3,
@@ -353,7 +357,7 @@ mod tests {
             r#""digest":"Aaurq6urq6urq6urq6urq6s=","record_bytes":40,"#,
             r#""wait_cut":false}}},"#,
             r#"{"seq":6,"stream_id":"orders","store":"redis","activation_index":2,"#,
-            r#""after_offset":"","result":{"failure":{"#,
+            r#""after_offset":"","before_local_activity":2,"result":{"failure":{"#,
             r#""reason":"STREAM_ERROR_REASON_EXPIRED","message":"Trimmed"}}},"#,
             r#"{"seq":7,"stream_id":"orders","store":"redis","activation_index":3,"#,
             r#""after_offset":"AAAAAAAAACs=","result":{"page":{"record_count":0,"digest":"","#,
@@ -408,6 +412,7 @@ mod tests {
                 store: "redis".to_string(),
                 activation_index: 0,
                 after_offset: vec![],
+                before_local_activity: None,
                 result: Some(stream_read_result::Result::Failure(failure(message))),
             }],
         });
@@ -470,6 +475,7 @@ mod tests {
                 store: "mem".into(),
                 after_offset: vec![0xff; 1024],
                 activation_index: MAX_ACTIVATION,
+                before_local_activity: None,
                 result: Some(stream_read_result::Result::Page(StreamReadPage::default())),
             }],
         };

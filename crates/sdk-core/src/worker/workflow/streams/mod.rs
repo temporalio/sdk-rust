@@ -13,7 +13,7 @@ mod replay;
 #[cfg(test)]
 mod test_store;
 
-pub(in crate::worker::workflow) use calls::{Place, StreamJob, WorkflowStreamState};
+pub(in crate::worker::workflow) use calls::{CallKey, Place, StreamJob, WorkflowStreamState};
 pub(crate) use calls::{is_stream_replay_failure, set_replay_failure_type};
 pub(in crate::worker::workflow) use manager::Request as StreamRequest;
 pub(crate) use manager::{StreamManager, StreamResolution};
