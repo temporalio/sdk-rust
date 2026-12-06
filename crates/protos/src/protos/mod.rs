@@ -321,6 +321,9 @@ pub mod coresdk {
 
         impl ActivityTask {
             pub fn start_from_poll_resp(r: PollActivityTaskQueueResponse) -> Self {
+                // A standalone Activity has no scheduling event. A Server that doesn't set
+                // `scheduled_event_id` leaves it at 0, so Core falls back to the ID inside the
+                // task token.
                 let scheduled_event_id = if !r.activity_run_id.is_empty() {
                     0
                 } else if r.scheduled_event_id > 0 {
@@ -3139,7 +3142,7 @@ mod sdk_helpers {
                 }
             };
             assert_eq!(event_id(7, ""), 7);
-            // A Server that doesn't set the field leaves it at 0, and a negative one isn't valid.
+            // A Server that doesn't set the field leaves it at 0. A negative value isn't valid.
             assert_eq!(event_id(0, ""), 5);
             assert_eq!(event_id(-1, ""), 5);
             // A standalone Activity has no scheduling event.
