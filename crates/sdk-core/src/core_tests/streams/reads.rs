@@ -386,6 +386,70 @@ async fn a_read_and_an_append_with_the_same_seq_each_get_their_own_place(#[case]
     assert_eq!(with_events(&run.replay(workflow).await), live);
 }
 
+// The command that ends a Workflow drops each read that has no result, as it does for an append
+// and for a running Local Activity. Read 1 waits in the Store. The Store answers read 2 while the
+// last activation is outstanding, so Core takes that answer only after the last command, and it
+// gives nothing. Workflow code sends read 3 with the last command. Lang gets no result for them,
+// the completion has no read marker and doesn't ask for a new Workflow Task, and read 3 never
+// reaches the Store.
+#[tokio::test]
+async fn the_last_command_of_a_workflow_drops_each_read_with_no_result() {
+    let store = store(&["a", "running", "answered", "with_the_command"]).await;
+    fill(&store, "answered", 1).await;
+    store.gate_reads(true);
+    let run = start(history(Duration::from_secs(60)), StartOpts::new(&store));
+    let worker = &run.worker;
+    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![
+            read(1, "running", &[], Duration::from_secs(30)).into(),
+            read(2, "answered", &[], Duration::ZERO).into(),
+            append(1, "a"),
+        ],
+        Some(Job::ResolveStreamAppend(_)) => vec![
+            read(3, "with_the_command", &[], Duration::ZERO).into(),
+            complete(),
+        ],
+        job => panic!("Unexpected activation {job:?}"),
+    };
+    let mut live = vec![];
+    let init = worker.poll_workflow_activation().await.unwrap();
+    live.push(jobs_of(&init));
+    respond(worker, &init, workflow).await;
+    let last = worker.poll_workflow_activation().await.unwrap();
+    live.push(jobs_of(&last));
+    wait_until(|| store.reads().len() == 2).await;
+    let answered = (store.requests().iter())
+        .position(|request| matches!(request, Request::Read(read) if read.stream_id == "answered"))
+        .unwrap();
+    store.let_go(answered..answered + 1);
+    wait_until(|| store.reads_let_go() == 1).await;
+    respond(worker, &last, workflow).await;
+    assert_eq!(run.drive(|_| vec![]).await, Vec::<Vec<Job>>::new());
+    store.gate_reads(false);
+    store.let_go(0..store.requests().len());
+    run.worker.drain_pollers_and_shutdown_ref().await;
+
+    let sent = run.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(read_markers(&sent[0]), []);
+    assert_eq!(
+        command_types(&sent[0]),
+        [
+            CommandType::RecordMarker,
+            CommandType::CompleteWorkflowExecution
+        ]
+    );
+    assert!(!sent[0].force_create_new_workflow_task);
+    let mut reached: Vec<String> = (store.reads().into_iter())
+        .map(|read| read.stream_id)
+        .collect();
+    reached.sort();
+    assert_eq!(reached, ["answered", "running"]);
+    let requests = store.requests().len();
+    assert_eq!(with_events(&run.replay(workflow).await), with_events(&live));
+    assert_eq!(store.requests().len(), requests);
+}
+
 /// Why a read has no answer in its first Workflow Task.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum NoAnswer {
