@@ -70,7 +70,8 @@ pub struct WorkflowReplayerOptions {
     #[builder(default = DEFAULT_REPLAY_TASK_QUEUE.to_owned())]
     pub task_queue: String,
 
-    /// Data converter used for workflow payloads.
+    /// Data converter used for workflow payloads. Replay does not use a payload cache, even when
+    /// this converter comes from a client that has one.
     #[builder(default)]
     pub data_converter: DataConverter,
 
@@ -441,8 +442,12 @@ impl WorkflowReplayer {
         .map_err(|error| WorkflowReplayWorkerError::Initialization {
             message: error.to_string(),
         })?;
+        #[cfg(feature = "experimental")]
+        let data_converter = self.options.data_converter.clone().with_payload_cache(None);
+        #[cfg(not(feature = "experimental"))]
+        let data_converter = self.options.data_converter.clone();
         let client_options = ClientOptions::new(self.options.namespace.clone())
-            .data_converter(self.options.data_converter.clone())
+            .data_converter(data_converter)
             .build();
         let mut worker = Worker::new_from_core_options_prepared(
             Arc::new(core_worker),

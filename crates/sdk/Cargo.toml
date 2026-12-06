@@ -81,7 +81,7 @@ rstest = "0.28"
 [features]
 default = ["envconfig", "prometheus"]
 envconfig = ["temporalio-sdk-core/envconfig"]
-experimental = ["temporalio-client/experimental", "temporalio-workflow/experimental", "dep:nexus-rpc", "dep:base64", "dep:heck", "dep:serde_json", "serde/derive"]
+experimental = ["temporalio-client/experimental", "temporalio-client/payload-cache", "temporalio-workflow/experimental", "dep:nexus-rpc", "dep:base64", "dep:heck", "dep:serde_json", "serde/derive"]
 prometheus = ["temporalio-sdk-core/prometheus"]
 otel = ["temporalio-sdk-core/otel"]
 opentelemetry = ["dep:opentelemetry", "dep:opentelemetry_sdk"]

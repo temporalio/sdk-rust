@@ -22,8 +22,8 @@ use std::{
 };
 use temporalio_client::{
     ActivityIdentifier, ActivityStartOptions, Client, ClientOptions, WorkflowDescribeOptions,
-    WorkflowExecuteUpdateOptions, WorkflowListOptions, WorkflowQueryOptions, WorkflowSignalOptions,
-    WorkflowStartOptions, WorkflowTerminateOptions,
+    WorkflowExecuteUpdateOptions, WorkflowHistory, WorkflowListOptions, WorkflowQueryOptions,
+    WorkflowSignalOptions, WorkflowStartOptions, WorkflowTerminateOptions,
     errors::{WorkflowGetResultError, WorkflowStartError},
     schedules::{CreateScheduleOptions, ScheduleAction, ScheduleDescriptionAction, ScheduleSpec},
 };
@@ -31,8 +31,9 @@ use temporalio_common::{
     MemoValues,
     data_converters::{
         DataConverter, DefaultFailureConverter, ExternalStorage, ExternalStorageError,
-        PayloadCodec, PayloadConversionError, PayloadConverter, SerializationContextData,
-        StorageDriver, StorageDriverActivityInfo, StorageDriverClaim, StorageDriverError,
+        InMemoryPayloadCache, PayloadCache, PayloadCacheError, PayloadCodec,
+        PayloadConversionError, PayloadConverter, SerializationContextData, StorageDriver,
+        StorageDriverActivityInfo, StorageDriverClaim, StorageDriverError,
         StorageDriverRetrieveContext, StorageDriverStoreContext, StorageDriverTargetInfo,
         StorageDriverWorkflowInfo,
     },
@@ -47,6 +48,7 @@ use temporalio_common::{
             history::v1::history_event::Attributes,
         },
     },
+    telemetry::telemetry_init,
 };
 use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::{
@@ -54,6 +56,8 @@ use temporalio_sdk::{
     WorkerOptions, WorkflowContext, WorkflowContextView, WorkflowResult,
     activities::{ActivityContext, ActivityError},
     interceptors::WorkerInterceptor,
+    runtime::RuntimeOptions,
+    workflow_replayer::{WorkflowReplayer, WorkflowReplayerOptions},
 };
 use temporalio_sdk_core::CoreRuntime;
 use tokio::sync::mpsc;
@@ -1752,4 +1756,320 @@ async fn a_failed_heartbeat_store_is_returned_to_the_activity() {
 
     let reported = handle.get_result(Default::default()).await.unwrap();
     assert!(reported.contains(INJECTED_FAILURE), "{reported}");
+}
+
+/// An in-memory payload cache that counts its lookups and hits.
+#[derive(Default)]
+struct CountingCache {
+    inner: InMemoryPayloadCache,
+    lookups: AtomicUsize,
+    hits: AtomicUsize,
+}
+
+impl PayloadCache for CountingCache {
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Payload>, PayloadCacheError>> {
+        Box::pin(async move {
+            self.lookups.fetch_add(1, Ordering::SeqCst);
+            let found = self.inner.get(key).await?;
+            if found.is_some() {
+                self.hits.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(found)
+        })
+    }
+
+    fn set<'a>(
+        &'a self,
+        key: &'a str,
+        payload: &'a Payload,
+    ) -> BoxFuture<'a, Result<bool, PayloadCacheError>> {
+        self.inner.set(key, payload)
+    }
+}
+
+#[rstest::rstest]
+#[case::default_prefix(None)]
+#[case::custom_prefix(Some("payload_cache_test_"))]
+#[tokio::test]
+async fn the_worker_reads_through_its_clients_payload_cache_and_replay_does_not(
+    #[case] metric_prefix: Option<&str>,
+) {
+    let driver = Arc::new(InMemoryDriver::default());
+    let cache = Arc::new(CountingCache::default());
+    let storage = ExternalStorage::new(driver.clone())
+        .unwrap()
+        .with_payload_size_threshold(1024);
+    let client = Client::new(
+        get_integ_connection(None).await,
+        ClientOptions::new(integ_namespace())
+            .data_converter(DataConverter::default().with_external_storage(storage))
+            .payload_cache(Some(cache.clone()))
+            .build(),
+    )
+    .unwrap();
+    let (mut telemopts, addr, _aborter) = prom_metrics(None);
+    if let Some(metric_prefix) = metric_prefix {
+        telemopts.metric_prefix = metric_prefix.to_owned();
+    }
+    let prefix = telemopts.metric_prefix.clone();
+    let runtime = Runtime::from_current_tokio(
+        RuntimeOptions::builder()
+            .telemetry_options(telemopts)
+            .build()
+            .unwrap(),
+    )
+    .unwrap();
+    let task_queue = format!("payload_cache_{}", rand_6_chars());
+    let worker_options = WorkerOptions::new(task_queue.clone())
+        .register_activities(LargePayloadActivities)
+        .register_workflow::<LargePayloadWorkflow>()
+        .unwrap()
+        .build();
+    let worker = temporalio_sdk::Worker::new(&runtime, client.clone(), worker_options).unwrap();
+
+    let input = "c".repeat(10_000);
+    let mut history = None;
+    worker
+        .run_until(async {
+            let handle = client
+                .start_workflow(
+                    LargePayloadWorkflow::run,
+                    input.clone(),
+                    WorkflowStartOptions::new(task_queue.clone(), task_queue.clone()).build(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(handle.get_result(Default::default()).await.unwrap(), input);
+            history = Some(
+                temporalio_common::protos::temporal::api::history::v1::History {
+                    events: handle
+                        .fetch_history(Default::default())
+                        .into_events()
+                        .await
+                        .unwrap(),
+                },
+            );
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        cache.hits.load(Ordering::SeqCst),
+        cache.lookups.load(Ordering::SeqCst)
+    );
+    assert!(cache.hits.load(Ordering::SeqCst) > 0);
+
+    let hit_metric = format!("{prefix}payload_cache_lookup_hit{{");
+    let metrics = eventually(
+        || {
+            let endpoint = format!("http://{addr}/metrics");
+            let hit_metric = hit_metric.clone();
+            async move {
+                let text = get_text(endpoint).await;
+                if text.lines().any(|l| l.starts_with(&hit_metric)) {
+                    Ok(text)
+                } else {
+                    Err("no payload cache hit has been counted")
+                }
+            }
+        },
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let hit_line = metrics
+        .lines()
+        .find(|l| l.starts_with(&hit_metric) && l.contains(&format!("task_queue=\"{task_queue}\"")))
+        .unwrap();
+    assert!(
+        metrics
+            .lines()
+            .any(|l| l.starts_with(&format!("{prefix}payload_cache_lookup_hit_bytes{{"))),
+        "{metrics}"
+    );
+    assert!(
+        metrics
+            .lines()
+            .any(|l| l.starts_with(&format!("{prefix}workflow_completed{{"))),
+        "{metrics}"
+    );
+    if prefix != "temporal_" {
+        assert!(!metrics.contains("temporal_payload_cache"), "{metrics}");
+    }
+    assert!(
+        hit_line.contains(&format!("namespace=\"{}\"", integ_namespace())),
+        "{hit_line}"
+    );
+
+    let lookups_before_replay = cache.lookups.load(Ordering::SeqCst);
+    let history: WorkflowHistory = history.unwrap().into();
+    WorkflowReplayer::new(
+        WorkflowReplayerOptions::new()
+            .data_converter(client.options().data_converter.clone())
+            .register_workflow::<LargePayloadWorkflow>()
+            .unwrap()
+            .build(),
+    )
+    .unwrap()
+    .replay_workflow(history)
+    .await
+    .unwrap();
+    assert_eq!(cache.lookups.load(Ordering::SeqCst), lookups_before_replay);
+}
+
+struct ActivityClientActivities;
+#[activities]
+impl ActivityClientActivities {
+    #[activity]
+    async fn heartbeat_and_read_result(
+        ctx: ActivityContext,
+        workflow_id: String,
+    ) -> Result<usize, ActivityError> {
+        ctx.record_heartbeat("h".repeat(10_000)).await?;
+        let output = ctx
+            .client()
+            .get_workflow_handle::<LargePayloadWorkflow>(workflow_id)
+            .get_result(Default::default())
+            .await?;
+        Ok(output.len())
+    }
+}
+
+#[workflow]
+#[derive(Default)]
+struct ActivityClientWorkflow;
+#[workflow_methods]
+impl ActivityClientWorkflow {
+    #[run]
+    async fn run(ctx: &mut WorkflowContext<Self>, workflow_id: String) -> WorkflowResult<usize> {
+        Ok(ctx
+            .execute_activity(
+                ActivityClientActivities::heartbeat_and_read_result,
+                workflow_id,
+                ActivityOptions::start_to_close_timeout(Duration::from_secs(5)),
+            )
+            .await?)
+    }
+}
+
+#[tokio::test]
+async fn an_activitys_client_counts_as_a_client_and_its_heartbeats_count_as_the_worker() {
+    let (telemopts, addr, _aborter) = prom_metrics(None);
+    let prefix = telemopts.metric_prefix.clone();
+    let mut client_telemopts = telemopts.clone();
+    client_telemopts.logging = None;
+    let client_meter = telemetry_init(client_telemopts)
+        .unwrap()
+        .get_temporal_metric_meter();
+    let runtime = Runtime::from_current_tokio(
+        RuntimeOptions::builder()
+            .telemetry_options(telemopts)
+            .build()
+            .unwrap(),
+    )
+    .unwrap();
+    let storage = ExternalStorage::new(Arc::new(InMemoryDriver::default()))
+        .unwrap()
+        .with_payload_size_threshold(1024);
+    let client = Client::new(
+        get_integ_connection(client_meter).await,
+        ClientOptions::new(integ_namespace())
+            .data_converter(DataConverter::default().with_external_storage(storage))
+            .payload_cache(Some(Arc::new(
+                InMemoryPayloadCache::builder()
+                    .max_total_bytes(5_000)
+                    .build(),
+            )))
+            .build(),
+    )
+    .unwrap();
+    let task_queue = format!("payload_cache_{}", rand_6_chars());
+    let worker_options = WorkerOptions::new(task_queue.clone())
+        .register_activities(LargePayloadActivities)
+        .register_activities(ActivityClientActivities)
+        .register_workflow::<LargePayloadWorkflow>()
+        .unwrap()
+        .register_workflow::<ActivityClientWorkflow>()
+        .unwrap()
+        .build();
+    let worker = temporalio_sdk::Worker::new(&runtime, client.clone(), worker_options).unwrap();
+
+    let input = "c".repeat(2_000);
+    let reader_id = format!("{task_queue}_reader");
+    worker
+        .run_until(async {
+            client
+                .start_workflow(
+                    LargePayloadWorkflow::run,
+                    input.clone(),
+                    WorkflowStartOptions::new(task_queue.clone(), task_queue.clone()).build(),
+                )
+                .await
+                .unwrap();
+            let reader = client
+                .start_workflow(
+                    ActivityClientWorkflow::run,
+                    task_queue.clone(),
+                    WorkflowStartOptions::new(task_queue.clone(), reader_id.clone()).build(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                reader.get_result(Default::default()).await.unwrap(),
+                input.len()
+            );
+        })
+        .await
+        .unwrap();
+
+    let hit_metric = format!("{prefix}payload_cache_lookup_hit{{");
+    let rejection_metric = format!("{prefix}payload_cache_rejection{{");
+    let worker_tag = format!("task_queue=\"{task_queue}\"");
+    let namespace_tag = format!("namespace=\"{}\"", integ_namespace());
+    let metrics = eventually(
+        || {
+            let endpoint = format!("http://{addr}/metrics");
+            let hit_metric = hit_metric.clone();
+            let rejection_metric = rejection_metric.clone();
+            async move {
+                let text = get_text(endpoint).await;
+                let has_client_hit = text
+                    .lines()
+                    .any(|l| l.starts_with(&hit_metric) && !l.contains("task_queue="));
+                let has_rejection = text.lines().any(|l| l.starts_with(&rejection_metric));
+                if has_client_hit && has_rejection {
+                    Ok(text)
+                } else {
+                    Err("the expected payload cache metrics have not been counted")
+                }
+            }
+        },
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let client_hits: Vec<_> = metrics
+        .lines()
+        .filter(|l| l.starts_with(&hit_metric) && !l.contains("task_queue="))
+        .collect();
+    assert_eq!(client_hits.len(), 1, "{metrics}");
+    assert!(client_hits[0].contains(&namespace_tag), "{metrics}");
+    assert!(client_hits[0].ends_with(" 1"), "{metrics}");
+    assert!(
+        metrics
+            .lines()
+            .any(|l| l.starts_with(&hit_metric) && l.contains(&worker_tag)),
+        "{metrics}"
+    );
+    let rejections: Vec<_> = metrics
+        .lines()
+        .filter(|l| l.starts_with(&rejection_metric))
+        .collect();
+    assert_eq!(rejections.len(), 1, "{metrics}");
+    assert!(rejections[0].contains(&worker_tag), "{metrics}");
+    assert!(rejections[0].contains(&namespace_tag), "{metrics}");
+    assert!(rejections[0].contains("reason=\"declined\""), "{metrics}");
+    assert!(rejections[0].ends_with(" 1"), "{metrics}");
 }
