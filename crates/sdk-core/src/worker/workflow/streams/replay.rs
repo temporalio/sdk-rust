@@ -305,7 +305,8 @@ impl ReplayReader {
         let deadlines: HashMap<String, Deadline> = (entries.iter())
             .map(|(_, entry)| (entry.stream.store.clone(), Deadline::default()))
             .collect();
-        // History can have any Store name, so only a Store of this Worker gets metrics.
+        // History can name any Store. Only a Store of this Worker gets metrics, so a History can't
+        // add a label value for each name in it.
         for store in deadlines.keys() {
             if self.runtimes.get(store).is_some() {
                 let new = || self.metrics.with_new_attrs([stream_store(store.clone())]);
@@ -431,7 +432,8 @@ impl ReplayReader {
                     |count| metrics.stream_replay_read_records(count as u64),
                 );
                 let read = tokio::time::timeout(settings.try_deadline, read);
-                // Poll the shared deadline first so an expired deadline never starts a try.
+                // `select` polls the deadline first, so no try starts, and no metric counts one,
+                // after the replay gave up on the Store.
                 match future::select(pin!(deadline.passed()), pin!(read)).await {
                     Either::Left((first_error, _)) => Err(first_error),
                     Either::Right((answer, _)) => Ok(answer),

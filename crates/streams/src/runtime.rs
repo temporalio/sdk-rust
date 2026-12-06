@@ -83,7 +83,8 @@ impl StreamRuntime {
             .await
     }
 
-    /// Calls `on_start` after validation, immediately before the Store receives the request.
+    /// Calls `on_start` after validation, immediately before the Store gets the request, so that a
+    /// caller counts only the requests that reach the Store.
     pub async fn append_records_with_start(
         &self,
         request: sdk::AppendRecordsRequest,
@@ -147,8 +148,10 @@ impl StreamRuntime {
             .await
     }
 
-    /// With `one_more`, requests a lookahead Record as in [`Self::read_records_with_more`].
-    /// Reports dispatch after validation and the Store's Record count before trimming the page.
+    /// With `one_more`, asks the Store for one Record more, as [`Self::read_records_with_more`]
+    /// does. Calls `on_start` after validation, immediately before the Store gets the request, and
+    /// `on_records` with the number of Records that the Store gave, before the runtime trims the
+    /// page. So a caller counts what the Store did, not what the caller got.
     pub async fn read_records_observed(
         &self,
         request: sdk::ReadRecordsRequest,

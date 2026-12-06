@@ -162,8 +162,8 @@ impl StreamManager {
         }
     }
 
-    /// Starts and stops calls of the run `run_id`. `metrics` returns the metrics context for the
-    /// calls of a Store.
+    /// Starts and stops calls of the run `run_id`. `metrics` returns the metrics context of a
+    /// Store, so that each call counts under the label of its own Store.
     pub(crate) fn dispatch(
         &self,
         run_id: &str,

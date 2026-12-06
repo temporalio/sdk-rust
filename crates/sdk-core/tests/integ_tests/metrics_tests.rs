@@ -1208,7 +1208,8 @@ async fn activity_metrics() {
 }
 
 // Core counts each try of a Stream call of Workflow code for its Store, as it counts each attempt
-// of a Local Activity. It times each try of an append and of a replay's Store read.
+// of a Local Activity. It times each try of an append and of a replay's Store read, but not of a
+// live read, because a live read's try can wait as long as the read asks the Store to wait.
 #[tokio::test]
 async fn stream_metrics() {
     let namespace = integ_namespace();
