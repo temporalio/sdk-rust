@@ -1,5 +1,5 @@
-//! The Stream calls of Workflow code, through a Worker on a mock server. The mock server writes the
-//! History of each completion, so a replay Worker can replay it.
+//! Tests of the Stream calls of Workflow code. The tests run a Worker on a mock server, which
+//! writes the History of each completion, so a replay Worker can replay the same run.
 
 use crate::{
     StreamRuntimes, Worker, WorkerConfig, init_replay_worker,
@@ -13,7 +13,8 @@ use temporalio_streams::{StreamRuntime, record::StoreLimits};
 
 const STORE: &str = "mem";
 
-/// Returns a runtime on a new Store for each name of `stores`.
+/// Returns a runtime on a new Store for each name of `stores`. Each name gets its own runtime, so
+/// the config passes the check that refuses one runtime under two names.
 fn runtimes_of(stores: &[&str]) -> StreamRuntimes {
     StreamRuntimes::new(stores.iter().map(|name| {
         let runtime = StreamRuntime::new(Arc::new(MemoryStore::default()), StoreLimits::default());
@@ -21,7 +22,6 @@ fn runtimes_of(stores: &[&str]) -> StreamRuntimes {
     }))
 }
 
-/// Starts a Worker, or a replay Worker, on `config`.
 fn start_worker(config: WorkerConfig, replay: bool) -> Result<(), String> {
     let started = if replay {
         let histories = stream::empty::<HistoryForReplay>();
@@ -33,8 +33,8 @@ fn start_worker(config: WorkerConfig, replay: bool) -> Result<(), String> {
     started.map_err(|error| error.to_string())
 }
 
-// A test can change the settings after the builder checked the config, because they're public
-// fields. The Worker checks them again when it starts.
+// The settings are public fields, so a test can change them after the builder checked them. Each
+// kind of Worker checks them again when it starts, so no call runs with a value out of bounds.
 #[rstest::rstest]
 #[case::worker(false)]
 #[case::replay_worker(true)]
@@ -78,8 +78,8 @@ fn a_store_name_over_4096_bytes_fails_the_build_of_a_worker_config() {
     );
 }
 
-/// Returns a runtime under the test's Store name, one under `other` and one under the empty name.
-/// If `shared`, the runtime under the empty name is the one of the test's Store.
+/// Returns three runtimes, under `mem`, `other` and the empty name. If `shared`, the empty name
+/// gets the runtime of `mem`, which the check must refuse.
 fn runtimes_with_a_default(shared: bool) -> StreamRuntimes {
     let runtime = || {
         let store = Arc::new(MemoryStore::default());
@@ -98,8 +98,8 @@ const ONE_RUNTIME_UNDER_TWO_NAMES: &str = "The Stream runtime for Store `mem` is
                                            under the empty name. Register each runtime under one \
                                            name.";
 
-// A test can change `stream_runtimes` after the builder checked the config, because it's a public
-// field. The Worker checks it again when it starts.
+// `stream_runtimes` is a public field, so a caller can replace it after the builder checked it.
+// Each kind of Worker checks it again when it starts.
 #[rstest::rstest]
 #[case::worker(false)]
 #[case::replay_worker(true)]

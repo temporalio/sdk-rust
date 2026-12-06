@@ -1,23 +1,24 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use temporalio_streams::StreamRuntime;
 
-/// The maximum length of a Store name, in bytes. A marker records the Store name of each call, so
-/// a call with a longer name fails its Workflow Task, and a Worker with a longer runtime name
-/// doesn't start.
+/// The maximum length of a Store name, in bytes. Each marker in History holds the Store name of
+/// its call, and the bound keeps the marker small. A call with a longer name fails its Workflow
+/// Task. A Worker with a longer runtime name doesn't start, so the user finds out before any call.
 const MAX_STORE_NAME_BYTES: usize = 4096;
 
-/// The Stream runtimes of a Worker, identified by the name of the Store that each one serves,
-/// with the settings of its Stream calls. The runtime under the empty name is the default.
+/// A Worker's Stream runtimes, keyed by the name of the Store that each one serves, and the
+/// settings of its Stream calls. A live call with no Store name uses the runtime under the empty
+/// name, or the only runtime if there's just one.
 #[derive(Clone, Debug, Default)]
 pub struct StreamRuntimes {
     runtimes: Arc<HashMap<String, Arc<StreamRuntime>>>,
-    /// The settings of the Stream calls.
+    /// The retry settings of the Stream calls.
     pub settings: StreamSettings,
 }
 
 impl StreamRuntimes {
-    /// Creates the runtimes, identified by Store name, with the default settings. Each runtime can
-    /// have only one name.
+    /// Creates the runtimes, keyed by Store name, with the default settings. Give each runtime one
+    /// name, or the Worker won't start.
     pub fn new(runtimes: impl IntoIterator<Item = (String, Arc<StreamRuntime>)>) -> Self {
         Self {
             runtimes: Arc::new(runtimes.into_iter().collect()),
@@ -25,7 +26,8 @@ impl StreamRuntimes {
         }
     }
 
-    /// Checks the Store names, that each runtime is under one name, and the settings.
+    /// Both the config builder and the Worker call this, because a caller can change the config
+    /// after the builder checked it.
     pub(crate) fn check(&self) -> Result<(), String> {
         let longest = self.runtimes.keys().map(String::len).max().unwrap_or(0);
         if longest > MAX_STORE_NAME_BYTES {
@@ -35,7 +37,8 @@ impl StreamRuntimes {
             ));
         }
         // Core orders the appends of a Stream per Store name, so a runtime under two names could
-        // get two appends to one Stream out of order.
+        // get two appends to one Stream out of order. Sort the names, so the error names the same
+        // pair for any order of the map.
         let mut runtimes: Vec<_> = self.runtimes.iter().collect();
         runtimes.sort_unstable_by_key(|(name, _)| *name);
         let mut first_names = HashMap::with_capacity(runtimes.len());
@@ -59,13 +62,15 @@ impl StreamRuntimes {
 /// The retry settings of a Worker's Stream calls. A call tries again when the Store reports
 /// [`AnyReason::StoreUnavailable`](temporalio_streams::AnyReason::StoreUnavailable), or gives no
 /// answer within `try_deadline`. If the call still waits to try again at the heartbeat of its
-/// Workflow Task, the task fails. SDKs keep the defaults, and only tests change them. A Worker
-/// with a setting that isn't valid fails to start.
+/// Workflow Task, completing the task would force a new one, which only adds events to History
+/// while the Store stays down. So Core fails the task instead, and the server retries it later.
+/// SDKs keep the defaults, and only tests change them. A Worker with a setting that isn't valid
+/// fails to start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamSettings {
-    /// The wait after the first failed try, 100 ms by default. Each later wait doubles, and the
-    /// actual wait is a random value within 20 % of it. It must be more than 0 and at most
-    /// `retry_max_interval`.
+    /// The wait after the first failed try, 100 ms by default. Each later wait doubles. Core picks
+    /// the actual wait at random within 20 % of it, so calls that failed together don't all retry
+    /// together. It must be more than 0 and at most `retry_max_interval`.
     pub(crate) retry_initial_interval: Duration,
     /// The maximum wait between two tries before its random part, 2 s by default.
     pub(crate) retry_max_interval: Duration,
@@ -84,8 +89,8 @@ impl Default for StreamSettings {
 }
 
 impl StreamSettings {
-    /// Checks the settings. Each has a lower bound, and `retry_initial_interval` can't be more than
-    /// `retry_max_interval`.
+    /// Refuses a zero first wait, which would retry in a tight loop, and a first wait above the
+    /// maximum. Also refuses a zero deadline, which would end each try before the Store can answer.
     pub(crate) fn check(&self) -> Result<(), String> {
         let first = self.retry_initial_interval;
         if first.is_zero() || first > self.retry_max_interval {
@@ -167,7 +172,7 @@ mod tests {
                     .to_string()
             )
         );
-        // The names are in order, so the message is the same for each order of the map.
+        // The check sorts the names, so the message is the same for any order of the map.
         assert_eq!(
             check(&[("c", &mem), ("b", &other), ("a", &mem), ("d", &other)]),
             Err(

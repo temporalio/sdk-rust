@@ -287,12 +287,14 @@ pub struct WorkerConfig {
     /// calls. A live call with no Store name uses the runtime under `""`, or the only runtime if
     /// there's just one. If Core finds no runtime for a call, the Workflow Task fails.
     ///
-    /// A replay makes no Store call for an append. For a ref with no Store name, it uses the Store
-    /// that History recorded. An explicit Store name must match the one in History.
+    /// Core makes no Store call when it replays an append, because History holds the result. For a
+    /// ref with no Store name, the replay uses the Store that History recorded. A ref with a Store
+    /// name must name the Store in History, or the replay fails as nondeterministic.
     ///
-    /// Register each Store under one name only, so that all appends to a Stream go through one
-    /// queue. The Worker doesn't start if a runtime has two names or a Store name is longer than
-    /// 4096 bytes. Core can't tell that two different runtimes use the same Store.
+    /// Register each Store under one name. Core keeps the appends to a Stream in order per Store
+    /// name, so a Store under two names could get two appends to one Stream out of order. The
+    /// Worker doesn't start if one runtime has two names, but it can't tell when two runtimes share
+    /// a Store. It also doesn't start if a Store name is longer than 4096 bytes.
     ///
     /// Experimental.
     #[builder(default)]
@@ -753,8 +755,8 @@ impl Worker {
         worker_heartbeat_options: Option<WorkerHeartbeatOptions>,
         shared_namespace_worker: bool,
     ) -> Result<Worker, anyhow::Error> {
-        // A config can change `stream_runtimes` and its settings after its builder checked them,
-        // because they're public fields. So the Worker checks them again here.
+        // `stream_runtimes` and its settings are public fields, so a caller can change them after
+        // the builder checked them.
         (config.stream_runtimes.check()).map_err(anyhow::Error::msg)?;
         let (metrics, meter) = if let Some(wt) = worker_telemetry.as_ref() {
             (

@@ -1,5 +1,5 @@
-//! A Stream Store in memory for Core's tests. A test can make its calls wait, fail, panic or lose
-//! their answers.
+//! A Stream Store in memory for Core's tests. A test can make a call wait, fail, panic or lose its
+//! answer, to check how Core deals with a slow or broken Store.
 
 use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
@@ -16,8 +16,8 @@ use temporalio_streams::{
 };
 use tokio::sync::watch;
 
-/// The kinds of Store call. A test gives one to `hold`, `fail`, `panic_once` or `lose_answers` to
-/// choose the calls that get that fault.
+/// A kind of Store call. A test passes one to `hold`, `fail`, `panic_once` or `lose_answers` to
+/// pick the calls that get the fault.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Op {
     Append,
@@ -31,8 +31,8 @@ pub enum Request {
     Append(AppendRecordsRequest, String),
 }
 
-/// A batch that the Store wrote. A resend with the same attempt key and request ID gets these
-/// offsets back, and the Store doesn't write the batch again.
+/// A batch that the Store wrote. When Core resends it with the same attempt key and request id,
+/// the Store answers with these offsets instead of writing the batch again.
 struct Written {
     key: [u8; ATTEMPT_KEY_LEN],
     request_id: String,
@@ -40,8 +40,9 @@ struct Written {
 }
 
 struct Stream {
-    /// The Record at index `i` has the offset `base + 16 * (i + 1)`. Each Stream gets its own base
-    /// when it's created, so no two Streams share an offset.
+    /// The Record at index `i` has the offset `base + 16 * (i + 1)`. The Store gives each Stream
+    /// its own base, so no two Streams share an offset, and a test notices an offset from the
+    /// wrong Stream.
     base: u64,
     records: Vec<StreamRecord>,
     /// The last `WINDOW` batches of each Producer, oldest first, by Producer key.
@@ -69,8 +70,10 @@ struct State {
 /// resend of an older batch again.
 const WINDOW: usize = 4;
 
-/// A Store in memory. It fences an earlier attempt of a Producer, and doesn't write anything for a
-/// resend of one of the last `WINDOW` batches of a Producer of a Stream.
+/// A Store in memory that finds resends and fences, so tests can check both. On each Stream, it
+/// answers a resend of one of a Producer's last `WINDOW` batches with that batch's offsets, also
+/// for an earlier attempt. Any other write of an earlier attempt, after a later one wrote, gets
+/// FENCED.
 #[derive(Default)]
 pub struct MemoryStore {
     state: Mutex<State>,
@@ -120,7 +123,8 @@ impl MemoryStore {
     }
 
     /// Makes the next `times` calls of `op` succeed in the Store but return `StoreUnavailable`, as
-    /// if the answer got lost on the way back.
+    /// if the answer got lost on the way back. Core then sends the call again, and a test can check
+    /// that the resend gets the first offsets back.
     pub fn lose_answers(&self, op: Op, times: usize) {
         self.state.lock().lost_answers.insert(op, times);
     }
