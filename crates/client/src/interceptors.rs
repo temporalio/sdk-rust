@@ -1,5 +1,10 @@
 //! Interceptors for high-level client operations.
 
+#[cfg(feature = "experimental")]
+use crate::nexus::{
+    NexusClientError, NexusOperationCountOptions, NexusOperationExecution,
+    NexusOperationExecutionCount, NexusOperationExecutionDescription, NexusOperationStartOptions,
+};
 use crate::{
     ActivityHeartbeatResponse, ActivityIdentifier, WorkflowCancelOptions, WorkflowCountOptions,
     WorkflowDescribeOptions, WorkflowFetchHistoryOptions, WorkflowQueryOptions,
@@ -16,6 +21,11 @@ use crate::{
 };
 use futures_util::future::BoxFuture;
 use std::{any::Any, sync::Arc};
+#[cfg(feature = "experimental")]
+use temporalio_common::{
+    data_converters::RawValue, error::NexusOperationError,
+    protos::temporal::api::enums::v1::NexusOperationWaitStage,
+};
 use temporalio_common::{
     data_converters::{
         GenericPayloadConverter, PayloadConversionError, SerializationContext, TemporalSerializable,
@@ -41,6 +51,11 @@ mod temporal_client_value {
             &self,
             context: &SerializationContext<'_>,
         ) -> Result<Vec<Payload>, PayloadConversionError>;
+        #[cfg(feature = "experimental")]
+        fn serialize_client_payload(
+            &self,
+            context: &SerializationContext<'_>,
+        ) -> Result<Payload, PayloadConversionError>;
     }
 
     impl<T> Sealed for T
@@ -52,6 +67,14 @@ mod temporal_client_value {
             context: &SerializationContext<'_>,
         ) -> Result<Vec<Payload>, PayloadConversionError> {
             context.converter.to_payloads(context, self)
+        }
+
+        #[cfg(feature = "experimental")]
+        fn serialize_client_payload(
+            &self,
+            context: &SerializationContext<'_>,
+        ) -> Result<Payload, PayloadConversionError> {
+            context.converter.to_payload(context, self)
         }
     }
 }
@@ -186,6 +209,159 @@ impl StartWorkflowInput {
 }
 
 impl_with_args!(StartWorkflowInput);
+
+/// Input to [`ClientInterceptor::start_nexus_operation`].
+#[cfg(feature = "experimental")]
+#[non_exhaustive]
+#[derive(derive_more::Debug)]
+pub struct StartNexusOperationInput {
+    /// Registered Nexus endpoint.
+    pub endpoint: String,
+    /// Nexus service name.
+    pub service: String,
+    /// Nexus operation name.
+    pub operation: String,
+    /// Start options, including per-call RPC controls.
+    pub options: NexusOperationStartOptions,
+    /// Nexus headers, transmitted without payload encoding.
+    pub headers: std::collections::HashMap<String, String>,
+    #[debug(skip)]
+    pub(crate) args: Box<dyn TemporalClientValue>,
+}
+
+#[cfg(feature = "experimental")]
+impl StartNexusOperationInput {
+    pub(crate) fn serialize_arg(
+        &self,
+        context: &SerializationContext<'_>,
+    ) -> Result<Payload, PayloadConversionError> {
+        temporal_client_value::Sealed::serialize_client_payload(self.args.as_ref(), context)
+    }
+}
+
+#[cfg(feature = "experimental")]
+impl_with_args!(StartNexusOperationInput);
+
+/// Result of an intercepted standalone Nexus start.
+#[cfg(feature = "experimental")]
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct StartNexusOperationOutput {
+    /// ID used to start the operation.
+    pub operation_id: String,
+    /// Run ID returned by the server.
+    pub run_id: String,
+}
+
+/// Input to [`ClientInterceptor::poll_nexus_operation`].
+#[cfg(feature = "experimental")]
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct PollNexusOperationInput {
+    /// Operation ID to poll.
+    pub operation_id: String,
+    /// Exact run to poll, or `None` for the latest run.
+    pub run_id: Option<String>,
+    /// Stage to wait for.
+    pub wait_stage: NexusOperationWaitStage,
+    /// Controls for this poll RPC.
+    pub rpc_options: crate::RpcOptions,
+}
+
+/// Result of an intercepted standalone Nexus poll.
+#[cfg(feature = "experimental")]
+#[non_exhaustive]
+#[derive(Debug)]
+pub struct PollNexusOperationOutput {
+    /// Run returned by the server.
+    pub run_id: String,
+    /// Stage the operation has reached.
+    pub wait_stage: NexusOperationWaitStage,
+    /// Token for an asynchronous operation that has started.
+    pub operation_token: Option<String>,
+    /// Decoded outcome if the operation has completed.
+    pub outcome: Option<Result<RawValue, NexusOperationError>>,
+}
+
+/// Input to [`ClientInterceptor::describe_nexus_operation`].
+#[cfg(feature = "experimental")]
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct DescribeNexusOperationInput {
+    /// Operation ID to describe.
+    pub operation_id: String,
+    /// Exact run to describe, or `None` for the latest run.
+    pub run_id: Option<String>,
+    /// Controls for the describe RPC.
+    pub rpc_options: crate::RpcOptions,
+}
+
+/// Input to [`ClientInterceptor::cancel_nexus_operation`].
+#[cfg(feature = "experimental")]
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct CancelNexusOperationInput {
+    /// Operation ID to cancel.
+    pub operation_id: String,
+    /// Exact run to cancel, or `None` for the latest run.
+    pub run_id: Option<String>,
+    /// Reason to record with the cancellation request.
+    pub reason: String,
+    /// Controls for the cancel RPC.
+    pub rpc_options: crate::RpcOptions,
+}
+
+/// Input to [`ClientInterceptor::terminate_nexus_operation`].
+#[cfg(feature = "experimental")]
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct TerminateNexusOperationInput {
+    /// Operation ID to terminate.
+    pub operation_id: String,
+    /// Exact run to terminate, or `None` for the latest run.
+    pub run_id: Option<String>,
+    /// Reason to record with the termination.
+    pub reason: String,
+    /// Controls for the terminate RPC.
+    pub rpc_options: crate::RpcOptions,
+}
+
+/// Input to [`ClientInterceptor::list_nexus_operations_page`].
+#[cfg(feature = "experimental")]
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct ListNexusOperationsPageInput {
+    /// Visibility query used to select operations.
+    pub query: String,
+    /// Token for this page, or empty for the first page.
+    pub next_page_token: Vec<u8>,
+    /// Maximum number of operations requested, or zero for the server default.
+    pub page_size: i32,
+    /// Controls for this page RPC.
+    pub rpc_options: crate::RpcOptions,
+}
+
+/// Result of an intercepted standalone Nexus list page.
+#[cfg(feature = "experimental")]
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct ListNexusOperationsPageOutput {
+    /// Executions returned by the visibility query.
+    pub operations: Vec<NexusOperationExecution>,
+    /// Token for the next page, or empty if there are no more pages.
+    pub next_page_token: Vec<u8>,
+}
+
+/// Input to [`ClientInterceptor::count_nexus_operations`].
+#[cfg(feature = "experimental")]
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct CountNexusOperationsInput {
+    /// Visibility query used to count operations.
+    pub query: String,
+    /// Count options, including per-call RPC controls.
+    pub options: NexusOperationCountOptions,
+}
 
 /// Input to [`ClientInterceptor::signal_with_start_workflow`].
 #[non_exhaustive]
@@ -1259,6 +1435,96 @@ impl HeartbeatAsyncActivityInput {
 ///     .build();
 /// ```
 pub trait ClientInterceptor: Send + Sync + 'static {
+    /// Intercept a standalone Nexus start before payload encoding.
+    #[cfg(feature = "experimental")]
+    fn start_nexus_operation<'a>(
+        &'a self,
+        input: StartNexusOperationInput,
+        next: Next<
+            'a,
+            StartNexusOperationInput,
+            BoxFuture<'a, Result<StartNexusOperationOutput, NexusClientError>>,
+        >,
+    ) -> BoxFuture<'a, Result<StartNexusOperationOutput, NexusClientError>> {
+        next.run(input)
+    }
+
+    /// Intercept each standalone Nexus poll; the continuation returns a decoded outcome.
+    #[cfg(feature = "experimental")]
+    fn poll_nexus_operation<'a>(
+        &'a self,
+        input: PollNexusOperationInput,
+        next: Next<
+            'a,
+            PollNexusOperationInput,
+            BoxFuture<'a, Result<PollNexusOperationOutput, NexusClientError>>,
+        >,
+    ) -> BoxFuture<'a, Result<PollNexusOperationOutput, NexusClientError>> {
+        next.run(input)
+    }
+
+    /// Intercept a standalone Nexus cancellation request.
+    #[cfg(feature = "experimental")]
+    fn cancel_nexus_operation<'a>(
+        &'a self,
+        input: CancelNexusOperationInput,
+        next: Next<'a, CancelNexusOperationInput, BoxFuture<'a, Result<(), NexusClientError>>>,
+    ) -> BoxFuture<'a, Result<(), NexusClientError>> {
+        next.run(input)
+    }
+
+    /// Intercept a standalone Nexus describe; the continuation returns a decoded description.
+    #[cfg(feature = "experimental")]
+    fn describe_nexus_operation<'a>(
+        &'a self,
+        input: DescribeNexusOperationInput,
+        next: Next<
+            'a,
+            DescribeNexusOperationInput,
+            BoxFuture<'a, Result<NexusOperationExecutionDescription, NexusClientError>>,
+        >,
+    ) -> BoxFuture<'a, Result<NexusOperationExecutionDescription, NexusClientError>> {
+        next.run(input)
+    }
+
+    /// Intercept a standalone Nexus termination request.
+    #[cfg(feature = "experimental")]
+    fn terminate_nexus_operation<'a>(
+        &'a self,
+        input: TerminateNexusOperationInput,
+        next: Next<'a, TerminateNexusOperationInput, BoxFuture<'a, Result<(), NexusClientError>>>,
+    ) -> BoxFuture<'a, Result<(), NexusClientError>> {
+        next.run(input)
+    }
+
+    /// Intercept a page of standalone Nexus visibility results.
+    #[cfg(feature = "experimental")]
+    fn list_nexus_operations_page<'a>(
+        &'a self,
+        input: ListNexusOperationsPageInput,
+        next: Next<
+            'a,
+            ListNexusOperationsPageInput,
+            BoxFuture<'a, Result<ListNexusOperationsPageOutput, NexusClientError>>,
+        >,
+    ) -> BoxFuture<'a, Result<ListNexusOperationsPageOutput, NexusClientError>> {
+        next.run(input)
+    }
+
+    /// Intercept a standalone Nexus visibility count.
+    #[cfg(feature = "experimental")]
+    fn count_nexus_operations<'a>(
+        &'a self,
+        input: CountNexusOperationsInput,
+        next: Next<
+            'a,
+            CountNexusOperationsInput,
+            BoxFuture<'a, Result<NexusOperationExecutionCount, NexusClientError>>,
+        >,
+    ) -> BoxFuture<'a, Result<NexusOperationExecutionCount, NexusClientError>> {
+        next.run(input)
+    }
+
     /// Intercept a `start_workflow` operation.
     fn start_workflow<'a>(
         &'a self,
@@ -1585,6 +1851,56 @@ interceptor_chain!(
     start_workflow,
     StartWorkflowInput,
     BoxFuture<'a, Result<StartWorkflowOutput, WorkflowStartError>>
+);
+
+#[cfg(feature = "experimental")]
+interceptor_chain!(
+    call_start_nexus_operation,
+    start_nexus_operation,
+    StartNexusOperationInput,
+    BoxFuture<'a, Result<StartNexusOperationOutput, NexusClientError>>
+);
+#[cfg(feature = "experimental")]
+interceptor_chain!(
+    call_poll_nexus_operation,
+    poll_nexus_operation,
+    PollNexusOperationInput,
+    BoxFuture<'a, Result<PollNexusOperationOutput, NexusClientError>>
+);
+#[cfg(feature = "experimental")]
+interceptor_chain!(
+    call_cancel_nexus_operation,
+    cancel_nexus_operation,
+    CancelNexusOperationInput,
+    BoxFuture<'a, Result<(), NexusClientError>>
+);
+#[cfg(feature = "experimental")]
+interceptor_chain!(
+    call_describe_nexus_operation,
+    describe_nexus_operation,
+    DescribeNexusOperationInput,
+    BoxFuture<'a, Result<NexusOperationExecutionDescription, NexusClientError>>
+);
+#[cfg(feature = "experimental")]
+interceptor_chain!(
+    call_terminate_nexus_operation,
+    terminate_nexus_operation,
+    TerminateNexusOperationInput,
+    BoxFuture<'a, Result<(), NexusClientError>>
+);
+#[cfg(feature = "experimental")]
+interceptor_chain!(
+    call_list_nexus_operations_page,
+    list_nexus_operations_page,
+    ListNexusOperationsPageInput,
+    BoxFuture<'a, Result<ListNexusOperationsPageOutput, NexusClientError>>
+);
+#[cfg(feature = "experimental")]
+interceptor_chain!(
+    call_count_nexus_operations,
+    count_nexus_operations,
+    CountNexusOperationsInput,
+    BoxFuture<'a, Result<NexusOperationExecutionCount, NexusClientError>>
 );
 
 interceptor_chain!(
