@@ -41,6 +41,7 @@ pub(crate) use activities::{
 
 #[allow(unreachable_pub)] // re-exported in test_help::integ_helpers
 pub use workflow::LEGACY_QUERY_ID;
+pub(crate) use workflow::streams::{self, StreamRuntimes};
 
 use crate::{
     ActivityHeartbeat,
@@ -282,6 +283,23 @@ pub struct WorkerConfig {
     #[builder(default)]
     pub storage_drivers: HashSet<StorageDriverInfo>,
 
+    /// The Stream runtimes of this Worker, by Store name, and the retry settings of its Stream
+    /// calls. A live call with no Store name uses the runtime under `""`, or the only runtime if
+    /// there's just one. If Core finds no runtime for a call, the Workflow Task fails.
+    ///
+    /// Core makes no Store call when it replays an append, because History holds the result. For a
+    /// ref with no Store name, the replay uses the Store that History recorded. A ref with a Store
+    /// name must name the Store in History, or the replay fails as nondeterministic.
+    ///
+    /// Register each Store under one name. Core keeps the appends to a Stream in order per Store
+    /// name, so a Store under two names could get two appends to one Stream out of order. The
+    /// Worker doesn't start if one runtime has two names, but it can't tell when two runtimes share
+    /// a Store. It also doesn't start if a Store name is longer than 4096 bytes.
+    ///
+    /// Experimental.
+    #[builder(default)]
+    pub stream_runtimes: StreamRuntimes,
+
     /// If set, the worker won't enforce server payload/memo error limits on outbound completions —
     /// oversized payloads are still warned about, and the server still rejects them. When unset, an
     /// oversized completion is proactively failed as a WFT/activity rather than sent.
@@ -391,6 +409,7 @@ impl<S: worker_config_builder::IsComplete> WorkerConfigBuilder<S> {
         {
             return Err("max_outstanding_* fields are mutually exclusive with `tuner`".to_string());
         }
+        config.stream_runtimes.check()?;
 
         match &config.versioning_strategy {
             WorkerVersioningStrategy::None { .. } => {}
@@ -736,6 +755,9 @@ impl Worker {
         worker_heartbeat_options: Option<WorkerHeartbeatOptions>,
         shared_namespace_worker: bool,
     ) -> Result<Worker, anyhow::Error> {
+        // `stream_runtimes` and its settings are public fields, so a caller can change them after
+        // the builder checked them.
+        (config.stream_runtimes.check()).map_err(anyhow::Error::msg)?;
         let (metrics, meter) = if let Some(wt) = worker_telemetry.as_ref() {
             (
                 MetricsContext::top_level_with_meter(
