@@ -87,7 +87,7 @@ impl ReadDone {
         after: After,
     ) -> Self {
         let mut page = StreamReadPage {
-            // The runtime cuts a page to the `max_records` of its read, which is an `i32`.
+            // The runtime trims a page to the `max_records` of its read, which is an `i32`.
             record_count: records.len() as u32,
             ..Default::default()
         };

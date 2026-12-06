@@ -89,7 +89,7 @@ pub(in crate::worker::workflow) const READ_WAIT_SHARE: f32 = 0.9;
 /// Task. A Worker with a longer runtime name doesn't start, so the user finds out before any call.
 const MAX_STORE_NAME_BYTES: usize = 4096;
 
-// Each read limit has an id. A limit that is still in the input queue when its run is replaced
+// Each read limit has an id. A limit that is still in the input queue when Core replaces its run
 // must not end the read time of the new run.
 static READ_LIMIT_IDS: AtomicU64 = AtomicU64::new(0);
 
@@ -199,7 +199,8 @@ pub struct StreamSettings {
     /// from the start of the task, or from the end of its replay. With `None` it's half the
     /// Workflow Task timeout. The read time always ends before the heartbeat of the task, so a
     /// read alone never makes Core send a heartbeat. When it's over, a read with a wait gives a
-    /// page with no Record. A read with no wait goes on, and keeps the task open no longer.
+    /// page with no Record. A read with no wait goes on, but doesn't keep the task open after
+    /// that.
     pub read_time: Option<Duration>,
     /// [`MAX_TASK_RECORD_BYTES`], which only a test changes. A replay also reads the Records of
     /// History in parts of this size. The first Workflow Task of a replay peeks each marker of a
@@ -408,7 +409,7 @@ impl RunStreams {
 }
 
 /// The end of the read time of the current Workflow Task. After it, each new read of the task is a
-/// check, and only a check keeps the task open.
+/// check, and a read keeps the task open only while it's a check.
 #[derive(Debug, Default)]
 pub(super) struct ReadLimit {
     /// `None` until the run knows the Workflow Task timeout.

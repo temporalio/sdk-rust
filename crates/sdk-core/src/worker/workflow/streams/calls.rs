@@ -30,29 +30,62 @@
 //! History. So when a new Workflow Task brings a marker that this run didn't write, Core evicts the
 //! run, and the run that replaces it replays from History.
 //!
-//! # How a live read runs
+//! # A read and its page
 //!
-//! A read asks the Store for one page. A read can wait a long time, because its Stream may get no
-//! new Record. So a read must not keep its Workflow Task open for as long as it waits, and it
-//! must not make new Workflow Tasks while its Stream has nothing new. These rules do that.
+//! A read asks the Store for one page: the Records after the offset `after_offset`, up to
+//! `max_records` of them and `max_bytes` of their size. A page can have one Record over
+//! `max_bytes`, so that a large Record still reaches Workflow code. To read on, Workflow code sends
+//! the next read from the offset of the last Record that it got. Offsets are bytes that the Store
+//! picks, and they can have gaps, so small numbers stand in for them here. For example, on a Stream
+//! with Records at offsets 8, 9 and 10, a read after 7 with `max_records` 2 gives a page with 8 and
+//! 9, and the next read starts after 9.
 //!
-//! - Read time. The reads of a Workflow Task keep it open only until its read time is over
-//!   (`ReadLimit`). A read that waits for a Record then ends with a page that has no Record and
-//!   has `wait_cut` set. A read with no wait goes on, and keeps the task open no longer.
+//! # How a live read waits
+//!
+//! A read can wait for a Record, so that Workflow code gets a new Record soon after a writer
+//! appends it, with no timer and no new Workflow Task for each look. Such a read can wait a long
+//! time. So it must not keep its Workflow Task open for as long as it waits, and it must not make
+//! new Workflow Tasks while its Stream has nothing new. These rules do that.
+//!
+//! - Read time. The reads of a Workflow Task keep it open only for its read time
+//!   (`StreamSettings::read_time`). The end of the read time is the read limit (`ReadLimit`). It
+//!   comes before the heartbeat of the task, so a read alone never holds a task to its heartbeat.
+//! - Cut read. At the read limit, a read that waits for a Record and has no answer yet ends with
+//!   a page that has no Record and has `wait_cut` set. Workflow code then has an answer in this
+//!   task, as at the end of the whole wait, so it can go on before the task completes. `wait_cut`
+//!   tells it that the wait ended early, so it reads again from the same offset if it still wants
+//!   a Record. Core stops the Store call of the read at the read limit. If lang is working on an
+//!   activation at the read limit, the empty page waits behind the results that came before it,
+//!   so an answer of that Store call that came first still wins. A read with no wait isn't cut,
+//!   because only the Store can say that the Stream has no Record after the offset. It goes on,
+//!   but it doesn't keep the task open after the limit.
 //! - Check. A check is one Store call with no wait and a short deadline. A read with no answer
-//!   gets a check when its Workflow Task is about to complete. Each read that starts after the
-//!   read time is a check too. A check always keeps the task open, because it's short.
+//!   gets a check when its Workflow Task is about to complete, so that the completion stops no
+//!   read that the Store has Records for. Each read that starts after the read limit is a check
+//!   too. A check always keeps the task open, because it's short.
 //! - Parked read. A read with a wait whose check finds no Record stops until the next Workflow
 //!   Task opens. It asks for no task, so a Stream with no new Record costs no Workflow Task.
 //! - More Records. The completion asks the server for a new Workflow Task immediately if Core
-//!   knows that a read has a result for it. That's when a page with Records waits, or when the
-//!   read starts at the end of a page that the Store had more Records after.
-//! - Budgets. One Workflow Task gives at most `MAX_TASK_RECORD_BYTES` of Records and
-//!   `MAX_TASK_READ_RESULTS` read results. A page or a read over a budget waits for the next
-//!   Workflow Task.
+//!   knows that a read has a result for it. That's when a page with Records waits, when the read
+//!   starts at the end of a page that the Store had more Records after, or when the result budget
+//!   kept the read back.
+//! - Budgets. One Workflow Task gives Workflow code at most `MAX_TASK_RECORD_BYTES` of Records,
+//!   and a page that doesn't fit waits for the next Workflow Task. A replay reads the Records of
+//!   History in parts of this size, so a part has room for the Records of a whole task (see
+//!   `replay`). After `MAX_TASK_READ_RESULTS` read results, a new read waits for the next task,
+//!   and a read that already runs still gives its result. Without that, Workflow code that reads
+//!   an empty Stream in a loop with no wait would get result after result in the same task. In
+//!   both cases Core asks for the next task immediately.
 //! - Outage. A read that waits to try again after a failed try fails its Workflow Task at the
-//!   read time, at the completion and at the heartbeat. Workflow code never gets an outage as a
-//!   result.
+//!   read limit, at the completion and at the heartbeat. A Store outage is no answer, so Workflow
+//!   code never gets it as a result.
+//!
+//! # The place of a read result
+//!
+//! A read result takes its place among the Local Activity results of its activation as an append
+//! result does (see `activation_order`). Reads and appends count their seqs apart, so read 1 and
+//! append 1 are two calls. [`CallKey`] tells their results apart, and the results with the same
+//! place go appends first, then reads.
 
 use super::{
     DEFAULT_PAGE_BYTES, DEFAULT_PAGE_RECORDS, MAX_STORE_NAME_BYTES, MarkerReads, StreamRuntimes,
@@ -173,8 +206,9 @@ struct Read {
     state: ReadState,
 }
 
-/// The state of a read. A live read goes from `Waiting` to `Running` to `Done`. It goes back to
-/// `Waiting` when a completion stops it, and when its check finds no Record.
+/// The state of a read. A live read goes from `Waiting` to `Running` to `Done`, through `Cut`
+/// when the read limit stops its Store call. It goes back to `Waiting` when a completion stops it,
+/// when its check finds no Record, and when the task whose read limit stopped it is over.
 enum ReadState {
     /// Core doesn't know yet if History has a result for the read.
     WaitingForHistory,
@@ -310,8 +344,8 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     /// The seq of the last append command. `next_seq` refuses a seq that isn't above it.
     last_append: u32,
     last_read: u32,
-    /// True once the read time of the current Workflow Task is over. Its reads then keep it open
-    /// no longer.
+    /// True once the read time of the current Workflow Task is over. From then on, a read keeps
+    /// the task open only while it's a check.
     read_limit_passed: bool,
     /// The bytes of the Records that Workflow code got in the current Workflow Task.
     task_record_bytes: usize,
@@ -925,10 +959,12 @@ impl WorkflowStreamState {
     }
 
     /// Ends the read time of the Workflow Task. A read that waits to try again after a failed try
-    /// fails the task. From then on only a check keeps the task open, and each new read of the task
-    /// is a check. The read limit also stops the Store call of each read that waits for a Record,
-    /// so that no Store call of a read goes on past the read time. [`Self::cut_reads`] then ends
-    /// those reads.
+    /// fails the task. From then on, a read keeps the task open only while it's a check, and each
+    /// new read of the task is a check. The read limit also stops the Store call of each read that
+    /// waits for a Record, so that no such call goes on past the read time. A read with no wait
+    /// goes on. [`Self::cut_reads`] then ends the reads that it stopped. Core doesn't call this
+    /// while an eviction of the run is out, since it stopped the run's Store calls when it sent the
+    /// eviction.
     pub(crate) fn read_limit(&mut self) -> Result<(), WFMachinesError> {
         if !self.task.is_open() {
             return Ok(());
@@ -1052,8 +1088,8 @@ impl WorkflowStreamState {
         Some(marker)
     }
 
-    /// Cuts the wait of each read that is about to start to `max_wait`, which is the time that
-    /// is left of the read time.
+    /// Cuts the wait of each read that is about to start to `max_wait`, which is a share of the
+    /// time that is left of the read time. The Store then answers before the read limit.
     pub(crate) fn limit_read_waits(&mut self, max_wait: Duration) {
         for request in &mut self.requests {
             let Request::Run(Call {
@@ -2035,7 +2071,7 @@ mod tests {
         assert_eq!(empty, ["read 4 of 0"]);
         live.read(read(5, "s", &[3])).unwrap();
         assert!(live.needs_next_task());
-        // After a failed read, Core no longer knows that.
+        // A failed read makes Core forget that.
         started(&mut live);
         let failed = ReadDone::new(&stream("s"), 5, vec![3], Err(refused("down")));
         answer_read(&mut live, 5, failed);
@@ -2740,7 +2776,7 @@ mod tests {
                     let count = self.rng.random_range(0..=request.max_records.min(3) as u8);
                     let size = self.rng.random_range(0..100);
                     let mut page_records = records(&request.after_offset, count, size);
-                    // The runtime cuts a page to the byte limit of its read, and keeps at least
+                    // The runtime trims a page to the byte limit of its read, and keeps at least
                     // one Record.
                     let max = usize::try_from(request.max_bytes).unwrap_or(usize::MAX);
                     let fits = |n: &usize| *n == 1 || record_bytes(&page_records[..*n]) <= max;

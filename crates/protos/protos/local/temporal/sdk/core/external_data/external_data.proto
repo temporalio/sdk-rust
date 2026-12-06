@@ -109,10 +109,11 @@ message StreamFailure {
 }
 
 // The JSON data of a `core_stream_read` marker. Core records one marker for each activation that
-// gives Workflow code the result of a read. The marker doesn't hold the Records of a page. It
-// holds the offset that the page starts after, the number of its Records and a digest of them. A
-// replay reads the Records from the Store again and checks them against the digest. The `bytes`
-// fields are Base64 in the JSON.
+// gives Workflow code the result of a read. A page can be far larger than a History event may be,
+// so the marker doesn't hold the Records of its pages. For each page, it holds the offset that the
+// page starts after, the number of its Records and a digest of them. A replay reads the Records
+// from the Store again and checks them against the digest. The `bytes` fields are Base64 in the
+// JSON.
 //
 // A marker can have no result. Core records one when a Workflow Task completes with no other
 // event while Workflow code waits for a read. Without an event, a replay can't see where that

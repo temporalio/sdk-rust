@@ -33,7 +33,8 @@ pub(super) struct WFStream {
     /// Is filled with runs that we decided need to have their history fetched during state
     /// manipulation. Must be drained after handling each input.
     runs_needing_fetching: VecDeque<HistoryFetchReq>,
-    /// The reads of Stream Records that replays need. Must be drained after handling each input.
+    /// The reads of Stream Records that replays need. `WFStream` hands them out with its output
+    /// for each input, so each read starts as soon as a replay needs it.
     stream_records_reads: VecDeque<StreamRecordsReq>,
 
     history_fetch_refcounter: Arc<HistfetchRC>,

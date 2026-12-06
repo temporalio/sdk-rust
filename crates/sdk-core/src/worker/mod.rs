@@ -289,8 +289,9 @@ pub struct WorkerConfig {
     ///
     /// Core makes no Store call when it replays an append, because History holds the result. For a
     /// ref with no Store name, the replay uses the Store that History recorded. A ref with a Store
-    /// name must name the Store in History, or the replay fails as nondeterministic. Replayed reads
-    /// need that Store's runtime and retained Records to verify their digests.
+    /// name must name the Store in History, or the replay fails as nondeterministic. A replay of a
+    /// read needs that Store's runtime, and the Store must still keep the Records, so that Core can
+    /// check their digest.
     ///
     /// Register each Store under one name. Core keeps the appends to a Stream in order per Store
     /// name, so a Store under two names could get two appends to one Stream out of order. The

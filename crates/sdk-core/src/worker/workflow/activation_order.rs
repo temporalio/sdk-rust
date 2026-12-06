@@ -183,8 +183,8 @@ pub(super) fn place<K: Copy + Ord, J>(
 mod tests {
     use super::*;
 
-    /// Returns the `seq` of a Local Activity job. A test names a Local Activity result `L<seq>`, and
-    /// a Stream result with any other letter.
+    /// Returns the `seq` of a Local Activity job. A test names a Local Activity result `L<seq>`,
+    /// and a Stream result with any other letter.
     fn local(job: &&str) -> Option<u32> {
         job.strip_prefix('L').map(|seq| seq.parse().unwrap())
     }

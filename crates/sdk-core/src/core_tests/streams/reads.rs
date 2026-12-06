@@ -1,6 +1,11 @@
 //! The Stream reads of Workflow code, through a Worker on a mock server. These tests need what only
 //! a whole Worker does, such as completing a Workflow Task while a read still runs, or replaying
 //! History.
+//!
+//! The tests use the words of `streams::calls` and `streams::replay`. The read time of a Workflow
+//! Task is 250 ms here (see `start`), and its end is the read limit. A check is one Store call
+//! with no wait. A read gets one before its task completes, and each read that starts after the
+//! read limit is one. A part is what a replay reads from the Store in one go.
 
 use super::*;
 use crate::worker::{WorkflowErrorType, streams::peeked_read_marker};
@@ -198,7 +203,8 @@ async fn a_read_result_that_arrives_first_goes_first(#[case] chunking: bool) {
     let first = worker.poll_workflow_activation().await.unwrap();
     live.push(jobs_of(&first));
     // Both results must arrive before that activation completes. Each input reaches the run in the
-    // order that it was sent, and the Store sends its answer as soon as the read passes the gate.
+    // order that it went into the queue, and the Store sends its answer as soon as the read passes
+    // the gate.
     let deadline = Instant::now() + Duration::from_secs(30);
     while store.reads().is_empty() {
         assert!(
@@ -460,13 +466,11 @@ enum NoAnswer {
     WithATimer,
 }
 
-// The read limit is how long the reads of a Workflow Task can keep it open
-// (`StreamSettings::read_time`, 250 ms in these tests). At the read limit, a read with no answer
-// gives a page with no Record, with `wait_cut` set. A task with a command for the server, such as a
-// timer, doesn't wait for the answer of a read that asks the Store to wait. It waits only for one
-// check of the read, which is one Store call with no wait. A check with no Record stops the read
-// for this task, so the completion asks for no new task, and the read starts again in the task that
-// the timer makes.
+// At the read limit, a read with a wait and no answer gives a page with no Record, with `wait_cut`
+// set. A task with a command for the server, such as a timer, doesn't wait for the answer of a read
+// that asks the Store to wait. It waits only for one check of the read. A check with no Record
+// stops the read for this task, so the completion asks for no new task, and the read starts again
+// in the task that the timer makes.
 #[rstest::rstest]
 #[case(NoAnswer::StoreHolds)]
 #[case(NoAnswer::WithATimer)]
@@ -558,9 +562,9 @@ async fn a_read_with_no_answer_ends_at_its_limit_or_in_the_next_task(#[case] cas
 }
 
 // A read marker has the same 1 MiB bound on its data as an append marker. Each read fails with a
-// Store message of 4 KiB, so about 247 results fill one marker. The 1200 reads here have results
-// for several markers, and the test raises the number of read results that one Workflow Task can
-// give (`max_task_read_results`) above 1200, so all of them go in one task.
+// Store message of 4 KiB, so about 247 results fill one marker. All 1200 reads here start in the
+// first activation, before any result, and the result budget holds back only a read that hasn't
+// started. So their results all come in one task, more than one marker can hold.
 #[tokio::test]
 async fn a_read_marker_over_1_mib_fails_its_task() {
     const BOUND: usize = 1024 * 1024;
@@ -615,10 +619,9 @@ async fn a_read_marker_over_1_mib_fails_its_task() {
 }
 
 // A Store outage fails the Workflow Task of a read, as it does for an append. Here each try fails
-// until the read limit, which is how long the reads of a task can keep it open (`read_time`). So
-// Workflow code gets no `StoreUnavailable`, History keeps no failure of the read, and no completion
-// is sent. `a_read_outage_after_a_cut_page_fails_the_task_and_forces_no_task` checks an outage at
-// a check, the Store call with no wait that a read gets before its task completes.
+// until the read limit. So Workflow code gets no `StoreUnavailable`, History keeps no failure of
+// the read, and Core sends no completion.
+// `a_read_outage_after_a_cut_page_fails_the_task_and_forces_no_task` checks an outage at a check.
 #[tokio::test]
 async fn a_read_outage_at_the_read_limit_fails_the_task() {
     let store = store(&["s"]).await;
@@ -656,9 +659,9 @@ async fn a_read_outage_at_the_read_limit_fails_the_task() {
 
 // A read outage also fails the Workflow Task at the task heartbeat, which is due at 80 % of the
 // Workflow Task timeout (1.6 s here). A Local Activity that never completes keeps the task open
-// until then. The read has no wait, so the read limit (`read_time`, 250 ms) doesn't end it. The
-// Store holds the first try of the read past that limit, so the outage check at the limit finds no
-// failed try. After that, the Store fails each try.
+// until then. The read has no wait, so the read limit doesn't end it. The Store holds the first try
+// of the read past that limit, so the outage check at the limit finds no failed try. After that,
+// the Store fails each try.
 #[tokio::test]
 async fn a_read_outage_at_the_heartbeat_fails_the_task() {
     let store = store(&["s"]).await;
@@ -702,11 +705,9 @@ async fn a_read_outage_at_the_heartbeat_fails_the_task() {
 }
 
 // Only the Store can say that a Stream has no Record after the offset of a read with no wait. So
-// the read limit, which is how long the reads of a Workflow Task can keep it open (`read_time`),
-// doesn't end such a read while its try waits for the answer. From then on, the read no longer
-// keeps the task open. Before the task completes, the read gets a check, which is one more Store
-// call with no wait, and the completion records the answer of that check. Here the Store answers
-// after the read limit.
+// the read limit doesn't end such a read while its try waits for the answer, but from then on the
+// read doesn't keep the task open. Before the task completes, the read gets a check, and the
+// completion records the answer of that check. Here the Store answers after the read limit.
 #[tokio::test]
 async fn a_read_with_no_wait_gets_the_answer_of_the_store() {
     let store = store(&["s"]).await;
@@ -757,9 +758,8 @@ enum Path {
     FullHistory,
     /// The poll has the last Workflow Task, and Core fetches the History from the start.
     CacheMiss,
-    /// The poll has the whole History. A part, which is what a replay reads from the Store in one
-    /// go, has the Records of one marker here. So the Records of the second read come while a
-    /// completion waits for them.
+    /// The poll has the whole History, and a part has the Records of one marker. So the Records of
+    /// the second read come while a completion waits for them.
     InALaterPart,
 }
 
@@ -1156,11 +1156,11 @@ async fn replay_with_reads(
     (jobs, reads)
 }
 
-// A replay reads the Records of History again from the Store in parts. A part is what it reads in
-// one go, for the next read markers of History. The replay reads the next part only once Workflow
-// code got the Records of the part before it, except those of a marker that the machines peeked
-// ahead of its activation. So it never holds the Records of more than two parts. The unit test
-// `a_replay_read_gives_the_records_or_its_cause` in `replay.rs` checks which markers a part takes.
+// A replay reads the Records of History again from the Store in parts. It reads the next part only
+// once Workflow code got the Records of the part before it, except those of a marker that the
+// machines peeked ahead of its activation. So it never holds the Records of more than two parts.
+// The unit test `a_replay_read_gives_the_records_or_its_cause` in `replay.rs` checks which markers
+// a part takes.
 #[tokio::test]
 async fn a_replay_holds_at_most_two_parts_of_records() {
     const PART: usize = 64 << 10;
@@ -1543,8 +1543,7 @@ async fn replay_with_bound(
 }
 
 // The bound of a replay's parts and Workflow Task chunking don't change the jobs of any activation.
-// A part is what a replay reads from the Store in one go, for the next read markers of History. The
-// seeds end the first part after the first, a middle or the next-to-last marker, put a patch, a
+// The seeds end the first part after the first, a middle or the next-to-last marker, put a patch, a
 // Local Activity or an append in the completion of that marker, and run with chunking on or off.
 #[tokio::test]
 async fn a_replay_gives_the_jobs_of_the_first_run_in_both_chunking_modes() {
@@ -1813,11 +1812,10 @@ fn reads_and_upserts() -> impl FnMut(&WorkflowActivation) -> Vec<Command> {
     }
 }
 
-// A replay reads its Records in parts. A part is what it reads from the Store in one go, and a
-// completion waits for the part that the next Workflow Task needs. A task that gives Workflow code
-// no job has no activation to complete, so the completion before it waits in its place. Here the
-// append of the first page has no result until task 4, so tasks 2 and 3 complete at their
-// heartbeat, and task 3 has no job.
+// A replay reads its Records in parts, and a completion waits for the part that the next Workflow
+// Task needs. A task that gives Workflow code no job has no activation to complete, so the
+// completion before it waits in its place. Here the append of the first page has no result until
+// task 4, so tasks 2 and 3 complete at their heartbeat, and task 3 has no job.
 #[rstest::rstest]
 #[case::upsert(NoJob::Upsert)]
 #[case::empty(NoJob::EmptyUnchunked)]
@@ -2022,9 +2020,9 @@ struct InFlight {
 }
 
 // Each Workflow Task or query of a run that isn't in the cache reads the first part of the run's
-// Records before a run exists. A part is what a replay reads from the Store in one go. The first
-// task that comes back makes the run, and each other one meets that run, while it replays or later.
-// Each task still gets its result, with the jobs of the first run.
+// Records before a run exists. The first task that comes back makes the run, and each other one
+// meets that run, while it replays or later. Each task still gets its result, with the jobs of the
+// first run.
 #[tokio::test]
 async fn two_tasks_of_a_run_that_is_not_cached_each_get_their_result() {
     let (mut during_a_replay, mut ahead_during_a_replay, mut read_again) = (0, 0, 0);
@@ -2318,8 +2316,8 @@ async fn a_failed_fetch_of_another_task_fails_no_completion_that_waits_for_recor
     let mut completion = Box::pin(run.worker.complete_workflow_activation(completion));
     assert!(futures_util::poll!(&mut completion).is_pending());
     wait_until(|| store.reads().len() > reads).await;
-    // The server gives out a query of the run, as it does once the Workflow was terminated. The
-    // query has the first page of its History, and the fetch of the next page fails.
+    // The server gives out a query of the run, as it does after someone terminates the Workflow.
+    // The query has the first page of its History, and the fetch of the next page fails.
     let mut query = query_before(&whole, i64::MAX);
     query.history.as_mut().unwrap().events.truncate(2);
     query.next_page_token = vec![1];
@@ -2387,10 +2385,9 @@ fn two_pages_then_a_timer(activation: &WorkflowActivation) -> Vec<Command> {
 }
 
 // The first Workflow Task of a replay peeks each read marker of a whole completion, so the first
-// part must hold the Records of a whole task. A part is what a replay reads from the Store in one
-// go. Here a task can give Workflow code one Record (`max_task_record_bytes`), so the second page
-// waits for the next task, and its marker goes in the next completion. The replay reads in parts of
-// the same bound.
+// part must hold the Records of a whole task. Here a task can give Workflow code one Record
+// (`max_task_record_bytes`), so the second page waits for the next task, and its marker goes in the
+// next completion. The replay reads in parts of the same bound.
 #[tokio::test]
 async fn a_replay_reads_each_marker_that_the_first_look_ahead_peeks() {
     let store = store(&["s"]).await;
@@ -2556,12 +2553,11 @@ async fn a_read_of_an_update_handler_gets_its_page() {
     assert!(left, "The Update handler got no page: {sequence}");
 }
 
-// Workflow code drains a Stream. Its last page comes before the read limit, which is how long the
-// reads of a Workflow Task can keep it open (`read_time`). Lang answers that page after the limit,
-// so its next read is a check, which is one Store call with no wait. With no wait, the check's
-// empty page ends the drain in the same task. With a wait, an empty page would make Workflow code
-// read again immediately. So the read waits for the next task instead, and the completion doesn't
-// ask for one.
+// Workflow code drains a Stream. Its last page comes before the read limit, and lang answers that
+// page after the limit, so its next read is a check. With no wait, the check's empty page ends the
+// drain in the same task. With a wait, an empty page would make Workflow code read again
+// immediately. So the read waits for the next task instead, and the completion doesn't ask for
+// one.
 #[rstest::rstest]
 #[case::with_no_wait(Duration::ZERO)]
 #[case::with_a_wait(Duration::from_secs(60))]
@@ -2650,11 +2646,11 @@ fn read_entries(completion: &WorkflowTaskCompletion) -> (usize, bool) {
     (entries.len(), failed)
 }
 
-// Workflow code drains a Stream one Record at a time. The runtime cut the first page while the
+// Workflow code drains a Stream one Record at a time. The runtime trimmed the first page while the
 // Store had more Records, and then the Store gives no answer. The outage fails the Workflow Task,
 // as in `a_read_outage_at_the_read_limit_fails_the_task`. Core must not complete a task with an
-// empty marker and ask for a new one each time the read time (`read_time`) of a task runs out while
-// the read tries again.
+// empty marker and ask for a new one each time the read time of a task runs out while the read
+// tries again.
 #[tokio::test]
 async fn a_read_outage_after_a_cut_page_fails_the_task_and_forces_no_task() {
     let store = store(&["s"]).await;
@@ -2774,9 +2770,9 @@ fn reads_on_with_a_timer(
     }
 }
 
-// The runtime cuts a page at its `max_bytes` while the Store has more Records. So the read from the
-// end of that page has Records to give, and the completion with the timer asks the server for a new
-// Workflow Task immediately. The first activation of that task gives the next page.
+// The runtime trims a page at its `max_bytes` while the Store has more Records. So the read from
+// the end of that page has Records to give, and the completion with the timer asks the server for
+// a new Workflow Task immediately. The first activation of that task gives the next page.
 #[tokio::test]
 async fn a_page_cut_by_bytes_with_more_records_forces_the_next_task() {
     let store = store(&["s"]).await;
@@ -2846,9 +2842,8 @@ async fn a_held_page_forces_the_next_task_and_comes_first_in_it() {
 }
 
 // A read with a wait on a Stream that gets no Record never makes the completion ask for a new
-// Workflow Task. Before each completion with a timer, the read gets a check, which is one Store
-// call with no wait. The check gets no Record, so the read starts again in the task that the timer
-// makes.
+// Workflow Task. Before each completion with a timer, the read gets a check. The check gets no
+// Record, so the read starts again in the task that the timer makes.
 #[tokio::test]
 async fn a_read_of_an_idle_stream_forces_no_task_over_several_tasks() {
     const TASKS: usize = 4;
@@ -2939,10 +2934,9 @@ async fn a_forced_completion_with_an_open_read_and_no_result_has_one_empty_marke
     run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
-// The read time (`read_time`, 250 ms here) is how long the reads of a Workflow Task can keep it
-// open. A replay starts no live read, so the read time counts from the end of the replay. Here
-// Workflow code takes 400 ms to replay the first task, and the read of the live task still waits
-// for the Store.
+// A replay starts no live read, so the read time counts from the end of the replay. Here Workflow
+// code takes 400 ms to replay the first task, and the read of the live task still waits for the
+// Store.
 #[tokio::test]
 async fn the_read_limit_counts_from_the_end_of_the_replay() {
     let store = store(&["s"]).await;

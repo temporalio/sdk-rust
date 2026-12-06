@@ -835,7 +835,7 @@ mod tests {
             let checked = reading.clone();
             let fault = move |rng: &mut StdRng, request: &StoreRead| {
                 let mut reading = checked.lock();
-                // The Store waits no longer than the time that the read has left.
+                // The Store waits at most the time that the read has left.
                 let left = (reading.wait_until).map_or(Duration::MAX, |until| {
                     until.saturating_duration_since(Instant::now())
                 });

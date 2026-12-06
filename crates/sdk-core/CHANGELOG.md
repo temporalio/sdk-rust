@@ -45,7 +45,7 @@ relevant information.
   a validating `StreamRuntime` and `StoreLimits` for checking batches before dispatch.
 * [lang-internal] `ReadStream` returns one Store page in a `ResolveStreamRead` job.
   `StreamSettings::read_time` bounds the wait in one Workflow Task. Read markers store offsets,
-  the Record count and a digest. Replay reads those Records again and verifies the digest.
+  the Record count and a digest. A replay reads those Records again and checks the digest.
 * [lang-internal] Activity task `Start.scheduled_event_id` identifies the Workflow's
   `ActivityTaskScheduled` event. Local and standalone Activities report zero, as does a
   Workflow Activity whose task token has no valid event ID.

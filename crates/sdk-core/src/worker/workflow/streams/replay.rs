@@ -1,11 +1,22 @@
 //! Reads the Records that a replay gives Workflow code.
 //!
-//! A read marker in History has no Records. For each page it has the offset that the page starts
-//! after, the number of Records and a digest. A replay reads that many Records from the Store
-//! again and checks them against the digest, before the machines give the page to Workflow code.
+//! A read marker in History doesn't hold the Records of its pages, because a page can be far
+//! larger than a History event may be. For each page it holds the offset that the page starts
+//! after, the number of Records and a digest of them (see `digest`). A replay must give Workflow
+//! code the same Records as the first run, or Workflow code could take another branch. So it reads
+//! that many Records from the Store again, and checks them against the digest before the machines
+//! give the page to Workflow code. Records that are gone or changed give a `StreamReplayError`, so
+//! the Store must keep the Records for as long as the Workflow can replay.
+//!
+//! # Parts
 //!
 //! A History can have more Records than fit in memory. So a replay reads them a part at a time,
-//! and reads the next part only when Workflow code has the part before it.
+//! and reads the next part only when Workflow code has the part before it. A part is the next read
+//! markers of History whose recorded bytes fit in the Record budget of one Workflow Task, and at
+//! least one marker. For example, with a budget of 16 MiB and markers that recorded 10, 4 and 8 MiB
+//! of Records, the first part takes the first two markers, and the next part takes the third. The
+//! machines can peek the markers of the next Workflow Task before Workflow code has the part before
+//! them. So a replay can hold the Records of two parts, but never more.
 
 use super::{
     StreamRuntimes,
@@ -51,8 +62,8 @@ use tracing::debug;
 /// Why a replay can't give Workflow code the Records of a read entry.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ReplayError {
-    /// The Store no longer has the Records that the first run got. It has fewer Records after the
-    /// offset of the entry, or other ones.
+    /// The Store lacks the Records that the first run got. It has fewer Records after the offset
+    /// of the entry, or other ones.
     Gone(String),
     /// The Store gave no answer, or this Worker can't read from it, so another attempt may still
     /// read the Records.
@@ -621,7 +632,8 @@ mod tests {
         text(rng, bytes)
     }
 
-    /// Checks that `message` fits the bound of a failure message, and returns true if it was cut.
+    /// Checks that `message` fits the bound of a failure message, and returns true if `cut`
+    /// shortened it.
     fn fits(message: &str, seed: u64) -> bool {
         assert!(
             message.len() <= 4096,
@@ -1012,7 +1024,7 @@ mod tests {
         assert!(message.contains("this runtime takes at most"), "{message}");
     }
 
-    // A Stream that was made again can have larger Records at the offsets of the first run. A
+    // A Stream that someone made again can have larger Records at the offsets of the first run. A
     // replay reads no more than a task can give Workflow code, so Records over that limit are gone.
     #[tokio::test]
     async fn records_that_grew_past_the_byte_limit_of_a_task_are_gone() {

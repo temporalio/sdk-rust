@@ -1168,8 +1168,9 @@ impl ManagedRun {
     }
 
     /// Returns true if `work` doesn't continue the History that the run has, and the run waits
-    /// for a Stream call or `work` has a Stream marker. The run must then replay from History. The
-    /// docs of `streams::calls` say why.
+    /// for a Stream call or `work` has a Stream marker. Another attempt or Worker may have
+    /// recorded the result of that call, and a cached run can't take a result that it didn't
+    /// write (see `streams::calls`). So the run must replay from History.
     pub(super) fn stream_work_is_stale_for(&self, work: &PreparedWFT) -> bool {
         let machines = &self.wfm.machines;
         let update = &work.update;

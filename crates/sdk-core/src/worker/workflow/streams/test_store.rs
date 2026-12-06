@@ -32,8 +32,8 @@ pub(crate) enum Fault {
     Silent,
 }
 
-/// A Store whose reads can return a short page or fail. It waits for a Record unless configured
-/// to answer immediately.
+/// A Store whose reads can return a short page or fail. A read waits for a Record, unless a test
+/// sets `ignores_wait`.
 pub(crate) struct ModelStore {
     pub(crate) model: Mutex<Model>,
     start: tokio::time::Instant,

@@ -512,8 +512,8 @@ message AppendToStream {
 // * End of the Workflow. The command that ends the Workflow drops each read that has no result
 //   yet, as Core does for a running Local Activity. Lang gets no result for it, and History has no
 //   marker for it.
-// * Results nobody waits for. Before the end, lang must accept a result that it no longer waits
-//   for, as for `AppendToStream`.
+// * Results nobody waits for. Before the end, lang must accept the result of a read that it
+//   stopped waiting for, as for `AppendToStream`.
 message ReadStream {
     // Lang's incremental sequence number for reads. It starts at 1.
     uint32 seq = 1;
