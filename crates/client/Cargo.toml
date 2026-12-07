@@ -44,7 +44,7 @@ hyper-util = "0.1.16"
 nexus-rpc = { workspace = true, optional = true }
 opentelemetry = { workspace = true, features = ["metrics"], optional = true }
 parking_lot = "0.12"
-rustls = { version = "0.23.46", default-features = false, features = ["prefer-post-quantum"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs"] }
 thiserror = { workspace = true }
 tokio = { version = "1.47", default-features = false, features = [
   "io-util",
