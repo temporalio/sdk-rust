@@ -61,6 +61,16 @@ Search attributes use Temporal's standard encoding without a codec. The current 
 serialization context carries no target fields, so target-aware codecs cannot yet consume the
 server's propagated serialization context. This API may change.
 
+## TLS and source-build requirements
+
+TLS uses AWS-LC and prefers hybrid post-quantum `X25519MLKEM768` when supported by
+the server, with classical key exchange and TLS 1.2 fallback. Existing certificates
+remain supported.
+
+**Building from source requires a native C/C++ toolchain**, including when this crate is
+used as a dependency. See the [AWS-LC build requirements](https://aws.github.io/aws-lc-rs/requirements/),
+including additional prerequisites for FIPS builds.
+
 ## Quick Start
 
 ### Connecting and Starting Workflows with Environment Configuration

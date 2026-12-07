@@ -25,6 +25,15 @@ jobs:
         with:
           mise-install-args: protoc
       - run: cargo fmt --all --check
+      - name: Reject ring in the workspace dependency graph
+        shell: bash
+        run: |
+          cargo tree --workspace --all-features --prefix none --format '{p}' > dependencies.txt
+          if grep -q '^ring v' dependencies.txt; then
+            echo "::error::ring must not be present in the workspace dependency graph"
+            exit 1
+          fi
+          rm dependencies.txt
       - run: cargo doc --workspace --all-features --no-deps
         env:
           RUSTDOCFLAGS: "-D warnings"

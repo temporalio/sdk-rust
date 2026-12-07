@@ -44,6 +44,13 @@ relevant information.
   Workflow Activity whose task token has no valid event ID.
 
 ### Changed
+* TLS now uses AWS-LC and prefers `X25519MLKEM768` hybrid post-quantum key exchange, with
+  classical fallback for compatibility. Building an SDK's native bridge from source requires a
+  native C/C++ toolchain; prebuilt SDK packages do not require these build tools.
+* [lang-internal] Removed the `tls-ring` Cargo feature. AWS-LC is always enabled, including builds
+  without default features; `tls-aws-lc` remains accepted as a compatibility no-op.
+* [lang-internal] Removed `temporalio_common::telemetry::ensure_default_crypto_provider`;
+  SDK TLS clients no longer need process-wide provider initialization.
 * The error logged when worker shutdown times out waiting for slots to be released now names the
   task queue and how many workflow, activity, and local activity slots were still held.
 * [lang-internal] A Local Activity's `DoBackoff` resolution has a `local_activity_origin`. When
