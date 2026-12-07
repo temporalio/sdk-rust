@@ -110,9 +110,11 @@ impl InternalFlags {
         }
     }
 
-    /// Returns true for flags already in history. Otherwise, `should_record` allows adopting
-    /// and recording an eligible flag if the server supports SDK metadata. Set `should_record`
-    /// only when not replaying and the current task will use the flagged behavior.
+    /// Returns true if the workflow may use the flag.
+    ///
+    /// During replay, pass `should_record = false`: only flags already recorded in history
+    /// may be used. On a live task that will use the flagged behavior, pass `true` to allow
+    /// adopting an eligible flag and queuing it for recording if the server supports SDK metadata.
     pub(crate) fn try_use(&mut self, flag: CoreInternalFlags, should_record: bool) -> bool {
         if self.core.contains(&flag) {
             true
@@ -124,9 +126,9 @@ impl InternalFlags {
         }
     }
 
-    /// Preserves eager recording for legacy flags. New flags should be recorded via `try_use`
-    /// only when needed, so unrelated workflows can still replay on older SDKs.
-    /// Must only be called if not replaying.
+    /// Queues legacy flags for eager recording on a live task. Unlike `try_use`, this has no
+    /// read-only mode and must not be called during replay. Adopt new flags via `try_use` only
+    /// when needed, so unrelated workflows can still replay on older SDKs.
     pub(crate) fn write_legacy_flags(&mut self) {
         if self.can_write_sdk_metadata {
             self.core_since_last_complete.extend([

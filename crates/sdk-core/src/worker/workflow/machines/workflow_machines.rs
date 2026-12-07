@@ -652,6 +652,7 @@ impl WorkflowMachines {
             .add_lang_used(flags);
     }
 
+    /// Pass `should_record = false` during replay to check history without adopting a new flag.
     pub(crate) fn try_use_flag(&self, flag: CoreInternalFlags, should_record: bool) -> bool {
         self.observed_internal_flags
             .borrow_mut()
