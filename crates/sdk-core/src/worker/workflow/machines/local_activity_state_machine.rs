@@ -8,7 +8,9 @@ use crate::{
     worker::{
         LocalActivityExecutionResult,
         workflow::{
-            InternalFlagsRef, fatal,
+            InternalFlagsRef,
+            activation_order::LocalResultSlot,
+            fatal,
             machines::{HistEventData, activity_state_machine::activity_fail_info},
             nondeterminism,
         },
@@ -117,6 +119,7 @@ pub(super) struct ResolveDat {
     pub(super) backoff: Option<prost_types::Duration>,
     pub(super) original_schedule_time: Option<SystemTime>,
     pub(super) activation_index: Option<u64>,
+    pub(super) activation_sub_index: Option<u32>,
 }
 
 impl From<CompleteLocalActivityData> for ResolveDat {
@@ -153,6 +156,7 @@ impl From<CompleteLocalActivityData> for ResolveDat {
             backoff: d.marker_dat.backoff,
             original_schedule_time: d.marker_dat.original_schedule_time.try_into_or_none(),
             activation_index: d.marker_dat.activation_index,
+            activation_sub_index: d.marker_dat.activation_sub_index,
         }
     }
 }
@@ -263,7 +267,7 @@ impl LocalActivityMachine {
         attempt: u32,
         backoff: Option<prost_types::Duration>,
         original_schedule_time: Option<SystemTime>,
-        activation_index: u64,
+        slot: LocalResultSlot,
     ) -> Result<Vec<MachineResponse>, WFMachinesError> {
         self._try_resolve(
             ResolveDat {
@@ -273,7 +277,8 @@ impl LocalActivityMachine {
                 attempt,
                 backoff,
                 original_schedule_time,
-                activation_index: Some(activation_index),
+                activation_index: Some(slot.activation_index),
+                activation_sub_index: Some(slot.sub_index),
             },
             false,
         )
@@ -318,7 +323,7 @@ impl LocalActivityMachine {
 
     pub(super) fn cancel(
         &mut self,
-        activation_index: u64,
+        slot: LocalResultSlot,
     ) -> Result<Vec<MachineResponse>, MachineError<WFMachinesError>> {
         let event = match self.shared_state.attrs.cancellation_type {
             ct @ ActivityCancellationType::TryCancel | ct @ ActivityCancellationType::Abandon => {
@@ -331,7 +336,8 @@ impl LocalActivityMachine {
             .into_iter()
             .map(|mut mc| {
                 if let LocalActivityCommand::Resolved(dat) = &mut mc {
-                    dat.activation_index = Some(activation_index);
+                    dat.activation_index = Some(slot.activation_index);
+                    dat.activation_sub_index = Some(slot.sub_index);
                 }
                 self.adapt_response(mc, None)
             })
@@ -370,6 +376,7 @@ impl SharedState {
             backoff: None,
             original_schedule_time: self.attrs.original_schedule_time,
             activation_index: None,
+            activation_sub_index: None,
         }
     }
 }
@@ -628,6 +635,7 @@ impl WFMachinesAdapter for LocalActivityMachine {
                 backoff,
                 original_schedule_time,
                 activation_index,
+                activation_sub_index,
             }) => {
                 let mut maybe_ok_result = None;
                 let mut maybe_failure = None;
@@ -750,6 +758,7 @@ impl WFMachinesAdapter for LocalActivityMachine {
                             backoff,
                             original_schedule_time: original_schedule_time.map(Into::into),
                             activation_index,
+                            activation_sub_index,
                         },
                         maybe_ok_result,
                     );

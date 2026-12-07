@@ -282,6 +282,12 @@ pub struct WorkerConfig {
     #[builder(default)]
     pub storage_drivers: HashSet<StorageDriverInfo>,
 
+    /// True for a replay Worker, which doesn't start any Local Activity. The History that it
+    /// replays can end in a Workflow Task that never completes, and a replay must not run the local
+    /// work of that task.
+    #[builder(skip)]
+    pub(crate) replay_only: bool,
+
     /// If set, the worker won't enforce server payload/memo error limits on outbound completions —
     /// oversized payloads are still warned about, and the server still rejects them. When unset, an
     /// oversized completion is proactively failed as a WFT/activity rather than sent.

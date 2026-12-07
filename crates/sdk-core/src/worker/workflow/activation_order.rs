@@ -43,3 +43,11 @@ impl ActivationOrder {
         }
     }
 }
+
+/// Where a live resolution is delivered: the activation index, and the position among that
+/// activation's Local Activity resolutions.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LocalResultSlot {
+    pub(super) activation_index: u64,
+    pub(super) sub_index: u32,
+}
