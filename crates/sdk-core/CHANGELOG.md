@@ -36,6 +36,8 @@ relevant information.
 
 ## Unreleased
 
+## [0.13.0] - 2026-12-07
+
 ### Added
 * [lang-internal] The experimental `temporalio-streams` crate provides the `StreamStore` trait,
   a validating `StreamRuntime` and `StoreLimits` for checking batches before dispatch.
