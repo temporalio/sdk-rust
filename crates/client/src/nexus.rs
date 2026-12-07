@@ -524,6 +524,7 @@ impl<S: NexusService> NexusClient<S> {
                     store_external_payloads(
                         &mut request,
                         converter,
+                        &context,
                         &self.client.namespace(),
                         None,
                     )
@@ -650,7 +651,7 @@ impl<Output> NexusOperationHandle<Output> {
                                 NexusClientError::MalformedResponse("unknown wait stage")
                             })?;
                         let converter = self.client.data_converter();
-                        retrieve_external_payloads(&mut response, converter).await?;
+                        retrieve_external_payloads(&mut response, converter, &context()).await?;
                         decode_payloads(&mut response, converter.codec(), &context()).await?;
                         let outcome = match response.outcome {
                             Some(Outcome::Result(payload)) => {
@@ -848,7 +849,7 @@ impl<Output> NexusOperationHandle<Output> {
                         ));
                     }
                     let converter = self.client.data_converter();
-                    retrieve_external_payloads(&mut response, converter).await?;
+                    retrieve_external_payloads(&mut response, converter, &context()).await?;
                     decode_payloads(&mut response, converter.codec(), &context()).await?;
                     Ok(NexusOperationExecutionDescription(response))
                 }
