@@ -1,6 +1,6 @@
 use crate::common::{CoreWfStarter, init_core_and_create_wf};
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use std::{future::Future, pin::Pin, time::Duration};
+use std::{env, future::Future, pin::Pin, time::Duration};
 use temporalio_client::WorkflowStartOptions;
 use temporalio_common::protos::{
     coresdk::{
@@ -79,6 +79,9 @@ async fn timer_workflow_manual() {
 
 #[tokio::test]
 async fn timer_executes_locally_with_one_workflow_task() {
+    if env::var("TEMPORAL_PROGRESS_SERVER").is_err() {
+        return;
+    }
     let mut starter =
         init_core_and_create_wf("timer_executes_locally_with_one_workflow_task").await;
     let core = starter.get_core_worker().await;
@@ -168,6 +171,9 @@ impl SequentialLocalTimersWf {
 
 #[tokio::test]
 async fn sequential_local_timers_use_one_workflow_task() {
+    if env::var("TEMPORAL_PROGRESS_SERVER").is_err() {
+        return;
+    }
     let wf_name = "sequential_local_timers";
     let mut starter = CoreWfStarter::new(wf_name);
     starter

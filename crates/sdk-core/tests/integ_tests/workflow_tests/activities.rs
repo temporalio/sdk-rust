@@ -135,6 +135,9 @@ impl TwoPrecommitActivities {
 
 #[tokio::test]
 async fn ordinary_activities_complete_before_one_workflow_task_commit() {
+    if env::var("TEMPORAL_PROGRESS_SERVER").is_err() {
+        return;
+    }
     let wf_name = "two_precommit_activities";
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -215,6 +218,9 @@ impl ActivityTimerActivityWorkflow {
 
 #[tokio::test]
 async fn activity_local_sleep_activity_use_one_workflow_task() {
+    if env::var("TEMPORAL_PROGRESS_SERVER").is_err() {
+        return;
+    }
     let wf_name = "activity_timer_activity";
     let mut starter = CoreWfStarter::new(wf_name);
     starter
