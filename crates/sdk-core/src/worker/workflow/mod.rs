@@ -8,6 +8,7 @@ mod history_update;
 mod machines;
 mod managed_run;
 mod run_cache;
+pub(crate) mod streams;
 mod wft_extraction;
 pub(crate) mod wft_poller;
 mod workflow_stream;
