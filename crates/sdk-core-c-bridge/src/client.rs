@@ -953,6 +953,9 @@ async fn call_workflow_service(
             WorkflowService,
             respond_workflow_task_completed
         ),
+        "CommitWorkflowProgress" => {
+            rpc_call_on_trait!(client, call, WorkflowService, commit_workflow_progress)
+        }
         "RespondWorkflowTaskFailed" => {
             rpc_call_on_trait!(client, call, WorkflowService, respond_workflow_task_failed)
         }
