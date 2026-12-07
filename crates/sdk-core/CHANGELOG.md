@@ -39,10 +39,17 @@ relevant information.
 ### Added
 * [lang-internal] The experimental `temporalio-streams` crate provides the `StreamStore` trait,
   a validating `StreamRuntime` and `StoreLimits` for checking batches before dispatch.
+* [lang-internal] Activity task `Start.scheduled_event_id` identifies the Workflow's
+  `ActivityTaskScheduled` event. Local and standalone Activities report zero, as does a
+  Workflow Activity whose task token has no valid event ID.
 
 ### Changed
 * The error logged when worker shutdown times out waiting for slots to be released now names the
   task queue and how many workflow, activity, and local activity slots were still held.
+* [lang-internal] A Local Activity's `DoBackoff` resolution has a `local_activity_origin`. When
+  lang schedules the attempt after the backoff timer, it must pass that origin as
+  `ScheduleLocalActivity.local_activity_origin`, so every attempt keeps the origin of the first
+  one. Activity tasks report it in `Start.local_activity_origin`.
 
 ### Fixed
 * Task polls now measure the 60-second grace for non-retryable errors from the first such error,
@@ -52,6 +59,9 @@ relevant information.
   Task failure RPC, which the server rejects.
 * Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,
   matching live execution.
+* A cancellation request for an already terminated Child Workflow no longer fails the parent Workflow Task.
+* Canceling an external Workflow Signal whose delivery has already failed no longer fails the
+  sending Workflow Task.
 
 * With `WorkflowErrorType::Nondeterminism` in `workflow_failure_errors`, a workflow that lang fails
   for nondeterminism during replay now fails once, with lang's failure, and the completion has only
@@ -66,6 +76,10 @@ relevant information.
 
 * Calling into a worker after its shutdown has been finalized, such as completing or heartbeating an
   activity that finishes late, now returns an error instead of aborting the process.
+* Workflow task heartbeats sent while a Local Activity runs now report the Workflow's versioning
+  behavior instead of the worker's default. Previously, a Pinned Workflow on a worker defaulting to
+  Auto-Upgrade could be moved to a new Worker Deployment Version and fail with a nondeterminism
+  error.
 
 ## [0.12.0] - 2026-11-23
 
