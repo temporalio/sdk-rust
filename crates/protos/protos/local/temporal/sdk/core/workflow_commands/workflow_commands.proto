@@ -16,6 +16,7 @@ import "temporal/api/enums/v1/workflow.proto";
 import "temporal/api/failure/v1/message.proto";
 import "temporal/api/sdk/v1/user_metadata.proto";
 import "temporal/api/sdk/v1/event_group_marker.proto";
+import "temporal/api/sdk/v1/stream.proto";
 import "temporal/api/workflow/v1/message.proto";
 import "temporal/sdk/core/child_workflow/child_workflow.proto";
 import "temporal/sdk/core/nexus/nexus.proto";
@@ -55,6 +56,7 @@ message WorkflowCommand {
         UpdateResponse update_response = 20;
         ScheduleNexusOperation schedule_nexus_operation = 21;
         RequestCancelNexusOperation request_cancel_nexus_operation = 22;
+        AppendToStream append_to_stream = 23;
     }
 }
 
@@ -422,4 +424,50 @@ message ScheduleNexusOperation {
 message RequestCancelNexusOperation {
     // Lang's incremental sequence number as passed to `ScheduleNexusOperation`
     uint32 seq = 1;
+}
+
+// Appends Records to a Stream. Like a Local Activity, the append calls the Store while the
+// Workflow Task is open. Its result is delivered in a `ResolveStreamAppend` job and recorded in a
+// `core_stream_append` marker, so replay never writes the Records again.
+//
+// * Order: Appends to the same Stream reach the Store one at a time, in command order.
+// * Store: A `stream` with an empty Store name uses the Stream runtime the Worker registered under
+//   the empty name. If there is none, the Workflow Task fails.
+// * Producer: The Records are written by the run's Workflow Producer, identified by the Workflow
+//   Task in which the append started. All attempts of that task share one Producer, and a later
+//   attempt sorts after an earlier one. Once a later attempt writes to the Stream, a fencing Store
+//   rejects the earlier attempts with FENCED, and Workflow code receives a `stream_fenced`
+//   failure. This keeps a Worker that lost its task to a retry from writing after the retry does.
+// * Resends: An append is sent again in three cases:
+//   * Store down or not answering: The first try may have written even if its answer was lost,
+//     so the resend reuses the request id. A Store remembers the last few batches of each
+//     Producer on each Stream, and answers a resend of one of them with the original offsets
+//     instead of writing the Records twice. A resend of an older batch may write again.
+//   * Workflow Task failure or timeout: The retry resends every append whose result isn't in
+//     History. An append that started in the failed attempt is written as the retry's later
+//     attempt. Records written by the failed attempt stay in the Stream, and their Producer
+//     attempt tells readers which attempt wrote them.
+//   * Append outlives its Workflow Task: The marker's `pending_origin` records it, and the resend
+//     writes as the attempt in `pending_origin`, with the same request id.
+// * Failures: An append the Store rejects resolves with a failure. These fail the Workflow Task
+//   instead:
+//   * An invalid `seq` or `stream`.
+//   * No runtime on the Worker for the Store.
+//   * A Store that is still unavailable at the Workflow Task heartbeat. Completing the task then
+//     would force a new task, which only adds events to History while the Store stays down, so
+//     the task fails and the server retries it.
+// * Replay: The result History has for the `seq` is delivered in the same activation as in the
+//   original run, with no Store call. A command for a different Stream than the one in History is
+//   a nondeterminism error.
+// * End of Workflow: The command that ends the Workflow drops every unfinished append, as it does
+//   a running Local Activity. Lang receives no result for a dropped append, and no marker records
+//   it in History. An append that already reached the Store may still write.
+message AppendToStream {
+    // Lang's incremental sequence number for appends, starting at 1. The Workflow Task fails if a
+    // `seq` isn't greater than the previous one: the `seq` is part of the request id, so two
+    // appends with the same `seq` would look like one append sent twice.
+    uint32 seq = 1;
+    temporal.api.sdk.v1.StreamRef stream = 2;
+    // One Record per body.
+    repeated temporal.api.common.v1.Payload bodies = 3;
 }

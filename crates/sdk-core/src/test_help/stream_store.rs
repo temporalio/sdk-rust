@@ -3,7 +3,10 @@
 
 use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    time::Duration,
+};
 use temporalio_streams::{
     AnyError, AnyReason, AppendError, AppendReason, CreateError, DescribeError, ReadError,
     StreamError, StreamStore,
@@ -75,6 +78,8 @@ const WINDOW: usize = 4;
 pub struct MemoryStore {
     state: Mutex<State>,
     released: watch::Sender<u64>,
+    /// Bumped on every request and write, so [`Self::wait_until`] knows when to recheck.
+    changes: watch::Sender<u64>,
 }
 
 impl MemoryStore {
@@ -130,6 +135,21 @@ impl MemoryStore {
         self.state.lock().requests.clone()
     }
 
+    /// Waits until `done` holds for the Store, rechecking after every request and write. Panics
+    /// after 30 seconds so a stuck test fails instead of hanging.
+    pub async fn wait_until(&self, mut done: impl FnMut(&Self) -> bool) {
+        let mut changes = self.changes.subscribe();
+        let wait = async {
+            while !done(self) {
+                // The sender lives as long as the Store, so this can't fail.
+                let _ = changes.changed().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), wait)
+            .await
+            .expect("The wait timed out");
+    }
+
     /// Records of Stream `id`, in order.
     pub fn records(&self, id: &str) -> Vec<StreamRecord> {
         let state = self.state.lock();
@@ -149,6 +169,7 @@ impl MemoryStore {
         let held = {
             let mut state = self.state.lock();
             state.requests.push(request);
+            self.changes.send_modify(|count| *count += 1);
             assert!(!state.panic_once.remove(&op), "test Store panic");
             state.held.contains(&op)
         };
@@ -273,6 +294,7 @@ impl StreamStore for MemoryStore {
             let arrived = Request::Append(request.clone(), request_id.clone());
             self.arrive(Op::Append, arrived).await?;
             let appended = self.state.lock().append(request, request_id);
+            self.changes.send_modify(|count| *count += 1);
             self.answer(Op::Append, appended)
         })
     }

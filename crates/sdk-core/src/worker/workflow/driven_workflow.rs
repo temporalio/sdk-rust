@@ -46,9 +46,17 @@ impl DrivenWorkflow {
         self.started_attrs.as_ref()
     }
 
-    /// Enqueue a new job to be sent to the driven workflow
+    /// Enqueue a new job to be sent to the driven workflow. A job with a position goes before the
+    /// first queued job with a higher one, so an activation's Local Activity resolutions and Stream
+    /// results keep their recorded order however they're queued. Other jobs have no position,
+    /// because they're sorted apart from these when the activation ships.
     pub(super) fn send_job(&mut self, job: OutgoingJob) {
-        self.outgoing_wf_activation_jobs.push(job);
+        let jobs = &mut self.outgoing_wf_activation_jobs;
+        let at = job.position.and_then(|position| {
+            jobs.iter()
+                .position(|queued| queued.position.is_some_and(|queued| queued > position))
+        });
+        jobs.insert(at.unwrap_or(jobs.len()), job);
     }
 
     /// Observe pending jobs
@@ -83,5 +91,61 @@ impl DrivenWorkflow {
                 .map(|(a, b)| (a.clone(), b.clone())),
         );
         retme
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use temporalio_common::protos::coresdk::workflow_activation::{
+        ResolveActivity, ResolveStreamAppend, SignalWorkflow, workflow_activation_job::Variant,
+    };
+
+    fn local(seq: u32) -> ResolveActivity {
+        ResolveActivity {
+            seq,
+            is_local: true,
+            ..Default::default()
+        }
+    }
+
+    fn append(seq: u32) -> ResolveStreamAppend {
+        ResolveStreamAppend {
+            seq,
+            ..Default::default()
+        }
+    }
+
+    fn names(workflow: &DrivenWorkflow) -> Vec<String> {
+        workflow
+            .peek_pending_jobs()
+            .iter()
+            .map(|job| match &job.variant {
+                Variant::ResolveActivity(result) => format!("local {}", result.seq),
+                Variant::ResolveStreamAppend(result) => format!("append {}", result.seq),
+                Variant::SignalWorkflow(signal) => signal.signal_name.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    // Replay can queue a result after one with a higher position, and each must still land at its
+    // own position.
+    #[test]
+    fn results_keep_their_positions_whatever_order_they_come_in() {
+        let mut workflow = DrivenWorkflow::default();
+        let signal = SignalWorkflow {
+            signal_name: "signal".to_string(),
+            ..Default::default()
+        };
+        workflow.send_job(signal.into());
+        workflow.send_job(OutgoingJob::at(Some(3), local(4)));
+        workflow.send_job(OutgoingJob::at(Some(1), append(2)));
+        workflow.send_job(OutgoingJob::at(Some(2), local(3)));
+        workflow.send_job(OutgoingJob::at(Some(0), append(1)));
+        assert_eq!(
+            names(&workflow),
+            ["signal", "append 1", "append 2", "local 3", "local 4"]
+        );
     }
 }
