@@ -1,8 +1,8 @@
 mod workflows;
 
 use std::env;
+use temporalio_aws_lambda_worker::{LambdaWorker, otel::LambdaOpenTelemetryOptions};
 use temporalio_common::worker::WorkerDeploymentVersion;
-use temporalio_sdk_aws_lambda::{LambdaWorker, otel::LambdaOpenTelemetryOptions};
 use workflows::{GreetingActivities, GreetingWorkflow};
 
 #[tokio::main]

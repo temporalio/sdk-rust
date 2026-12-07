@@ -9,7 +9,7 @@ Activity-only Worker:
 use temporalio_common::worker::WorkerDeploymentVersion;
 use temporalio_macros::activities;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
-use temporalio_sdk_aws_lambda::LambdaWorker;
+use temporalio_aws_lambda_worker::LambdaWorker;
 
 struct GreetingActivities;
 
@@ -70,7 +70,7 @@ Worker or Workflow cache is never retained across invocations. The optional asyn
 `configure` callback runs on every invocation and returns modified `LambdaInvocationOptions`:
 
 ```rust,no_run
-# fn configure(builder: temporalio_sdk_aws_lambda::LambdaWorkerBuilder) {
+# fn configure(builder: temporalio_aws_lambda_worker::LambdaWorkerBuilder) {
 let builder = builder.configure(|mut config| async move {
     config.worker_options.task_queue = "payments-task-queue".to_owned();
     Ok(config)
@@ -126,7 +126,7 @@ use std::time::Duration;
 use opentelemetry_otlp::{SpanExporter, WithExportConfig};
 use temporalio_client::Url;
 use temporalio_common::telemetry::OtelCollectorOptions;
-use temporalio_sdk_aws_lambda::otel::LambdaOpenTelemetryOptions;
+use temporalio_aws_lambda_worker::otel::LambdaOpenTelemetryOptions;
 
 # fn options() -> Result<LambdaOpenTelemetryOptions, lambda_runtime::Error> {
 let options = LambdaOpenTelemetryOptions::builder()
