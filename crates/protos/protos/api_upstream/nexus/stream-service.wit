@@ -164,10 +164,10 @@ interface stream-service {
   ///   "Create a Stream. If it already exists, fail, or return it with use-existing."
   /// @nexus.proto "temporal.api.sdk.v1.CreateStreamRequest"
   record create-stream-request {
-    // This field isn't called `ref`, so the created Stream takes its ref from the response.
+    // This field isn't called `stream-ref`, so the created Stream takes its ref from the response.
     /// @nexus.doc "The Stream to create. Its id must not be empty."
     /// @nexus.flatten-in-api
-    stream-ref: stream-ref,
+    new-stream-ref: stream-ref,
     /// @nexus.doc "What the create does if the Stream already exists. Unspecified means fail."
     id-conflict-policy: option<stream-id-conflict-policy>,
   }
@@ -183,7 +183,7 @@ interface stream-service {
   /// @nexus.doc "Append one batch. Retries are deduplicated within the Store resend window."
   /// @nexus.proto "temporal.api.sdk.v1.AppendRecordsRequest"
   record append-records-request {
-    ref: stream-ref,
+    stream-ref: stream-ref,
     records: list<append-record>,
     // The Workflow source prevents user code from overriding its Producer.
     // Clients and Activities can select a Producer or use the context default.
@@ -205,7 +205,7 @@ interface stream-service {
   /// @nexus.doc "Read Records after an offset."
   /// @nexus.proto "temporal.api.sdk.v1.ReadRecordsRequest"
   record read-records-request {
-    ref: stream-ref,
+    stream-ref: stream-ref,
     // To read only new Records, a caller gets last-offset from a describe and reads after it.
     /// @nexus.doc "Read after this offset. Empty means from the beginning."
     after-offset: option<list<u8>>,
@@ -225,7 +225,7 @@ interface stream-service {
 
   /// @nexus.proto "temporal.api.sdk.v1.DescribeStreamRequest"
   record describe-stream-request {
-    ref: stream-ref,
+    stream-ref: stream-ref,
   }
 
   /// @nexus.proto "temporal.api.streamservice.v1.DescribeStreamResponse"
@@ -236,9 +236,9 @@ interface stream-service {
 
   // Only a create result can report whether the Stream was created.
   /// @nexus.doc "One Stream. Build it from a stream-ref, or get it from a create."
-  // TODO: implement @nexus.flatten-in-api param="ref".
+  // TODO: implement @nexus.flatten-in-api param="stream-ref".
   resource %stream {
-    constructor(ref: stream-ref, created: option<bool>);
+    constructor(stream-ref: stream-ref, created: option<bool>);
 
     // The Workflow `append` has no `producer`, because the request field has a Workflow source.
     /// @nexus.doc "Append values, and return the offsets of the batch."
