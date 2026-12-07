@@ -56,6 +56,9 @@ relevant information.
   Build-time opt-ins still apply, and replay honors flags already recorded in history.
 
 ### Fixed
+* Task polls now measure the 60-second grace for non-retryable errors from the first such error,
+  not from the start of the poll. An error ending a long poll no longer stops the worker at once.
+
 * A failed History fetch for an uncached legacy query no longer sends its token to the Workflow
   Task failure RPC, which the server rejects.
 * Avoid an extra task poll when shutdown races with a task slot becoming available.
