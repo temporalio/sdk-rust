@@ -65,8 +65,7 @@ server's propagated serialization context. This API may change.
 
 TLS uses AWS-LC and prefers hybrid post-quantum `X25519MLKEM768` when supported by
 the server, with classical key exchange and TLS 1.2 fallback. Existing certificates
-remain supported. ML-DSA post-quantum certificates are also supported, but Temporal
-Cloud does not yet support them; post-quantum key exchange does not require them.
+remain supported.
 
 **Building from source requires a native C/C++ toolchain**, including when this crate is
 used as a dependency. See the [AWS-LC build requirements](https://aws.github.io/aws-lc-rs/requirements/),
