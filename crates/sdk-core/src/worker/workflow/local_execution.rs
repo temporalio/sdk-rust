@@ -118,28 +118,28 @@ pub(super) fn progress_deadline_allows(
     flush_margin: Duration,
 ) -> bool {
     let mut has_deadline = false;
-    if let Some(timeout) = schedule_to_close {
-        if !timeout.is_zero() {
-            has_deadline = true;
-            if timeout.saturating_sub(schedule_elapsed) <= flush_margin {
-                return false;
-            }
+    if let Some(timeout) = schedule_to_close
+        && !timeout.is_zero()
+    {
+        has_deadline = true;
+        if timeout.saturating_sub(schedule_elapsed) <= flush_margin {
+            return false;
         }
     }
-    if let Some(timeout) = start_to_close {
-        if !timeout.is_zero() {
-            has_deadline = true;
-            if timeout.saturating_sub(activity_elapsed) <= flush_margin {
-                return false;
-            }
+    if let Some(timeout) = start_to_close
+        && !timeout.is_zero()
+    {
+        has_deadline = true;
+        if timeout.saturating_sub(activity_elapsed) <= flush_margin {
+            return false;
         }
     }
-    if let Some(timeout) = heartbeat {
-        if !timeout.is_zero() {
-            has_deadline = true;
-            if timeout.saturating_sub(heartbeat_elapsed) <= flush_margin {
-                return false;
-            }
+    if let Some(timeout) = heartbeat
+        && !timeout.is_zero()
+    {
+        has_deadline = true;
+        if timeout.saturating_sub(heartbeat_elapsed) <= flush_margin {
+            return false;
         }
     }
     has_deadline

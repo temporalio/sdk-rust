@@ -47,7 +47,7 @@ use temporalio_common::protos::{
         workflow_completion,
     },
     temporal::api::{
-        command::v1::command,
+        command::v1::{Command as ProtoCommand, command},
         common::v1::{ActivityType, WorkflowExecution, WorkflowType},
         enums::v1::{
             CommandType, EventType, RetryState, VersioningBehavior, WorkflowHistoryFormat,
@@ -135,6 +135,9 @@ pub(super) struct ManagedRun {
     local_flush_pending: bool,
     progress_anchor: Option<ProgressAnchor>,
     progress: Option<ProgressContext>,
+    /// Server commands whose history events must be applied after the response is confirmed.
+    pending_confirmed_schedules: Vec<ProtoCommand>,
+    pending_progress_schedules: Vec<ProtoCommand>,
 }
 
 #[derive(Clone, Debug)]
@@ -171,7 +174,8 @@ impl ManagedRun {
         let ordered_completion_supported = basics.capabilities.workflow_commands_and_events;
         // A later server Workflow Task may run on another worker, so only a
         // deployment-pinned execution can select the new history format.
-        let progress_commit_supported = basics.capabilities.workflow_progress_commit
+        let progress_commit_supported = config.speculative_workflow_task_on_activity_completion
+            && basics.capabilities.workflow_progress_commit
             && matches!(
                 &config.versioning_strategy,
                 crate::worker::WorkerVersioningStrategy::WorkerDeploymentBased(options)
@@ -205,6 +209,8 @@ impl ManagedRun {
             local_flush_pending: false,
             progress_anchor: None,
             progress: None,
+            pending_confirmed_schedules: Vec::new(),
+            pending_progress_schedules: Vec::new(),
         };
         let rua = me.incoming_wft(wft);
         (me, rua)
@@ -271,6 +277,8 @@ impl ManagedRun {
         self.local_flush_pending = false;
         self.progress_anchor = None;
         self.progress = None;
+        self.pending_confirmed_schedules.clear();
+        self.pending_progress_schedules.clear();
 
         let mut work = pwft.work;
         debug!(
@@ -451,11 +459,15 @@ impl ManagedRun {
                 && let Some(event_time) = task.info.started_time
             {
                 let completion_time = event_time + self.activation_offset;
-                match self
+                let schedules = std::mem::take(&mut self.pending_confirmed_schedules);
+                let confirmed = self
                     .wfm
                     .machines
                     .apply_confirmed_wft_completion(completion_time)
-                {
+                    .and_then(|()| {
+                        self.apply_confirmed_activity_schedules(schedules, completion_time)
+                    });
+                match confirmed {
                     Ok(()) => {
                         self.progress_anchor = Some(ProgressAnchor {
                             workflow_task_token: task.info.task_token.clone(),
@@ -473,9 +485,53 @@ impl ManagedRun {
                     }
                 }
             }
+            self.pending_confirmed_schedules.clear();
         }
 
         retme
+    }
+
+    /// Apply schedule events only after the server has confirmed the command response.
+    /// Both the initial WFT and a progress batch may produce ordinary activities.
+    fn apply_confirmed_activity_schedules(
+        &mut self,
+        commands: Vec<ProtoCommand>,
+        event_time: SystemTime,
+    ) -> Result<()> {
+        for command in commands {
+            let Some(command::Attributes::ScheduleActivityTaskCommandAttributes(attrs)) =
+                command.attributes
+            else {
+                return Err(WFMachinesError::Fatal(
+                    "Non-activity command in confirmed activity schedules".into(),
+                ));
+            };
+            self.wfm.machines.apply_optimistic_event(HistoryEvent {
+                event_id: self.wfm.machines.last_processed_event + 1,
+                event_type: EventType::ActivityTaskScheduled as i32,
+                event_time: Some(event_time.into()),
+                attributes: Some(
+                    history_event::Attributes::ActivityTaskScheduledEventAttributes(
+                        ActivityTaskScheduledEventAttributes {
+                            activity_id: attrs.activity_id,
+                            activity_type: attrs.activity_type,
+                            task_queue: attrs.task_queue,
+                            header: attrs.header,
+                            input: attrs.input,
+                            schedule_to_close_timeout: attrs.schedule_to_close_timeout,
+                            schedule_to_start_timeout: attrs.schedule_to_start_timeout,
+                            start_to_close_timeout: attrs.start_to_close_timeout,
+                            heartbeat_timeout: attrs.heartbeat_timeout,
+                            retry_policy: attrs.retry_policy,
+                            priority: attrs.priority,
+                            ..Default::default()
+                        },
+                    ),
+                ),
+                ..Default::default()
+            })?;
+        }
+        Ok(())
     }
 
     /// Checks if any further activations need to go out for this run and produces them if so.
@@ -769,6 +825,14 @@ impl ManagedRun {
         }) {
             return self.progress_fallback(resp_chan, "Unsupported progress command");
         }
+        self.pending_progress_schedules = if outgoing
+            .iter()
+            .all(|command| command.command_type() == CommandType::ScheduleActivityTask)
+        {
+            outgoing.clone()
+        } else {
+            Vec::new()
+        };
         let Some(progress) = self.progress.as_ref() else {
             unreachable!()
         };
@@ -877,6 +941,7 @@ impl ManagedRun {
                 anchor
                     .delivered_at
                     .elapsed()
+                    .max(progress.completed_offset)
                     .try_into()
                     .expect("progress offset fits protobuf duration"),
             ),
@@ -1826,6 +1891,69 @@ impl ManagedRun {
 
     /// Admit a completed, server-known activity into a cached EVENT_DRIVEN run.
     /// The caller retains the ordinary activity completion path when this returns false.
+    pub(super) fn begin_progress_from_ordinary(
+        &mut self,
+        candidate: crate::worker::activities::OrdinaryActivityProgress,
+        server_token: TaskToken,
+        status: aer::Status,
+        permit: crate::abstractions::UsedMeteredSemPermit<crate::worker::WorkflowSlotKind>,
+    ) -> (bool, RunUpdateAct) {
+        let Some(anchor) = self.progress_anchor.as_ref() else {
+            return (false, None);
+        };
+        let (Ok(scheduled_offset), Ok(started_offset)) = (
+            candidate.scheduled_time.duration_since(anchor.event_time),
+            candidate.started_time.duration_since(anchor.event_time),
+        ) else {
+            return (false, None);
+        };
+        // Server timestamps and the worker's delivery clock can differ by transport latency.
+        // Never place a completion before its server-recorded schedule or start.
+        let completed_offset = anchor
+            .delivered_at
+            .elapsed()
+            .max(scheduled_offset)
+            .max(started_offset);
+        let heartbeat_elapsed = candidate
+            .last_heartbeat_at
+            .map_or(completed_offset - started_offset, |last| last.elapsed());
+        if !local_execution::progress_deadline_allows(
+            completed_offset - scheduled_offset,
+            completed_offset - started_offset,
+            heartbeat_elapsed,
+            candidate.schedule_to_close_timeout,
+            candidate.start_to_close_timeout,
+            candidate.heartbeat_timeout,
+            self.config
+                .activity_result_flush_margin
+                .saturating_add(self.config.workflow_progress_local_window),
+        ) {
+            return (false, None);
+        }
+        let Some(scheduled_event_id) = self
+            .wfm
+            .machines
+            .scheduled_event_id_for_activity(&candidate.activity_id)
+        else {
+            return (false, None);
+        };
+        let completed = super::PrecommitActivityCompletedMsg {
+            run_id: candidate.run_id,
+            activity_id: candidate.activity_id,
+            local_task_token: server_token.clone(),
+            workflow_task_token: anchor.workflow_task_token.clone(),
+            scheduled_command_position: 0,
+            optimistic_scheduled_event_id: scheduled_event_id,
+            attempt: candidate.attempt,
+            started_offset,
+            completed_offset,
+            status,
+        };
+        self.begin_progress(&completed, server_token, permit)
+    }
+
+    /// Admit a completed, server-known activity into a cached EVENT_DRIVEN run.
+    /// The caller retains the ordinary activity completion path when this returns false.
     pub(super) fn begin_progress(
         &mut self,
         completed: &super::PrecommitActivityCompletedMsg,
@@ -1949,8 +2077,25 @@ impl ManagedRun {
         self.ordered_journal.clear();
         self.local_flush_pending = false;
         if committed {
+            if let Some(anchor) = self.progress_anchor.as_ref() {
+                let event_time = anchor.event_time + self.activation_offset;
+                let schedules = std::mem::take(&mut self.pending_progress_schedules);
+                if let Err(err) = self.apply_confirmed_activity_schedules(schedules, event_time) {
+                    self.am_broken = true;
+                    tracing::error!(?err, "Could not apply confirmed progress schedules");
+                    return self
+                        .request_eviction(RequestEvictMsg {
+                            run_id: self.run_id().to_owned(),
+                            message: "Could not apply confirmed progress schedules".to_owned(),
+                            reason: EvictionReason::Fatal,
+                            auto_reply_fail: None,
+                        })
+                        .into_run_update_resp();
+                }
+            }
             None
         } else {
+            self.pending_progress_schedules.clear();
             self.progress_anchor = None;
             self.request_eviction(RequestEvictMsg {
                 run_id: self.run_id().to_owned(),
@@ -2591,6 +2736,15 @@ impl ManagedRun {
             };
 
             let attempt = self.wft.as_ref().map(|t| t.info.attempt).unwrap_or(1);
+            self.pending_confirmed_schedules = if messages.is_empty()
+                && commands
+                    .iter()
+                    .all(|command| command.command_type() == CommandType::ScheduleActivityTask)
+            {
+                commands.clone()
+            } else {
+                Vec::new()
+            };
             ActivationCompleteOutcome::ReportWFTSuccess(ServerCommandsWithWorkflowInfo {
                 task_token: data.task_token,
                 workflow_id,

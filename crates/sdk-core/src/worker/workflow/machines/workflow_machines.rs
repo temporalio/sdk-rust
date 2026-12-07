@@ -571,6 +571,17 @@ impl WorkflowMachines {
             .collect()
     }
 
+    pub(crate) fn scheduled_event_id_for_activity(&self, activity_id: &str) -> Option<i64> {
+        self.all_machines
+            .iter()
+            .find_map(|(_, machine)| match machine {
+                Machines::ActivityMachine(activity) if !activity.is_final_state() => {
+                    activity.scheduled_event_id_for(activity_id)
+                }
+                _ => None,
+            })
+    }
+
     pub(crate) fn apply_optimistic_event(&mut self, event: HistoryEvent) -> Result<()> {
         if event.event_id != self.last_processed_event + 1 {
             return Err(fatal!(

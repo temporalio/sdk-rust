@@ -252,6 +252,12 @@ pub struct WorkerOptions {
     /// or failures.
     #[builder(default = 1000)]
     pub max_cached_workflows: usize,
+    /// Start eligible ordinary activities locally and run workflow code on their
+    /// results before committing the result and generated commands together. No
+    /// server Workflow Task is created. Requires server and namespace support and
+    /// a pinned worker deployment. Disabled by default.
+    #[builder(default)]
+    pub speculative_workflow_task_on_activity_completion: bool,
     /// Set a [`runtime::worker_tuner::WorkerTuner`] for this worker, which controls how many slots
     /// are available for the different kinds of tasks.
     #[builder(into, default)]
@@ -796,6 +802,9 @@ impl WorkerOptions {
                 })
             }))
             .max_cached_workflows(self.max_cached_workflows)
+            .speculative_workflow_task_on_activity_completion(
+                self.speculative_workflow_task_on_activity_completion,
+            )
             .tuner(tuner)
             .maybe_workflow_task_poller_behavior(
                 self.workflow_task_poller_behavior

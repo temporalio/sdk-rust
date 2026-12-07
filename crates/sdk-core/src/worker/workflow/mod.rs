@@ -1401,6 +1401,35 @@ impl Workflows {
         }
     }
 
+    pub(super) async fn try_progress_ordinary_activity(
+        &self,
+        candidate: crate::worker::activities::OrdinaryActivityProgress,
+        task_token: TaskToken,
+        status: aer::Status,
+    ) -> bool {
+        let Ok(permit) = self.wft_semaphore.try_acquire_owned() else {
+            return false;
+        };
+        let permit = permit.into_used(WorkflowSlotInfo {
+            workflow_type: candidate.workflow_type.clone(),
+            is_sticky: true,
+        });
+        let (response_tx, response_rx) = oneshot::channel();
+        self.local_tx
+            .send(LocalInput {
+                input: LocalInputs::TryProgressOrdinaryActivity(TryProgressOrdinaryActivityMsg {
+                    candidate,
+                    task_token,
+                    status,
+                    permit,
+                    response_tx,
+                }),
+                span: Span::current(),
+            })
+            .is_ok()
+            && response_rx.await.unwrap_or(false)
+    }
+
     pub(super) fn record_precommit_activity_heartbeat(
         &self,
         task_token: &TaskToken,
@@ -1889,6 +1918,14 @@ struct PrecommitActivityCompletedMsg {
 struct TryProgressActivityMsg {
     completed: PrecommitActivityCompletedMsg,
     server_token: TaskToken,
+    permit: UsedMeteredSemPermit<WorkflowSlotKind>,
+    response_tx: oneshot::Sender<bool>,
+}
+#[derive(Debug)]
+struct TryProgressOrdinaryActivityMsg {
+    candidate: crate::worker::activities::OrdinaryActivityProgress,
+    task_token: TaskToken,
+    status: aer::Status,
     permit: UsedMeteredSemPermit<WorkflowSlotKind>,
     response_tx: oneshot::Sender<bool>,
 }

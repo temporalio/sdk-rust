@@ -111,6 +111,12 @@ struct InFlightActInfo {
 /// Augments [InFlightActInfo] with details specific to remote activities
 struct RemoteInFlightActInfo {
     base: InFlightActInfo,
+    activity_id: String,
+    attempt: i32,
+    started_time: Option<SystemTime>,
+    start_to_close_timeout: Option<Duration>,
+    schedule_to_close_timeout: Option<Duration>,
+    last_heartbeat_at: Option<Instant>,
     /// Used to calculate aggregation delay between activity heartbeats.
     heartbeat_timeout: Option<prost_types::Duration>,
     /// Set if we have already issued a cancellation activation to lang for this activity, with
@@ -154,6 +160,16 @@ impl RemoteInFlightActInfo {
                 start_time: Instant::now(),
                 scheduled_time: poll_resp.scheduled_time.and_then(|i| i.try_into().ok()),
             },
+            activity_id: poll_resp.activity_id.clone(),
+            attempt: poll_resp.attempt,
+            started_time: poll_resp.started_time.and_then(|i| i.try_into().ok()),
+            start_to_close_timeout: poll_resp
+                .start_to_close_timeout
+                .and_then(|duration| duration.try_into().ok()),
+            schedule_to_close_timeout: poll_resp
+                .schedule_to_close_timeout
+                .and_then(|duration| duration.try_into().ok()),
+            last_heartbeat_at: None,
             heartbeat_timeout: poll_resp.heartbeat_timeout,
             issued_cancel_to_lang: None,
             known_not_found: false,
@@ -164,6 +180,20 @@ impl RemoteInFlightActInfo {
             _permit: permit,
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct OrdinaryActivityProgress {
+    pub run_id: String,
+    pub workflow_type: String,
+    pub activity_id: String,
+    pub attempt: i32,
+    pub scheduled_time: SystemTime,
+    pub started_time: SystemTime,
+    pub schedule_to_close_timeout: Option<Duration>,
+    pub start_to_close_timeout: Option<Duration>,
+    pub heartbeat_timeout: Option<Duration>,
+    pub last_heartbeat_at: Option<Instant>,
 }
 
 pub(crate) struct WorkerActivityTasks {
@@ -213,6 +243,34 @@ enum ActivityTaskSource {
 }
 
 impl WorkerActivityTasks {
+    pub(crate) fn progress_candidate(
+        &self,
+        task_token: &TaskToken,
+    ) -> Option<OrdinaryActivityProgress> {
+        let tasks = self.outstanding_activity_tasks.lock();
+        let info = tasks.get(task_token)?;
+        if info.known_not_found
+            || info.issued_cancel_to_lang.is_some()
+            || info.base.workflow_run_id.is_empty()
+        {
+            return None;
+        }
+        Some(OrdinaryActivityProgress {
+            run_id: info.base.workflow_run_id.clone(),
+            workflow_type: info.base.workflow_type.clone(),
+            activity_id: info.activity_id.clone(),
+            attempt: info.attempt,
+            scheduled_time: info.base.scheduled_time?,
+            started_time: info.started_time?,
+            schedule_to_close_timeout: info.schedule_to_close_timeout,
+            start_to_close_timeout: info.start_to_close_timeout,
+            heartbeat_timeout: info
+                .heartbeat_timeout
+                .and_then(|value| value.try_into().ok()),
+            last_heartbeat_at: info.last_heartbeat_at,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         semaphore: MeteredPermitDealer<ActivitySlotKind>,
@@ -600,6 +658,7 @@ impl WorkerActivityTasks {
         let task_token: TaskToken = details.task_token.clone().into();
         if let Some(activity) = self.outstanding_activity_tasks.lock().get_mut(&task_token) {
             activity.last_heartbeat_details = Some(details.details.clone());
+            activity.last_heartbeat_at = Some(Instant::now());
             if let Some(resetter) = &activity.timeout_resetter {
                 resetter.notify_one();
             }
@@ -619,6 +678,7 @@ impl WorkerActivityTasks {
                 .get_mut(&task_token)
                 .ok_or(ActivityHeartbeatError::UnknownActivity)?;
             at_info.last_heartbeat_details = Some(details.details.clone());
+            at_info.last_heartbeat_at = Some(Instant::now());
             (
                 at_info.heartbeat_timeout,
                 at_info.timeout_resetter.clone(),

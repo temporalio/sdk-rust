@@ -176,6 +176,22 @@ impl WFStream {
                                 let _ = msg.response_tx.send(accepted);
                                 activation
                             }
+                            LocalInputs::TryProgressOrdinaryActivity(msg) => {
+                                let (accepted, activation) = state
+                                    .runs
+                                    .get_mut(&msg.candidate.run_id)
+                                    .map(|run| {
+                                        run.begin_progress_from_ordinary(
+                                            msg.candidate,
+                                            msg.task_token,
+                                            msg.status,
+                                            msg.permit,
+                                        )
+                                    })
+                                    .unwrap_or((false, None));
+                                let _ = msg.response_tx.send(accepted);
+                                activation
+                            }
                             LocalInputs::LocalTimerFlush(flush) => state
                                 .runs
                                 .get_mut(&flush.run_id)
@@ -757,6 +773,7 @@ pub(super) enum LocalInputs {
     LocalTimerFired(LocalTimerFiredMsg),
     PrecommitActivityCompleted(PrecommitActivityCompletedMsg),
     TryProgressActivity(TryProgressActivityMsg),
+    TryProgressOrdinaryActivity(TryProgressOrdinaryActivityMsg),
     LocalTimerFlush(LocalTimerFlushMsg),
     PostActivation(Box<PostActivationMsg>),
     RequestEviction(RequestEvictMsg),
@@ -776,6 +793,7 @@ impl LocalInputs {
             LocalInputs::LocalTimerFired(fired) => &fired.run_id,
             LocalInputs::PrecommitActivityCompleted(completed) => &completed.run_id,
             LocalInputs::TryProgressActivity(msg) => &msg.completed.run_id,
+            LocalInputs::TryProgressOrdinaryActivity(msg) => &msg.candidate.run_id,
             LocalInputs::LocalTimerFlush(flush) => &flush.run_id,
             LocalInputs::PostActivation(pa) => &pa.run_id,
             LocalInputs::RequestEviction(re) => &re.run_id,

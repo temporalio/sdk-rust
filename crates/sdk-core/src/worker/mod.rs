@@ -15,7 +15,9 @@ use temporalio_common::{
     protos::{
         coresdk::{
             ActivitySlotInfo, LocalActivitySlotInfo, NamespaceInfo, NexusSlotInfo,
-            WorkflowSlotInfo, activity_result::ActivityExecutionResult, namespace_info,
+            WorkflowSlotInfo,
+            activity_result::{ActivityExecutionResult, activity_execution_result as aer},
+            namespace_info,
         },
         temporal::api::{
             enums::v1::VersioningBehavior,
@@ -240,6 +242,13 @@ pub struct WorkerConfig {
     /// commit is sent. Later activities are handed off when this window ends.
     #[builder(default = Duration::from_secs(5))]
     pub workflow_progress_local_window: Duration,
+
+    /// Start eligible ordinary activities locally and run the cached workflow on a
+    /// server-known activity result before committing its progress. This does not
+    /// create a server Workflow Task. Requires server and namespace support and a
+    /// pinned worker deployment.
+    #[builder(default)]
+    pub speculative_workflow_task_on_activity_completion: bool,
 
     /// Any error types listed here will cause any workflow being processed by this worker to fail,
     /// rather than simply failing the workflow task.
@@ -1503,6 +1512,21 @@ impl Worker {
                     at_mgr.complete_precommit(task_token).await;
                 }
             }
+            return Ok(());
+        }
+
+        if self.config.speculative_workflow_task_on_activity_completion
+            && matches!(status, aer::Status::Completed(_))
+            && let (Some(atm), Some(workflows)) = (
+                self.task_subsystems.at_task_mgr.as_ref(),
+                self.task_subsystems.workflows.as_ref(),
+            )
+            && let Some(candidate) = atm.progress_candidate(&task_token)
+            && workflows
+                .try_progress_ordinary_activity(candidate, task_token.clone(), status.clone())
+                .await
+        {
+            atm.complete_precommit(task_token).await;
             return Ok(());
         }
 

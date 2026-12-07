@@ -57,7 +57,7 @@ use temporalio_common::{
 use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::{
     ActivityExecutionError, ActivityOptions, CancellableFuture, LocalActivityOptions, RetryState,
-    SyncWorkflowContext, TimeoutType, TimerOptions, WorkflowContext, WorkflowResult,
+    SyncWorkflowContext, TimeoutType, WorkflowContext, WorkflowResult,
     activities::{ActivityContext, ActivityError},
     interceptors::{
         ActivityInboundInterceptor, ExecuteActivityInput, ExecuteActivityOutput,
@@ -111,26 +111,25 @@ struct TwoPrecommitActivities;
 impl TwoPrecommitActivities {
     #[run(name = "two_precommit_activities")]
     async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
-        let first = ctx
-            .execute_activity(
-                StdActivities::echo,
-                "first".to_owned(),
-                ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5))
-                    .try_execute_locally(true)
-                    .build(),
-            )
-            .await?;
-        let second = ctx
-            .execute_activity(
-                StdActivities::echo,
-                first,
-                ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5))
-                    .try_execute_locally(true)
-                    .build(),
-            )
-            .await?;
-        assert_eq!(second, "first");
-        Ok(())
+        ctx.try_execute_locally(async {
+            let first = ctx
+                .execute_activity(
+                    StdActivities::echo,
+                    "first".to_owned(),
+                    ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5)).build(),
+                )
+                .await?;
+            let second = ctx
+                .execute_activity(
+                    StdActivities::echo,
+                    first,
+                    ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5)).build(),
+                )
+                .await?;
+            assert_eq!(second, "first");
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -191,32 +190,26 @@ struct ActivityTimerActivityWorkflow;
 impl ActivityTimerActivityWorkflow {
     #[run(name = "activity_timer_activity")]
     async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
-        let first = ctx
-            .execute_activity(
-                StdActivities::echo,
-                "first".to_owned(),
-                ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5))
-                    .try_execute_locally(true)
-                    .build(),
-            )
-            .await?;
-        ctx.timer(
-            TimerOptions::builder(Duration::from_millis(25))
-                .try_execute_locally(true)
-                .build(),
-        )
-        .await;
-        let second = ctx
-            .execute_activity(
-                StdActivities::echo,
-                first,
-                ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5))
-                    .try_execute_locally(true)
-                    .build(),
-            )
-            .await?;
-        assert_eq!(second, "first");
-        Ok(())
+        ctx.try_execute_locally(async {
+            let first = ctx
+                .execute_activity(
+                    StdActivities::echo,
+                    "first".to_owned(),
+                    ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5)).build(),
+                )
+                .await?;
+            ctx.timer(Duration::from_millis(25)).await;
+            let second = ctx
+                .execute_activity(
+                    StdActivities::echo,
+                    first,
+                    ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5)).build(),
+                )
+                .await?;
+            assert_eq!(second, "first");
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -396,32 +389,60 @@ struct CachedProgressActivityChain;
 impl CachedProgressActivityChain {
     #[run(name = "cached_progress_activity_chain")]
     async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
+        ctx.try_execute_locally(async {
+            ctx.execute_activity(
+                HeldPrecommitActivity::held,
+                (),
+                ActivityOptions::with_start_to_close_timeout(Duration::from_secs(30)).build(),
+            )
+            .await?;
+            let result = ctx
+                .execute_activity(
+                    StdActivities::echo,
+                    "B".to_owned(),
+                    ActivityOptions::with_start_to_close_timeout(Duration::from_secs(30)).build(),
+                )
+                .await?;
+            assert_eq!(result, "B");
+            ctx.timer(Duration::from_millis(25)).await;
+            Ok(())
+        })
+        .await
+    }
+}
+
+#[workflow]
+#[derive(Default)]
+struct OrdinaryProgressActivityChain;
+
+#[workflow_methods]
+impl OrdinaryProgressActivityChain {
+    #[run(name = "ordinary_progress_activity_chain")]
+    async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
         ctx.execute_activity(
             HeldPrecommitActivity::held,
             (),
-            ActivityOptions::with_start_to_close_timeout(Duration::from_secs(30))
-                .try_execute_locally(true)
-                .build(),
+            ActivityOptions::with_start_to_close_timeout(Duration::from_secs(30)).build(),
         )
         .await?;
         let result = ctx
             .execute_activity(
                 StdActivities::echo,
                 "B".to_owned(),
-                ActivityOptions::with_start_to_close_timeout(Duration::from_secs(30))
-                    .try_execute_locally(true)
-                    .build(),
+                ActivityOptions::with_start_to_close_timeout(Duration::from_secs(30)).build(),
             )
             .await?;
         assert_eq!(result, "B");
-        ctx.timer(
-            TimerOptions::builder(Duration::from_millis(25))
-                .try_execute_locally(true)
-                .build(),
-        )
-        .await;
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn ordinary_activity_progress_uses_worker_option_without_workflow_scope() {
+    if env::var("TEMPORAL_PROGRESS_SERVER").is_err() {
+        return;
+    }
+    cached_activity_progress_chain(false, true, false).await;
 }
 
 #[tokio::test]
@@ -429,7 +450,7 @@ async fn cached_activity_progress_commits_without_new_workflow_task() {
     if env::var("TEMPORAL_PROGRESS_SERVER").is_err() {
         return;
     }
-    cached_activity_progress_chain(false).await;
+    cached_activity_progress_chain(false, true, true).await;
 }
 
 #[tokio::test]
@@ -437,11 +458,27 @@ async fn cached_activity_progress_is_disabled_by_namespace() {
     if env::var("TEMPORAL_PROGRESS_DISABLED_NAMESPACE").is_err() {
         return;
     }
-    cached_activity_progress_chain(true).await;
+    cached_activity_progress_chain(true, true, true).await;
 }
 
-async fn cached_activity_progress_chain(namespace_disabled: bool) {
-    let wf_name = "cached_progress_activity_chain";
+#[tokio::test]
+async fn cached_activity_progress_is_disabled_by_worker() {
+    if env::var("TEMPORAL_PROGRESS_SERVER").is_err() {
+        return;
+    }
+    cached_activity_progress_chain(false, false, true).await;
+}
+
+async fn cached_activity_progress_chain(
+    namespace_disabled: bool,
+    worker_opted_in: bool,
+    scoped: bool,
+) {
+    let wf_name = if scoped {
+        "cached_progress_activity_chain"
+    } else {
+        "ordinary_progress_activity_chain"
+    };
     let mut starter = CoreWfStarter::new(wf_name);
     starter.workflow_options.task_timeout = Some(Duration::from_secs(3));
     let deployment_name = format!("deployment-{}", starter.get_task_queue());
@@ -453,6 +490,9 @@ async fn cached_activity_progress_chain(namespace_disabled: bool) {
         .use_worker_versioning(true)
         .default_versioning_behavior(VersioningBehavior::Pinned)
         .build();
+    starter
+        .sdk_config
+        .speculative_workflow_task_on_activity_completion = worker_opted_in;
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     starter
@@ -464,6 +504,8 @@ async fn cached_activity_progress_chain(namespace_disabled: bool) {
         })
         .register_activities(StdActivities)
         .register_workflow::<CachedProgressActivityChain>()
+        .unwrap()
+        .register_workflow::<OrdinaryProgressActivityChain>()
         .unwrap();
     let mut worker = starter.worker().await;
     let client = starter.get_core_client().await;
@@ -554,19 +596,18 @@ async fn cached_activity_progress_chain(namespace_disabled: bool) {
         .iter()
         .map(|event| event.event_type())
         .collect();
-    if namespace_disabled {
+    if namespace_disabled || !worker_opted_in {
         assert!(
             types
                 .iter()
                 .filter(|event| **event == EventType::WorkflowTaskCompleted)
                 .count()
                 > 1,
-            "the disabled namespace should process activity results through Workflow Tasks: {types:?}"
+            "a disabled namespace or worker should process activity results through Workflow Tasks: {types:?}"
         );
         return;
     }
-    assert_eq!(
-        types,
+    let expected = if scoped {
         vec![
             EventType::WorkflowExecutionStarted,
             EventType::WorkflowTaskScheduled,
@@ -582,10 +623,27 @@ async fn cached_activity_progress_chain(namespace_disabled: bool) {
             EventType::TimerFired,
             EventType::WorkflowExecutionCompleted,
         ]
-    );
+    } else {
+        vec![
+            EventType::WorkflowExecutionStarted,
+            EventType::WorkflowTaskScheduled,
+            EventType::WorkflowTaskStarted,
+            EventType::WorkflowTaskCompleted,
+            EventType::ActivityTaskScheduled,
+            EventType::ActivityTaskStarted,
+            EventType::ActivityTaskCompleted,
+            EventType::ActivityTaskScheduled,
+            EventType::ActivityTaskStarted,
+            EventType::ActivityTaskCompleted,
+            EventType::WorkflowExecutionCompleted,
+        ]
+    };
+    assert_eq!(types, expected);
     assert_eq!(history.events[7].last_processed_event_id, 7);
     assert_eq!(history.events[10].last_processed_event_id, 10);
-    assert_eq!(history.events[12].last_processed_event_id, 12);
+    if scoped {
+        assert_eq!(history.events[12].last_processed_event_id, 12);
+    }
 }
 
 struct FailFirstPrecommitActivity {

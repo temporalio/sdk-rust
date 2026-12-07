@@ -37,7 +37,7 @@ relevant information.
 ## Unreleased
 
 ### Added
-* Workers pinned to a versioned deployment can commit a completed activity result and subsequent workflow commands without a new Workflow Task when the server supports workflow progress and the namespace enables it. Core falls back to ordinary activity completion when the cached run is unavailable or the progress commit is rejected.
+* Workers that enable `speculative_workflow_task_on_activity_completion` and are pinned to a versioned deployment can resume cached workflow code after an ordinary successful activity result and commit the result with generated commands without a new server Workflow Task. The workflow may use `ctx.try_execute_locally(async { ... }).await` to batch eligible activities and timers within the local time budget. Core falls back to ordinary completion when the cached run is unavailable or the progress commit is rejected.
 * Opted-in ordinary activities can run before Workflow Task completion with ordered command and event reporting. Core retries within the Workflow Task budget and hands unfinished attempts to the server.
 
 ### Fixed

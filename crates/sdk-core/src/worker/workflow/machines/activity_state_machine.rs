@@ -114,6 +114,12 @@ pub(super) struct ActTaskScheduledData {
 }
 
 impl ActivityMachine {
+    pub(super) fn scheduled_event_id_for(&self, activity_id: &str) -> Option<i64> {
+        (self.shared_state.attrs.activity_id == activity_id
+            && self.shared_state.scheduled_event_id > 0)
+            .then_some(self.shared_state.scheduled_event_id)
+    }
+
     pub(super) fn local_schedule(&self) -> Option<&ScheduleActivity> {
         self.shared_state
             .attrs
