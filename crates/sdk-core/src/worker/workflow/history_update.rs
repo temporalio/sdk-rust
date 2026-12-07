@@ -180,6 +180,7 @@ impl HistoryPaginator {
             started_time: wft.started_time,
             workflow_history_format: wft.workflow_history_format,
             workflow_task_lease_enabled: wft.workflow_task_lease_enabled,
+            workflow_task_lease_deadline: wft.workflow_task_lease_deadline,
             speculative_execution_disabled: wft.speculative_execution_disabled,
             supports_deferred_cancellations: wft.supports_deferred_cancellations,
             supports_deferred_updates: wft.supports_deferred_updates,

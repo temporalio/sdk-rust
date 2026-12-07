@@ -302,32 +302,39 @@ impl ManagedRun {
             pending_queries.push(lq);
         }
 
-        let lease_timer = if work.workflow_task_lease_enabled
-            && let Some(duration) = self.config.max_workflow_task_lease_duration
-            && let Some(deadline) = start_time.checked_add(duration)
-        {
-            let tx = self.local_tx.clone();
-            let flush = CheckpointRequest {
-                run_id: self.run_id().to_owned(),
-                task_token: wft_info.task_token.clone(),
-            };
-            Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
-                async move {
+        let lease_checkpoint_after = if work.workflow_task_lease_enabled {
+            work.workflow_task_lease_deadline.map(|deadline| {
+                speculation::lease_checkpoint_budget(
+                    SystemTime::now(),
+                    deadline,
+                    self.config.max_workflow_task_lease_duration,
+                )
+            })
+        } else {
+            None
+        };
+        let lease_timer = lease_checkpoint_after
+            .and_then(|duration| start_time.checked_add(duration))
+            .map(|deadline| {
+                let tx = self.local_tx.clone();
+                let flush = CheckpointRequest {
+                    run_id: self.run_id().to_owned(),
+                    task_token: wft_info.task_token.clone(),
+                };
+                tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
                     tokio::time::sleep_until(deadline.into()).await;
                     let _ = tx.send(LocalInput {
                         input: LocalInputs::CheckpointRequested(flush),
                         span: Span::current(),
                     });
-                },
-            )))
-        } else {
-            None
-        };
+                }))
+            });
         self.paginator = Some(pwft.paginator);
         self.wft = Some(OutstandingTask {
             info: wft_info,
             pending_queries,
             start_time,
+            lease_checkpoint_after,
             _lease_timer: lease_timer,
             update_checkpoint_timer: None,
             permit: pwft.permit,
@@ -378,7 +385,7 @@ impl ManagedRun {
                         self.wfm.machines.run_id.clone(),
                         self.local_activity_request_sink
                             .as_deref()
-                            .filter(|_| !work.workflow_task_lease_enabled),
+                            .filter(|_| lease_checkpoint_after.is_none()),
                         start_time,
                         lawait.wft_timeout,
                     );
@@ -1007,13 +1014,9 @@ impl ManagedRun {
             return Ok(false);
         };
         let workflow_run_timeout = started_info.workflow_run_timeout;
-        let budget = if task.info.workflow_task_lease_enabled {
-            self.config
-                .max_workflow_task_lease_duration
-                .unwrap_or(Duration::MAX)
-        } else {
-            timeout.mul_f32(WFT_HEARTBEAT_TIMEOUT_FRACTION)
-        };
+        let budget = task
+            .lease_checkpoint_after
+            .unwrap_or_else(|| timeout.mul_f32(WFT_HEARTBEAT_TIMEOUT_FRACTION));
         let elapsed = task.start_time.elapsed();
         let Some(budget) = speculation::speculative_activity_budget(budget, elapsed) else {
             return Ok(false);
@@ -1052,7 +1055,7 @@ impl ManagedRun {
         let workflow_type = self.wfm.machines.workflow_type.clone();
         let task_token = task.info.task_token.clone();
         let start_time = task.start_time;
-        if !task.info.workflow_task_lease_enabled && self.ordered_journal.is_empty() {
+        if task.lease_checkpoint_after.is_none() && self.ordered_journal.is_empty() {
             let tx = self.local_tx.clone();
             let flush = CheckpointRequest {
                 run_id: run_id.clone(),
@@ -1996,7 +1999,7 @@ impl ManagedRun {
                                 !self
                                     .wft
                                     .as_ref()
-                                    .is_some_and(|task| task.info.workflow_task_lease_enabled)
+                                    .is_some_and(|task| task.lease_checkpoint_after.is_some())
                             }),
                             start_t,
                             wft_timeout,

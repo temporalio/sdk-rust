@@ -1,5 +1,5 @@
 use super::SpeculativeActivityPhase;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use temporalio_common::protos::{
     TaskToken,
     constants::{LOCAL_ACTIVITY_MARKER_NAME, PATCH_MARKER_NAME},
@@ -202,6 +202,17 @@ pub(super) fn speculative_activity_budget(budget: Duration, elapsed: Duration) -
     (elapsed < budget).then_some(budget)
 }
 
+pub(super) fn lease_checkpoint_budget(
+    now: SystemTime,
+    server_deadline: SystemTime,
+    worker_limit: Option<Duration>,
+) -> Duration {
+    let remaining = server_deadline.duration_since(now).unwrap_or_default();
+    // History needs to receive the completion before its deadline, not just before Core sends it.
+    let server_budget = remaining - (remaining / 5).min(Duration::from_secs(5));
+    worker_limit.map_or(server_budget, |limit| limit.min(server_budget))
+}
+
 pub(super) fn speculative_timer_remaining(budget: Duration, elapsed: Duration) -> Duration {
     budget.saturating_sub(elapsed)
 }
@@ -281,6 +292,28 @@ pub(super) fn heartbeat_server_token(phase: &SpeculativeActivityPhase) -> Option
 mod tests {
     use super::*;
     use rstest::rstest;
+
+    #[rstest]
+    #[case::server_only(60, None, 55)]
+    #[case::worker_limit_is_earlier(60, Some(10), 10)]
+    #[case::worker_limit_is_later(10, Some(60), 8)]
+    #[case::already_expired(-1, Some(60), 0)]
+    fn lease_checkpoint_budget_reserves_time_for_completion(
+        #[case] remaining_seconds: i64,
+        #[case] worker_limit_seconds: Option<u64>,
+        #[case] expected_seconds: u64,
+    ) {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let deadline = if remaining_seconds < 0 {
+            now - Duration::from_secs(remaining_seconds.unsigned_abs())
+        } else {
+            now + Duration::from_secs(remaining_seconds.unsigned_abs())
+        };
+        assert_eq!(
+            lease_checkpoint_budget(now, deadline, worker_limit_seconds.map(Duration::from_secs)),
+            Duration::from_secs(expected_seconds),
+        );
+    }
 
     #[rstest]
     #[case::explicit_timeout(Some(2), Some(5), Some(5))]

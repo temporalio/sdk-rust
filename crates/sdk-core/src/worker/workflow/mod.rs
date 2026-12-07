@@ -1391,6 +1391,7 @@ struct PreparedWFT {
     started_time: Option<SystemTime>,
     workflow_history_format: i32,
     workflow_task_lease_enabled: bool,
+    workflow_task_lease_deadline: Option<SystemTime>,
     speculative_execution_disabled: bool,
     supports_deferred_cancellations: bool,
     supports_deferred_updates: bool,
@@ -1435,6 +1436,7 @@ struct OutstandingTask {
     /// Set if the outstanding task has quer(ies) which must be fulfilled upon finishing replay
     pending_queries: Vec<QueryWorkflow>,
     start_time: Instant,
+    lease_checkpoint_after: Option<Duration>,
     _lease_timer: Option<tokio_util::task::AbortOnDropHandle<()>>,
     update_checkpoint_timer: Option<tokio_util::task::AbortOnDropHandle<()>>,
     /// The WFT permit owned by this task, ensures we don't exceed max concurrent WFT, and makes

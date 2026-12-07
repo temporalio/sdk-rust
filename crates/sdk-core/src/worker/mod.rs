@@ -145,7 +145,7 @@ pub struct WorkerConfig {
     /// for a task, the worker uses the normal Workflow Task timeout and heartbeating.
     #[builder(default)]
     pub use_workflow_task_lease: bool,
-    /// Experimental: finish a leased Workflow Task when it has been held this long.
+    /// Experimental: optionally checkpoint a leased Workflow Task sooner than the server deadline.
     pub max_workflow_task_lease_duration: Option<Duration>,
     /// Experimental: finish a leased Workflow Task after recording this many speculative commands and events.
     /// If both limits are set, the first one reached wins.

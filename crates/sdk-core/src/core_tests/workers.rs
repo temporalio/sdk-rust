@@ -28,7 +28,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use temporalio_client::worker::ClientWorkerSet;
 use temporalio_common::{
@@ -73,9 +73,18 @@ use tokio::sync::{Barrier, Notify, watch};
 use uuid::Uuid;
 
 #[rstest::rstest]
+#[case::unleased(false, false, None, 1, true)]
+#[case::disabled(true, false, None, 1, false)]
+#[case::fits_in_lease(false, true, Some(60), 1, true)]
+#[case::exceeds_lease(false, true, Some(2), 4_000, false)]
+#[case::missing_deadline(false, true, None, 600_000, false)]
 #[tokio::test]
 async fn speculative_timer_respects_workflow_task_policy(
-    #[values(false, true)] speculation_disabled: bool,
+    #[case] speculation_disabled: bool,
+    #[case] lease_granted: bool,
+    #[case] lease_remaining_seconds: Option<u64>,
+    #[case] timer_millis: u64,
+    #[case] fires_locally: bool,
 ) {
     let capabilities = temporalio_common::protos::temporal::api::workflowservice::v1::get_system_info_response::Capabilities {
         workflow_commands_and_events: true,
@@ -85,15 +94,18 @@ async fn speculative_timer_respects_workflow_task_policy(
     let history = canned_histories::single_timer("1");
     let mut task = hist_to_poll_resp(&history, "fakeid", 1.into()).resp;
     task.speculative_execution_disabled = speculation_disabled;
+    task.workflow_task_lease_enabled = lease_granted;
+    task.workflow_task_lease_deadline = lease_remaining_seconds
+        .map(|seconds| (SystemTime::now() + Duration::from_secs(seconds)).into());
     let mut polls = MockPollCfg::from_resp_batches("fakeid", history, [task], mock);
     polls.num_expected_completions = Some(1.into());
     polls.completion_asserts_from_expectations(|mut asserts| {
         asserts.then(move |completion| {
             assert_eq!(completion.workflow_history_format, WorkflowHistoryFormat::CommandsAndEvents as i32);
             assert!(completion.commands.is_empty());
-            assert_eq!(completion.commands_and_events.len(), if speculation_disabled { 1 } else { 3 });
+            assert_eq!(completion.commands_and_events.len(), if fires_locally { 3 } else { 1 });
             assert!(matches!(completion.commands_and_events[0].value, Some(Value::Command(_))));
-            if !speculation_disabled {
+            if fires_locally {
                 assert!(matches!(&completion.commands_and_events[1].value, Some(Value::Event(event)) if event.event_type() == EventType::TimerFired));
                 assert!(matches!(completion.commands_and_events[2].value, Some(Value::Command(_))));
             }
@@ -108,13 +120,13 @@ async fn speculative_timer_respects_workflow_task_policy(
         run_id.clone(),
         workflow_command::Variant::StartTimer(StartTimer {
             seq: 1,
-            start_to_fire_timeout: Some(prost_dur!(from_millis(1))),
+            start_to_fire_timeout: Some(prost_dur!(from_millis(timer_millis))),
             try_execute_locally: true,
         }),
     ))
     .await
     .unwrap();
-    if speculation_disabled {
+    if !fires_locally {
         core.drain_pollers_and_shutdown_ref().await;
         return;
     }

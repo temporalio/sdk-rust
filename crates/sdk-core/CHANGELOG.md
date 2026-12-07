@@ -55,6 +55,7 @@ relevant information.
 
 ### Fixed
 * Canceling a speculative Activity in retry backoff no longer causes the Server to reject the Workflow Task checkpoint.
+* Core checkpoints before the Server's Workflow Task lease deadline and falls back to Server Timers that cannot fit.
 * Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,
   matching live execution.
 * A cancellation request for an already terminated Child Workflow no longer fails the parent Workflow Task.

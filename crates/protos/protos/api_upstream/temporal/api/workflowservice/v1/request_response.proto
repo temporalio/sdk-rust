@@ -449,6 +449,10 @@ message PollWorkflowTaskQueueResponse {
     // Experimental. The worker may interleave Update acceptance and completion with
     // speculative work in this task's ordered completion.
     bool supports_deferred_updates = 24;
+
+    // Experimental. The Server's hard deadline for this leased attempt, in wall-clock time.
+    // Worker heartbeats do not extend this deadline. Workers should checkpoint before it.
+    google.protobuf.Timestamp workflow_task_lease_deadline = 25;
 }
 
 message RespondWorkflowTaskCompletedRequest {
