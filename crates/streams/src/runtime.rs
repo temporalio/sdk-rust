@@ -44,10 +44,10 @@ impl StreamRuntime {
         request_id: String,
     ) -> Result<sdk::CreateStreamResponse, CreateError> {
         let sdk::CreateStreamRequest {
-            stream_ref,
+            new_stream_ref,
             id_conflict_policy: policy,
         } = request;
-        let stream_ref = stream_ref.unwrap_or_default();
+        let stream_ref = new_stream_ref.unwrap_or_default();
         validate_stream_id(&stream_ref.id)?;
         if StreamIdConflictPolicy::try_from(policy).is_err() {
             return Err(StreamError::invalid_argument(format!(
@@ -65,7 +65,7 @@ impl StreamRuntime {
             ));
         }
         Ok(sdk::CreateStreamResponse {
-            r#ref: Some(stream_ref),
+            stream_ref: Some(stream_ref),
             created,
         })
     }
@@ -80,12 +80,12 @@ impl StreamRuntime {
         request_id: String,
     ) -> Result<AppendRecordsResponse, AppendError> {
         let sdk::AppendRecordsRequest {
-            r#ref,
+            stream_ref,
             producer,
             records,
         } = request;
         let request = AppendRecordsRequest {
-            stream_id: stream_id(r#ref),
+            stream_id: stream_id(stream_ref),
             producer,
             records,
         };
@@ -138,14 +138,14 @@ impl StreamRuntime {
         one_more: bool,
     ) -> Result<ReadPage, ReadError> {
         let sdk::ReadRecordsRequest {
-            r#ref,
+            stream_ref,
             after_offset,
             max_records,
             max_bytes,
             wait,
         } = request;
         let request = ReadRecordsRequest {
-            stream_id: stream_id(r#ref),
+            stream_id: stream_id(stream_ref),
             after_offset,
             max_records,
             max_bytes,
@@ -211,9 +211,9 @@ impl StreamRuntime {
         &self,
         request: sdk::DescribeStreamRequest,
     ) -> Result<DescribeStreamResponse, DescribeError> {
-        let sdk::DescribeStreamRequest { r#ref } = request;
+        let sdk::DescribeStreamRequest { stream_ref } = request;
         let request = DescribeStreamRequest {
-            stream_id: stream_id(r#ref),
+            stream_id: stream_id(stream_ref),
         };
         validate_stream_id(&request.stream_id)?;
         let described = self.store.describe_stream(request).await?;
@@ -348,14 +348,14 @@ mod tests {
 
     fn valid_create() -> sdk::CreateStreamRequest {
         sdk::CreateStreamRequest {
-            stream_ref: stream_ref("s", "x"),
+            new_stream_ref: stream_ref("s", "x"),
             id_conflict_policy: StreamIdConflictPolicy::UseExisting as i32,
         }
     }
 
     fn valid_append() -> sdk::AppendRecordsRequest {
         sdk::AppendRecordsRequest {
-            r#ref: stream_ref("s", "x"),
+            stream_ref: stream_ref("s", "x"),
             producer: Some(workflow(0, Some(task(3, 1, 0)))),
             records: vec![record(); 2],
         }
@@ -363,14 +363,14 @@ mod tests {
 
     fn valid_read() -> sdk::ReadRecordsRequest {
         sdk::ReadRecordsRequest {
-            r#ref: stream_ref("s", "x"),
+            stream_ref: stream_ref("s", "x"),
             ..Default::default()
         }
     }
 
     fn valid_describe() -> sdk::DescribeStreamRequest {
         sdk::DescribeStreamRequest {
-            r#ref: stream_ref("s", "x"),
+            stream_ref: stream_ref("s", "x"),
         }
     }
 
@@ -444,12 +444,12 @@ mod tests {
         let invalid = |message: &str| AnyError::invalid_argument(message).to_string();
         let no_id = || invalid("The Stream id is empty");
         let cases = [
-            (create(|r| r.stream_ref = None).await, no_id()),
+            (create(|r| r.new_stream_ref = None).await, no_id()),
             (
                 create(|r| r.id_conflict_policy = 99).await,
                 invalid("The conflict policy 99 is unknown"),
             ),
-            (append(|r| r.r#ref = None).await, no_id()),
+            (append(|r| r.stream_ref = None).await, no_id()),
             (
                 append(|r| r.producer = None).await,
                 invalid("The request has no Producer"),
@@ -474,7 +474,7 @@ mod tests {
                 )
                 .to_string(),
             ),
-            (read(|r| r.r#ref = None).await, no_id()),
+            (read(|r| r.stream_ref = None).await, no_id()),
             (
                 read(|r| r.after_offset = vec![0; 1025]).await,
                 invalid("The after_offset of the read has 1025 bytes, more than 1024"),
@@ -505,7 +505,7 @@ mod tests {
                 read(|r| r.wait = seconds(315_576_000_001)).await,
                 invalid("wait exceeds the protobuf Duration range"),
             ),
-            (describe(|r| r.r#ref = None).await, no_id()),
+            (describe(|r| r.stream_ref = None).await, no_id()),
         ];
         for (result, error) in cases {
             assert_eq!(result, Err(error));
@@ -543,7 +543,7 @@ mod tests {
                 assert_eq!(
                     result.unwrap(),
                     sdk::CreateStreamResponse {
-                        r#ref: stream_ref("s", "x"),
+                        stream_ref: stream_ref("s", "x"),
                         created,
                     }
                 );
