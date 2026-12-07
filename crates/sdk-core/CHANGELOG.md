@@ -53,6 +53,9 @@ relevant information.
 * New Core workflow compatibility flags become eligible for automatic adoption two Core minor
   versions after introduction; patch releases do not count. Flags that require a build-time
   opt-in still require it, and replay continues to honor flags already recorded in history.
+* New Core workflow compatibility flags become eligible for automatic adoption at their target
+  Core release, normally the next minor release after introduction. Patch releases do not advance
+  eligibility. Build-time opt-ins still apply, and replay honors flags already recorded in history.
 
 ### Fixed
 * A failed History fetch for an uncached legacy query no longer sends its token to the Workflow

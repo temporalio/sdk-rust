@@ -201,17 +201,17 @@ impl InternalFlags {
 }
 
 impl CoreInternalFlags {
-    /// For new flags, supply the `(major, minor)` of the first Core release expected to ship the
-    /// flag, not the last published version in `Cargo.toml`. For example, a flag introduced in
-    /// Core 0.13.x first becomes eligible in 0.15.0. `None` preserves existing adoption rules.
-    fn introduced_in(self) -> Option<CoreReleaseLine> {
+    /// For new flags, specify the `(major, minor)` of the first Core release that should adopt
+    /// the flag, normally the next minor release after introduction. `None` leaves adoption
+    /// ungated by version.
+    fn adoption_target(self) -> Option<CoreReleaseLine> {
         match self {
             Self::IdAndTypeDeterminismChecks
             | Self::UpsertSearchAttributeOnPatch
             | Self::MoveTerminalCommands
             | Self::NexusOperationDeterminismChecks
             | Self::TooHigh => None,
-            Self::DisableWorkflowTaskChunking => Some((0, 12)),
+            Self::DisableWorkflowTaskChunking => Some((0, 13)),
         }
     }
 
@@ -222,8 +222,8 @@ impl CoreInternalFlags {
     fn allows_new_adoption_at(self, current: CoreReleaseLine) -> bool {
         !matches!(self, Self::TooHigh)
             && self
-                .introduced_in()
-                .is_none_or(|(major, minor)| current >= (major, minor + 2))
+                .adoption_target()
+                .is_none_or(|target| current >= target)
     }
 
     fn from_u32(v: u32) -> Self {
@@ -255,10 +255,10 @@ mod tests {
     }
 
     #[test]
-    fn chunking_flag_waits_for_two_minor_version_bumps() {
+    fn chunking_flag_becomes_eligible_at_its_target_release() {
         let flag = CoreInternalFlags::DisableWorkflowTaskChunking;
         assert!(!flag.allows_new_adoption_at((0, 12)));
-        assert!(!flag.allows_new_adoption_at((0, 13)));
+        assert!(flag.allows_new_adoption_at((0, 13)));
         assert!(flag.allows_new_adoption_at((0, 14)));
         assert!(flag.allows_new_adoption_at((1, 0)));
     }
