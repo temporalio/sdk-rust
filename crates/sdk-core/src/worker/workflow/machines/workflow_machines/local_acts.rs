@@ -9,13 +9,6 @@ use std::{
 };
 use temporalio_common::protos::temporal::api::common::v1::WorkflowExecution;
 
-struct Preresolution {
-    seq: u32,
-    /// Older markers have no group, so replay must keep their existing batching behavior.
-    activation_index: Option<u64>,
-    resolution: ResolveDat,
-}
-
 #[derive(Default)]
 pub(super) struct LocalActivityData {
     /// Queued local activity requests which need to be executed
@@ -26,7 +19,7 @@ pub(super) struct LocalActivityData {
     executing: HashSet<u32>,
     /// Local activity resolutions in the order their markers were found while looking ahead at the
     /// next WFT.
-    preresolutions: VecDeque<Preresolution>,
+    preresolutions: VecDeque<CompleteLocalActivityData>,
     /// Position of the next activation within the current WFT. Recorded on markers so replay can
     /// deliver each resolution in the same activation it was delivered in originally. Counting
     /// from the start of the WFT keeps activations that leave no trace in history, such as those
@@ -92,23 +85,19 @@ impl LocalActivityData {
     }
 
     pub(super) fn insert_peeked_marker(&mut self, dat: CompleteLocalActivityData) {
-        self.preresolutions.push_back(Preresolution {
-            seq: dat.marker_dat.seq,
-            activation_index: dat.marker_dat.activation_index,
-            resolution: dat.into(),
-        });
+        self.preresolutions.push_back(dat);
     }
 
     pub(super) fn take_preresolution(&mut self, seq: u32) -> Option<ResolveDat> {
         let idx = self
             .preresolutions
             .iter()
-            .position(|item| item.seq == seq)?;
+            .position(|item| item.marker_dat.seq == seq)?;
         let item = self
             .preresolutions
             .remove(idx)
             .expect("This index was just found to contain seq");
-        Some(item.resolution)
+        Some(item.into())
     }
 
     /// Returns the seq of the next peeked resolution, unless it was recorded for a later
@@ -118,17 +107,18 @@ impl LocalActivityData {
         if !include_held && self.is_held(item) {
             return None;
         }
-        Some(item.seq)
+        Some(item.marker_dat.seq)
     }
 
     pub(super) fn has_held_preresolution(&self, seq: u32) -> bool {
         self.preresolutions
             .iter()
-            .any(|item| item.seq == seq && self.is_held(item))
+            .any(|item| item.marker_dat.seq == seq && self.is_held(item))
     }
 
-    fn is_held(&self, item: &Preresolution) -> bool {
-        item.activation_index
+    fn is_held(&self, item: &CompleteLocalActivityData) -> bool {
+        item.marker_dat
+            .activation_index
             .is_some_and(|group| group > self.activation_index)
     }
 
@@ -144,7 +134,7 @@ impl LocalActivityData {
         if let Some(activation_index) = self
             .preresolutions
             .front()
-            .and_then(|item| item.activation_index)
+            .and_then(|item| item.marker_dat.activation_index)
         {
             self.activation_index = self.activation_index.max(activation_index);
         }
