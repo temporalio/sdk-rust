@@ -50,9 +50,6 @@ relevant information.
   lang schedules the attempt after the backoff timer, it must pass that origin as
   `ScheduleLocalActivity.local_activity_origin`, so every attempt keeps the origin of the first
   one. Activity tasks report it in `Start.local_activity_origin`.
-* New Core workflow compatibility flags become eligible for automatic adoption two Core minor
-  versions after introduction; patch releases do not count. Flags that require a build-time
-  opt-in still require it, and replay continues to honor flags already recorded in history.
 * New Core workflow compatibility flags become eligible for automatic adoption at their target
   Core release, normally the next minor release after introduction. Patch releases do not advance
   eligibility. New flags are recorded only when a workflow adopts the behavior they control.
