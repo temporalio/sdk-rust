@@ -7,7 +7,9 @@ use std::{
     collections::{HashSet, VecDeque},
     time::SystemTime,
 };
-use temporalio_common::protos::temporal::api::common::v1::WorkflowExecution;
+use temporalio_common::protos::{
+    coresdk::external_data::LocalActivityMarkerData, temporal::api::common::v1::WorkflowExecution,
+};
 
 #[derive(Default)]
 pub(super) struct LocalActivityData {
@@ -20,11 +22,6 @@ pub(super) struct LocalActivityData {
     /// Local activity resolutions in the order their markers were found while looking ahead at the
     /// next WFT.
     preresolutions: VecDeque<CompleteLocalActivityData>,
-    /// Position of the next activation within the current WFT. Recorded on markers so replay can
-    /// deliver each resolution in the same activation it was delivered in originally. Counting
-    /// from the start of the WFT keeps activations that leave no trace in history, such as those
-    /// for rejected updates, from shifting the positions of later ones.
-    activation_index: u64,
     /// Set true if the workflow is terminating
     am_terminating: bool,
 }
@@ -100,48 +97,16 @@ impl LocalActivityData {
         Some(item.into())
     }
 
-    /// Returns the seq of the next peeked resolution, unless it was recorded for a later
-    /// activation in this WFT and `include_held` is false.
-    pub(super) fn peek_preresolution_seq(&self, include_held: bool) -> Option<u32> {
-        let item = self.preresolutions.front()?;
-        if !include_held && self.is_held(item) {
-            return None;
-        }
-        Some(item.marker_dat.seq)
+    pub(super) fn next_resolution(&self) -> Option<&LocalActivityMarkerData> {
+        self.preresolutions.front().map(|item| &item.marker_dat)
     }
 
-    pub(super) fn has_held_preresolution(&self, seq: u32) -> bool {
-        self.preresolutions
-            .iter()
-            .any(|item| item.marker_dat.seq == seq && self.is_held(item))
-    }
-
-    fn is_held(&self, item: &CompleteLocalActivityData) -> bool {
-        item.marker_dat
-            .activation_index
-            .is_some_and(|group| group > self.activation_index)
-    }
-
-    pub(super) fn wft_applied(&mut self) {
-        self.activation_index = 0;
-    }
-
-    pub(super) fn activation_dispatched(&mut self) {
-        self.activation_index += 1;
-    }
-
-    pub(super) fn advance_to_next_resolution_activation(&mut self) {
-        if let Some(activation_index) = self
-            .preresolutions
-            .front()
-            .and_then(|item| item.marker_dat.activation_index)
-        {
-            self.activation_index = self.activation_index.max(activation_index);
-        }
-    }
-
-    pub(super) fn current_activation_index(&self) -> u64 {
-        self.activation_index
+    /// True if History has a result for `seq` that belongs to an activation after `activation`.
+    pub(super) fn has_held_preresolution(&self, seq: u32, activation: u64) -> bool {
+        self.preresolutions.iter().any(|item| {
+            let marker = &item.marker_dat;
+            marker.seq == seq && marker.activation_index.is_some_and(|at| at > activation)
+        })
     }
 
     pub(super) fn remove_from_queue(&mut self, seq: u32) -> Option<ValidScheduleLA> {
