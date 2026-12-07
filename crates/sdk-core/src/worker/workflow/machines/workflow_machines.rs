@@ -527,11 +527,9 @@ impl WorkflowMachines {
     /// sent off to the server. They are not removed from the internal queue, that happens when
     /// corresponding history events from the server are being handled.
     pub(crate) fn get_commands(&self) -> impl Iterator<Item = ProtoCommand> + '_ {
-        // Since we're about to write a WFT, record any internal flags we know about which aren't
-        // already recorded.
         (*self.observed_internal_flags)
             .borrow_mut()
-            .write_all_known();
+            .write_legacy_flags();
         self.commands
             .iter()
             .filter(|c| !self.machine(c.machine).is_final_state())
@@ -642,6 +640,7 @@ impl WorkflowMachines {
             && !self.replaying
             && self.last_history_from_server.previous_wft_started_id == 0
         {
+            // The first completion commits the replay mode even if this task needs no chunking.
             flags.try_use(CoreInternalFlags::DisableWorkflowTaskChunking, true);
         }
         flags.gather_for_wft_complete()
@@ -653,6 +652,7 @@ impl WorkflowMachines {
             .add_lang_used(flags);
     }
 
+    /// Pass `should_record = false` during replay to check history without adopting a new flag.
     pub(crate) fn try_use_flag(&self, flag: CoreInternalFlags, should_record: bool) -> bool {
         self.observed_internal_flags
             .borrow_mut()
