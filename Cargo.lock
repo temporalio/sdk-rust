@@ -4440,6 +4440,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "temporalio-aws-lambda-worker"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bon",
+ "futures",
+ "http 1.5.0",
+ "lambda_runtime",
+ "opentelemetry",
+ "opentelemetry-otlp",
+ "opentelemetry_sdk",
+ "serde_json",
+ "tempfile",
+ "temporalio-client",
+ "temporalio-common",
+ "temporalio-macros",
+ "temporalio-sdk",
+ "temporalio-workflow",
+ "thiserror 2.0.21",
+ "tokio",
+ "tonic",
+ "tracing",
+]
+
+[[package]]
 name = "temporalio-aws-s3driver"
 version = "0.2.0"
 dependencies = [
@@ -4655,31 +4680,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "temporalio-sdk-aws-lambda"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bon",
- "futures",
- "http 1.5.0",
- "lambda_runtime",
- "opentelemetry",
- "opentelemetry-otlp",
- "opentelemetry_sdk",
- "serde_json",
- "tempfile",
- "temporalio-client",
- "temporalio-common",
- "temporalio-macros",
- "temporalio-sdk",
- "temporalio-workflow",
- "thiserror 2.0.21",
- "tokio",
- "tonic",
- "tracing",
-]
-
-[[package]]
 name = "temporalio-sdk-core"
 version = "0.12.0"
 dependencies = [
@@ -4730,11 +4730,11 @@ dependencies = [
  "slotmap",
  "sysinfo",
  "tar",
+ "temporalio-aws-lambda-worker",
  "temporalio-client",
  "temporalio-common",
  "temporalio-macros",
  "temporalio-sdk",
- "temporalio-sdk-aws-lambda",
  "temporalio-workflow",
  "thiserror 2.0.21",
  "tokio",
