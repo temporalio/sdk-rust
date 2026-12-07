@@ -331,7 +331,7 @@ pub fn check_fragments(
     base: Option<&str>,
     head: &str,
     require_new: bool,
-) -> Result<()> {
+) -> Result<Vec<Fragment>> {
     let fragments = collect_fragments(repo, directory)?;
     if let Some(base) = base {
         let changed = git(
@@ -367,7 +367,7 @@ pub fn check_fragments(
     } else if require_new {
         bail!("--require-new needs --base");
     }
-    Ok(())
+    Ok(fragments)
 }
 
 fn numeric_version(value: &str) -> Option<Vec<u64>> {
