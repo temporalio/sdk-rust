@@ -322,6 +322,7 @@ impl TestHistoryBuilder {
             backoff: None,
             original_schedule_time: None,
             activation_index: None,
+            activation_sub_index: None,
         };
         detail_mutator(&mut lamd);
         let attrs = MarkerRecordedEventAttributes {
