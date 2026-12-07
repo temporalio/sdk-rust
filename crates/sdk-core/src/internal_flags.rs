@@ -111,7 +111,8 @@ impl InternalFlags {
     }
 
     /// Returns true for flags already in history. Otherwise, `should_record` allows adopting
-    /// and recording an eligible flag if the server supports SDK metadata.
+    /// and recording an eligible flag if the server supports SDK metadata. Set `should_record`
+    /// only when not replaying and the current task will use the flagged behavior.
     pub(crate) fn try_use(&mut self, flag: CoreInternalFlags, should_record: bool) -> bool {
         if self.core.contains(&flag) {
             true
@@ -123,16 +124,17 @@ impl InternalFlags {
         }
     }
 
-    /// Queues default-enabled core flags for recording on the current WFT.
+    /// Preserves eager recording for legacy flags. New flags should be recorded via `try_use`
+    /// only when needed, so unrelated workflows can still replay on older SDKs.
     /// Must only be called if not replaying.
-    pub(crate) fn write_default_enabled(&mut self) {
+    pub(crate) fn write_legacy_flags(&mut self) {
         if self.can_write_sdk_metadata {
-            self.core_since_last_complete
-                // Chunking mode is chosen only when completing a workflow's first task.
-                .extend(CoreInternalFlags::all_except_too_high().filter(|f| {
-                    f.allows_new_adoption()
-                        && !matches!(f, CoreInternalFlags::DisableWorkflowTaskChunking)
-                }));
+            self.core_since_last_complete.extend([
+                CoreInternalFlags::IdAndTypeDeterminismChecks,
+                CoreInternalFlags::UpsertSearchAttributeOnPatch,
+                CoreInternalFlags::MoveTerminalCommands,
+                CoreInternalFlags::NexusOperationDeterminismChecks,
+            ]);
         }
     }
 
@@ -236,11 +238,6 @@ impl CoreInternalFlags {
             _ => Self::TooHigh,
         }
     }
-
-    pub(crate) fn all_except_too_high() -> impl Iterator<Item = CoreInternalFlags> {
-        enum_iterator::all::<CoreInternalFlags>()
-            .filter(|f| !matches!(f, CoreInternalFlags::TooHigh))
-    }
 }
 
 #[cfg(test)]
@@ -296,7 +293,7 @@ mod tests {
 
         assert!(!f.try_use(CoreInternalFlags::IdAndTypeDeterminismChecks, true));
 
-        f.write_default_enabled();
+        f.write_legacy_flags();
         let gathered = f.gather_for_wft_complete();
         assert_matches!(gathered.core_used_flags.as_slice(), &[]);
         assert_matches!(gathered.lang_used_flags.as_slice(), &[]);
@@ -305,7 +302,8 @@ mod tests {
 
     #[test]
     fn all_have_u32_from_impl() {
-        let all_known = CoreInternalFlags::all_except_too_high();
+        let all_known = enum_iterator::all::<CoreInternalFlags>()
+            .filter(|f| !matches!(f, CoreInternalFlags::TooHigh));
         for flag in all_known {
             let as_u32 = flag as u32;
             assert_eq!(CoreInternalFlags::from_u32(as_u32), flag);

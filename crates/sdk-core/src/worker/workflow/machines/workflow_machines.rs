@@ -529,7 +529,7 @@ impl WorkflowMachines {
     pub(crate) fn get_commands(&self) -> impl Iterator<Item = ProtoCommand> + '_ {
         (*self.observed_internal_flags)
             .borrow_mut()
-            .write_default_enabled();
+            .write_legacy_flags();
         self.commands
             .iter()
             .filter(|c| !self.machine(c.machine).is_final_state())
@@ -640,6 +640,7 @@ impl WorkflowMachines {
             && !self.replaying
             && self.last_history_from_server.previous_wft_started_id == 0
         {
+            // The first completion commits the replay mode even if this task needs no chunking.
             flags.try_use(CoreInternalFlags::DisableWorkflowTaskChunking, true);
         }
         flags.gather_for_wft_complete()

@@ -3839,7 +3839,7 @@ async fn lang_internal_flag_with_update() {
     core.complete_workflow_activation(completion).await.unwrap();
 }
 
-// Verify we send all default-enabled core internal flags on the first non-replay WFT
+// Legacy flags are recorded eagerly; chunking mode is selected on the first completion.
 #[tokio::test]
 async fn core_internal_flags() {
     let mut t = TestHistoryBuilder::default();
@@ -3853,20 +3853,24 @@ async fn core_internal_flags() {
         mock_worker_client(),
     );
     mh.completion_mock_fn = Some(Box::new(move |c| {
+        let mut expected = HashSet::from([
+            CoreInternalFlags::IdAndTypeDeterminismChecks as u32,
+            CoreInternalFlags::UpsertSearchAttributeOnPatch as u32,
+            CoreInternalFlags::MoveTerminalCommands as u32,
+            CoreInternalFlags::NexusOperationDeterminismChecks as u32,
+        ]);
+        if cfg!(feature = "disable_workflow_task_chunking")
+            && CoreInternalFlags::DisableWorkflowTaskChunking.allows_new_adoption()
+        {
+            expected.insert(CoreInternalFlags::DisableWorkflowTaskChunking as u32);
+        }
         assert_eq!(
             c.sdk_metadata
                 .core_used_flags
                 .iter()
                 .copied()
                 .collect::<HashSet<_>>(),
-            CoreInternalFlags::all_except_too_high()
-                .filter(|f| {
-                    f.allows_new_adoption()
-                        && (*f != CoreInternalFlags::DisableWorkflowTaskChunking
-                            || cfg!(feature = "disable_workflow_task_chunking"))
-                })
-                .map(|f| f as u32)
-                .collect()
+            expected
         );
         Ok(Default::default())
     }));
