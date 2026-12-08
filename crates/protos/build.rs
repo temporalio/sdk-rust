@@ -173,11 +173,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "coresdk.external_data.LocalActivityMarkerData.backoff",
             "#[serde(with = \"sdk_helpers::opt_duration\")]",
         )
+        .field_attribute(
+            "coresdk.external_data.StreamAppendMarkerData.pending_origin",
+            "#[serde(skip_serializing_if = \"Option::is_none\")]",
+        )
+        .field_attribute(
+            "coresdk.external_data.StreamAppendResult.before_local_activity",
+            "#[serde(skip_serializing_if = \"Option::is_none\")]",
+        )
+        .field_attribute(
+            "coresdk.external_data.StreamAppendOrigin.started_time",
+            "#[serde(with = \"sdk_helpers::opt_timestamp\")]",
+        )
+        .field_attribute(
+            "coresdk.external_data.StreamAppendOffsets.first_offset",
+            "#[serde(with = \"sdk_helpers::base64_bytes\")]",
+        )
+        .field_attribute(
+            "coresdk.external_data.StreamAppendOffsets.last_offset",
+            "#[serde(with = \"sdk_helpers::base64_bytes\")]",
+        )
         .skip_debug(["temporal.api.common.v1.Payload"]);
 
     for prefix in SERDE_DERIVE_PREFIXES {
         builder = builder.type_attribute(*prefix, SERDE_ATTR);
     }
+    // A Stream marker's JSON has its `oneof` cases in snake case. The attribute must come after the
+    // serde derive that the loop above adds, or rustc warns.
+    builder = builder.type_attribute(
+        "coresdk.external_data.StreamAppendResult.result",
+        "#[serde(rename_all = \"snake_case\")]",
+    );
 
     #[cfg(feature = "vendored-protox")]
     {

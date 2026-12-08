@@ -97,11 +97,12 @@ impl LocalActivityData {
         Some(item.into())
     }
 
+    /// Returns the marker of the next peeked resolution.
     pub(super) fn next_resolution(&self) -> Option<&LocalActivityMarkerData> {
         self.preresolutions.front().map(|item| &item.marker_dat)
     }
 
-    /// True if History has a result for `seq` that belongs to an activation after `activation`.
+    /// Returns true if History has the result of `seq` for an activation after `activation`.
     pub(super) fn has_held_preresolution(&self, seq: u32, activation: u64) -> bool {
         self.preresolutions.iter().any(|item| {
             let marker = &item.marker_dat;
