@@ -786,7 +786,7 @@ pub(super) enum LocalInputs {
     LocalResolution(LocalResolutionMsg),
     SpeculativeTimerFired(SpeculativeTimerFiredMsg),
     SpeculativeActivityCompleted(SpeculativeActivityCompletedMsg),
-    TryActivityProgress(TryActivityProgressMsg),
+    TryActivityProgress(Box<TryActivityProgressMsg>),
     ProgressDeadline {
         run_id: String,
         activity_token: TaskToken,

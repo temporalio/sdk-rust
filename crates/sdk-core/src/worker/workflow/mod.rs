@@ -1540,12 +1540,12 @@ impl Workflows {
         let (response_tx, response_rx) = oneshot::channel();
         self.local_tx
             .send(LocalInput {
-                input: LocalInputs::TryActivityProgress(TryActivityProgressMsg {
+                input: LocalInputs::TryActivityProgress(Box::new(TryActivityProgressMsg {
                     input,
                     server_token,
                     permit,
                     response_tx,
-                }),
+                })),
                 span: Span::current(),
             })
             .is_ok()
