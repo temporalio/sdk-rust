@@ -11,6 +11,10 @@ use futures_util::future::BoxFuture;
 /// Stream id. A Nexus operation carries the create or append request id in its envelope. These
 /// methods take it as a separate argument. See the [Store request and response messages][wire].
 ///
+/// Each method borrows its request for the duration of the call, so a caller that resends an
+/// append doesn't copy its Records for every try. A Store that needs the request after the call
+/// returns, such as in a spawned task, clones what it keeps.
+///
 /// [wire]: https://github.com/temporalio/api/tree/34151f8/temporal/api/streamservice/v1
 ///
 /// # Record order
@@ -66,11 +70,11 @@ pub trait StreamStore: Send + Sync + 'static {
     ///
     /// A Store may eventually forget an expired Stream. Calls then return `NotFound` and a new
     /// create can succeed.
-    fn create_stream(
-        &self,
-        request: CreateStreamRequest,
-        request_id: String,
-    ) -> BoxFuture<'_, Result<CreateStreamResponse, CreateError>>;
+    fn create_stream<'a>(
+        &'a self,
+        request: &'a CreateStreamRequest,
+        request_id: &'a str,
+    ) -> BoxFuture<'a, Result<CreateStreamResponse, CreateError>>;
 
     /// Append one batch from one Producer. Return the offsets of its first and last Records.
     ///
@@ -85,11 +89,11 @@ pub trait StreamStore: Send + Sync + 'static {
     /// Keep a configurable window of recent batches per Stream and Producer. It should hold more
     /// than one batch. A retry outside that window can write again. An empty request id always
     /// bypasses resend detection.
-    fn append_records(
-        &self,
-        request: AppendRecordsRequest,
-        request_id: String,
-    ) -> BoxFuture<'_, Result<AppendRecordsResponse, AppendError>>;
+    fn append_records<'a>(
+        &'a self,
+        request: &'a AppendRecordsRequest,
+        request_id: &'a str,
+    ) -> BoxFuture<'a, Result<AppendRecordsResponse, AppendError>>;
 
     /// Read one page after `after_offset`. Return the Records in Stream order with the body and
     /// Producer of each append.
@@ -106,15 +110,15 @@ pub trait StreamStore: Send + Sync + 'static {
     ///
     /// If no Record is ready, wait for a Record or until `wait` expires. With zero or no wait,
     /// return immediately.
-    fn read_records(
-        &self,
-        request: ReadRecordsRequest,
-    ) -> BoxFuture<'_, Result<ReadRecordsResponse, ReadError>>;
+    fn read_records<'a>(
+        &'a self,
+        request: &'a ReadRecordsRequest,
+    ) -> BoxFuture<'a, Result<ReadRecordsResponse, ReadError>>;
 
     /// Return an empty `last_offset` for an empty Stream. Otherwise return the newest Record's
     /// offset.
-    fn describe_stream(
-        &self,
-        request: DescribeStreamRequest,
-    ) -> BoxFuture<'_, Result<DescribeStreamResponse, DescribeError>>;
+    fn describe_stream<'a>(
+        &'a self,
+        request: &'a DescribeStreamRequest,
+    ) -> BoxFuture<'a, Result<DescribeStreamResponse, DescribeError>>;
 }

@@ -4,8 +4,7 @@
 //!
 //! A **Stream** is an append-only log. Each **Record** has a body, a Producer and an offset.
 //! A **Store** assigns opaque offsets that sort bytewise in Stream order. [`StreamStore`]
-//! defines its contract. [`StreamRuntime`] validates requests and individual responses, and
-//! passes only the Stream id to the Store.
+//! defines its contract. [`StreamRuntime`] validates requests and individual responses.
 //!
 //! A **Producer** is a Workflow run, an Activity, a Local Activity or a client.
 //! [`attempt::producer_key`] encodes its kind and ids. [`attempt::attempt_key`] orders attempts
@@ -32,8 +31,7 @@ pub use error::{
 pub use runtime::{ReadPage, StreamRuntime};
 pub use store::StreamStore;
 
-/// Re-exports the Stream protos from `temporalio-common`, so a Store can use them as they are. The
-/// requests that [`StreamRuntime`] takes are in [`sdk`](crate::proto::sdk).
+/// Re-exports the Stream protos from `temporalio-common`, so a Store can use them as they are.
 pub mod proto {
     pub use temporalio_common::protos::temporal::api::{
         enums::v1::{StreamErrorReason, StreamIdConflictPolicy},
@@ -42,7 +40,8 @@ pub mod proto {
     };
 
     /// The requests of an SDK, which have the ref of a Stream in place of its id, and the create
-    /// response with the ref.
+    /// response with the ref. An SDK picks the [`StreamRuntime`](crate::StreamRuntime) by the
+    /// Store name of the ref and passes it the Stream id.
     pub mod sdk {
         pub use temporalio_common::protos::temporal::api::sdk::v1::{
             AppendRecordsRequest, CreateStreamRequest, CreateStreamResponse, DescribeStreamRequest,

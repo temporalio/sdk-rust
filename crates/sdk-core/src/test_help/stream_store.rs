@@ -188,14 +188,17 @@ const FENCED: &str = "A later attempt of the Producer wrote";
 impl State {
     fn append(
         &mut self,
-        request: AppendRecordsRequest,
-        request_id: String,
+        request: &AppendRecordsRequest,
+        request_id: &str,
     ) -> Result<AppendRecordsResponse, AppendError> {
         let stream = self.streams.get_mut(&request.stream_id);
         let stream =
             stream.ok_or_else(|| AppendError::operation(AppendReason::NotFound, NOT_CREATED))?;
-        let producer = request.producer.expect("The runtime checks the Producer");
-        let id = producer_key(&producer).expect("The runtime checks the kind");
+        let producer = request
+            .producer
+            .as_ref()
+            .expect("The runtime checks the Producer");
+        let id = producer_key(producer).expect("The runtime checks the kind");
         let key = attempt_key(producer.kind.as_ref());
         if let Some(batches) = stream.producers.get(&id) {
             let resent = batches.iter().find(|batch| {
@@ -227,7 +230,7 @@ impl State {
         );
         let written = Written {
             key,
-            request_id,
+            request_id: request_id.to_string(),
             offsets: offsets.clone(),
         };
         let batches = stream.producers.entry(id).or_default();
@@ -243,18 +246,18 @@ impl State {
 }
 
 impl StreamStore for MemoryStore {
-    fn create_stream(
-        &self,
-        request: CreateStreamRequest,
-        _: String,
-    ) -> BoxFuture<'_, Result<CreateStreamResponse, CreateError>> {
+    fn create_stream<'a>(
+        &'a self,
+        request: &'a CreateStreamRequest,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<CreateStreamResponse, CreateError>> {
         Box::pin(async move {
             let mut state = self.state.lock();
             let base = (state.streams.len() as u64 + 1) << 20;
             let created = !state.streams.contains_key(&request.stream_id);
             state
                 .streams
-                .entry(request.stream_id)
+                .entry(request.stream_id.clone())
                 .or_insert_with(|| Stream {
                     base,
                     records: vec![],
@@ -264,30 +267,30 @@ impl StreamStore for MemoryStore {
         })
     }
 
-    fn append_records(
-        &self,
-        request: AppendRecordsRequest,
-        request_id: String,
-    ) -> BoxFuture<'_, Result<AppendRecordsResponse, AppendError>> {
+    fn append_records<'a>(
+        &'a self,
+        request: &'a AppendRecordsRequest,
+        request_id: &'a str,
+    ) -> BoxFuture<'a, Result<AppendRecordsResponse, AppendError>> {
         Box::pin(async move {
-            let arrived = Request::Append(request.clone(), request_id.clone());
+            let arrived = Request::Append(request.clone(), request_id.to_string());
             self.arrive(Op::Append, arrived).await?;
             let appended = self.state.lock().append(request, request_id);
             self.answer(Op::Append, appended)
         })
     }
 
-    fn read_records(
-        &self,
-        _: ReadRecordsRequest,
-    ) -> BoxFuture<'_, Result<ReadRecordsResponse, ReadError>> {
+    fn read_records<'a>(
+        &'a self,
+        _: &'a ReadRecordsRequest,
+    ) -> BoxFuture<'a, Result<ReadRecordsResponse, ReadError>> {
         unimplemented!("No test reads this Store")
     }
 
-    fn describe_stream(
-        &self,
-        _: DescribeStreamRequest,
-    ) -> BoxFuture<'_, Result<DescribeStreamResponse, DescribeError>> {
+    fn describe_stream<'a>(
+        &'a self,
+        _: &'a DescribeStreamRequest,
+    ) -> BoxFuture<'a, Result<DescribeStreamResponse, DescribeError>> {
         unimplemented!("No test describes a Stream of this Store")
     }
 }
