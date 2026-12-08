@@ -1124,6 +1124,15 @@ struct WorkflowTaskInfo {
     wf_id: String,
 }
 
+/// What kind of work a poll delivers. A legacy query isn't a Workflow Task: it may apply History,
+/// but it must not start Store calls or deliver live results.
+#[derive(Clone, Copy, Debug)]
+enum PollKind<'a> {
+    /// The Workflow Task the poll opens.
+    Task(&'a WorkflowTaskInfo),
+    LegacyQuery,
+}
+
 /// Everything needed to tell the server a workflow task failed. Every path that fails a WFT
 /// must produce one of these via [FailedActivationWFTReport::new] and feed it to
 /// [Workflows::handle_activation_failed].

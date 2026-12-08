@@ -9,10 +9,10 @@ use crate::{
             ActivationAction, ActivationCompleteOutcome, ActivationCompleteResult,
             ActivationOrAuto, BufferedTasks, EvictionRequestResult, FailedActivationWFTReport,
             HeartbeatTimeoutMsg, HistoryUpdate, LocalActivityRequestSink, LocalResolution,
-            NextPageReq, OutstandingActivation, OutstandingTask, PermittedWFT, PreparedWFT,
-            RequestEvictMsg, RunBasics, ServerCommandsWithWorkflowInfo, TaskStorageMetrics,
-            WFCommand, WFCommandVariant, WFMachinesError, WFT_HEARTBEAT_TIMEOUT_FRACTION,
-            WFTReportStatus, WftFailureKind, WorkflowTaskInfo,
+            NextPageReq, OutstandingActivation, OutstandingTask, PermittedWFT, PollKind,
+            PreparedWFT, RequestEvictMsg, RunBasics, ServerCommandsWithWorkflowInfo,
+            TaskStorageMetrics, WFCommand, WFCommandVariant, WFMachinesError,
+            WFT_HEARTBEAT_TIMEOUT_FRACTION, WFTReportStatus, WftFailureKind, WorkflowTaskInfo,
             history_update::HistoryPaginator,
             machines::WorkflowMachines,
             streams::{RunStreams, Streams, is_stream_marker},
@@ -259,13 +259,14 @@ impl ManagedRun {
         if has_history_update && is_incremental {
             self.metrics.sticky_cache_hit();
         }
-        let live_task = self.wft.as_ref().filter(|_| !was_legacy_query);
-        let activation = self.wfm.new_work_from_server(
-            work.update,
-            work.messages,
-            was_legacy_query,
-            live_task.map(|task| &task.info),
-        )?;
+        let poll = if was_legacy_query {
+            PollKind::LegacyQuery
+        } else {
+            PollKind::Task(&self.wft.as_ref().expect("set above").info)
+        };
+        let activation = self
+            .wfm
+            .new_work_from_server(work.update, work.messages, poll)?;
         if !has_history_update && activation.jobs.is_empty() {
             return Err(RunUpdateErr {
                 source: crate::worker::workflow::fatal!(
@@ -1706,15 +1707,14 @@ impl WorkflowManager {
         &mut self,
         update: HistoryUpdate,
         messages: Vec<IncomingProtocolMessage>,
-        preparing_legacy_query: bool,
-        live_task: Option<&WorkflowTaskInfo>,
+        poll: PollKind<'_>,
     ) -> Result<WorkflowActivation> {
         // A legacy query task is not a WFT: results waiting for the next WFT must not reach lang
         // in the query pass, or lang would receive them before that WFT's events, unlike replay.
         let has_history_update = update.is_real();
-        let is_legacy_query_task = preparing_legacy_query && update.wft_started_id == 0;
-        self.machines
-            .new_work_from_server(update, messages, preparing_legacy_query, live_task)?;
+        let is_legacy_query_task =
+            matches!(poll, PollKind::LegacyQuery) && update.wft_started_id == 0;
+        self.machines.new_work_from_server(update, messages, poll)?;
         if has_history_update && !is_legacy_query_task {
             self.awaiting_next_wft = false;
             self.apply_deferred_local_resolutions()?;
@@ -2237,7 +2237,8 @@ mod tests {
             worker::{
                 LocalActRequest, LocalActivityExecutionResult, LocalActivityResolution,
                 workflow::{
-                    LocalResolution, RunBasics, WFCommand, WFCommandVariant, WFMachinesError,
+                    HistoryUpdate, LocalResolution, PollKind, RunBasics, WFCommand,
+                    WFCommandVariant, WFMachinesError, WorkflowTaskInfo,
                 },
             },
         };
@@ -2246,6 +2247,7 @@ mod tests {
         use rstest::rstest;
         use std::{collections::BTreeMap, time::Duration};
         use temporalio_common::protos::{
+            TaskToken,
             coresdk::{
                 AsJsonPayloadExt,
                 activity_result::{ActivityResolution, Success, activity_resolution},
@@ -2363,6 +2365,18 @@ mod tests {
                     }
                 }
                 commands
+            }
+        }
+
+        /// The Workflow Task that a poll carrying `update` opens.
+        fn task_info_of(update: &HistoryUpdate) -> WorkflowTaskInfo {
+            WorkflowTaskInfo {
+                task_token: TaskToken::from(vec![]),
+                attempt: 1,
+                started_event_id: update.wft_started_id,
+                started_time: None,
+                previous_started_event_id: update.previous_wft_started_id,
+                wf_id: "fanout".to_owned(),
             }
         }
 
@@ -2506,15 +2520,16 @@ mod tests {
                 .unwrap()
                 .as_poll_wft_response();
             task.add_update_request("update", task.started_event_id - 1);
+            let update: HistoryUpdate = history.get_full_history_info().unwrap().into();
+            let info = task_info_of(&update);
             let activation = live
                 .new_work_from_server(
-                    history.get_full_history_info().unwrap().into(),
+                    update,
                     task.messages
                         .into_iter()
                         .map(|message| message.try_into().unwrap())
                         .collect(),
-                    false,
-                    None,
+                    PollKind::Task(&info),
                 )
                 .unwrap();
             assert!(activation.jobs.iter().any(|job| {
@@ -2755,8 +2770,10 @@ mod tests {
 
             history.add_we_signaled("start", vec![]);
             history.add_workflow_task_scheduled_and_started();
+            let update: HistoryUpdate = history.get_one_wft(2).unwrap().into();
+            let info = task_info_of(&update);
             let activation = live
-                .new_work_from_server(history.get_one_wft(2).unwrap().into(), vec![], false, None)
+                .new_work_from_server(update, vec![], PollKind::Task(&info))
                 .unwrap();
             assert_matches!(activation.jobs[0].variant, Some(Variant::SignalWorkflow(_)));
             let mut workflow = FanoutWorkflow::default();
@@ -2771,15 +2788,16 @@ mod tests {
                     .new_work_from_server(
                         history.get_one_wft(3).unwrap().into(),
                         vec![],
-                        true,
-                        None,
+                        PollKind::LegacyQuery,
                     )
                     .unwrap();
                 assert!(activation.jobs.is_empty());
                 live.push_commands_and_iterate(vec![]).unwrap();
             }
+            let update: HistoryUpdate = history.get_one_wft(3).unwrap().into();
+            let info = task_info_of(&update);
             let activation = live
-                .new_work_from_server(history.get_one_wft(3).unwrap().into(), vec![], false, None)
+                .new_work_from_server(update, vec![], PollKind::Task(&info))
                 .unwrap();
             assert!(activation.jobs.is_empty());
             assert!(!live.awaiting_activation_completion);
@@ -3049,13 +3067,10 @@ mod tests {
                         }
                         history.add_workflow_task_scheduled_and_started();
                         wft_number += 1;
+                        let update: HistoryUpdate = history.get_one_wft(wft_number).unwrap().into();
+                        let info = task_info_of(&update);
                         let activation = live
-                            .new_work_from_server(
-                                history.get_one_wft(wft_number).unwrap().into(),
-                                vec![],
-                                false,
-                                None,
-                            )
+                            .new_work_from_server(update, vec![], PollKind::Task(&info))
                             .unwrap();
                         if activation.jobs.is_empty() {
                             continue;

@@ -28,8 +28,8 @@ use crate::{
         ExecutingLAId, LocalActRequest, LocalActivityExecutionResult, LocalActivityResolution,
         workflow::{
             CommandAnnotations, CommandID, DrivenWorkflow, HistoryUpdate, InternalFlagsRef,
-            LocalResolution, OutgoingJob, ProtoCommandExt, RunBasics, WFCommand, WFCommandVariant,
-            WFMachinesError, WorkflowStartedInfo, WorkflowTaskInfo,
+            LocalResolution, OutgoingJob, PollKind, ProtoCommandExt, RunBasics, WFCommand,
+            WFCommandVariant, WFMachinesError, WorkflowStartedInfo,
             activation_order::{ActivationOrder, LocalResultSlot},
             fatal,
             history_update::NextWFT,
@@ -403,19 +403,20 @@ impl WorkflowMachines {
             .and_then(|(st, et)| et.duration_since(st).ok())
     }
 
-    /// Must be called for every poll. `live_task` is the Workflow Task the poll opens, or `None`
-    /// for a legacy query, which may apply history but must not start Store calls or deliver live
-    /// results. If `update` carries no history, this only opens the task.
+    /// Must be called for every poll. If `update` carries no history, this does nothing else.
     pub(crate) fn new_work_from_server(
         &mut self,
         update: HistoryUpdate,
         protocol_messages: Vec<IncomingProtocolMessage>,
-        preparing_legacy_query: bool,
-        live_task: Option<&WorkflowTaskInfo>,
+        poll: PollKind<'_>,
     ) -> Result<()> {
-        if let Some(task) = live_task {
-            self.streams.set_task(TaskState::Open(task.into()));
-        }
+        let preparing_legacy_query = match poll {
+            PollKind::Task(task) => {
+                self.streams.set_task(TaskState::Open(task.into()));
+                false
+            }
+            PollKind::LegacyQuery => true,
+        };
         if !update.is_real() {
             return Ok(());
         }
