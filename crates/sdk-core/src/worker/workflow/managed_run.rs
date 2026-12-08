@@ -14,8 +14,8 @@ use crate::{
             WFCommand, WFCommandVariant, WFMachinesError, WFT_HEARTBEAT_TIMEOUT_FRACTION,
             WFTReportStatus, WftFailureKind, WorkflowTaskInfo,
             history_update::HistoryPaginator,
-            machines::{MachinesWFTResponseContent, WorkflowMachines},
-            streams::{RunStreams, Streams, TaskState, is_stream_marker},
+            machines::WorkflowMachines,
+            streams::{RunStreams, Streams, is_stream_marker},
         },
     },
 };
@@ -234,12 +234,6 @@ impl ManagedRun {
         }
 
         self.paginator = Some(pwft.paginator);
-        // A legacy query isn't a Workflow Task, so it must not start Stream calls or deliver the
-        // results of live ones.
-        if !was_legacy_query {
-            let task = TaskState::Open((&wft_info).into());
-            self.wfm.machines.streams.set_task(task);
-        }
         self.wft = Some(OutstandingTask {
             info: wft_info,
             pending_queries,
@@ -261,28 +255,27 @@ impl ManagedRun {
             }));
         }
 
-        // The update field is only populated in the event we hit the cache
-        let activation = if work.update.is_real() {
-            if is_incremental {
-                self.metrics.sticky_cache_hit();
-            }
-            self.wfm
-                .new_work_from_server(work.update, work.messages, was_legacy_query)?
-        } else {
-            let r = self.wfm.get_next_activation()?;
-            if r.jobs.is_empty() {
-                return Err(RunUpdateErr {
-                    source: crate::worker::workflow::fatal!(
-                        "Machines created for {} with no jobs",
-                        self.wfm.machines.run_id
-                    ),
-                    complete_resp_chan: None,
-                });
-            }
-            r
-        };
-        self.stream_manager
-            .dispatch(self.wfm.machines.streams.take_requests());
+        let has_history_update = work.update.is_real();
+        if has_history_update && is_incremental {
+            self.metrics.sticky_cache_hit();
+        }
+        let live_task = self.wft.as_ref().filter(|_| !was_legacy_query);
+        let activation = self.wfm.new_work_from_server(
+            work.update,
+            work.messages,
+            was_legacy_query,
+            live_task.map(|task| &task.info),
+        )?;
+        if !has_history_update && activation.jobs.is_empty() {
+            return Err(RunUpdateErr {
+                source: crate::worker::workflow::fatal!(
+                    "Machines created for {} with no jobs",
+                    self.wfm.machines.run_id
+                ),
+                complete_resp_chan: None,
+            });
+        }
+        self.dispatch_store_requests();
 
         if activation.jobs.is_empty() {
             if self.wfm.machines.outstanding_local_work() > 0 {
@@ -842,8 +835,7 @@ impl ManagedRun {
             let mut new_local_acts = self.wfm.drain_queued_local_activities();
             self.stamp_dispatching_task(&mut new_local_acts);
             self.sink_la_requests(new_local_acts)?;
-            self.stream_manager
-                .dispatch(self.wfm.machines.streams.take_requests());
+            self.dispatch_store_requests();
 
             if self.wfm.machines.outstanding_local_work() == 0 {
                 Ok(None)
@@ -955,8 +947,7 @@ impl ManagedRun {
             return self._check_more_activations();
         }
         self.wfm.notify_of_local_result(res)?;
-        self.stream_manager
-            .dispatch(self.wfm.machines.streams.take_requests());
+        self.dispatch_store_requests();
         if self.activation.is_none() {
             self._check_more_activations()
         } else {
@@ -1066,7 +1057,7 @@ impl ManagedRun {
         // A run with a legacy query must still answer it before eviction, and a broken run
         // wouldn't hand the query to lang.
         if !self.pending_work_is_legacy_query() {
-            self.wfm.machines.streams.stop();
+            self.wfm.machines.abandon_stale_stream_work();
             self.stream_manager.cancel();
             // If the run went on, the machines would fail its Workflow Task at the recorded Stream
             // results.
@@ -1112,7 +1103,7 @@ impl ManagedRun {
                     "Eviction requested while local activities are still in flight; local activities when using max_cached_workflows=0 are cancelled and will be re-executed on replay"
                 );
             }
-            let outstanding_stream_calls = self.wfm.machines.streams.outstanding();
+            let outstanding_stream_calls = self.wfm.machines.outstanding_stream_call_count();
             if outstanding_stream_calls > 0 && self.config.max_cached_workflows == 0 {
                 warn!(
                     run_id=%info.run_id,
@@ -1338,16 +1329,13 @@ impl ManagedRun {
     ) -> FulfillableActivationComplete {
         let outstanding_las = self.wfm.machines.outstanding_local_activity_count() > 0;
         let workflow_id = self.wfm.machines.workflow_id.clone();
-        let can_report_eviction =
-            data.activation_was_eviction && self.wft.is_some() && !self.am_broken;
-        // An evicted run that's waiting on a Stream call completes its Workflow Task so the task
-        // doesn't time out.
-        let stream_calls_open = self.wfm.machines.streams.needs_next_task();
-        let mut machines_wft_response = self.wfm.prepare_for_wft_response();
-        let eviction_has_output = can_report_eviction
-            && (machines_wft_response.commands().peek().is_some()
-                || machines_wft_response.has_messages()
-                || stream_calls_open);
+        let broken_eviction = data.activation_was_eviction && self.am_broken;
+        let preview = self.wfm.machines.preview_wft_response();
+        let replaying = preview.replaying;
+        let eviction_has_output = data.activation_was_eviction
+            && self.wft.is_some()
+            && !broken_eviction
+            && preview.has_output();
 
         let query_responses = data.query_responses;
         let has_query_responses = !query_responses.is_empty();
@@ -1356,28 +1344,35 @@ impl ManagedRun {
         // like LAs that remain outstanding across a workflow-task heartbeat.
         let mut force_new_wft = due_to_heartbeat_timeout
             || (eviction_has_output && outstanding_las)
-            || stream_calls_open;
+            || preview.needs_replacement_task;
 
         // We only actually want to send commands back to the server if there are no more pending
         // activations and we are caught up on replay. We don't want to complete a wft if we already
         // saw the final event in the workflow, or if we are playing back for the express purpose of
         // fulfilling a query. Eviction only reports output buffered by prior normal activations.
-        let should_respond = !(machines_wft_response.activation_needed
-            || (machines_wft_response.replaying && !data.is_forced_failure)
+        let should_respond = !(preview.activation_needed
+            || (replaying && !data.is_forced_failure)
             || is_query_playback
             || (data.activation_was_eviction && !eviction_has_output)
-            || machines_wft_response.have_seen_terminal_event);
+            || preview.have_seen_terminal_event);
         // LA results arriving while lang answers queries wait for the next WFT, but commands sent
         // with the query responses can still resolve an LA here (ex: a try-cancel of a running LA,
         // which resolves synchronously in Core). If so, force a new task, as otherwise once we tell
         // lang about the LA resolution there wouldn't be any task to reply to with the result of
         // iterating the workflow.
-        if has_query_responses && machines_wft_response.have_pending_la_resolutions {
+        if has_query_responses && preview.have_pending_la_resolutions {
             force_new_wft = true;
         }
 
         let mut evict_after_report = false;
-        let outcome = if should_respond || has_query_responses {
+        // Broken evictions should never pass `should_respond` or have query responses. Don't
+        // commit buffered output even if those invariants regress.
+        let outcome = if broken_eviction {
+            if should_respond || has_query_responses {
+                dbg_panic!("Attempted to report a successful completion for a broken evicted run");
+            }
+            ActivationCompleteOutcome::DoNothing
+        } else if should_respond || has_query_responses {
             // The server may discard a completion that only rejects updates, without persisting it
             // or reporting a reset point when it is for the first task (ex: an update rejected
             // during a start delay). On the first task, workflow initialization still ran, so the
@@ -1387,28 +1382,21 @@ impl ManagedRun {
                     .wft
                     .as_ref()
                     .is_some_and(|t| t.info.previous_started_event_id == 0)
-                && machines_wft_response.only_rejects_updates();
-            // Broken evictions cannot pass should_respond or contain query responses. Keep this
-            // fallback to avoid sending buffered output if those invariants regress.
-            let (commands, messages) = if self.am_broken && data.activation_was_eviction {
-                dbg_panic!("Attempted to report a successful completion for a broken evicted run");
-                (vec![], vec![])
-            } else {
-                machines_wft_response.end_stream_calls_of_task();
-                let mut commands: Vec<_> = machines_wft_response.commands().collect();
-                // The server already has the replayed task that lang's queued commands came from,
-                // so sending them again would repeat or contradict its history. Core pushes the
-                // forced FailWorkflow after anything lang queued.
-                if data.is_forced_failure
-                    && machines_wft_response.replaying
-                    && let Some(fail_ix) = commands
-                        .iter()
-                        .rposition(|c| c.command_type() == CommandType::FailWorkflowExecution)
-                {
-                    commands = vec![commands.swap_remove(fail_ix)];
-                }
-                (commands, machines_wft_response.messages())
-            };
+                && preview.only_rejects_updates();
+            let committed = preview.commit();
+            self.wfm.hold_local_resolutions_until_next_wft();
+            let mut commands = committed.commands;
+            // The server already has the replayed task that lang's queued commands came from,
+            // so sending them again would repeat or contradict its history. Core pushes the
+            // forced FailWorkflow after anything lang queued.
+            if data.is_forced_failure
+                && replaying
+                && let Some(fail_ix) = commands
+                    .iter()
+                    .rposition(|c| c.command_type() == CommandType::FailWorkflowExecution)
+            {
+                commands = vec![commands.swap_remove(fail_ix)];
+            }
 
             let attempt = self.wft.as_ref().map(|t| t.info.attempt).unwrap_or(1);
             ActivationCompleteOutcome::ReportWFTSuccess(ServerCommandsWithWorkflowInfo {
@@ -1417,9 +1405,9 @@ impl ManagedRun {
                 action: ActivationAction::WftComplete {
                     force_new_wft,
                     commands,
-                    messages,
+                    messages: committed.messages,
                     query_responses,
-                    sdk_metadata: machines_wft_response.metadata_for_complete(),
+                    sdk_metadata: committed.sdk_metadata,
                     versioning_behavior: data.versioning_behavior,
                     attempt,
                 },
@@ -1428,11 +1416,6 @@ impl ManagedRun {
         } else {
             ActivationCompleteOutcome::DoNothing
         };
-        let replaying = machines_wft_response.replaying;
-        if matches!(outcome, ActivationCompleteOutcome::ReportWFTSuccess(_)) {
-            self.wfm.hold_local_resolutions_until_next_wft();
-            self.wfm.machines.streams.set_task(TaskState::NoTask);
-        }
         if evict_after_report {
             // The activation is still outstanding, so the eviction is only issued once the
             // completion has been reported.
@@ -1506,6 +1489,11 @@ impl ManagedRun {
                 .notify_of_local_result(LocalResolution::LocalActivity(resolution))?;
         }
         Ok(())
+    }
+
+    fn dispatch_store_requests(&mut self) {
+        self.stream_manager
+            .dispatch(self.wfm.machines.drain_store_requests());
     }
 
     fn reply_to_complete(
@@ -1717,13 +1705,15 @@ impl WorkflowManager {
         update: HistoryUpdate,
         messages: Vec<IncomingProtocolMessage>,
         preparing_legacy_query: bool,
+        live_task: Option<&WorkflowTaskInfo>,
     ) -> Result<WorkflowActivation> {
         // A legacy query task is not a WFT: results waiting for the next WFT must not reach lang
         // in the query pass, or lang would receive them before that WFT's events, unlike replay.
+        let has_history_update = update.is_real();
         let is_legacy_query_task = preparing_legacy_query && update.wft_started_id == 0;
         self.machines
-            .new_work_from_server(update, messages, preparing_legacy_query)?;
-        if !is_legacy_query_task {
+            .new_work_from_server(update, messages, preparing_legacy_query, live_task)?;
+        if has_history_update && !is_legacy_query_task {
             self.awaiting_next_wft = false;
             self.apply_deferred_local_resolutions()?;
         }
@@ -1791,12 +1781,6 @@ impl WorkflowManager {
             }
         }
         Ok(())
-    }
-
-    /// Must be called when we're ready to respond to a WFT after handling catching up on replay
-    /// and handling all activation completions from lang.
-    fn prepare_for_wft_response(&mut self) -> MachinesWFTResponseContent<'_> {
-        self.machines.prepare_for_wft_response()
     }
 
     /// Remove and return all queued local activities. Once this is called, they need to be
@@ -2462,7 +2446,7 @@ mod tests {
                 )
             );
             live.push_commands_and_iterate(vec![]).unwrap();
-            record_wft_completion(&mut history, &live);
+            record_wft_completion(&mut history, &mut live);
             history.add_workflow_task_scheduled_and_started();
 
             let mut replay = manager(&history);
@@ -2527,6 +2511,7 @@ mod tests {
                         .map(|message| message.try_into().unwrap())
                         .collect(),
                     false,
+                    None,
                 )
                 .unwrap();
             assert!(activation.jobs.iter().any(|job| {
@@ -2658,7 +2643,7 @@ mod tests {
 
                 let mut history = start.clone();
                 history.add_workflow_task_completed();
-                for command in live.machines.get_commands() {
+                for command in live.machines.take_commands_for_report() {
                     match command.attributes.unwrap() {
                         command::Attributes::RecordMarkerCommandAttributes(mut marker) => {
                             if legacy {
@@ -2768,7 +2753,7 @@ mod tests {
             history.add_we_signaled("start", vec![]);
             history.add_workflow_task_scheduled_and_started();
             let activation = live
-                .new_work_from_server(history.get_one_wft(2).unwrap().into(), vec![], false)
+                .new_work_from_server(history.get_one_wft(2).unwrap().into(), vec![], false, None)
                 .unwrap();
             assert_matches!(activation.jobs[0].variant, Some(Variant::SignalWorkflow(_)));
             let mut workflow = FanoutWorkflow::default();
@@ -2780,13 +2765,18 @@ mod tests {
             history.add_workflow_task_scheduled_and_started();
             if legacy_query_before_heartbeat {
                 let activation = live
-                    .new_work_from_server(history.get_one_wft(3).unwrap().into(), vec![], true)
+                    .new_work_from_server(
+                        history.get_one_wft(3).unwrap().into(),
+                        vec![],
+                        true,
+                        None,
+                    )
                     .unwrap();
                 assert!(activation.jobs.is_empty());
                 live.push_commands_and_iterate(vec![]).unwrap();
             }
             let activation = live
-                .new_work_from_server(history.get_one_wft(3).unwrap().into(), vec![], false)
+                .new_work_from_server(history.get_one_wft(3).unwrap().into(), vec![], false, None)
                 .unwrap();
             assert!(activation.jobs.is_empty());
             assert!(!live.awaiting_activation_completion);
@@ -2811,7 +2801,7 @@ mod tests {
 
             history.add_workflow_task_completed();
             let completed_event_id = history.current_event_id();
-            for command in live.machines.get_commands() {
+            for command in live.machines.take_commands_for_report() {
                 let command::Attributes::RecordMarkerCommandAttributes(marker) =
                     command.attributes.unwrap()
                 else {
@@ -3045,7 +3035,7 @@ mod tests {
                         live.get_next_activation().unwrap()
                     }
                     Step::CompleteWft => {
-                        record_wft_completion(&mut history, &live);
+                        record_wft_completion(&mut history, &mut live);
                         live.hold_local_resolutions_until_next_wft();
                         continue;
                     }
@@ -3060,6 +3050,7 @@ mod tests {
                                 history.get_one_wft(wft_number).unwrap().into(),
                                 vec![],
                                 false,
+                                None,
                             )
                             .unwrap();
                         if activation.jobs.is_empty() {
@@ -3076,7 +3067,7 @@ mod tests {
                     .unwrap();
                 live_activations.push(jobs);
             }
-            record_wft_completion(&mut history, &live);
+            record_wft_completion(&mut history, &mut live);
 
             let replay_activations = replay(&history, |activation| {
                 respond(on_first_result, &job_names(activation))
@@ -3212,7 +3203,7 @@ mod tests {
                         .unwrap();
                     live_activations.push(jobs);
                 }
-                record_wft_completion(&mut history, &live);
+                record_wft_completion(&mut history, &mut live);
                 assert!(live.machines.workflow_is_finished(), "{name}");
 
                 let replay_activations = replay(&history, |activation| {
@@ -3311,10 +3302,10 @@ mod tests {
             .unwrap();
         }
 
-        fn record_wft_completion(history: &mut TestHistoryBuilder, live: &WorkflowManager) {
+        fn record_wft_completion(history: &mut TestHistoryBuilder, live: &mut WorkflowManager) {
             history.add_workflow_task_completed();
             let wft_completed_id = history.current_event_id();
-            for command in live.machines.get_commands() {
+            for command in live.machines.take_commands_for_report() {
                 match command.attributes.unwrap() {
                     command::Attributes::RecordMarkerCommandAttributes(marker) => {
                         history.add(MarkerRecordedEventAttributes {
