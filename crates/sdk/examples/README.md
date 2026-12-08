@@ -31,6 +31,7 @@ See each example's README for details and expected output.
 
 - [Hello World](hello_world/) — Basic workflow that calls a single activity
 - [Hello Nexus](hello_nexus/) — Call synchronous and workflow-backed Nexus operations across namespaces
+- [Standalone Nexus Operations](standalone_nexus/) — Run Nexus operations directly from a client, then list and count them
 - [Activity Heartbeating](activity_heartbeating/) — Long-running activity with heartbeating and resume-on-retry
 - [Activity Inbound Interceptor](activity_interceptor/) — Wrapping inbound activity execution and inspecting typed inputs/outputs
 - [Standalone Activities](standalone_activities/) — Activities started directly from a client, without a workflow
