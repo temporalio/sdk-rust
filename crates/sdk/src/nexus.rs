@@ -255,10 +255,16 @@ impl TemporalNexusClient {
         let token =
             WorkflowOperationToken::new(self.client.namespace(), options.workflow_id.clone())
                 .encode_token();
-        let links = workflow_event_links_from_nexus(&self.request.links)
+        let links = caller_links_from_nexus(&self.request.links)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| TemporalOperationError::handler("BAD_REQUEST", error, false))?;
-        options.links.extend(links.clone());
+        // Older servers accept only workflow-event links at the top level of a start request.
+        options.links.extend(
+            links
+                .iter()
+                .filter(|link| matches!(link.variant, Some(link::Variant::WorkflowEvent(_))))
+                .cloned(),
+        );
         if !self.request.callback.is_empty() {
             let mut header = self.request.callback_header.clone();
             // Completion can reach the caller before AsyncSuccess supplies the operation identity.
@@ -290,14 +296,18 @@ impl TemporalNexusClient {
     }
 }
 
-fn workflow_event_links_from_nexus(
-    links: &[proto::Link],
-) -> impl Iterator<Item = anyhow::Result<Link>> {
+fn caller_links_from_nexus(links: &[proto::Link]) -> impl Iterator<Item = anyhow::Result<Link>> {
     let workflow_event_type = link::WorkflowEvent::full_name();
-    links
-        .iter()
-        .filter(move |link| link.r#type == workflow_event_type)
-        .map(proto::workflow_event_link_from_nexus)
+    let nexus_operation_type = link::NexusOperation::full_name();
+    links.iter().filter_map(move |link| {
+        if link.r#type == workflow_event_type {
+            Some(proto::workflow_event_link_from_nexus(link))
+        } else if link.r#type == nexus_operation_type {
+            Some(proto::nexus_operation_link_from_nexus(link))
+        } else {
+            None
+        }
+    })
 }
 
 fn workflow_event_link_to_nexus(link: Link) -> Result<Option<proto::Link>, TemporalOperationError> {
@@ -486,7 +496,7 @@ impl<S: NexusService> NexusServiceHandler<S> {
                             payload,
                         )
                         .map_err(TemporalOperationError::input_conversion_error)?;
-                    let request_links = workflow_event_links_from_nexus(&client.request.links)
+                    let request_links = caller_links_from_nexus(&client.request.links)
                         .filter_map(|link| match link {
                             Ok(link) => Some(link),
                             Err(error) => {
@@ -503,6 +513,7 @@ impl<S: NexusService> NexusServiceHandler<S> {
                     } = client;
                     let result = temporalio_client::__internal::scope_nexus_links(
                         client,
+                        request.request_id.clone(),
                         request_links,
                         outbound_links.clone(),
                         |client| {
@@ -1407,7 +1418,16 @@ mod tests {
                     let workflow_id = request.workflow_execution.unwrap().workflow_id;
                     if workflow_id == "unscoped-client" {
                         assert!(request.links.is_empty());
+                        uuid::Uuid::parse_str(&request.request_id).unwrap();
                     } else {
+                        assert_eq!(
+                            request.request_id.as_str(),
+                            if request.signal_name == "first" {
+                                &workflow_id
+                            } else {
+                                &request.signal_name
+                            }
+                        );
                         let caller_link = |reference| Link {
                             variant: Some(link::Variant::WorkflowEvent(link::WorkflowEvent {
                                 namespace: "test".to_owned(),
@@ -1441,7 +1461,7 @@ mod tests {
                             run_id: "signal-run".to_owned(),
                             reference: Some(link::workflow_event::Reference::RequestIdRef(
                                 link::workflow_event::RequestIdReference {
-                                    request_id: request.signal_name,
+                                    request_id: request.request_id,
                                     event_type: EventType::WorkflowExecutionSignaled as i32,
                                 },
                             )),
@@ -1484,14 +1504,27 @@ mod tests {
                                 )
                                 .await?;
                             let signal = async move {
-                                for signal in ["first", "second", "no-backlink"] {
-                                    handle
-                                        .signal(
-                                            UntypedSignal::new(signal),
-                                            RawValue::empty(),
-                                            Default::default(),
-                                        )
-                                        .await?;
+                                let send = |signal, options| {
+                                    handle.signal(
+                                        UntypedSignal::new(signal),
+                                        RawValue::empty(),
+                                        options,
+                                    )
+                                };
+                                send("first", Default::default()).await?;
+                                assert!(matches!(
+                                    send("requires-explicit-id", Default::default()).await,
+                                    Err(WorkflowInteractionError::NexusSignalRequestIdAlreadyUsed)
+                                ));
+                                barrier.wait().await;
+                                for signal in ["second", "no-backlink"] {
+                                    send(
+                                        signal,
+                                        temporalio_client::WorkflowSignalOptions::builder()
+                                            .request_id(signal.to_owned())
+                                            .build(),
+                                    )
+                                    .await?;
                                     barrier.wait().await;
                                 }
                                 Ok::<_, WorkflowInteractionError>(())
@@ -1574,7 +1607,7 @@ mod tests {
                 };
                 assert_eq!(
                     links,
-                    ["first", "second"].map(|signal| proto::Link {
+                    [mode, "second"].map(|signal| proto::Link {
                         url: format!("temporal:///namespaces/test/workflows/{mode}/signal-run/history?requestID={signal}&eventType=WorkflowExecutionSignaled&referenceType=RequestIdReference"),
                         r#type: link_type.clone(),
                     }),

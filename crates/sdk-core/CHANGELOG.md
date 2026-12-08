@@ -36,17 +36,42 @@ relevant information.
 
 ## Unreleased
 
+## [0.13.0] - 2026-12-07
+
 ### Added
 * [lang-internal] The experimental `temporalio-streams` crate provides the `StreamStore` trait,
   a validating `StreamRuntime` and `StoreLimits` for checking batches before dispatch.
+* [lang-internal] Activity task `Start.scheduled_event_id` identifies the Workflow's
+  `ActivityTaskScheduled` event. Local and standalone Activities report zero, as does a
+  Workflow Activity whose task token has no valid event ID.
 
 ### Changed
+* TLS now uses AWS-LC and prefers `X25519MLKEM768` hybrid post-quantum key exchange, with
+  classical fallback for compatibility. Building an SDK's native bridge from source requires a
+  native C/C++ toolchain; prebuilt SDK packages do not require these build tools.
+* [lang-internal] Removed the `tls-ring` Cargo feature. AWS-LC is always enabled, including builds
+  without default features; `tls-aws-lc` remains accepted as a compatibility no-op.
+* [lang-internal] Removed `temporalio_common::telemetry::ensure_default_crypto_provider`;
+  SDK TLS clients no longer need process-wide provider initialization.
 * The error logged when worker shutdown times out waiting for slots to be released now names the
   task queue and how many workflow, activity, and local activity slots were still held.
+* [lang-internal] A Local Activity's `DoBackoff` resolution has a `local_activity_origin`. When
+  lang schedules the attempt after the backoff timer, it must pass that origin as
+  `ScheduleLocalActivity.local_activity_origin`, so every attempt keeps the origin of the first
+  one. Activity tasks report it in `Start.local_activity_origin`.
+* New Core workflow compatibility flags become eligible for automatic adoption at their target
+  Core release, normally the next minor release after introduction. Patch releases do not advance
+  eligibility. New flags are recorded only when a workflow adopts the behavior they control.
+  Build-time opt-ins still apply, and replay honors flags already recorded in history.
 
 ### Fixed
+* Task polls now measure the 60-second grace for non-retryable errors from the first such error,
+  not from the start of the poll. An error ending a long poll no longer stops the worker at once.
+
 * A failed History fetch for an uncached legacy query no longer sends its token to the Workflow
   Task failure RPC, which the server rejects.
+* Avoid an extra task poll when shutdown races with a task slot becoming available.
+
 * Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,
   matching live execution.
 * A cancellation request for an already terminated Child Workflow no longer fails the parent Workflow Task.
@@ -139,6 +164,10 @@ relevant information.
   name the run's last completed workflow task, and `failed_tasks`, the started event ids of the
   run's last 100 failed or timed out workflow tasks. Retries that Core runs locally keep the
   value. Core leaves it unset for other activities.
+
+### Fixed
+* Cancelling a child workflow after it has continued-as-new now requests cancellation of the child's
+  latest run rather than the original run, so the cancellation takes effect.
 
 ### Security
 * Ephemeral server downloads now use `zip` 9.0 for ZIP extraction, replacing the 8.x dependency

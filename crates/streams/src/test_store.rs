@@ -126,13 +126,9 @@ pub(crate) fn workflow(workflow_task_id: i64, attempt: Option<WorkflowTaskAttemp
     }))
 }
 
-pub(crate) fn local_activity(
-    workflow_task_id: i64,
-    task: WorkflowTaskAttempt,
-    attempt_number: i32,
-) -> Producer {
+pub(crate) fn local_activity(seq: u32, task: WorkflowTaskAttempt, attempt_number: i32) -> Producer {
     producer(Kind::LocalActivity(LocalActivityProducer {
-        workflow_task_id,
+        seq,
         attempt: Some(LocalActivityAttempt {
             task: Some(task),
             attempt: attempt_number,

@@ -1,5 +1,7 @@
 #[cfg(feature = "experimental")]
-use crate::__internal::{capture_nexus_response_link, forward_nexus_request_links};
+use crate::__internal::{
+    capture_nexus_response_link, current_nexus_links, forward_nexus_request_links,
+};
 use crate::{
     CancelWorkflowInput, DescribeWorkflowInput, DescribeWorkflowOutput,
     FetchWorkflowHistoryPageInput, FetchWorkflowHistoryPageOutput, HistoryEventFilterType,
@@ -794,6 +796,22 @@ where
                             .codec()
                             .encode(&context_data, unencoded_payloads?)
                             .await?;
+                        #[cfg(feature = "experimental")]
+                        let nexus = if options.request_id.is_none() {
+                            current_nexus_links(&client)
+                        } else {
+                            None
+                        };
+                        #[cfg(feature = "experimental")]
+                        let (request_id, signal_sent) = match nexus.as_ref() {
+                            Some(nexus) => match nexus.signal_request_id().await? {
+                                Some((id, sent)) => (Some(id.to_owned()), Some(sent)),
+                                None => (None, None),
+                            },
+                            None => (options.request_id, None),
+                        };
+                        #[cfg(not(feature = "experimental"))]
+                        let request_id = options.request_id;
                         let mut request = SignalWorkflowExecutionRequest {
                             namespace: client.namespace(),
                             workflow_execution: Some(ProtoWorkflowExecution {
@@ -803,9 +821,7 @@ where
                             signal_name,
                             input: Some(Payloads { payloads }),
                             identity: client.identity(),
-                            request_id: options
-                                .request_id
-                                .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                            request_id: request_id.unwrap_or_else(|| Uuid::new_v4().to_string()),
                             header: options.header,
                             ..Default::default()
                         };
@@ -825,6 +841,10 @@ where
                         let response = WorkflowService::signal_workflow_execution(&mut client, request)
                             .await
                             .map_err(WorkflowInteractionError::from_status)?;
+                        #[cfg(feature = "experimental")]
+                        if let Some(mut signal_sent) = signal_sent {
+                            *signal_sent = true;
+                        }
                         #[cfg(feature = "experimental")]
                         capture_nexus_response_link(&client, response.into_inner().link);
                         #[cfg(not(feature = "experimental"))]

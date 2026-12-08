@@ -11,10 +11,10 @@
 //! An Activity-only Lambda Worker using the normal SDK Activity registration API:
 //!
 //! ```no_run
+//! use temporalio_aws_lambda_worker::LambdaWorker;
 //! use temporalio_common::worker::WorkerDeploymentVersion;
 //! use temporalio_macros::activities;
 //! use temporalio_sdk::activities::{ActivityContext, ActivityError};
-//! use temporalio_sdk_aws_lambda::LambdaWorker;
 //!
 //! struct GreetingActivities;
 //!
@@ -415,7 +415,7 @@ struct LambdaWorkerPlugin {
 
 impl WorkerPlugin for LambdaWorkerPlugin {
     fn name(&self) -> &str {
-        "temporalio-sdk-aws-lambda"
+        "temporalio-aws-lambda-worker"
     }
 
     fn configure_worker_options(&self, options: &mut WorkerOptions) -> Result<(), PluginError> {

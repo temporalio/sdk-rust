@@ -790,6 +790,9 @@ pub struct WorkflowExecuteUpdateOptions {
 #[non_exhaustive]
 pub struct WorkflowSignalOptions {
     /// Request ID for idempotency. If not provided, a UUID will be generated.
+    ///
+    /// A Nexus handler's Temporal client uses the Nexus request ID instead of a UUID
+    /// for its first signal without an explicit ID. Set distinct IDs for additional signals.
     pub request_id: Option<String>,
     /// Headers to include with the signal.
     pub header: Option<Header>,

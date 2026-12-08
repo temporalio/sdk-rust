@@ -37,6 +37,9 @@ jobs:
         with:
           mise-install-args: protoc
 
+      - name: Check for pending changelog fragments
+        run: cargo changelog-check --require-no-fragments
+
       - name: Read release metadata
         id: release
         shell: bash

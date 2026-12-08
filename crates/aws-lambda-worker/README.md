@@ -9,7 +9,7 @@ Activity-only Worker:
 use temporalio_common::worker::WorkerDeploymentVersion;
 use temporalio_macros::activities;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
-use temporalio_sdk_aws_lambda::LambdaWorker;
+use temporalio_aws_lambda_worker::LambdaWorker;
 
 struct GreetingActivities;
 
@@ -41,9 +41,9 @@ and an optional TOML file. File lookup order is `TEMPORAL_CONFIG_FILE`,
 error. `TEMPORAL_TASK_QUEUE` supplies the queue when the initial Worker options have an empty queue.
 Use `client_options` for explicit connection/client options.
 
-TLS uses ring by default. To select AWS-LC instead, disable default features and enable
-`tls-aws-lc`. The selected provider applies to both Temporal connections and the optional
-OpenTelemetry integration.
+TLS uses AWS-LC and prefers the hybrid post-quantum `X25519MLKEM768` key exchange, with
+classical fallback for compatibility. This applies to both Temporal connections and the
+optional OpenTelemetry integration.
 
 ## Versioning and defaults
 
@@ -70,7 +70,7 @@ Worker or Workflow cache is never retained across invocations. The optional asyn
 `configure` callback runs on every invocation and returns modified `LambdaInvocationOptions`:
 
 ```rust,no_run
-# fn configure(builder: temporalio_sdk_aws_lambda::LambdaWorkerBuilder) {
+# fn configure(builder: temporalio_aws_lambda_worker::LambdaWorkerBuilder) {
 let builder = builder.configure(|mut config| async move {
     config.worker_options.task_queue = "payments-task-queue".to_owned();
     Ok(config)
@@ -126,7 +126,7 @@ use std::time::Duration;
 use opentelemetry_otlp::{SpanExporter, WithExportConfig};
 use temporalio_client::Url;
 use temporalio_common::telemetry::OtelCollectorOptions;
-use temporalio_sdk_aws_lambda::otel::LambdaOpenTelemetryOptions;
+use temporalio_aws_lambda_worker::otel::LambdaOpenTelemetryOptions;
 
 # fn options() -> Result<LambdaOpenTelemetryOptions, lambda_runtime::Error> {
 let options = LambdaOpenTelemetryOptions::builder()

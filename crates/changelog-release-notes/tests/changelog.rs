@@ -46,6 +46,14 @@ impl Repo {
 #[test]
 fn publishing_notes_use_completed_release_and_keep_late_fragments_pending() {
     let repo = Repo::new();
+    let release_check = || {
+        Command::new(env!("CARGO_BIN_EXE_changelog-tool"))
+            .args(["check", "--require-no-fragments", "--repo"])
+            .arg(&repo.root)
+            .output()
+            .unwrap()
+    };
+    repo.write("changelog/README.md", "Fragment instructions.\n");
     repo.write(
         "CHANGELOG.md",
         "# Changelog\n\n## [1.0.0] - 2026-01-01\n\nOld.\n",
@@ -64,8 +72,12 @@ fn publishing_notes_use_completed_release_and_keep_late_fragments_pending() {
     )
     .unwrap();
     repo.commit();
+    assert!(release_check().status.success());
     repo.write("changelog/fixed/dancing-duck.md", "A later fix.\n");
     repo.commit();
+    let blocked = release_check();
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("changelog/fixed/dancing-duck.md"));
     let notes =
         published_changelog_release_notes(&repo.root, Path::new("CHANGELOG.md"), "1.1.0", None)
             .unwrap();

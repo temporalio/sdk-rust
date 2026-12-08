@@ -131,6 +131,10 @@ terminals: a worker and a starter that disagree would write payloads where the o
 them. See the [`temporalio-aws-s3driver` README](../../README.md) for the IAM
 permissions the driver needs.
 
+For SSO, export credentials with
+`aws configure export-credentials --profile <profile> --format env` or use a
+`credential_process` profile; direct SSO-profile loading is not supported.
+
 ### Why a codec
 
 External storage works without a codec. Remove `ZlibCodec` and the order list is still offloaded, only

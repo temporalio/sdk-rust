@@ -10,11 +10,11 @@ Install [cargo-lambda](https://www.cargo-lambda.info/) and its build prerequisit
 repository root:
 
 ```sh
-cargo lambda build --release --x86-64 -p temporalio-sdk-aws-lambda \
+cargo lambda build --release --x86-64 -p temporalio-aws-lambda-worker \
   --example aws-lambda-worker --features otel,temporalio-common/vendored-protox \
   --output-format zip
 zip -j target/lambda/aws-lambda-worker/bootstrap.zip \
-  crates/sdk-aws-lambda/examples/otel-collector-config.yaml
+  crates/aws-lambda-worker/examples/otel-collector-config.yaml
 ```
 
 Use the resulting `bootstrap.zip` with the Lambda `provided.al2023` runtime, x86_64 architecture,
@@ -54,7 +54,7 @@ With connection credentials available locally and the deployment routed to this 
 ```sh
 export TEMPORAL_TASK_QUEUE=lambda-greeting
 export WORKFLOW_ID=lambda-greeting-1
-cargo run -p temporalio-sdk-aws-lambda --example aws-lambda-starter --features otel
+cargo run -p temporalio-aws-lambda-worker --example aws-lambda-starter --features otel
 ```
 
 The result should be `Hello, Temporal!`. Check Lambda logs and your collector destination for Worker
