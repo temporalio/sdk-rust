@@ -198,7 +198,6 @@ pub struct TemporalNexusClient {
     client: Client,
     worker_task_queue: String,
     request: proto::StartOperationRequest,
-    outbound_links: Arc<Mutex<Vec<Link>>>,
 }
 
 /// Information about the Nexus request currently being served.
@@ -226,6 +225,10 @@ pub struct NexusInfo {
 
 impl TemporalNexusClient {
     /// Configured Temporal client, including the worker's converters and codecs.
+    ///
+    /// During the handler, [`Client::start_workflow`] and [`Client::signal_with_start_workflow`]
+    /// forward the incoming Nexus links and use the Nexus request ID when present. Only links
+    /// returned by the Temporal server are added to the Nexus response.
     pub fn client(&self) -> &Client {
         &self.client
     }
@@ -262,13 +265,6 @@ impl TemporalNexusClient {
         let links = caller_links_from_nexus(&self.request.links)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| TemporalOperationError::handler("BAD_REQUEST", error, false))?;
-        // Older servers accept only workflow-event links at the top level of a start request.
-        options.links.extend(
-            links
-                .iter()
-                .filter(|link| matches!(link.variant, Some(link::Variant::WorkflowEvent(_))))
-                .cloned(),
-        );
         if !self.request.callback.is_empty() {
             let mut header = self.request.callback_header.clone();
             // Completion can reach the caller before AsyncSuccess supplies the operation identity.
@@ -281,18 +277,7 @@ impl TemporalNexusClient {
                 links,
             });
         }
-        let response_link = temporalio_client::__internal::start_nexus_workflow(
-            &self.client,
-            workflow,
-            input,
-            options,
-            &self.request.request_id,
-        )
-        .await
-        .map_err(TemporalOperationError::from)?;
-        if let Some(link) = response_link {
-            self.outbound_links.lock().push(link);
-        }
+        self.client.start_workflow(workflow, input, options).await?;
         Ok(TemporalOperationResult::Async(TemporalOperationToken {
             token,
             output: PhantomData,
@@ -500,7 +485,8 @@ impl<S: NexusService> NexusServiceHandler<S> {
                             payload,
                         )
                         .map_err(TemporalOperationError::input_conversion_error)?;
-                    let outbound_links = client.outbound_links.clone();
+                    let outbound_links = Arc::new(Mutex::new(Vec::new()));
+                    let handler_links = outbound_links.clone();
                     let input = NexusOperationStartInput {
                         context,
                         input: Box::new(input),
@@ -523,7 +509,7 @@ impl<S: NexusService> NexusServiceHandler<S> {
                                 client.client,
                                 client.request.request_id.clone(),
                                 request_links,
-                                client.outbound_links.clone(),
+                                handler_links,
                                 |scoped_client| {
                                     handler(
                                         input.context,
@@ -1017,7 +1003,6 @@ async fn dispatch(
                     client,
                     worker_task_queue: context.task_queue.to_owned(),
                     request: start,
-                    outbound_links: Arc::default(),
                 },
                 converter,
                 &services.interceptors,

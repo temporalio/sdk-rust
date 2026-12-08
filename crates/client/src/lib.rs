@@ -48,13 +48,10 @@ mod workflow_status;
 #[cfg(feature = "experimental")]
 #[doc(hidden)]
 pub mod __internal {
-    use crate::{
-        Client, WorkflowClientTrait, WorkflowStartOptions,
-        errors::{WorkflowInteractionError, WorkflowStartError},
-    };
+    use crate::{Client, StartWorkflowExecutionRequest, errors::WorkflowInteractionError};
     use parking_lot::Mutex;
     use std::{future::Future, sync::Arc};
-    use temporalio_common::{HasWorkflowDefinition, protos::temporal::api::common::v1::Link};
+    use temporalio_common::protos::temporal::api::common::v1::Link;
     use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
 
     pub(super) struct NexusLinks {
@@ -115,6 +112,23 @@ pub mod __internal {
         }
     }
 
+    pub(crate) fn apply_nexus_start_context(
+        client: &impl crate::NamespacedClient,
+        request: &mut StartWorkflowExecutionRequest,
+    ) {
+        if let Some(nexus) = current_nexus_links(client) {
+            // A redelivered Nexus task must reuse the caller's idempotency key.
+            if !nexus.request_id.is_empty() {
+                request.request_id.clone_from(&nexus.request_id);
+            }
+            for link in &nexus.inbound {
+                if !request.links.contains(link) {
+                    request.links.push(link.clone());
+                }
+            }
+        }
+    }
+
     pub(crate) fn capture_nexus_response_link(
         client: &impl crate::NamespacedClient,
         response_link: Option<Link>,
@@ -125,26 +139,11 @@ pub mod __internal {
             links.outbound.lock().push(link);
         }
     }
-
-    pub async fn start_nexus_workflow<W>(
-        client: &Client,
-        workflow: W,
-        input: W::Input,
-        options: WorkflowStartOptions,
-        request_id: &str,
-    ) -> Result<Option<Link>, WorkflowStartError>
-    where
-        W: HasWorkflowDefinition,
-        W::Input: Send,
-    {
-        client
-            .start_workflow_with_request_id(workflow, input, options, Some(request_id.to_owned()))
-            .await
-            .map(|(_, link)| link)
-    }
 }
 
 pub use crate::{proxy::HttpConnectProxyOptions, request_extensions::PayloadErrorLimits};
+#[cfg(feature = "experimental")]
+use __internal::{apply_nexus_start_context, capture_nexus_response_link};
 pub use activity::*;
 pub use async_activity_handle::{
     ActivityHeartbeatResponse, ActivityIdentifier, AsyncActivityHandle,
@@ -254,9 +253,7 @@ use temporalio_common::{
         proto_ts_to_system_time,
         temporal::api::{
             cloud::cloudservice::v1::cloud_service_client::CloudServiceClient,
-            common::v1::{
-                ActivityType, Link as ProtoLink, Memo as ProtoMemo, Payloads, WorkflowType,
-            },
+            common::v1::{ActivityType, Memo as ProtoMemo, Payloads, WorkflowType},
             enums::v1::{
                 ActivityIdConflictPolicy as ProtoActivityIdConflictPolicy,
                 ActivityIdReusePolicy as ProtoActivityIdReusePolicy, TaskQueueKind,
@@ -1514,25 +1511,6 @@ pub(crate) trait WorkflowClientTrait: NamespacedClient {
     where
         Self: Sized,
         W: HasWorkflowDefinition,
-        W::Input: Send,
-    {
-        async {
-            self.start_workflow_with_request_id(workflow, input, options, None)
-                .await
-                .map(|(handle, _)| handle)
-        }
-    }
-
-    fn start_workflow_with_request_id<W>(
-        &self,
-        workflow: W,
-        input: W::Input,
-        options: WorkflowStartOptions,
-        request_id: Option<String>,
-    ) -> impl Future<Output = Result<(WorkflowHandle<Self, W>, Option<ProtoLink>), WorkflowStartError>>
-    where
-        Self: Sized,
-        W: HasWorkflowDefinition,
         W::Input: Send;
 
     /// Start a workflow and atomically send it a signal.
@@ -1995,13 +1973,12 @@ impl<T> WorkflowClientTrait for T
 where
     T: WorkflowService + NamespacedClient + Clone + Send + Sync + 'static,
 {
-    async fn start_workflow_with_request_id<W>(
+    async fn start_workflow<W>(
         &self,
         workflow: W,
         input: W::Input,
         options: WorkflowStartOptions,
-        request_id: Option<String>,
-    ) -> Result<(WorkflowHandle<Self, W>, Option<ProtoLink>), WorkflowStartError>
+    ) -> Result<WorkflowHandle<Self, W>, WorkflowStartError>
     where
         W: HasWorkflowDefinition,
         W::Input: Send,
@@ -2045,10 +2022,8 @@ where
                             user_metadata,
                             options,
                         );
-                        // Nexus task redeliveries must reuse the caller's idempotency key.
-                        if let Some(request_id) = request_id {
-                            request.request_id = request_id;
-                        }
+                        #[cfg(feature = "experimental")]
+                        apply_nexus_start_context(&client, &mut request);
                         let target = StoreTarget::workflow(
                             &request.namespace,
                             &request.workflow_id,
@@ -2067,9 +2042,9 @@ where
                             .map_err(WorkflowStartError::from_status)?
                             .into_inner();
 
-                        let mut output = StartWorkflowOutput::new(workflow_id, response.run_id);
-                        output.link = response.link;
-                        Ok(output)
+                        #[cfg(feature = "experimental")]
+                        capture_nexus_response_link(&client, response.link);
+                        Ok(StartWorkflowOutput::new(workflow_id, response.run_id))
                     })
                 }
             }),
@@ -2078,20 +2053,16 @@ where
         let StartWorkflowOutput {
             workflow_id,
             run_id,
-            link,
         } = interceptor_output;
 
-        Ok((
-            WorkflowHandle::new(
-                self.clone(),
-                WorkflowExecutionInfo {
-                    namespace,
-                    workflow_id,
-                    run_id: Some(run_id.clone()),
-                    first_execution_run_id: Some(run_id),
-                },
-            ),
-            link,
+        Ok(WorkflowHandle::new(
+            self.clone(),
+            WorkflowExecutionInfo {
+                namespace,
+                workflow_id,
+                run_id: Some(run_id.clone()),
+                first_execution_run_id: Some(run_id),
+            },
         ))
     }
 
@@ -2164,6 +2135,8 @@ where
                             user_metadata,
                             options,
                         );
+                        #[cfg(feature = "experimental")]
+                        apply_nexus_start_context(&client, &mut start_request);
                         if let Some(task_queue) = &mut start_request.task_queue {
                             task_queue.kind = TaskQueueKind::Normal as i32;
                         }
@@ -2209,14 +2182,15 @@ where
                         store_external_payloads(&mut request, &data_converter, &context_data, &client.namespace(), Some(target)).await?;
                         let mut request = request.into_request();
                         rpc_options.apply_to(&mut request);
-                        let run_id = WorkflowService::signal_with_start_workflow_execution(
+                        let response = WorkflowService::signal_with_start_workflow_execution(
                             &mut client,
                             request,
                         )
                         .await?
-                        .into_inner()
-                        .run_id;
-                        Ok(StartWorkflowOutput::new(workflow_id, run_id))
+                        .into_inner();
+                        #[cfg(feature = "experimental")]
+                        capture_nexus_response_link(&client, response.signal_link);
+                        Ok(StartWorkflowOutput::new(workflow_id, response.run_id))
                     })
                 }
             }),
@@ -2225,7 +2199,6 @@ where
         let StartWorkflowOutput {
             workflow_id,
             run_id,
-            ..
         } = interceptor_output;
 
         Ok(WorkflowHandle::new(

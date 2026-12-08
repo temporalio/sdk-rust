@@ -1,0 +1,1 @@
+Workflow starts and signal-with-start calls made through a Nexus handler’s Temporal client now reuse the Nexus request ID and forward the caller’s links. The Nexus caller receives a link back to the workflow event when the Temporal server supplies one.
