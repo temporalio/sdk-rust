@@ -249,7 +249,7 @@ impl Queued {
         let producer = producer(&run, origin);
         let request_id = request_id(&run.run_id, &producer, data.seq);
         let request = AppendRecordsRequest {
-            r#ref: Some(data.stream.clone()),
+            stream_ref: Some(data.stream.clone()),
             producer: Some(producer),
             records: self
                 .bodies

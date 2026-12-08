@@ -194,7 +194,7 @@ impl StreamManager {
             op,
         } = call;
         let Op::Append(request, _) = &op;
-        let stream_id = request.r#ref.as_ref().map_or("", |stream| &stream.id);
+        let stream_id = request.stream_ref.as_ref().map_or("", |stream| &stream.id);
         let runtime = self
             .runtimes
             .get(&store)
@@ -452,7 +452,7 @@ mod tests {
             store: "mem".to_string(),
             op: Op::Append(
                 AppendRecordsRequest {
-                    r#ref: Some(stream()),
+                    stream_ref: Some(stream()),
                     producer: producer(),
                     records: vec![AppendRecord {
                         body: Some(Payload::default()),
