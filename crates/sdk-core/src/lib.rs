@@ -44,11 +44,12 @@ pub use worker::{
     FixedSizeSlotSupplier, LocalActivitySlotKind, NamespaceCapabilities, NexusSlotKind, PollError,
     PollerBehavior, ResourceBasedSlotsOptions, ResourceBasedSlotsOptionsBuilder,
     ResourceBasedTuner, ResourceBasedTunerConfig, ResourceController, ResourceSlotOptions,
-    SlotInfo, SlotInfoTrait, SlotKind, SlotKindType, SlotMarkUsedContext, SlotReleaseContext,
-    SlotReservationContext, SlotSupplier, SlotSupplierOptions, SlotSupplierPermit, TunerBuilder,
-    TunerHolder, TunerHolderOptions, TunerHolderOptionsBuilder, Worker, WorkerConfig,
-    WorkerConfigBuilder, WorkerSessionOptions, WorkerSessionOptionsBuilder, WorkerTuner,
-    WorkerValidationError, WorkerVersioningStrategy, WorkflowErrorType, WorkflowSlotKind,
+    SingleSessionOptions, SingleSessionOptionsBuilder, SlotInfo, SlotInfoTrait, SlotKind,
+    SlotKindType, SlotMarkUsedContext, SlotReleaseContext, SlotReservationContext, SlotSupplier,
+    SlotSupplierOptions, SlotSupplierPermit, TunerBuilder, TunerHolder, TunerHolderOptions,
+    TunerHolderOptionsBuilder, Worker, WorkerConfig, WorkerConfigBuilder, WorkerSessionOptions,
+    WorkerSessionOptionsBuilder, WorkerTuner, WorkerValidationError, WorkerVersioningStrategy,
+    WorkflowErrorType, WorkflowSlotKind,
     streams::{StreamRuntimes, StreamRuntimesError, StreamSettings},
 };
 
