@@ -185,8 +185,8 @@ pub struct RuntimeOptions {
     /// Optional worker heartbeat interval - This configures the heartbeat setting of all
     /// workers created using this runtime.
     ///
-    /// Interval must be between 1s and 60s, inclusive.
-    #[builder(required, default = Some(Duration::from_secs(60)))]
+    /// Defaults to 10s. When set, the interval must be between 1s and 60s, inclusive.
+    #[builder(required, default = Some(Duration::from_secs(10)))]
     heartbeat_interval: Option<Duration>,
     /// Disable including runtime, hosting, and platform information in worker heartbeats.
     #[builder(default)]

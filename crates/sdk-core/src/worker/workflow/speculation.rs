@@ -20,6 +20,31 @@ use temporalio_common::protos::{
     },
 };
 
+/// Leave time to report the ordinary result if a progress activation stalls.
+pub(super) fn progress_deadline_allows(
+    schedule_elapsed: Duration,
+    activity_elapsed: Duration,
+    heartbeat_elapsed: Duration,
+    schedule_to_close: Option<Duration>,
+    start_to_close: Option<Duration>,
+    heartbeat: Option<Duration>,
+    flush_margin: Duration,
+) -> bool {
+    [
+        (schedule_to_close, schedule_elapsed),
+        (start_to_close, activity_elapsed),
+        (heartbeat, heartbeat_elapsed),
+    ]
+    .into_iter()
+    .filter_map(|(timeout, elapsed)| {
+        timeout
+            .filter(|t| !t.is_zero())
+            .map(|t| t.saturating_sub(elapsed))
+    })
+    .min()
+    .is_some_and(|remaining| remaining > flush_margin)
+}
+
 pub(super) fn omit_terminal_activity_inputs(journal: &mut [WorkflowTaskCommandOrEvent]) {
     for index in 0..journal.len() {
         let (earlier, remaining) = journal.split_at_mut(index);
@@ -182,8 +207,10 @@ pub(super) fn speculative_start_allowed(
     flush_pending: bool,
     outstanding_local_activities: usize,
 ) -> bool {
-    history_format == WorkflowHistoryFormat::CommandsAndEvents as i32
-        && !speculative_execution_disabled
+    matches!(
+        WorkflowHistoryFormat::try_from(history_format),
+        Ok(WorkflowHistoryFormat::CommandsAndEvents | WorkflowHistoryFormat::EventDriven),
+    ) && !speculative_execution_disabled
         && !replaying
         && !flush_pending
         && outstanding_local_activities == 0

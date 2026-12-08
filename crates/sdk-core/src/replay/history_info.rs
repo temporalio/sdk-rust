@@ -112,7 +112,7 @@ impl HistoryInfo {
                             Some(history_event::Attributes::WorkflowTaskCompletedEventAttributes(attrs))
                                 if attrs.started_event_id == event.event_id
                         ));
-                    if completed {
+                    if completed && recorded_history_format.is_none() {
                         workflow_history_format = WorkflowHistoryFormat::CommandsAndEvents as i32;
                     }
                     completed

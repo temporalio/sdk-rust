@@ -1,12 +1,12 @@
 use crate::{
     MetricsContext, WorkerConfig,
-    abstractions::dbg_panic,
+    abstractions::{TrackedOwnedMeteredSemPermit, dbg_panic},
     internal_flags::CoreInternalFlags,
     pollers::TrackedPermittedTqResp,
     protosext::{WorkflowActivationExt, protocol_messages::IncomingProtocolMessage},
     retry_logic::ValidatedRetryPolicy,
     worker::{
-        LEGACY_QUERY_ID, LocalActRequest, WorkflowErrorType,
+        ActivitySlotKind, LEGACY_QUERY_ID, LocalActRequest, WorkflowErrorType,
         workflow::{
             ActivationAction, ActivationCompleteOutcome, ActivationCompleteResult,
             ActivationOrAuto, BufferedTasks, CheckpointRequest, EvictionRequestResult,
@@ -61,10 +61,12 @@ use temporalio_common::protos::{
             ActivityTaskScheduledEventAttributes, ActivityTaskStartedEventAttributes, HistoryEvent,
             TimerFiredEventAttributes, TimerStartedEventAttributes, history_event,
         },
+        sdk::v1::WorkflowTaskCompletedMetadata,
         worker::v1::workflow_task_notification::Reason as TaskNotificationReason,
         workflowservice::v1::{
-            PendingActivityHandoff, PollActivityTaskQueueResponse, WorkflowTaskCommandOrEvent,
-            workflow_task_command_or_event,
+            CommitWorkflowProgressRequest, PendingActivityHandoff, PollActivityTaskQueueResponse,
+            WorkflowProgressItem, WorkflowTaskCommandOrEvent, commit_workflow_progress_request,
+            workflow_progress_item, workflow_task_command_or_event,
         },
     },
 };
@@ -131,6 +133,7 @@ pub(super) struct ManagedRun {
     completion_waiting_on_page_fetch: Option<RunActivationCompletion>,
     config: Arc<WorkerConfig>,
     ordered_completion_supported: bool,
+    progress_commit_supported: bool,
     local_tx: UnboundedSender<LocalInput>,
     activity_tasks_handle: Option<crate::worker::activities::ActivitiesFromWFTsHandle>,
     speculative_activities: super::SpeculativeActivityRoutes,
@@ -139,7 +142,33 @@ pub(super) struct ManagedRun {
     deferred_speculative_results: VecDeque<SpeculativeResult>,
     activation_offset: Duration,
     checkpoint_pending: bool,
+    progress_anchor: Option<ProgressAnchor>,
+    progress: Option<ProgressContext>,
+    pending_confirmed_schedules: Vec<ProtoCommand>,
+    pending_progress_schedules: Vec<ProtoCommand>,
 }
+
+#[derive(Clone, Debug)]
+struct ProgressAnchor {
+    workflow_task_token: TaskToken,
+    event_id: i64,
+    event_time: SystemTime,
+    delivered_at: Instant,
+    speculative_execution_disabled: bool,
+}
+
+#[derive(Debug)]
+struct ProgressContext {
+    activity_task_token: TaskToken,
+    activity_id: String,
+    completed_result: temporalio_common::protos::temporal::api::common::v1::Payloads,
+    expected_next_event_id: i64,
+    completed_offset: Duration,
+    created_at: Instant,
+    initiating_metadata: Option<WorkflowTaskCompletedMetadata>,
+    _permit: crate::abstractions::UsedMeteredSemPermit<crate::worker::WorkflowSlotKind>,
+}
+
 impl ManagedRun {
     pub(super) fn new(
         basics: RunBasics,
@@ -152,6 +181,17 @@ impl ManagedRun {
         let metrics = basics.metrics.clone();
         let config = basics.worker_config.clone();
         let ordered_completion_supported = basics.capabilities.workflow_commands_and_events;
+        // A later server Workflow Task may run on another worker, so only a
+        // deployment-pinned execution can select the new history format.
+        let progress_commit_supported = config.speculative_workflow_task_on_activity_completion
+            && basics.capabilities.workflow_progress_commit
+            && matches!(
+                &config.versioning_strategy,
+                crate::worker::WorkerVersioningStrategy::WorkerDeploymentBased(options)
+                    if options.use_worker_versioning
+                        && options.default_versioning_behavior
+                            == Some(VersioningBehavior::Pinned.into())
+            );
         let wfm = WorkflowManager::new(basics);
         let mut me = Self {
             wfm,
@@ -168,6 +208,7 @@ impl ManagedRun {
             completion_waiting_on_page_fetch: None,
             config,
             ordered_completion_supported,
+            progress_commit_supported,
             local_tx,
             activity_tasks_handle,
             speculative_activities,
@@ -176,9 +217,270 @@ impl ManagedRun {
             deferred_speculative_results: VecDeque::new(),
             activation_offset: Duration::ZERO,
             checkpoint_pending: false,
+            progress_anchor: None,
+            progress: None,
+            pending_confirmed_schedules: Vec::new(),
+            pending_progress_schedules: Vec::new(),
         };
         let rua = me.incoming_wft(wft);
         (me, rua)
+    }
+
+    pub(super) fn begin_progress_from_ordinary(
+        &mut self,
+        candidate: crate::worker::activities::OrdinaryActivityProgress,
+        server_token: TaskToken,
+        status: aer::Status,
+        permit: crate::abstractions::UsedMeteredSemPermit<crate::worker::WorkflowSlotKind>,
+    ) -> (bool, RunUpdateAct) {
+        let Some(anchor) = self.progress_anchor.as_ref() else {
+            return (false, None);
+        };
+        let (Ok(scheduled_offset), Ok(started_offset)) = (
+            candidate.scheduled_time.duration_since(anchor.event_time),
+            candidate.started_time.duration_since(anchor.event_time),
+        ) else {
+            return (false, None);
+        };
+        let completed_offset = anchor
+            .delivered_at
+            .elapsed()
+            .max(scheduled_offset)
+            .max(started_offset);
+        if !speculation::progress_deadline_allows(
+            completed_offset - scheduled_offset,
+            completed_offset - started_offset,
+            candidate
+                .last_heartbeat_at
+                .map_or(completed_offset - started_offset, |last| last.elapsed()),
+            candidate.schedule_to_close_timeout,
+            candidate.start_to_close_timeout,
+            candidate.heartbeat_timeout,
+            self.config
+                .activity_result_flush_margin
+                .saturating_add(self.config.workflow_progress_local_window),
+        ) {
+            return (false, None);
+        }
+        let Some(scheduled_event_id) = self
+            .wfm
+            .machines
+            .scheduled_event_id_for_activity(&candidate.activity_id)
+        else {
+            return (false, None);
+        };
+        self.begin_progress(
+            super::ProgressActivityResult {
+                workflow_task_token: anchor.workflow_task_token.clone(),
+                activity_id: candidate.activity_id,
+                scheduled_event_id,
+                attempt: candidate.attempt,
+                started_offset,
+                completed_offset,
+                status,
+            },
+            server_token,
+            permit,
+        )
+    }
+
+    pub(super) fn begin_progress(
+        &mut self,
+        completed: super::ProgressActivityResult,
+        server_token: TaskToken,
+        permit: crate::abstractions::UsedMeteredSemPermit<crate::worker::WorkflowSlotKind>,
+    ) -> (bool, RunUpdateAct) {
+        let Some(anchor) = self.progress_anchor.as_ref() else {
+            return (false, None);
+        };
+        if !self.progress_commit_supported
+            || anchor.workflow_task_token != completed.workflow_task_token
+            || self.wft.is_some()
+            || self.progress.is_some()
+            || self.activation.is_some()
+            || self.trying_to_evict.is_some()
+            || self.am_broken
+            || self.has_buffered_wft()
+            || self.workflow_is_finished()
+        {
+            return (false, None);
+        }
+        let aer::Status::Completed(success) = completed.status else {
+            return (false, None);
+        };
+        let result: Payloads = success.result.map(Into::into).unwrap_or_default();
+        let expected_next_event_id = self.wfm.machines.last_processed_event + 1;
+        let started = HistoryEvent {
+            event_id: expected_next_event_id,
+            event_type: EventType::ActivityTaskStarted as i32,
+            event_time: Some((anchor.event_time + completed.started_offset).into()),
+            attributes: Some(
+                history_event::Attributes::ActivityTaskStartedEventAttributes(
+                    ActivityTaskStartedEventAttributes {
+                        scheduled_event_id: completed.scheduled_event_id,
+                        attempt: completed.attempt,
+                        ..Default::default()
+                    },
+                ),
+            ),
+            ..Default::default()
+        };
+        let completed_event = HistoryEvent {
+            event_id: expected_next_event_id + 1,
+            event_type: EventType::ActivityTaskCompleted as i32,
+            event_time: Some((anchor.event_time + completed.completed_offset).into()),
+            attributes: Some(
+                history_event::Attributes::ActivityTaskCompletedEventAttributes(
+                    ActivityTaskCompletedEventAttributes {
+                        scheduled_event_id: completed.scheduled_event_id,
+                        started_event_id: expected_next_event_id,
+                        result: Some(result.clone()),
+                        ..Default::default()
+                    },
+                ),
+            ),
+            ..Default::default()
+        };
+        let applied = self
+            .wfm
+            .machines
+            .apply_optimistic_event(started)
+            .and_then(|()| self.wfm.machines.apply_optimistic_event(completed_event));
+        if applied.is_err() || !self.wfm.machines.activation_needed() {
+            self.am_broken = true;
+            return (
+                false,
+                self.request_eviction(RequestEvictMsg {
+                    run_id: self.run_id().to_owned(),
+                    message: "Could not activate cached Workflow with Activity result".to_owned(),
+                    reason: EvictionReason::Fatal,
+                    auto_reply_fail: None,
+                })
+                .into_run_update_resp(),
+            );
+        }
+        self.activation_offset = completed.completed_offset;
+        self.checkpoint_pending = false;
+        self.progress = Some(ProgressContext {
+            activity_task_token: server_token.clone(),
+            activity_id: completed.activity_id,
+            completed_result: result,
+            expected_next_event_id,
+            completed_offset: completed.completed_offset,
+            created_at: Instant::now(),
+            initiating_metadata: None,
+            _permit: permit,
+        });
+        let tx = self.local_tx.clone();
+        let run_id = self.run_id().to_owned();
+        let deadline = self.config.workflow_progress_local_window;
+        tokio::spawn(async move {
+            tokio::time::sleep(deadline).await;
+            let _ = tx.send(LocalInput {
+                input: LocalInputs::ProgressDeadline {
+                    run_id,
+                    activity_token: server_token,
+                },
+                span: Span::current(),
+            });
+        });
+        (true, self.check_more_activations())
+    }
+
+    pub(super) fn progress_reported(&mut self, committed: bool) -> RunUpdateAct {
+        let progress = self.progress.take();
+        self.ordered_journal.clear();
+        self.speculative_timers.clear();
+        self.deferred_speculative_results.clear();
+        self.checkpoint_pending = false;
+        let schedules = std::mem::take(&mut self.pending_progress_schedules);
+        if committed {
+            if let Some(anchor) = self.progress_anchor.as_ref()
+                && let Err(err) = self.apply_confirmed_activity_schedules(
+                    schedules,
+                    anchor.event_time + self.activation_offset,
+                )
+            {
+                self.am_broken = true;
+                tracing::error!(?err, "Could not apply confirmed progress schedules");
+            } else {
+                return None;
+            }
+        }
+        if let Some(progress) = progress {
+            self.speculative_activities.lock().retain(|token, route| {
+                let keep = route.workflow_task_token != progress.activity_task_token
+                    || matches!(route.phase, SpeculativeActivityPhase::Bound(_));
+                if !keep && let Some(handle) = &self.activity_tasks_handle {
+                    handle.cancel_speculative_activity(token.clone(), true);
+                }
+                keep
+            });
+        }
+        self.progress_anchor = None;
+        self.request_eviction(RequestEvictMsg {
+            run_id: self.run_id().to_owned(),
+            message: "Could not continue from Workflow progress".to_owned(),
+            reason: EvictionReason::Fatal,
+            auto_reply_fail: None,
+        })
+        .into_run_update_resp()
+    }
+
+    pub(super) fn bind_progress_activities(
+        &mut self,
+        tasks: Vec<PollActivityTaskQueueResponse>,
+        reserved_act_permits: Vec<TrackedOwnedMeteredSemPermit<ActivitySlotKind>>,
+    ) {
+        let run_id = self.run_id().to_owned();
+        let mut routes = self.speculative_activities.lock();
+        let mut eager_activities = Vec::new();
+        for activity in tasks {
+            if let Some(route) = routes.values_mut().find(|route| {
+                route.run_id == run_id
+                    && route.activity_id == activity.activity_id
+                    && matches!(route.phase, SpeculativeActivityPhase::Flushing)
+            }) {
+                let token = TaskToken::from(activity.task_token);
+                route.phase = SpeculativeActivityPhase::Bound(token.clone());
+                route.token_binding.send_replace(Some(token));
+            } else {
+                eager_activities.push(activity);
+            }
+        }
+        routes.retain(|_, route| {
+            route.run_id != run_id
+                || !matches!(
+                    route.phase,
+                    SpeculativeActivityPhase::Flushing | SpeculativeActivityPhase::IdleRetry
+                )
+        });
+        drop(routes);
+        if eager_activities.len() > reserved_act_permits.len() {
+            tracing::error!(
+                "Server returned more eager activities from progress commit than reserved slots"
+            );
+        }
+        if let Some(handle) = self.activity_tasks_handle.as_ref() {
+            handle.add_tasks(
+                reserved_act_permits
+                    .into_iter()
+                    .zip(eager_activities)
+                    .map(|(permit, resp)| TrackedPermittedTqResp { permit, resp }),
+            );
+        }
+    }
+
+    pub(super) fn progress_deadline(&mut self, activity_token: TaskToken) -> RunUpdateAct {
+        if self
+            .progress
+            .as_ref()
+            .is_none_or(|progress| progress.activity_task_token != activity_token)
+        {
+            return None;
+        }
+        self.begin_checkpoint();
+        self.check_more_activations()
     }
 
     /// Returns true if lang needs another activation.
@@ -188,7 +490,7 @@ impl ManagedRun {
         // complete a local activity while waiting for server to send us the next WFT.
         // Activating lang would be harmful at this stage, as there might be work returned
         // in that next WFT which should be part of the next activation.
-        self.wft.is_some() && self.wfm.machines.activation_needed()
+        (self.wft.is_some() || self.progress.is_some()) && self.wfm.machines.activation_needed()
     }
 
     pub(super) fn waiting_on_local_activities(&self) -> bool {
@@ -241,6 +543,10 @@ impl ManagedRun {
         self.deferred_speculative_results.clear();
         self.activation_offset = Duration::ZERO;
         self.checkpoint_pending = false;
+        self.progress_anchor = None;
+        self.progress = None;
+        self.pending_confirmed_schedules.clear();
+        self.pending_progress_schedules.clear();
 
         let mut work = pwft.work;
         debug!(
@@ -256,16 +562,20 @@ impl ManagedRun {
             work.update
                 .skip_events_through(self.wfm.machines.last_processed_event);
         }
-        let workflow_history_format =
-            if work.workflow_history_format == WorkflowHistoryFormat::Unspecified as i32 {
-                if self.ordered_completion_supported && work.update.previous_wft_started_id == 0 {
-                    WorkflowHistoryFormat::CommandsAndEvents as i32
-                } else {
-                    WorkflowHistoryFormat::Legacy as i32
-                }
+        let workflow_history_format = if work.workflow_history_format
+            == WorkflowHistoryFormat::Unspecified as i32
+        {
+            if work.update.previous_wft_started_id == 0 && self.progress_commit_supported {
+                WorkflowHistoryFormat::EventDriven as i32
+            } else if self.ordered_completion_supported && work.update.previous_wft_started_id == 0
+            {
+                WorkflowHistoryFormat::CommandsAndEvents as i32
             } else {
-                work.workflow_history_format
-            };
+                WorkflowHistoryFormat::Legacy as i32
+            }
+        } else {
+            work.workflow_history_format
+        };
         let wft_info = WorkflowTaskInfo {
             attempt: work.attempt,
             started_event_id: work.update.wft_started_id,
@@ -434,6 +744,7 @@ impl ManagedRun {
 
         if let WFTReportStatus::Reported {
             reset_last_started_to,
+            completion_accepted,
             ..
         } = report_status
         {
@@ -448,9 +759,88 @@ impl ManagedRun {
                     ),
                 ]);
             }
+            if completion_accepted
+                && let Some(task) = retme.as_ref()
+                && task.info.workflow_history_format == WorkflowHistoryFormat::EventDriven as i32
+                && let Some(event_time) = task.info.started_time
+            {
+                let completion_time = event_time + self.activation_offset;
+                let schedules = std::mem::take(&mut self.pending_confirmed_schedules);
+                let confirmed = self
+                    .wfm
+                    .machines
+                    .apply_confirmed_wft_completion(completion_time)
+                    .and_then(|()| {
+                        self.apply_confirmed_activity_schedules(schedules, completion_time)
+                    });
+                match confirmed {
+                    Ok(()) => {
+                        self.progress_anchor = Some(ProgressAnchor {
+                            workflow_task_token: task.info.task_token.clone(),
+                            event_id: task.info.started_event_id,
+                            event_time,
+                            delivered_at: task.start_time,
+                            speculative_execution_disabled: task
+                                .info
+                                .speculative_execution_disabled,
+                        });
+                    }
+                    Err(err) => {
+                        self.am_broken = true;
+                        tracing::error!(
+                            ?err,
+                            "Could not confirm event-driven Workflow Task boundary"
+                        );
+                    }
+                }
+            }
+            self.pending_confirmed_schedules.clear();
         }
 
         retme
+    }
+
+    /// Apply schedule events only after the server has confirmed the command response.
+    /// Both the initial WFT and a progress batch may produce ordinary activities.
+    fn apply_confirmed_activity_schedules(
+        &mut self,
+        commands: Vec<ProtoCommand>,
+        event_time: SystemTime,
+    ) -> Result<()> {
+        for command in commands {
+            let Some(command::Attributes::ScheduleActivityTaskCommandAttributes(attrs)) =
+                command.attributes
+            else {
+                return Err(WFMachinesError::Fatal(
+                    "Non-activity command in confirmed activity schedules".into(),
+                ));
+            };
+            self.wfm.machines.apply_optimistic_event(HistoryEvent {
+                event_id: self.wfm.machines.last_processed_event + 1,
+                event_type: EventType::ActivityTaskScheduled as i32,
+                event_time: Some(event_time.into()),
+                attributes: Some(
+                    history_event::Attributes::ActivityTaskScheduledEventAttributes(
+                        ActivityTaskScheduledEventAttributes {
+                            activity_id: attrs.activity_id,
+                            activity_type: attrs.activity_type,
+                            task_queue: attrs.task_queue,
+                            header: attrs.header,
+                            input: attrs.input,
+                            schedule_to_close_timeout: attrs.schedule_to_close_timeout,
+                            schedule_to_start_timeout: attrs.schedule_to_start_timeout,
+                            start_to_close_timeout: attrs.start_to_close_timeout,
+                            heartbeat_timeout: attrs.heartbeat_timeout,
+                            retry_policy: attrs.retry_policy,
+                            priority: attrs.priority,
+                            ..Default::default()
+                        },
+                    ),
+                ),
+                ..Default::default()
+            })?;
+        }
+        Ok(())
     }
 
     /// Checks if any further activations need to go out for this run and produces them if so.
@@ -465,8 +855,8 @@ impl ManagedRun {
             return Ok(None);
         }
 
-        if self.wft.is_none() {
-            // It doesn't make sense to do workflow work unless we have a WFT
+        if self.wft.is_none() && self.progress.is_none() {
+            // Local progress is the only way to activate without a Workflow Task.
             return Ok(None);
         }
 
@@ -569,6 +959,9 @@ impl ManagedRun {
         if activation_was_only_eviction && !commands.is_empty() {
             dbg_panic!("Reply to an eviction included commands");
             commands.clear();
+        }
+        if self.progress.is_some() && !activation_was_only_eviction {
+            return Ok(self.successful_progress_completion(commands, used_flags, resp_chan));
         }
         let (task_token, has_pending_query, start_time) = if let Some(entry) = self.wft.as_ref() {
             (
@@ -689,6 +1082,195 @@ impl ManagedRun {
         }
     }
 
+    fn successful_progress_completion(
+        &mut self,
+        commands: Vec<WFCommand>,
+        used_flags: Vec<u32>,
+        resp_chan: Option<oneshot::Sender<ActivationCompleteResult>>,
+    ) -> RunUpdateAct {
+        let (commands, queries) = self.preprocess_command_sequence(commands);
+        if !queries.is_empty() {
+            return self.progress_fallback(resp_chan, "Query response in local progress");
+        }
+        self.wfm.machines.add_lang_used_flags(used_flags);
+        if let Err(err) = self.wfm.push_commands_and_iterate(commands) {
+            tracing::warn!(?err, "Local progress command failed");
+            return self.progress_fallback(resp_chan, "Local progress command failed");
+        }
+        if self.wfm.machines.outstanding_local_activity_count() > 0 {
+            return self.progress_fallback(resp_chan, "Local activity in progress activation");
+        }
+        let started_work = match self.try_start_speculative_commands() {
+            Ok(started) => started,
+            Err(err) => {
+                tracing::warn!(?err, "Could not start speculative work during progress");
+                return self.progress_fallback(
+                    resp_chan,
+                    "Could not start speculative work during progress",
+                );
+            }
+        };
+        let _ = self.wfm.prepare_for_wft_response().commands().count();
+        let metadata = self.wfm.prepare_for_wft_response().metadata_for_complete();
+        if let Some(progress) = self.progress.as_mut() {
+            if progress.initiating_metadata.is_none() {
+                progress.initiating_metadata = Some(metadata);
+            } else if let Some(last_result) = self.ordered_journal.iter_mut().rev().find(|entry| {
+                matches!(entry.value.as_ref(), Some(workflow_task_command_or_event::Value::Event(event))
+                    if matches!(event.event_type(), EventType::ActivityTaskCompleted
+                        | EventType::ActivityTaskFailed | EventType::ActivityTaskTimedOut
+                        | EventType::ActivityTaskCanceled | EventType::TimerFired))
+            }) {
+                last_result.sdk_metadata = Some(metadata);
+            }
+        }
+        let waiting_on_speculation = self.wfm.machines.get_commands().next().is_none()
+            && (!self.speculative_timers.is_empty()
+                || self.progress.as_ref().is_some_and(|progress| {
+                    self.speculative_activities.lock().values().any(|route| {
+                        route.workflow_task_token == progress.activity_task_token
+                            && matches!(
+                                route.phase,
+                                SpeculativeActivityPhase::Running
+                                    | SpeculativeActivityPhase::RetryDelay
+                            )
+                    })
+                }));
+        if (started_work || waiting_on_speculation) && !self.checkpoint_pending {
+            self.reply_to_complete(ActivationCompleteOutcome::DoNothing, resp_chan);
+            return None;
+        }
+        let response = self.wfm.prepare_for_wft_response();
+        if response.replaying || response.has_messages() {
+            return self.progress_fallback(resp_chan, "Unsupported progress activation output");
+        }
+        let mut outgoing: Vec<_> = response.commands().collect();
+        for entry in &self.ordered_journal {
+            if let Some(workflow_task_command_or_event::Value::Command(recorded)) = &entry.value
+                && let Some(index) = outgoing.iter().position(|command| command == recorded)
+            {
+                outgoing.remove(index);
+            }
+        }
+        if outgoing.iter().any(|command| {
+            !matches!(
+                command.command_type(),
+                CommandType::ScheduleActivityTask
+                    | CommandType::StartTimer
+                    | CommandType::CompleteWorkflowExecution
+                    | CommandType::FailWorkflowExecution
+                    | CommandType::CancelWorkflowExecution
+            )
+        }) {
+            return self.progress_fallback(resp_chan, "Unsupported progress command");
+        }
+        self.pending_progress_schedules = if outgoing
+            .iter()
+            .all(|command| command.command_type() == CommandType::ScheduleActivityTask)
+        {
+            outgoing.clone()
+        } else {
+            Vec::new()
+        };
+        let Some(progress) = self.progress.take() else {
+            unreachable!()
+        };
+        let activity_id = progress.activity_id.clone();
+        let Some(anchor) = self.progress_anchor.clone() else {
+            unreachable!()
+        };
+        let checkpoint = self.freeze_speculative_checkpoint(&progress.activity_task_token);
+        let mut items: Vec<WorkflowProgressItem> = checkpoint
+            .journal
+            .into_iter()
+            .map(|entry| WorkflowProgressItem {
+                value: entry.value.map(|value| match value {
+                    workflow_task_command_or_event::Value::Command(command) => {
+                        workflow_progress_item::Value::Command(command)
+                    }
+                    workflow_task_command_or_event::Value::Event(event) => {
+                        workflow_progress_item::Value::Event(event)
+                    }
+                }),
+                elapsed_since_anchor: entry.elapsed_since_task_delivery,
+                sdk_metadata: entry.sdk_metadata,
+            })
+            .collect();
+        items.extend(outgoing.into_iter().map(|command| {
+            WorkflowProgressItem {
+                value: Some(workflow_progress_item::Value::Command(command)),
+                elapsed_since_anchor: Some(
+                    self.activation_offset
+                        .try_into()
+                        .expect("progress offset fits protobuf duration"),
+                ),
+                sdk_metadata: None,
+            }
+        }));
+        let request = CommitWorkflowProgressRequest {
+            activity_task_token: progress.activity_task_token.clone().into_inner(),
+            activity_outcome: Some(
+                commit_workflow_progress_request::ActivityOutcome::CompletedResult(
+                    progress.completed_result.clone(),
+                ),
+            ),
+            resource_id: format!("workflow:{}", self.wfm.machines.workflow_id),
+            expected_next_event_id: progress.expected_next_event_id,
+            time_anchor_event_id: anchor.event_id,
+            activity_completed_offset: Some(
+                progress
+                    .completed_offset
+                    .try_into()
+                    .expect("progress offset fits protobuf duration"),
+            ),
+            items,
+            pending_activities: checkpoint.pending_activities,
+            elapsed_since_anchor_at_send: Some(
+                anchor
+                    .delivered_at
+                    .elapsed()
+                    .max(progress.completed_offset)
+                    .try_into()
+                    .expect("progress offset fits protobuf duration"),
+            ),
+            sdk_metadata: progress.initiating_metadata.clone(),
+            ..Default::default()
+        };
+        self.progress = Some(progress);
+        if request.items.len() > 1024 || prost::Message::encoded_len(&request) > 4 << 20 {
+            return self.progress_fallback(resp_chan, "Progress request exceeds server limit");
+        }
+        self.reply_to_complete(
+            ActivationCompleteOutcome::ReportProgress(Box::new(request), activity_id),
+            resp_chan,
+        );
+        None
+    }
+
+    fn progress_fallback(
+        &mut self,
+        resp_chan: Option<oneshot::Sender<ActivationCompleteResult>>,
+        reason: &str,
+    ) -> RunUpdateAct {
+        if let Some(progress) = self.progress.as_ref() {
+            let outcome = ActivationCompleteOutcome::ReportProgressFallback(
+                super::TaskInfo {
+                    task_token: progress.activity_task_token.clone(),
+                    resource_id: format!("activity:{}", progress.activity_id),
+                },
+                progress.completed_result.clone(),
+            );
+            self.request_eviction(RequestEvictMsg {
+                run_id: self.run_id().to_owned(),
+                message: reason.to_owned(),
+                reason: EvictionReason::Fatal,
+                auto_reply_fail: None,
+            });
+            self.reply_to_complete(outcome, resp_chan);
+        }
+        None
+    }
+
     /// Core has received from lang a sequence containing all commands generated
     /// by all workflow coroutines. Return a command sequence containing all
     /// non-terminal (i.e. non-workflow-terminating) commands, followed by the
@@ -765,6 +1347,9 @@ impl ManagedRun {
         is_auto_fail: bool,
         resp_chan: Option<oneshot::Sender<ActivationCompleteResult>>,
     ) -> RunUpdateAct {
+        if self.progress.is_some() {
+            return self.progress_fallback(resp_chan, "Progress activation failed");
+        }
         let (tt, attempt) = if let Some(t) = self.wft.as_ref() {
             (t.info.task_token.clone(), t.info.attempt)
         } else {
@@ -988,12 +1573,56 @@ impl ManagedRun {
     }
 
     fn try_start_speculative_commands(&mut self) -> Result<bool> {
-        let Some(task) = self.wft.as_ref() else {
+        let Some(started_info) = self.wfm.machines.get_started_info() else {
+            return Ok(false);
+        };
+        let workflow_run_timeout = started_info.workflow_run_timeout;
+        let (
+            format,
+            disabled,
+            task_started,
+            task_token,
+            progress_anchor_token,
+            start_time,
+            budget,
+            arm_checkpoint,
+        ) = if let Some(task) = self.wft.as_ref() {
+            let (Some(timeout), Some(task_started)) =
+                (started_info.workflow_task_timeout, task.info.started_time)
+            else {
+                return Ok(false);
+            };
+            (
+                task.info.workflow_history_format,
+                task.info.speculative_execution_disabled,
+                task_started,
+                task.info.task_token.clone(),
+                None,
+                task.start_time,
+                task.lease_checkpoint_after
+                    .unwrap_or_else(|| timeout.mul_f32(WFT_HEARTBEAT_TIMEOUT_FRACTION)),
+                task.lease_checkpoint_after.is_none(),
+            )
+        } else if let (Some(progress), Some(anchor)) = (&self.progress, &self.progress_anchor) {
+            (
+                WorkflowHistoryFormat::EventDriven as i32,
+                anchor.speculative_execution_disabled,
+                anchor.event_time,
+                progress.activity_task_token.clone(),
+                Some(anchor.workflow_task_token.clone()),
+                anchor.delivered_at,
+                progress
+                    .created_at
+                    .saturating_duration_since(anchor.delivered_at)
+                    .saturating_add(self.config.workflow_progress_local_window),
+                false,
+            )
+        } else {
             return Ok(false);
         };
         if !speculation::speculative_start_allowed(
-            task.info.workflow_history_format,
-            task.info.speculative_execution_disabled,
+            format,
+            disabled,
             self.wfm.machines.replaying,
             self.checkpoint_pending,
             self.wfm.machines.outstanding_local_activity_count(),
@@ -1001,27 +1630,23 @@ impl ManagedRun {
             return Ok(false);
         }
         let deferred = self.deferred_commands();
+        if progress_anchor_token.is_some()
+            && self
+                .wfm
+                .machines
+                .next_checkpoint_command(deferred)
+                .is_some()
+        {
+            return Ok(false);
+        }
         let Some(commands) = self.wfm.machines.speculative_start_commands(deferred) else {
             return Ok(false);
         };
         if commands.is_empty() {
             return Ok(false);
         }
-        let Some(started_info) = self.wfm.machines.get_started_info() else {
-            return Ok(false);
-        };
-        let Some(timeout) = started_info.workflow_task_timeout else {
-            return Ok(false);
-        };
-        let workflow_run_timeout = started_info.workflow_run_timeout;
-        let budget = task
-            .lease_checkpoint_after
-            .unwrap_or_else(|| timeout.mul_f32(WFT_HEARTBEAT_TIMEOUT_FRACTION));
-        let elapsed = task.start_time.elapsed();
+        let elapsed = start_time.elapsed();
         let Some(budget) = speculation::speculative_activity_budget(budget, elapsed) else {
-            return Ok(false);
-        };
-        let Some(task_started) = task.info.started_time else {
             return Ok(false);
         };
         if commands.iter().any(|(start, _)| match start {
@@ -1051,11 +1676,9 @@ impl ManagedRun {
         };
         let mut permits = permits.into_iter();
         let run_id = self.run_id().to_owned();
-        let workflow_id = task.info.wf_id.clone();
+        let workflow_id = self.wfm.machines.workflow_id.clone();
         let workflow_type = self.wfm.machines.workflow_type.clone();
-        let task_token = task.info.task_token.clone();
-        let start_time = task.start_time;
-        if task.lease_checkpoint_after.is_none() && self.ordered_journal.is_empty() {
+        if arm_checkpoint && self.ordered_journal.is_empty() {
             let tx = self.local_tx.clone();
             let flush = CheckpointRequest {
                 run_id: run_id.clone(),
@@ -1070,7 +1693,9 @@ impl ManagedRun {
             });
         }
         for (start, command) in commands {
-            self.record_checkpoint_prefix(task_started, deferred)?;
+            if progress_anchor_token.is_none() {
+                self.record_checkpoint_prefix(task_started, deferred)?;
+            }
             let attrs = match start {
                 SpeculativeStart::Timer(duration) => {
                     self.start_speculative_timer(
@@ -1106,6 +1731,7 @@ impl ManagedRun {
                         .try_into()
                         .expect("Workflow Task elapsed time fits protobuf duration"),
                 ),
+                sdk_metadata: None,
             });
             self.wfm.machines.apply_optimistic_event(HistoryEvent {
                 event_id: scheduled_id,
@@ -1170,10 +1796,12 @@ impl ManagedRun {
                     run_id: run_id.clone(),
                     activity_id: attrs.activity_id,
                     workflow_task_token: task_token.clone(),
+                    progress_anchor_token: progress_anchor_token.clone(),
                     scheduled_command_position: position,
                     optimistic_scheduled_event_id: scheduled_id,
                     cancel_request: None,
                     push_cancel_requested: false,
+                    scheduled_offset: self.activation_offset,
                     started_offset: start_time.elapsed(),
                     workflow_task_started: start_time,
                     workflow_task_budget: budget,
@@ -1193,6 +1821,7 @@ impl ManagedRun {
                     retry_timer: None,
                     token_binding,
                     last_heartbeat: None,
+                    last_heartbeat_at: None,
                 },
             );
             handle
@@ -1203,7 +1832,9 @@ impl ManagedRun {
                     resp: poll_response,
                 }]);
         }
-        self.record_checkpoint_prefix(task_started, deferred)?;
+        if progress_anchor_token.is_none() {
+            self.record_checkpoint_prefix(task_started, deferred)?;
+        }
         Ok(true)
     }
 
@@ -1230,6 +1861,7 @@ impl ManagedRun {
             cancel_activity_scheduled_command_position: 0,
             deferred_cancellation: false,
             deferred_update: false,
+            sdk_metadata: None,
             value: Some(workflow_task_command_or_event::Value::Command(
                 command.clone(),
             )),
@@ -1278,10 +1910,7 @@ impl ManagedRun {
         &mut self,
         fired: SpeculativeTimerFiredMsg,
     ) -> RunUpdateAct {
-        if self
-            .wft
-            .as_ref()
-            .is_none_or(|task| task.info.task_token != fired.task_token)
+        if self.speculative_work_origin(&fired.task_token).is_none()
             || !self
                 .speculative_timers
                 .contains_key(&fired.command_position)
@@ -1293,7 +1922,26 @@ impl ManagedRun {
         self.check_more_activations()
     }
 
+    fn speculative_work_origin(&self, token: &TaskToken) -> Option<(SystemTime, Instant)> {
+        if let Some(task) = self
+            .wft
+            .as_ref()
+            .filter(|task| &task.info.task_token == token)
+        {
+            return Some((task.info.started_time?, task.start_time));
+        }
+        let anchor = self.progress_anchor.as_ref()?;
+        self.progress
+            .as_ref()
+            .filter(|progress| &progress.activity_task_token == token)?;
+        Some((anchor.event_time, anchor.delivered_at))
+    }
+
     fn apply_speculative_timer_fire(&mut self, fired: SpeculativeTimerFiredMsg) -> Result<()> {
+        let Some((task_started, start_time)) = self.speculative_work_origin(&fired.task_token)
+        else {
+            return Ok(());
+        };
         if self
             .speculative_timers
             .remove(&fired.command_position)
@@ -1301,15 +1949,7 @@ impl ManagedRun {
         {
             return Ok(());
         }
-        let task = self
-            .wft
-            .as_ref()
-            .expect("speculative results require a Workflow Task");
-        let offset = task.start_time.elapsed();
-        let task_started = task
-            .info
-            .started_time
-            .expect("speculative timer requires task time");
+        let offset = start_time.elapsed();
         let request_position = self.ordered_journal.len() as i64 + 1;
         let event_time: Timestamp = (task_started + offset).into();
         let attrs = TimerFiredEventAttributes {
@@ -1320,6 +1960,7 @@ impl ManagedRun {
             cancel_activity_scheduled_command_position: 0,
             deferred_cancellation: false,
             deferred_update: false,
+            sdk_metadata: None,
             value: Some(workflow_task_command_or_event::Value::Event(HistoryEvent {
                 event_id: request_position,
                 event_type: EventType::TimerFired as i32,
@@ -1421,6 +2062,7 @@ impl ManagedRun {
                 cancel_activity_scheduled_command_position: scheduled_position,
                 deferred_cancellation: false,
                 deferred_update: false,
+                sdk_metadata: None,
             });
             self.wfm.machines.apply_optimistic_event(HistoryEvent {
                 event_id: request_id,
@@ -1558,9 +2200,8 @@ impl ManagedRun {
         completed: super::SpeculativeActivityCompletedMsg,
     ) -> RunUpdateAct {
         if self
-            .wft
-            .as_ref()
-            .is_none_or(|task| task.info.task_token != completed.workflow_task_token)
+            .speculative_work_origin(&completed.workflow_task_token)
+            .is_none()
             || !self.activity_result_can_be_applied(&completed)
         {
             return None;
@@ -1587,6 +2228,10 @@ impl ManagedRun {
         &mut self,
         completed: super::SpeculativeActivityCompletedMsg,
     ) -> Result<()> {
+        let Some((task_started, _)) = self.speculative_work_origin(&completed.workflow_task_token)
+        else {
+            return Ok(());
+        };
         if !self.activity_result_can_be_applied(&completed) {
             return Ok(());
         }
@@ -1600,14 +2245,6 @@ impl ManagedRun {
         } else {
             RetryState::Unspecified
         };
-        let task = self
-            .wft
-            .as_ref()
-            .expect("speculative results require a Workflow Task");
-        let task_started = task
-            .info
-            .started_time
-            .expect("speculative activity requires task time");
         // Starts are journaled at completion, so their observed offsets may predate
         // results already in the journal (including the winner of an activity race).
         let started_offset = completed.started_offset.max(self.activation_offset);
@@ -1618,6 +2255,7 @@ impl ManagedRun {
             cancel_activity_scheduled_command_position: 0,
             deferred_cancellation: false,
             deferred_update: false,
+            sdk_metadata: None,
             value: Some(workflow_task_command_or_event::Value::Event(HistoryEvent {
                 event_id: started_position,
                 event_type: EventType::ActivityTaskStarted as i32,
@@ -1756,6 +2394,7 @@ impl ManagedRun {
             ),
             deferred_cancellation: false,
             deferred_update: false,
+            sdk_metadata: None,
         });
         self.wfm.machines.apply_optimistic_event(HistoryEvent {
             event_id: self.wfm.machines.last_processed_event + 1,
@@ -1783,6 +2422,9 @@ impl ManagedRun {
     }
 
     pub(super) fn request_checkpoint(&mut self, flush: CheckpointRequest) -> RunUpdateAct {
+        if self.progress.is_some() {
+            return self.progress_deadline(flush.task_token);
+        }
         if self
             .wft
             .as_ref()
@@ -2469,8 +3111,11 @@ impl ManagedRun {
             } else {
                 let mut commands: Vec<_> = machines_wft_response.commands().collect();
                 if self.wft.as_ref().is_some_and(|task| {
-                    task.info.workflow_history_format
-                        == WorkflowHistoryFormat::CommandsAndEvents as i32
+                    matches!(
+                        WorkflowHistoryFormat::try_from(task.info.workflow_history_format),
+                        Ok(WorkflowHistoryFormat::CommandsAndEvents
+                            | WorkflowHistoryFormat::EventDriven)
+                    )
                 }) {
                     for item in &self.ordered_journal {
                         if let Some(workflow_task_command_or_event::Value::Command(recorded)) =
@@ -2503,10 +3148,21 @@ impl ManagedRun {
                 .map_or(WorkflowHistoryFormat::Legacy as i32, |task| {
                     task.info.workflow_history_format
                 });
-            let checkpoint = (workflow_history_format
-                == WorkflowHistoryFormat::CommandsAndEvents as i32)
-                .then(|| Box::new(self.freeze_speculative_checkpoint(&data.task_token)));
+            let checkpoint = matches!(
+                WorkflowHistoryFormat::try_from(workflow_history_format),
+                Ok(WorkflowHistoryFormat::CommandsAndEvents | WorkflowHistoryFormat::EventDriven)
+            )
+            .then(|| Box::new(self.freeze_speculative_checkpoint(&data.task_token)));
             let attempt = self.wft.as_ref().map(|t| t.info.attempt).unwrap_or(1);
+            self.pending_confirmed_schedules = if messages.is_empty()
+                && commands
+                    .iter()
+                    .all(|command| command.command_type() == CommandType::ScheduleActivityTask)
+            {
+                commands.clone()
+            } else {
+                Vec::new()
+            };
             ActivationCompleteOutcome::ReportWFTSuccess(ServerCommandsWithWorkflowInfo {
                 task_token: data.task_token,
                 workflow_id,

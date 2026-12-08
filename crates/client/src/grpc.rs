@@ -892,6 +892,15 @@ proxier! {
         }
     );
     (
+        commit_workflow_progress,
+        CommitWorkflowProgressRequest,
+        CommitWorkflowProgressResponse,
+        |r| {
+            let labels = namespaced_request!(r);
+            r.extensions_mut().insert(labels);
+        }
+    );
+    (
         respond_activity_task_completed_by_id,
         RespondActivityTaskCompletedByIdRequest,
         RespondActivityTaskCompletedByIdResponse,

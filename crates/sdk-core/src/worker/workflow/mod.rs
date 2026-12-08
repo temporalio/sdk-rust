@@ -28,7 +28,7 @@ use crate::{
     worker::{
         ActivitySlotKind, CompleteWfError, LocalActRequest, LocalActivityExecutionResult,
         LocalActivityResolution, NamespaceCapabilities, PollError, PostActivateHookData,
-        WorkflowSlotKind,
+        WorkflowSlotInfo, WorkflowSlotKind,
         activities::{ActivitiesFromWFTsHandle, LocalActivityManager},
         client::{
             LegacyQueryResult, REQUEST_TOO_LARGE_KEY, TaskInfo, WorkerClient,
@@ -55,7 +55,7 @@ use itertools::Itertools;
 use prost_types::TimestampError;
 use std::{
     cell::RefCell,
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fmt::Debug,
     future::Future,
     ops::DerefMut,
@@ -90,18 +90,21 @@ use temporalio_common::{
                 Command as ProtoCommand, Command, CommandAttributesExt, command::Attributes,
             },
             common::v1::{
-                Memo, MeteringMetadata, Payload, RetryPolicy, SearchAttributes, WorkflowExecution,
+                Memo, MeteringMetadata, Payload, Payloads, RetryPolicy, SearchAttributes,
+                WorkflowExecution,
             },
-            enums::v1::{VersioningBehavior, WorkflowTaskFailedCause},
+            enums::v1::{EventType, VersioningBehavior, WorkflowTaskFailedCause},
             failure::v1::{ApplicationFailureInfo, failure::FailureInfo},
+            history::v1::history_event,
             protocol::v1::Message as ProtocolMessage,
             query::v1::WorkflowQuery,
             sdk::v1::{EventGroupMarker, UserMetadata, WorkflowTaskCompletedMetadata},
             taskqueue::v1::StickyExecutionAttributes,
             worker::v1::WorkflowTaskNotification,
             workflowservice::v1::{
-                PendingActivityHandoff, PollActivityTaskQueueResponse, WorkflowTaskCommandOrEvent,
-                get_system_info_response, workflow_task_command_or_event,
+                CommitWorkflowProgressRequest, PendingActivityHandoff,
+                PollActivityTaskQueueResponse, WorkflowTaskCommandOrEvent,
+                get_system_info_response, workflow_progress_item, workflow_task_command_or_event,
             },
         },
     },
@@ -156,6 +159,9 @@ pub(crate) struct Workflows {
     ever_polled: AtomicBool,
     default_versioning_behavior: Option<VersioningBehavior>,
     namespace_capabilities: Arc<NamespaceCapabilities>,
+    progress_enabled: bool,
+    progress_flush_margin: Duration,
+    progress_local_window: Duration,
     shutdown_token: CancellationToken,
 }
 
@@ -166,10 +172,12 @@ struct SpeculativeActivityRoute {
     run_id: String,
     activity_id: String,
     workflow_task_token: TaskToken,
+    progress_anchor_token: Option<TaskToken>,
     scheduled_command_position: i64,
     optimistic_scheduled_event_id: i64,
     cancel_request: Option<(i64, i64)>,
     push_cancel_requested: bool,
+    scheduled_offset: Duration,
     started_offset: Duration,
     workflow_task_started: Instant,
     workflow_task_budget: Duration,
@@ -183,6 +191,7 @@ struct SpeculativeActivityRoute {
     retry_timer: Option<tokio_util::task::AbortOnDropHandle<()>>,
     token_binding: watch::Sender<Option<TaskToken>>,
     last_heartbeat: Option<(Duration, Vec<Payload>)>,
+    last_heartbeat_at: Option<Instant>,
 }
 
 enum SpeculativeActivityPhase {
@@ -245,6 +254,11 @@ impl Workflows {
             .max_eager_activity_reservations_per_workflow_task;
         let default_versioning_behavior = basics.default_versioning_behavior;
         let namespace_capabilities = basics.namespace_capabilities.clone();
+        let progress_enabled = basics
+            .worker_config
+            .speculative_workflow_task_on_activity_completion;
+        let progress_flush_margin = basics.worker_config.activity_result_flush_margin;
+        let progress_local_window = basics.worker_config.workflow_progress_local_window;
         let shutdown_token = basics.shutdown_token.clone();
         let extracted_wft_stream = WFTExtractor::build(
             client.clone(),
@@ -349,6 +363,9 @@ impl Workflows {
             ever_polled: AtomicBool::new(false),
             default_versioning_behavior,
             namespace_capabilities,
+            progress_enabled,
+            progress_flush_margin,
+            progress_local_window,
             shutdown_token,
         }
     }
@@ -477,6 +494,7 @@ impl Workflows {
                             cancel_activity_scheduled_command_position: 0,
                             deferred_cancellation: false,
                             deferred_update: false,
+                            sdk_metadata: None,
                             value: Some(workflow_task_command_or_event::Value::Command(command)),
                             elapsed_since_task_delivery: Some(
                                 activation_offset
@@ -737,25 +755,273 @@ impl Workflows {
         run_id: &str,
         wft_from_complete: &mut Option<ValidPollWFTQResponse>,
         completion_outcome: ActivationCompleteResult,
-    ) -> WFTReportStatus {
+    ) -> (
+        WFTReportStatus,
+        Option<(
+            bool,
+            Vec<PollActivityTaskQueueResponse>,
+            Vec<TrackedOwnedMeteredSemPermit<ActivitySlotKind>>,
+        )>,
+    ) {
         let completion_time = Instant::now();
 
         match completion_outcome.outcome {
-            ActivationCompleteOutcome::ReportWFTSuccess(report) => {
+            ActivationCompleteOutcome::ReportWFTSuccess(report) => (
                 self.handle_activation_completed_success(
                     run_id,
                     wft_from_complete,
                     completion_time,
                     report,
                 )
-                .await
-            }
-            ActivationCompleteOutcome::ReportWFTFail(report) => {
+                .await,
+                None,
+            ),
+            ActivationCompleteOutcome::ReportWFTFail(report) => (
                 self.handle_activation_failed(run_id, completion_time, *report)
-                    .await
+                    .await,
+                None,
+            ),
+            ActivationCompleteOutcome::ReportProgress(mut request, activity_id) => {
+                let pending_positions: HashSet<i64> = request
+                    .pending_activities
+                    .iter()
+                    .map(|pending| pending.scheduled_command_position)
+                    .collect();
+                let mut positions = Vec::new();
+                let mut commands = Vec::new();
+                for (index, item) in request.items.iter().enumerate() {
+                    if pending_positions.contains(&((index + 1) as i64)) {
+                        continue;
+                    }
+                    if let Some(workflow_progress_item::Value::Command(command)) = &item.value {
+                        positions.push(index);
+                        commands.push(command.clone());
+                    }
+                }
+                let reserved_act_permits =
+                    self.reserve_activity_slots_for_outgoing_commands(&mut commands);
+                for (index, command) in positions.into_iter().zip(commands) {
+                    request.items[index].value =
+                        Some(workflow_progress_item::Value::Command(command));
+                }
+                let activity_token = TaskToken::from(request.activity_task_token.clone());
+                let completed_result = match request.activity_outcome.as_ref() {
+                    Some(temporalio_common::protos::temporal::api::workflowservice::v1::commit_workflow_progress_request::ActivityOutcome::CompletedResult(result)) => result.clone(),
+                    None => unreachable!("progress request must include an activity result"),
+                };
+                let workflow_id = request
+                    .resource_id
+                    .strip_prefix("workflow:")
+                    .unwrap_or_default();
+                let result = self
+                    .client
+                    .commit_workflow_progress(request.as_ref().clone())
+                    .await;
+                let progress_result = match result {
+                    Ok(response) => (true, response.activity_tasks, reserved_act_permits),
+                    Err(error) => {
+                        tracing::warn!(?error, run_id, "Progress commit was not confirmed");
+                        let committed_in_history = self
+                            .progress_committed_in_history(
+                                workflow_id,
+                                run_id,
+                                &activity_id,
+                                &request,
+                            )
+                            .await;
+                        if committed_in_history != Some(true) {
+                            let fallback = TaskInfo {
+                                task_token: activity_token,
+                                resource_id: format!("activity:{activity_id}"),
+                            };
+                            self.report_activity_result_until_known(
+                                fallback,
+                                completed_result,
+                                run_id,
+                            )
+                            .await;
+                        }
+                        (false, vec![], reserved_act_permits)
+                    }
+                };
+                (WFTReportStatus::NotReported, Some(progress_result))
             }
-            ActivationCompleteOutcome::DoNothing => WFTReportStatus::NotReported,
+            ActivationCompleteOutcome::ReportProgressFallback(task, result) => {
+                self.report_activity_result_until_known(task, result, run_id)
+                    .await;
+                (WFTReportStatus::NotReported, Some((false, vec![], vec![])))
+            }
+            ActivationCompleteOutcome::DoNothing => (WFTReportStatus::NotReported, None),
         }
+    }
+
+    async fn report_activity_result_until_known(
+        &self,
+        task: TaskInfo,
+        result: Payloads,
+        run_id: &str,
+    ) {
+        loop {
+            let response = tokio::select! {
+                response = self.client.complete_activity_task(task.clone(), Some(result.clone())) => response,
+                _ = self.shutdown_token.cancelled() => return,
+            };
+            match response {
+                Ok(_) => return,
+                Err(error) if error.code() == tonic::Code::NotFound => {
+                    // A consumed or timed-out attempt is settled by canonical server state.
+                    return;
+                }
+                Err(error)
+                    if matches!(
+                        error.code(),
+                        tonic::Code::InvalidArgument
+                            | tonic::Code::FailedPrecondition
+                            | tonic::Code::PermissionDenied
+                            | tonic::Code::Unauthenticated
+                    ) =>
+                {
+                    tracing::error!(?error, run_id, "Activity result cannot be reported");
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(?error, run_id, "Retrying held activity result");
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+                _ = self.shutdown_token.cancelled() => return,
+            }
+        }
+    }
+
+    /// Resolve a lost progress response against canonical history before reporting the
+    /// initiating activity a second way. `None` means the outcome remains uncertain.
+    async fn progress_committed_in_history(
+        &self,
+        workflow_id: &str,
+        run_id: &str,
+        activity_id: &str,
+        request: &CommitWorkflowProgressRequest,
+    ) -> Option<bool> {
+        let mut expected = vec![
+            EventType::ActivityTaskStarted as i32,
+            EventType::ActivityTaskCompleted as i32,
+        ];
+        expected.extend(request.items.iter().map(|item| {
+                match item.value.as_ref()? {
+                    workflow_progress_item::Value::Event(event) => Some(event.event_type),
+                    workflow_progress_item::Value::Command(command) => Some(match command.command_type() {
+                        temporalio_common::protos::temporal::api::enums::v1::CommandType::ScheduleActivityTask => EventType::ActivityTaskScheduled,
+                        temporalio_common::protos::temporal::api::enums::v1::CommandType::StartTimer => EventType::TimerStarted,
+                        temporalio_common::protos::temporal::api::enums::v1::CommandType::CompleteWorkflowExecution => EventType::WorkflowExecutionCompleted,
+                        temporalio_common::protos::temporal::api::enums::v1::CommandType::FailWorkflowExecution => EventType::WorkflowExecutionFailed,
+                        temporalio_common::protos::temporal::api::enums::v1::CommandType::CancelWorkflowExecution => EventType::WorkflowExecutionCanceled,
+                        _ => return None,
+                    } as i32),
+                }
+            }).collect::<Option<Vec<_>>>()?);
+        let temporalio_common::protos::temporal::api::workflowservice::v1::commit_workflow_progress_request::ActivityOutcome::CompletedResult(result) = request.activity_outcome.as_ref()?;
+        for _ in 0..3 {
+            let mut page_token = Vec::new();
+            let mut found = Vec::new();
+            let mut scheduled_ids = HashMap::new();
+            loop {
+                let page = match self
+                    .client
+                    .get_workflow_execution_history(
+                        workflow_id.to_owned(),
+                        Some(run_id.to_owned()),
+                        page_token,
+                    )
+                    .await
+                {
+                    Ok(page) => page,
+                    Err(error) => {
+                        tracing::warn!(
+                            ?error,
+                            run_id,
+                            "Could not resolve progress response from history"
+                        );
+                        return None;
+                    }
+                };
+                if let Some(history) = page.history {
+                    for event in history.events {
+                        if event.event_id < request.expected_next_event_id {
+                            if let Some(
+                                history_event::Attributes::ActivityTaskScheduledEventAttributes(
+                                    attrs,
+                                ),
+                            ) = event.attributes.as_ref()
+                            {
+                                scheduled_ids.insert(event.event_id, attrs.activity_id.clone());
+                            }
+                        } else {
+                            found.push(event);
+                        }
+                    }
+                }
+                page_token = page.next_page_token;
+                if page_token.is_empty() {
+                    break;
+                }
+            }
+            if let Some(first) = found.first() {
+                if first.event_id != request.expected_next_event_id
+                    || first.event_type != EventType::ActivityTaskStarted as i32
+                {
+                    return Some(false);
+                }
+                if found.len() >= expected.len() {
+                    let matches_types = found
+                        .iter()
+                        .take(expected.len())
+                        .zip(&expected)
+                        .enumerate()
+                        .all(|(index, (event, kind))| {
+                            event.event_id == request.expected_next_event_id + index as i64
+                                && event.event_type == *kind
+                        });
+                    let started_id =
+                        found
+                            .first()
+                            .and_then(|event| match event.attributes.as_ref() {
+                                Some(
+                                    history_event::Attributes::ActivityTaskStartedEventAttributes(
+                                        attrs,
+                                    ),
+                                ) => Some(attrs.scheduled_event_id),
+                                _ => None,
+                            });
+                    let matches_result = found
+                        .get(1)
+                        .and_then(|event| match event.attributes.as_ref() {
+                            Some(
+                                history_event::Attributes::ActivityTaskCompletedEventAttributes(
+                                    attrs,
+                                ),
+                            ) => Some((
+                                attrs.scheduled_event_id,
+                                attrs.started_event_id,
+                                attrs.result.as_ref(),
+                            )),
+                            _ => None,
+                        })
+                        .is_some_and(|(scheduled, started, actual_result)| {
+                            Some(scheduled) == started_id
+                                && Some(started) == found.first().map(|event| event.event_id)
+                                && actual_result == Some(result)
+                                && scheduled_ids
+                                    .get(&scheduled)
+                                    .is_some_and(|id| id == activity_id)
+                        });
+                    return Some(matches_types && matches_result);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        None
     }
 
     /// Queue an activation completion for processing, returning a future that will resolve with
@@ -808,7 +1074,7 @@ impl Workflows {
         let task_token = completion_outcome.task_token.take();
 
         let mut wft_from_complete = None;
-        let wft_report_status = self
+        let (wft_report_status, progress_result) = self
             .handle_activation_completed_result(&run_id, &mut wft_from_complete, completion_outcome)
             .await;
 
@@ -839,6 +1105,7 @@ impl Workflows {
         self.post_activation(PostActivationMsg {
             run_id,
             wft_report_status,
+            progress_result,
             wft_from_complete: maybe_pwft,
             is_autocomplete,
             task_storage_metrics,
@@ -1089,6 +1356,7 @@ impl Workflows {
             Flush(CheckpointRequest, watch::Receiver<Option<TaskToken>>),
             Wait(watch::Receiver<Option<TaskToken>>),
             Server(TaskToken),
+            TryProgress(Box<ProgressActivityInput>, TaskToken, String),
         }
         loop {
             let decision = {
@@ -1130,8 +1398,58 @@ impl Workflows {
                     }
                     speculation::CompletionRouteDecision::Ignore => return None,
                     speculation::CompletionRouteDecision::Server(server_token) => {
+                        let elapsed = route.workflow_task_started.elapsed();
+                        let activity_elapsed = elapsed.saturating_sub(route.started_offset);
+                        let timeout = |value: Option<prost_types::Duration>| {
+                            value.and_then(|value| value.try_into().ok())
+                        };
+                        let progress = (self.progress_enabled
+                            && matches!(status, aer::Status::Completed(_))
+                            && route.cancel_request.is_none()
+                            && speculation::progress_deadline_allows(
+                                elapsed.saturating_sub(route.scheduled_offset),
+                                activity_elapsed,
+                                route
+                                    .last_heartbeat_at
+                                    .map_or(activity_elapsed, |at| at.elapsed()),
+                                timeout(route.task.schedule_to_close_timeout),
+                                timeout(route.task.start_to_close_timeout),
+                                timeout(route.task.heartbeat_timeout),
+                                self.progress_flush_margin
+                                    .saturating_add(self.progress_local_window),
+                            ))
+                        .then(|| {
+                            (
+                                Box::new(ProgressActivityInput::Adopted {
+                                    run_id: route.run_id.clone(),
+                                    completed: ProgressActivityResult {
+                                        workflow_task_token: route
+                                            .progress_anchor_token
+                                            .as_ref()
+                                            .unwrap_or(&route.workflow_task_token)
+                                            .clone(),
+                                        activity_id: route.activity_id.clone(),
+                                        scheduled_event_id: route.optimistic_scheduled_event_id,
+                                        attempt: route.attempt,
+                                        started_offset: route.started_offset,
+                                        completed_offset: elapsed,
+                                        status: status.clone(),
+                                    },
+                                }),
+                                route
+                                    .task
+                                    .workflow_type
+                                    .as_ref()
+                                    .map_or_else(String::new, |t| t.name.clone()),
+                            )
+                        });
                         routes.remove(task_token);
-                        Decision::Server(server_token)
+                        match progress {
+                            Some((input, workflow_type)) => {
+                                Decision::TryProgress(input, server_token, workflow_type)
+                            }
+                            None => Decision::Server(server_token),
+                        }
                     }
                 }
             };
@@ -1178,8 +1496,60 @@ impl Workflows {
                 Decision::Server(server_token) => {
                     return Some(SpeculativeActivityCompletionTarget::Server(server_token));
                 }
+                Decision::TryProgress(input, server_token, workflow_type) => {
+                    if self
+                        .try_activity_progress(*input, server_token.clone(), workflow_type)
+                        .await
+                    {
+                        return Some(SpeculativeActivityCompletionTarget::Speculative);
+                    }
+                    return Some(SpeculativeActivityCompletionTarget::Server(server_token));
+                }
             }
         }
+    }
+
+    pub(super) async fn try_progress_ordinary_activity(
+        &self,
+        candidate: super::activities::OrdinaryActivityProgress,
+        server_token: TaskToken,
+        status: aer::Status,
+    ) -> bool {
+        let workflow_type = candidate.workflow_type.clone();
+        self.try_activity_progress(
+            ProgressActivityInput::Ordinary { candidate, status },
+            server_token,
+            workflow_type,
+        )
+        .await
+    }
+
+    async fn try_activity_progress(
+        &self,
+        input: ProgressActivityInput,
+        server_token: TaskToken,
+        workflow_type: String,
+    ) -> bool {
+        let Ok(permit) = self.wft_semaphore.try_acquire_owned() else {
+            return false;
+        };
+        let permit = permit.into_used(WorkflowSlotInfo {
+            workflow_type,
+            is_sticky: true,
+        });
+        let (response_tx, response_rx) = oneshot::channel();
+        self.local_tx
+            .send(LocalInput {
+                input: LocalInputs::TryActivityProgress(TryActivityProgressMsg {
+                    input,
+                    server_token,
+                    permit,
+                    response_tx,
+                }),
+                span: Span::current(),
+            })
+            .is_ok()
+            && response_rx.await.unwrap_or(false)
     }
 
     pub(super) fn record_speculative_activity_heartbeat(
@@ -1189,6 +1559,7 @@ impl Workflows {
     ) -> Option<TaskToken> {
         let mut routes = self.speculative_activities.lock();
         let route = routes.get_mut(task_token)?;
+        route.last_heartbeat_at = Some(Instant::now());
         let server_token = speculation::heartbeat_server_token(&route.phase);
         if server_token.is_none() {
             route.last_heartbeat = Some((route.workflow_task_started.elapsed(), details.to_vec()));
@@ -1676,6 +2047,47 @@ struct SpeculativeActivityCompletedMsg {
     status: aer::Status,
     applied: oneshot::Sender<()>,
 }
+
+#[derive(Debug)]
+struct ProgressActivityResult {
+    workflow_task_token: TaskToken,
+    activity_id: String,
+    scheduled_event_id: i64,
+    attempt: i32,
+    started_offset: Duration,
+    completed_offset: Duration,
+    status: aer::Status,
+}
+
+#[derive(Debug)]
+enum ProgressActivityInput {
+    Ordinary {
+        candidate: super::activities::OrdinaryActivityProgress,
+        status: aer::Status,
+    },
+    Adopted {
+        run_id: String,
+        completed: ProgressActivityResult,
+    },
+}
+
+impl ProgressActivityInput {
+    fn run_id(&self) -> &str {
+        match self {
+            Self::Ordinary { candidate, .. } => &candidate.run_id,
+            Self::Adopted { run_id, .. } => run_id,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct TryActivityProgressMsg {
+    input: ProgressActivityInput,
+    server_token: TaskToken,
+    permit: UsedMeteredSemPermit<WorkflowSlotKind>,
+    response_tx: oneshot::Sender<bool>,
+}
+
 #[derive(Debug)]
 struct CheckpointRequest {
     run_id: String,
@@ -1685,6 +2097,11 @@ struct CheckpointRequest {
 struct PostActivationMsg {
     run_id: String,
     wft_report_status: WFTReportStatus,
+    progress_result: Option<(
+        bool,
+        Vec<PollActivityTaskQueueResponse>,
+        Vec<TrackedOwnedMeteredSemPermit<ActivitySlotKind>>,
+    )>,
     wft_from_complete: Option<WFTWithPaginator>,
     is_autocomplete: bool,
     task_storage_metrics: TaskStorageMetrics,
@@ -1752,6 +2169,13 @@ enum ActivationCompleteOutcome {
     ReportWFTSuccess(ServerCommandsWithWorkflowInfo),
     /// The WFT must be reported as failed to the server using the contained information.
     ReportWFTFail(Box<FailedActivationWFTReport>),
+    /// The activation was initiated by an activity result on a cached run.
+    ReportProgress(Box<CommitWorkflowProgressRequest>, String),
+    /// Report the held activity through its ordinary RPC before evicting speculation.
+    ReportProgressFallback(
+        TaskInfo,
+        temporalio_common::protos::temporal::api::common::v1::Payloads,
+    ),
     /// There's nothing to do right now. EX: The workflow needs to keep replaying.
     DoNothing,
 }

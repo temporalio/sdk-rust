@@ -1,4 +1,5 @@
 mod activities;
+mod activity_progress;
 mod cancel_external;
 mod cancel_wf;
 mod child_workflows;
@@ -23,6 +24,7 @@ mod rejected_update_persistence;
 mod replay;
 mod resets;
 mod signals;
+mod speculative_benchmark;
 mod stickyness;
 mod timers;
 mod upsert_search_attrs;

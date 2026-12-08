@@ -66,6 +66,10 @@ message NamespaceInfo {
         bool standalone_activity_batch_operations = 16;
         // True if the namespace supports standalone activity operator commands.
         bool standalone_activity_operator_commands = 17;
+        // True if the namespace supports batch operations on standalone Nexus operations.
+        bool standalone_nexus_operation_batch_operations = 18;
+        // True if the namespace supports activity-initiated workflow progress commits.
+        bool workflow_progress_commit = 19;
     }
 
     // Namespace configured limits

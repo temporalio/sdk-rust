@@ -114,26 +114,25 @@ struct TwoSpeculativeActivities;
 impl TwoSpeculativeActivities {
     #[run(name = "two_speculative_activities")]
     async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
-        let first = ctx
-            .execute_activity(
-                StdActivities::echo,
-                "first".to_owned(),
-                ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5))
-                    .try_execute_locally(true)
-                    .build(),
-            )
-            .await?;
-        let second = ctx
-            .execute_activity(
-                StdActivities::echo,
-                first,
-                ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5))
-                    .try_execute_locally(true)
-                    .build(),
-            )
-            .await?;
-        assert_eq!(second, "first");
-        Ok(())
+        ctx.try_execute_locally(async {
+            let first = ctx
+                .execute_activity(
+                    StdActivities::echo,
+                    "first".to_owned(),
+                    ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5)).build(),
+                )
+                .await?;
+            let second = ctx
+                .execute_activity(
+                    StdActivities::echo,
+                    first,
+                    ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5)).build(),
+                )
+                .await?;
+            assert_eq!(second, "first");
+            Ok(())
+        })
+        .await
     }
 }
 

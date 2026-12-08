@@ -19,6 +19,7 @@ pub(crate) static DEFAULT_TEST_CAPABILITIES: &Capabilities = &Capabilities {
     server_scaled_deployments: false,
     server_scaled_provider_cloud_run: false,
     workflow_commands_and_events: false,
+    workflow_progress_commit: false,
 };
 
 #[cfg(any(feature = "test-utilities", test))]
@@ -103,6 +104,12 @@ mockall::mock! {
             task: TaskInfo,
             result: Option<Payloads>,
         ) -> impl Future<Output = Result<RespondActivityTaskCompletedResponse>> + Send + 'b
+            where 'a: 'b, Self: 'b;
+
+        fn commit_workflow_progress<'a, 'b>(
+            &self,
+            request: CommitWorkflowProgressRequest,
+        ) -> impl Future<Output = Result<CommitWorkflowProgressResponse>> + Send + 'b
             where 'a: 'b, Self: 'b;
 
         fn complete_nexus_task<'a, 'b>(

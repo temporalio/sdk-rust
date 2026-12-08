@@ -386,7 +386,7 @@ async fn handle_worker_command_task(
 #[cfg(test)]
 mod tests {
     use crate::{
-        WorkerClient,
+        RuntimeOptions, WorkerClient,
         test_help::{WorkerExt, test_worker_cfg},
         worker,
         worker::{PollerBehavior, client::mocks::mock_worker_client},
@@ -550,7 +550,7 @@ mod tests {
         shared_worker.cancel.cancel();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn worker_heartbeat_basic() {
         let mut mock = mock_worker_client();
         let heartbeat_count = Arc::new(AtomicUsize::new(0));
@@ -617,7 +617,7 @@ mod tests {
             None,
             client.clone(),
             None,
-            Some(Duration::from_millis(100)),
+            RuntimeOptions::default().heartbeat_interval,
             Some(Arc::new(EnvironmentInfo::default())),
         )
         .unwrap();
@@ -632,7 +632,7 @@ mod tests {
         assert!(heartbeat_callback().is_none());
         worker.mark_started();
         assert!(heartbeat_callback().is_some());
-        tokio::time::timeout(Duration::from_secs(5), third_heartbeat_rx)
+        tokio::time::timeout(Duration::from_secs(25), third_heartbeat_rx)
             .await
             .expect("worker heartbeat was not recorded in time")
             .expect("heartbeat sender was dropped");

@@ -18,6 +18,8 @@ enum WorkflowHistoryFormat {
     WORKFLOW_HISTORY_FORMAT_LEGACY = 1;
     // Workflow Tasks complete with an ordered commands_and_events stream.
     WORKFLOW_HISTORY_FORMAT_COMMANDS_AND_EVENTS = 2;
+    // Workflow code may advance from committed activity results without a new Workflow Task.
+    WORKFLOW_HISTORY_FORMAT_EVENT_DRIVEN = 3;
 }
 
 // Defines whether to allow re-using a workflow id from a previously *closed* workflow.

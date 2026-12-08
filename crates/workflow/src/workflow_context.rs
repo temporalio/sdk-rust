@@ -319,6 +319,12 @@ pub trait WorkflowContextKey: 'static {
     type Value: 'static;
 }
 
+struct LocalExecutionScope;
+
+impl WorkflowContextKey for LocalExecutionScope {
+    type Value = ();
+}
+
 type WorkflowContextValues = Rc<HashMap<TypeId, Rc<dyn Any>>>;
 
 #[derive(Clone, Default)]
@@ -1247,6 +1253,9 @@ impl BaseWorkflowContext {
         let base_ctx = self.clone();
         let next = WorkflowNext::new(move |input: StartTimerInput| {
             let mut opts = input.into_options();
+            if base_ctx.context_value::<LocalExecutionScope>().is_some() {
+                opts.try_execute_locally = true;
+            }
             let cancellation_token = opts
                 .cancellation_token
                 .take()
@@ -1291,6 +1300,9 @@ impl BaseWorkflowContext {
         let base_ctx = self.clone();
         let next = WorkflowNext::new(move |input: ScheduleActivityInput| {
             let (activity_type, input, headers, mut opts) = input.into_parts();
+            if base_ctx.context_value::<LocalExecutionScope>().is_some() {
+                opts.try_execute_locally = true;
+            }
             let input = match input.downcast::<AD::Input>() {
                 Ok(input) => *input,
                 Err(_) => {
@@ -2456,6 +2468,14 @@ impl<W> WorkflowContext<W> {
         future: F,
     ) -> WorkflowContextFuture<F> {
         self.sync.base.with_context_value::<K, F>(value, future)
+    }
+
+    /// Try to run eligible activities and timers issued by `future` in this worker
+    /// before committing the enclosing Workflow Task or workflow progress batch.
+    /// The scope persists across awaits; Core falls back to server execution when
+    /// its local time or capacity budget is exhausted.
+    pub fn try_execute_locally<F: Future>(&self, future: F) -> WorkflowContextFuture<F> {
+        self.with_context_value::<LocalExecutionScope, F>((), future)
     }
 
     /// Run synchronous workflow code with `value` installed for key type `K`.

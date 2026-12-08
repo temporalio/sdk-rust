@@ -333,6 +333,11 @@ pub trait WorkerClient: Sync + Send {
         task: TaskInfo,
         result: Option<Payloads>,
     ) -> Result<RespondActivityTaskCompletedResponse>;
+    /// Atomically report a completed activity and the workflow work it produced.
+    async fn commit_workflow_progress(
+        &self,
+        request: CommitWorkflowProgressRequest,
+    ) -> Result<CommitWorkflowProgressResponse>;
     /// Complete a Nexus task
     async fn complete_nexus_task(
         &self,
@@ -811,6 +816,28 @@ impl WorkerClient for WorkerClientBag {
                 }
                 .into_request(),
             )
+            .await?
+            .into_inner())
+    }
+
+    async fn commit_workflow_progress(
+        &self,
+        mut request: CommitWorkflowProgressRequest,
+    ) -> Result<CommitWorkflowProgressResponse> {
+        request.namespace = self.namespace.clone();
+        request.identity = self.identity();
+        request.worker_version_stamp = self.worker_version_stamp();
+        request.deployment_options = self.deployment_options();
+        let mut request = request.into_request();
+        // A lost response needs history inspection before any retry because the
+        // activity token is consumed by a successful commit.
+        request
+            .extensions_mut()
+            .insert(RetryConfigForCall(RetryOptions::no_retries()));
+        Ok(self
+            .client
+            .clone()
+            .commit_workflow_progress(request)
             .await?
             .into_inner())
     }

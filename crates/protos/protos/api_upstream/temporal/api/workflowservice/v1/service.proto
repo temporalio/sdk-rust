@@ -310,6 +310,18 @@ service WorkflowService {
         };
     }
 
+    // Conditionally commits a successful activity result and the local workflow progress it triggered.
+    rpc CommitWorkflowProgress (CommitWorkflowProgressRequest) returns (CommitWorkflowProgressResponse) {
+        option (google.api.http) = {
+            post: "/namespaces/{namespace}/workflow-progress-commit"
+            body: "*"
+        };
+        option (temporal.api.protometa.v1.request_header) = {
+            header: "temporal-resource-id"
+            value: "{resource_id}"
+        };
+    }
+
     // See `RespondActivityTaskCompleted`. This version allows clients to record completions by
     // namespace/workflow id/activity id instead of task token.
     //

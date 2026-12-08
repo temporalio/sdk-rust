@@ -105,6 +105,7 @@ impl WFStream {
                 basics.worker_config.clone(),
                 (basics.sdk_name.clone(), basics.sdk_version.clone()),
                 basics.server_capabilities,
+                basics.namespace_capabilities,
                 local_tx,
                 activity_tasks_handle,
                 speculative_activities,
@@ -160,6 +161,39 @@ impl WFStream {
                                 .runs
                                 .get_mut(&completed.run_id)
                                 .and_then(|run| run.speculative_activity_completed(completed)),
+                            LocalInputs::TryActivityProgress(msg) => {
+                                let (accepted, activation) = if let Some(run) =
+                                    state.runs.get_mut(msg.input.run_id())
+                                {
+                                    match msg.input {
+                                        ProgressActivityInput::Ordinary { candidate, status } => {
+                                            run.begin_progress_from_ordinary(
+                                                candidate,
+                                                msg.server_token,
+                                                status,
+                                                msg.permit,
+                                            )
+                                        }
+                                        ProgressActivityInput::Adopted { completed, .. } => run
+                                            .begin_progress(
+                                                completed,
+                                                msg.server_token,
+                                                msg.permit,
+                                            ),
+                                    }
+                                } else {
+                                    (false, None)
+                                };
+                                let _ = msg.response_tx.send(accepted);
+                                activation
+                            }
+                            LocalInputs::ProgressDeadline {
+                                run_id,
+                                activity_token,
+                            } => state
+                                .runs
+                                .get_mut(&run_id)
+                                .and_then(|run| run.progress_deadline(activity_token)),
                             LocalInputs::CheckpointRequested(flush) => state
                                 .runs
                                 .get_mut(&flush.run_id)
@@ -411,6 +445,10 @@ impl WFStream {
 
     fn process_post_activation(&mut self, report: PostActivationMsg) -> RunUpdateAct {
         let run_id = &report.run_id;
+        let progress_committed = report
+            .progress_result
+            .as_ref()
+            .is_some_and(|(committed, _, _)| *committed);
         let wft_from_complete = report.wft_from_complete;
         if let Some(WFTWithPaginator { wft, .. }) = &wft_from_complete {
             debug!(run_id=%wft.execution.run_id, "New WFT from completion");
@@ -485,6 +523,18 @@ impl WFStream {
             }
         }
 
+        if let Some((committed, tasks, reserved_act_permits)) = report.progress_result
+            && let Some(run) = self.runs.get_mut(run_id)
+        {
+            let progress_act = run.progress_reported(committed);
+            if committed {
+                run.bind_progress_activities(tasks, reserved_act_permits);
+            }
+            if res.is_none() {
+                res = progress_act;
+            }
+        }
+
         if res.is_none()
             && let Some(rh) = self.runs.get_mut(run_id)
         {
@@ -493,7 +543,8 @@ impl WFStream {
             // If there's no more work and we reported workflow completion to server, evict.
             if res.is_none()
                 && rh.workflow_is_finished()
-                && matches!(report.wft_report_status, WFTReportStatus::Reported { .. })
+                && (matches!(report.wft_report_status, WFTReportStatus::Reported { .. })
+                    || progress_committed)
             {
                 res = rh
                     .request_eviction(RequestEvictMsg {
@@ -735,6 +786,11 @@ pub(super) enum LocalInputs {
     LocalResolution(LocalResolutionMsg),
     SpeculativeTimerFired(SpeculativeTimerFiredMsg),
     SpeculativeActivityCompleted(SpeculativeActivityCompletedMsg),
+    TryActivityProgress(TryActivityProgressMsg),
+    ProgressDeadline {
+        run_id: String,
+        activity_token: TaskToken,
+    },
     CheckpointRequested(CheckpointRequest),
     WorkflowTaskNotification {
         notification: WorkflowTaskNotification,
@@ -757,6 +813,8 @@ impl LocalInputs {
             LocalInputs::LocalResolution(lr) => &lr.run_id,
             LocalInputs::SpeculativeTimerFired(fired) => &fired.run_id,
             LocalInputs::SpeculativeActivityCompleted(completed) => &completed.run_id,
+            LocalInputs::TryActivityProgress(msg) => msg.input.run_id(),
+            LocalInputs::ProgressDeadline { run_id, .. } => run_id,
             LocalInputs::CheckpointRequested(flush) => &flush.run_id,
             LocalInputs::PostActivation(pa) => &pa.run_id,
             LocalInputs::RequestEviction(re) => &re.run_id,

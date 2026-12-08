@@ -37,6 +37,7 @@ relevant information.
 ## Unreleased
 
 ### Added
+* Workers that enable `speculative_workflow_task_on_activity_completion` and are pinned to a versioned deployment can resume cached workflow code after an ordinary successful activity result and commit the result with generated commands without a new server Workflow Task. The workflow may use `ctx.try_execute_locally(async { ... }).await` to batch eligible activities and timers within the local time budget. Core falls back to ordinary completion when the cached run is unavailable or the progress commit is rejected.
 * Opted-in ordinary activities can run before Workflow Task completion with ordered command and event reporting. Core retries within the Workflow Task budget and hands unfinished attempts to the server.
 * Workers can opt into Workflow Task leases. Core uses a lease only when the Server grants it on the current task; otherwise normal Workflow Task deadlines and heartbeating apply. Core commits speculative work when a configured limit or external input requires it, and discards it when the Server invalidates the attempt.
 * Cancellation of a speculative Activity can be recorded in the same Workflow Task as the result that triggered it.
@@ -53,9 +54,13 @@ relevant information.
 * On compatible Servers, one worker option enables deferral of recorded Timer and Activity cancellations and Update acceptance and completion. The Update checkpoint budget defaults to five seconds from Workflow Task receipt.
 * Eligible speculative Activities and Timers can start together in a single Workflow activation.
 
+### Changed
+* The Core runtime defaults to sending worker heartbeats every 10 seconds instead of every minute. Language SDKs that supply their own runtime settings can override this interval.
+
 ### Fixed
 * Canceling a speculative Activity in retry backoff no longer causes the Server to reject the Workflow Task checkpoint.
 * Core checkpoints before the Server's Workflow Task lease deadline and falls back to Server Timers that cannot fit.
+* Speculative activity progress now eagerly starts eligible follow-up activities returned by the server, avoiding a separate activity dispatch and persistence update per transition.
 * Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,
   matching live execution.
 * A cancellation request for an already terminated Child Workflow no longer fails the parent Workflow Task.
