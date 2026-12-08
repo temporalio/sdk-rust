@@ -435,20 +435,16 @@ mod tests {
             .build()
             .unwrap();
         let namespace = config.namespace.clone();
-        let worker_key = mock.worker_instance_key();
         let workers = mock.workers();
         let acknowledged = Arc::new(AtomicBool::new(false));
         let (polled_tx, polled_rx) = tokio::sync::oneshot::channel();
         let polled_tx = Mutex::new(Some(polled_tx));
         let ack_for_poll = acknowledged.clone();
+        let workers_for_poll = workers.clone();
         mock.expect_poll_workflow_task().returning(move |_, _| {
-            assert_eq!(
-                workers.workflow_task_leases_ready(worker_key),
-                !activity_driven
-            );
             if !activity_driven {
                 assert!(ack_for_poll.load(Ordering::Acquire));
-                assert!(workers.worker_control_task_queue_enabled(&namespace));
+                assert!(workers_for_poll.worker_control_task_queue_enabled(&namespace));
             }
             if let Some(tx) = polled_tx.lock().unwrap().take() {
                 let _ = tx.send(());
@@ -495,6 +491,10 @@ mod tests {
                 polled.expect("workflow poll did not start").unwrap();
             }
         }
+        assert_eq!(
+            workers.workflow_task_leases_ready(worker.worker_instance_key),
+            !activity_driven
+        );
         worker.drain_pollers_and_shutdown().await;
     }
 
