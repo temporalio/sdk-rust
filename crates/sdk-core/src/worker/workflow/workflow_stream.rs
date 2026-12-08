@@ -35,6 +35,7 @@ pub(super) struct WFStream {
 
     history_fetch_refcounter: Arc<HistfetchRC>,
     shutdown_token: CancellationToken,
+    evict_cached_workflows_on_shutdown: bool,
 
     metrics: MetricsContext,
 }
@@ -86,6 +87,9 @@ impl WFStream {
         local_activity_request_sink: Option<impl LocalActivityRequestSink>,
     ) -> impl Stream<Item = Result<WFStreamOutput, PollError>> {
         let mut state = WFStream {
+            evict_cached_workflows_on_shutdown: basics
+                .worker_config
+                .evict_cached_workflows_on_shutdown,
             buffered_polls_need_cache_slot: Default::default(),
             runs: RunCache::new(
                 basics.worker_config.clone(),
@@ -206,6 +210,7 @@ impl WFStream {
 
                 activations.extend(maybe_act);
                 activations.extend(state.reconcile_buffered());
+                activations.extend(state.evict_idle_runs_on_shutdown());
                 actions.extend(
                     activations
                         .into_iter()
@@ -596,6 +601,34 @@ impl WFStream {
                     run_id,
                     message: "Workflow cache full".to_string(),
                     reason: EvictionReason::CacheFull,
+                    auto_reply_fail: None,
+                })
+                .into_run_update_resp(),
+            );
+        }
+        acts
+    }
+
+    /// Runs that still have work at shutdown are not evicted yet, so that their current workflow
+    /// task can complete. This runs after every input, so each of those runs is evicted after the
+    /// input that completes its work.
+    fn evict_idle_runs_on_shutdown(&mut self) -> Vec<ActivationOrAuto> {
+        if !self.evict_cached_workflows_on_shutdown || !self.shutdown_token.is_cancelled() {
+            return vec![];
+        }
+        let idle_runs: Vec<String> = self
+            .runs
+            .runs_lru_order()
+            .filter(|(_, rh)| !rh.has_any_pending_work(false))
+            .map(|(run_id, _)| run_id.to_string())
+            .collect();
+        let mut acts = vec![];
+        for run_id in idle_runs {
+            acts.extend(
+                self.request_eviction(RequestEvictMsg {
+                    run_id,
+                    message: "Worker is shutting down".to_string(),
+                    reason: EvictionReason::WorkerShutdown,
                     auto_reply_fail: None,
                 })
                 .into_run_update_resp(),
