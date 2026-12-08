@@ -36,6 +36,12 @@ relevant information.
 
 ## Unreleased
 
+### Changed
+* [lang-internal] `StreamStore` methods borrow their request and request id, so a bridge's Store
+  clones whatever it keeps past the call. `StreamRuntime` takes the same Store requests by
+  reference, with the Stream id in place of the SDK request's Stream ref, and `create_stream`
+  returns the Store's response.
+
 ## [0.13.0] - 2026-12-07
 
 ### Added
