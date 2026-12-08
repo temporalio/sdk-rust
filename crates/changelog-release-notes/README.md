@@ -154,8 +154,10 @@ fragment format:
 * `release-workflow publish --packages '<JSON array>'` invokes Cargo with the
   selected packages. An empty array is a no-op for publication retries.
 * `release-workflow tag --commit <sha> --remote <remote>` validates existing
-  release tags and pushes missing tag refs without force. Matching tags are safe
-  to retry.
+  local and destination-remote release tags, including annotated-tag targets.
+  Missing tags are pushed together without force using an atomic push; remotes
+  without atomic-push support are rejected. Matching remote tags are left unchanged,
+  so retries preserve annotations even when those tags are absent locally.
 * `release-workflow draft --tag <tag> --notes-dir <directory>` requires an existing
   tag and uses the package's notes. It skips existing GitHub releases and adds
   GitHub-generated notes only for the SDK release. GitHub API errors are not

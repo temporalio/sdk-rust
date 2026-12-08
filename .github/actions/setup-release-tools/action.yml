@@ -3,7 +3,21 @@ description: Set up Rust and caching without SDK build dependencies
 runs:
   using: composite
   steps:
+    - name: Read pinned Rust toolchain
+      id: toolchain
+      shell: bash
+      run: |
+        python3 - <<'PY' >> "$GITHUB_OUTPUT"
+        import tomllib
+        with open("rust-toolchain.toml", "rb") as manifest:
+            toolchain = tomllib.load(manifest)["toolchain"]
+        print(f"channel={toolchain['channel']}")
+        print(f"components={','.join(toolchain.get('components', []))}")
+        PY
     - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      with:
+        toolchain: ${{ steps.toolchain.outputs.channel }}
+        components: ${{ steps.toolchain.outputs.components }}
     - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
       with:
         cache-bin: false

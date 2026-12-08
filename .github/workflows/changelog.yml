@@ -30,9 +30,28 @@ jobs:
     name: Changelog checkpoint
     needs: select-checks
     if: needs.select-checks.outputs.check-sdk == 'true'
-    uses: temporalio/.github/.github/workflows/changelog-fragments.yml@b87e4183c4b74b7f6d4a2a7f3e77150da55cf733
-    with:
-      sdk-rust-path: '.'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check current override label
+        id: override
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh api "repos/$REPO/pulls/$PR_NUMBER" \
+            --jq '"skip=\(any(.labels[]; .name == "skip-changelog"))"' >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.override.outputs.skip != 'true'
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-release-tools
+        if: steps.override.outputs.skip != 'true'
+      - name: Require and validate category fragments
+        if: steps.override.outputs.skip != 'true'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: cargo run --locked --quiet -p changelog-release-notes --bin changelog-tool -- check --base "$BASE_SHA" --require-new
 
   core-changelog-check:
     name: Core changelog

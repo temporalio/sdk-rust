@@ -167,6 +167,26 @@ fn validate_tags(
     Ok(())
 }
 
+fn remote_tag_targets(advertised: &str) -> Result<HashMap<String, String>> {
+    let mut targets = HashMap::new();
+    for line in advertised.lines() {
+        let (object, reference) = line
+            .split_once('\t')
+            .context("invalid remote tag advertisement")?;
+        let tag = reference
+            .strip_prefix("refs/tags/")
+            .context("unexpected remote tag ref")?;
+        if let Some(tag) = tag.strip_suffix("^{}") {
+            targets.insert(tag.to_owned(), object.to_owned());
+        } else {
+            targets
+                .entry(tag.to_owned())
+                .or_insert_with(|| object.to_owned());
+        }
+    }
+    Ok(targets)
+}
+
 fn create_tags(repo: &Path, releases: &[Release], commit: &str, remote: &str) -> Result<()> {
     let commit = git(
         repo,
@@ -194,20 +214,31 @@ fn create_tags(repo: &Path, releases: &[Release], commit: &str, remote: &str) ->
         existing.insert(tag.to_owned(), target.trim().to_owned());
     }
     validate_tags(releases, &existing, &commit)?;
+    let advertised = git(repo, &["ls-remote", "--tags", "--", remote])?;
+    let remote_tags = remote_tag_targets(&advertised)?;
+    validate_tags(releases, &remote_tags, &commit)
+        .context("destination remote has conflicting release tags")?;
+    let mut refspecs = Vec::new();
     for release in releases {
+        if remote_tags.contains_key(&release.tag()) {
+            continue;
+        }
         let source = if existing.contains_key(&release.tag()) {
             format!("refs/tags/{}", release.tag())
         } else {
             commit.clone()
         };
-        git(
-            repo,
-            &[
-                "push",
-                remote,
-                &format!("{source}:refs/tags/{}", release.tag()),
-            ],
-        )?;
+        refspecs.push(format!("{source}:refs/tags/{}", release.tag()));
+    }
+    if !refspecs.is_empty() {
+        let mut args = vec![
+            "push".to_owned(),
+            "--atomic".into(),
+            "--".into(),
+            remote.to_owned(),
+        ];
+        args.extend(refspecs);
+        git(repo, &args.iter().map(String::as_str).collect::<Vec<_>>())?;
     }
     Ok(())
 }
@@ -341,6 +372,8 @@ mod support;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use support::Repo;
     use tempfile::TempDir;
 
@@ -467,6 +500,13 @@ mod tests {
             git(&remote, &["rev-parse", "refs/tags/annotated-v0.1.0"]).unwrap(),
             git(&repo, &["rev-parse", "refs/tags/annotated-v0.1.0"]).unwrap()
         );
+        let annotated_object = git(&remote, &["rev-parse", "refs/tags/annotated-v0.1.0"]).unwrap();
+        git(&repo, &["tag", "-d", "annotated-v0.1.0"]).unwrap();
+        create_tags(&repo, &annotated, &commit, remote.to_str().unwrap()).unwrap();
+        assert_eq!(
+            git(&remote, &["rev-parse", "refs/tags/annotated-v0.1.0"]).unwrap(),
+            annotated_object
+        );
         let conflict = HashMap::from([(releases[0].tag(), "different-commit".into())]);
         assert!(validate_tags(&releases, &conflict, &commit).is_err());
         git(&repo, &["tag", "driver-v0.3.0", &commit]).unwrap();
@@ -478,6 +518,92 @@ mod tests {
         ];
         assert!(create_tags(&repo, &releases, "HEAD", remote.to_str().unwrap()).is_err());
         assert!(git(&remote, &["rev-parse", "--verify", "refs/tags/new-v0.1.0"]).is_err());
+    }
+
+    #[test]
+    fn remote_only_conflicts_are_rejected_before_any_tags_are_pushed() {
+        for annotated in [false, true] {
+            let fixture = Repo::new();
+            let remote = TempDir::new().unwrap();
+            git(remote.path(), &["init", "--bare", "-q"]).unwrap();
+            let destination = remote.path().to_str().unwrap();
+            fixture.write("file", "initial");
+            let old_commit = fixture.commit();
+            if annotated {
+                git(
+                    &fixture.root,
+                    &["tag", "-a", "z-v0.1.0", "-m", "Old release"],
+                )
+                .unwrap();
+                git(&fixture.root, &["push", destination, "refs/tags/z-v0.1.0"]).unwrap();
+                git(&fixture.root, &["tag", "-d", "z-v0.1.0"]).unwrap();
+            } else {
+                git(
+                    &fixture.root,
+                    &[
+                        "push",
+                        destination,
+                        &format!("{old_commit}:refs/tags/z-v0.1.0"),
+                    ],
+                )
+                .unwrap();
+            }
+            fixture.write("file", "changed");
+            let commit = fixture.commit();
+            let releases = [release("a", "0.1.0", "a-v"), release("z", "0.1.0", "z-v")];
+            let error = create_tags(&fixture.root, &releases, &commit, destination).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("destination remote has conflicting release tags")
+            );
+            assert!(
+                git(
+                    remote.path(),
+                    &["rev-parse", "--verify", "refs/tags/a-v0.1.0"]
+                )
+                .is_err()
+            );
+            assert_eq!(
+                git(remote.path(), &["rev-parse", "refs/tags/z-v0.1.0^{commit}"])
+                    .unwrap()
+                    .trim(),
+                old_commit
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rejected_atomic_push_leaves_all_release_tags_unchanged() {
+        let fixture = Repo::new();
+        let remote = TempDir::new().unwrap();
+        git(remote.path(), &["init", "--bare", "-q"]).unwrap();
+        let hook = remote.path().join("hooks/update");
+        fs::write(
+            &hook,
+            "#!/bin/sh\ncase \"$1\" in refs/tags/z-v0.1.0) exit 1;; esac\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        fixture.write("file", "initial");
+        let commit = fixture.commit();
+        let releases = [release("a", "0.1.0", "a-v"), release("z", "0.1.0", "z-v")];
+        assert!(
+            create_tags(
+                &fixture.root,
+                &releases,
+                &commit,
+                remote.path().to_str().unwrap()
+            )
+            .is_err()
+        );
+        assert!(
+            git(
+                remote.path(),
+                &["for-each-ref", "--format=%(refname)", "refs/tags"]
+            )
+            .unwrap()
+            .is_empty()
+        );
     }
 
     #[test]
