@@ -145,7 +145,7 @@ pub(super) struct ManagedRun {
     checkpoint_pending: bool,
     progress_anchor: Option<ProgressAnchor>,
     progress: Option<ProgressContext>,
-    pending_confirmed_schedules: Vec<ProtoCommand>,
+    pending_confirmed_schedules: Option<Vec<ProtoCommand>>,
     pending_progress_schedules: Vec<ProtoCommand>,
 }
 
@@ -222,7 +222,7 @@ impl ManagedRun {
             checkpoint_pending: false,
             progress_anchor: None,
             progress: None,
-            pending_confirmed_schedules: Vec::new(),
+            pending_confirmed_schedules: None,
             pending_progress_schedules: Vec::new(),
         };
         let rua = me.incoming_wft(wft);
@@ -548,7 +548,7 @@ impl ManagedRun {
         self.checkpoint_pending = false;
         self.progress_anchor = None;
         self.progress = None;
-        self.pending_confirmed_schedules.clear();
+        self.pending_confirmed_schedules = None;
         self.pending_progress_schedules.clear();
 
         let mut work = pwft.work;
@@ -727,6 +727,7 @@ impl ManagedRun {
     ) -> Option<OutstandingTask> {
         debug!("Marking WFT completed");
         let retme = self.wft.take();
+        let confirmed_schedules = self.pending_confirmed_schedules.take();
 
         if let Some(ot) = &retme
             && let Some(ct) = report_status.completion_time()
@@ -765,11 +766,10 @@ impl ManagedRun {
             }
             if completion_accepted
                 && let Some(task) = retme.as_ref()
-                && task.info.workflow_history_format == WorkflowHistoryFormat::EventDriven as i32
                 && let Some(event_time) = task.info.started_time
+                && let Some(schedules) = confirmed_schedules
             {
                 let completion_time = event_time + self.activation_offset;
-                let schedules = std::mem::take(&mut self.pending_confirmed_schedules);
                 let confirmed = self
                     .wfm
                     .machines
@@ -798,7 +798,6 @@ impl ManagedRun {
                     }
                 }
             }
-            self.pending_confirmed_schedules.clear();
         }
 
         retme
@@ -3158,15 +3157,19 @@ impl ManagedRun {
             )
             .then(|| Box::new(self.freeze_speculative_checkpoint(&data.task_token)));
             let attempt = self.wft.as_ref().map(|t| t.info.attempt).unwrap_or(1);
-            self.pending_confirmed_schedules = if messages.is_empty()
+            // A mixed ordered completion can put commands before WorkflowTaskCompleted.
+            // Only predict the boundary when the response confirms a completion followed
+            // by Activity schedules. Otherwise the next task must supply the actual history.
+            self.pending_confirmed_schedules = (self.progress_commit_supported
+                && workflow_history_format == WorkflowHistoryFormat::EventDriven as i32
+                && checkpoint
+                    .as_ref()
+                    .is_some_and(|c| c.journal.is_empty() && c.pending_activities.is_empty())
+                && messages.is_empty()
                 && commands
                     .iter()
-                    .all(|command| command.command_type() == CommandType::ScheduleActivityTask)
-            {
-                commands.clone()
-            } else {
-                Vec::new()
-            };
+                    .all(|command| command.command_type() == CommandType::ScheduleActivityTask))
+            .then(|| commands.clone());
             ActivationCompleteOutcome::ReportWFTSuccess(ServerCommandsWithWorkflowInfo {
                 task_token: data.task_token,
                 workflow_id,

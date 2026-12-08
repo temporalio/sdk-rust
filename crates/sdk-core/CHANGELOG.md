@@ -38,6 +38,7 @@ relevant information.
 
 ### Added
 * Workers that enable `speculative_workflow_task_on_activity_completion` can resume cached workflow code after a successful activity result without a new server Workflow Task. Unversioned workers do not need a deployment; versioned workers still need a pinned deployment. This mode disables Workflow Task leases and speculative activities and timers on the worker, even on fallback.
+* Fixed Workflow Task failures with Activity-driven progress when a Task records an Activity and a Timer before its completion event.
 * Opted-in ordinary activities can run before Workflow Task completion with ordered command and event reporting. Core retries within the Workflow Task budget and hands unfinished attempts to the server.
 * Workers can opt into Workflow Task leases. Core uses a lease only when the Server grants it on the current task; otherwise normal Workflow Task deadlines and heartbeating apply. Core commits speculative work when a configured limit or external input requires it, and discards it when the Server invalidates the attempt.
 * Cancellation of a speculative Activity can be recorded in the same Workflow Task as the result that triggered it.
