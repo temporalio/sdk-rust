@@ -35,7 +35,7 @@ use temporalio_common::protos::{
 };
 use temporalio_streams::{
     AnyReason, StreamError, StreamRuntime,
-    proto::{StreamErrorReason, sdk::AppendRecordsRequest},
+    proto::{AppendRecordsRequest, StreamErrorReason},
 };
 use tokio::{runtime::Handle, task::AbortHandle};
 
@@ -195,7 +195,7 @@ impl StreamManager {
             op,
         } = call;
         let Op::Append(request, _) = &op;
-        let stream_id = request.stream_ref.as_ref().map_or("", |stream| &stream.id);
+        let stream_id = &request.stream_id;
         let runtime = self
             .runtimes
             .get(&store)
@@ -239,7 +239,7 @@ impl Drop for StreamManager {
 async fn run(runtime: &StreamRuntime, op: Op, settings: StreamSettings, note: &Note) -> Outcome {
     match op {
         Op::Append(request, request_id) => {
-            let send = || runtime.append_records(request.clone(), request_id.clone());
+            let send = || runtime.append_records(&request, &request_id);
             let answer = tries(settings, note, send).await;
             Outcome::Append(match answer {
                 Ok(appended) => stream_append_result::Result::Appended(StreamAppendOffsets {
@@ -399,7 +399,7 @@ mod tests {
         AnyError, StreamStore,
         proto::{
             AppendRecord, CreateStreamRequest, Producer, StreamErrorDetails, WorkflowProducer,
-            WorkflowTaskAttempt, producer::Kind, sdk::StreamRef,
+            WorkflowTaskAttempt, producer::Kind,
         },
         record::StoreLimits,
     };
@@ -414,20 +414,13 @@ mod tests {
             stream_id: "s".to_string(),
             ..Default::default()
         };
-        store.create_stream(create, "c".to_string()).await.unwrap();
+        store.create_stream(&create, "c").await.unwrap();
         let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
         let runtimes = StreamRuntimes::new([("mem".to_string(), Arc::new(runtime))]).unwrap();
         let (tx, rx) = mpsc::unbounded_channel();
         let sink = move |run_id, resolution| tx.send((run_id, resolution)).unwrap();
         let manager = StreamManager::new(runtimes, Handle::current(), sink);
         (store, manager, rx)
-    }
-
-    fn stream() -> StreamRef {
-        StreamRef {
-            id: "s".to_string(),
-            store: "mem".to_string(),
-        }
     }
 
     fn producer() -> Option<Producer> {
@@ -453,7 +446,7 @@ mod tests {
             store: "mem".to_string(),
             op: Op::Append(
                 AppendRecordsRequest {
-                    stream_ref: Some(stream()),
+                    stream_id: "s".to_string(),
                     producer: producer(),
                     records: vec![AppendRecord {
                         body: Some(Payload::default()),
