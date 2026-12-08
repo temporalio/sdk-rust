@@ -576,13 +576,14 @@ impl ManagedRun {
         } else {
             work.workflow_history_format
         };
+        let activity_driven = self.config.speculative_workflow_task_on_activity_completion;
         let wft_info = WorkflowTaskInfo {
             attempt: work.attempt,
             started_event_id: work.update.wft_started_id,
             started_time: work.started_time,
             workflow_history_format,
-            workflow_task_lease_enabled: work.workflow_task_lease_enabled,
-            speculative_execution_disabled: work.speculative_execution_disabled,
+            workflow_task_lease_enabled: work.workflow_task_lease_enabled && !activity_driven,
+            speculative_execution_disabled: work.speculative_execution_disabled || activity_driven,
             supports_deferred_cancellations: work.supports_deferred_cancellations,
             supports_deferred_updates: work.supports_deferred_updates,
             previous_started_event_id: work.update.previous_wft_started_id,
@@ -612,7 +613,7 @@ impl ManagedRun {
             pending_queries.push(lq);
         }
 
-        let lease_checkpoint_after = if work.workflow_task_lease_enabled {
+        let lease_checkpoint_after = if wft_info.workflow_task_lease_enabled {
             work.workflow_task_lease_deadline.map(|deadline| {
                 speculation::lease_checkpoint_budget(
                     SystemTime::now(),

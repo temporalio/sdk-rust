@@ -37,7 +37,7 @@ relevant information.
 ## Unreleased
 
 ### Added
-* Workers that enable `speculative_workflow_task_on_activity_completion` and are pinned to a versioned deployment can resume cached workflow code after an ordinary successful activity result and commit the result with generated commands without a new server Workflow Task. The workflow may use `ctx.try_execute_locally(async { ... }).await` to batch eligible activities and timers within the local time budget. Core falls back to ordinary completion when the cached run is unavailable or the progress commit is rejected.
+* Workers that enable `speculative_workflow_task_on_activity_completion` and are pinned to a versioned deployment can resume cached workflow code after a successful activity result without a new server Workflow Task. Enabling this mode disables Workflow Task leases and speculative activities and timers on the worker, even if Core falls back to ordinary completion.
 * Opted-in ordinary activities can run before Workflow Task completion with ordered command and event reporting. Core retries within the Workflow Task budget and hands unfinished attempts to the server.
 * Workers can opt into Workflow Task leases. Core uses a lease only when the Server grants it on the current task; otherwise normal Workflow Task deadlines and heartbeating apply. Core commits speculative work when a configured limit or external input requires it, and discards it when the Server invalidates the attempt.
 * Cancellation of a speculative Activity can be recorded in the same Workflow Task as the result that triggered it.

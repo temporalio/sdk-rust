@@ -112,7 +112,7 @@ async fn ordinary_activity_progress_uses_worker_option_without_workflow_scope() 
 }
 
 #[tokio::test]
-async fn cached_activity_progress_commits_without_new_workflow_task() {
+async fn activity_progress_takes_precedence_over_speculative_activities_and_timers() {
     if env::var("TEMPORAL_PROGRESS_SERVER").is_err() {
         return;
     }
@@ -168,6 +168,7 @@ async fn cached_activity_progress_chain(
     starter
         .sdk_config
         .speculative_workflow_task_on_activity_completion = worker_opted_in;
+    starter.sdk_config.use_workflow_task_lease = worker_opted_in;
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     starter
@@ -271,6 +272,17 @@ async fn cached_activity_progress_chain(
         .iter()
         .map(|event| event.event_type())
         .collect();
+    if worker_opted_in {
+        let initial_completion = types
+            .iter()
+            .position(|&t| t == EventType::WorkflowTaskCompleted);
+        let first_activity = types
+            .iter()
+            .position(|&t| t == EventType::ActivityTaskScheduled);
+        assert!(
+            matches!((initial_completion, first_activity), (Some(wft), Some(activity)) if wft < activity)
+        );
+    }
     if namespace_disabled || !worker_opted_in {
         assert!(
             types
@@ -287,8 +299,8 @@ async fn cached_activity_progress_chain(
             EventType::WorkflowExecutionStarted,
             EventType::WorkflowTaskScheduled,
             EventType::WorkflowTaskStarted,
-            EventType::ActivityTaskScheduled,
             EventType::WorkflowTaskCompleted,
+            EventType::ActivityTaskScheduled,
             EventType::ActivityTaskStarted,
             EventType::ActivityTaskCompleted,
             EventType::ActivityTaskScheduled,
@@ -296,6 +308,9 @@ async fn cached_activity_progress_chain(
             EventType::ActivityTaskCompleted,
             EventType::TimerStarted,
             EventType::TimerFired,
+            EventType::WorkflowTaskScheduled,
+            EventType::WorkflowTaskStarted,
+            EventType::WorkflowTaskCompleted,
             EventType::WorkflowExecutionCompleted,
         ]
     } else {
@@ -316,7 +331,4 @@ async fn cached_activity_progress_chain(
     assert_eq!(types, expected);
     assert_eq!(history.events[7].last_processed_event_id, 7);
     assert_eq!(history.events[10].last_processed_event_id, 10);
-    if scoped {
-        assert_eq!(history.events[12].last_processed_event_id, 12);
-    }
 }

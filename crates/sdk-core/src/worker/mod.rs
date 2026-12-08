@@ -261,14 +261,14 @@ pub struct WorkerConfig {
     pub activity_result_flush_margin: Duration,
 
     /// Maximum local processing time after an activity result before a progress
-    /// commit is sent. Later activities are handed off when this window ends.
+    /// commit is sent.
     #[builder(default = Duration::from_secs(5))]
     pub workflow_progress_local_window: Duration,
 
-    /// Start eligible ordinary activities locally and run the cached workflow on a
-    /// server-known activity result before committing its progress. This does not
-    /// create a server Workflow Task. Requires server and namespace support and a
-    /// pinned worker deployment.
+    /// Run the cached workflow on a successful server-known activity result
+    /// without creating a server Workflow Task. Requires server and namespace
+    /// support and a pinned worker deployment. Disables Workflow Task leases
+    /// and speculative activities and timers on this worker, even on fallback.
     #[builder(default)]
     pub speculative_workflow_task_on_activity_completion: bool,
 
@@ -783,7 +783,7 @@ impl Worker {
     }
 
     pub(crate) fn new_with_pollers(
-        config: WorkerConfig,
+        mut config: WorkerConfig,
         sticky_queue_name: Option<String>,
         client: Arc<dyn WorkerClient>,
         task_pollers: TaskPollers,
@@ -791,6 +791,9 @@ impl Worker {
         worker_heartbeat_options: Option<WorkerHeartbeatOptions>,
         shared_namespace_worker: bool,
     ) -> Result<Worker, anyhow::Error> {
+        if config.speculative_workflow_task_on_activity_completion {
+            config.use_workflow_task_lease = false;
+        }
         let (metrics, meter) = if let Some(wt) = worker_telemetry.as_ref() {
             (
                 MetricsContext::top_level_with_meter(

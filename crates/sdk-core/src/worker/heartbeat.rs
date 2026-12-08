@@ -421,22 +421,35 @@ mod tests {
     };
     use uuid::Uuid;
 
+    #[rstest::rstest]
+    #[case::lease_requested(false)]
+    #[case::activity_driven_progress(true)]
     #[tokio::test]
-    async fn workflow_poll_waits_for_acknowledged_worker_heartbeat() {
+    async fn workflow_poll_waits_for_heartbeat_only_when_requesting_lease(
+        #[case] activity_driven: bool,
+    ) {
         let mut mock = mock_worker_client();
         let config = test_worker_cfg()
             .use_workflow_task_lease(true)
+            .speculative_workflow_task_on_activity_completion(activity_driven)
             .build()
             .unwrap();
         let namespace = config.namespace.clone();
+        let worker_key = mock.worker_instance_key();
         let workers = mock.workers();
         let acknowledged = Arc::new(AtomicBool::new(false));
         let (polled_tx, polled_rx) = tokio::sync::oneshot::channel();
         let polled_tx = Mutex::new(Some(polled_tx));
         let ack_for_poll = acknowledged.clone();
         mock.expect_poll_workflow_task().returning(move |_, _| {
-            assert!(ack_for_poll.load(Ordering::Acquire));
-            assert!(workers.worker_control_task_queue_enabled(&namespace));
+            assert_eq!(
+                workers.workflow_task_leases_ready(worker_key),
+                !activity_driven
+            );
+            if !activity_driven {
+                assert!(ack_for_poll.load(Ordering::Acquire));
+                assert!(workers.worker_control_task_queue_enabled(&namespace));
+            }
             if let Some(tx) = polled_tx.lock().unwrap().take() {
                 let _ = tx.send(());
             }
