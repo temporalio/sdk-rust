@@ -664,24 +664,6 @@ impl WorkflowMachines {
             .any(|c| c.is_reportable(&self.all_machines))
     }
 
-    /// Queues the Stream results due in the next activation, each at its recorded position, and
-    /// the marker command that records the live ones.
-    fn queue_stream_results(&mut self) {
-        for StreamJob { sub_index, job } in self.streams.take_jobs(self.result_activation()) {
-            self.drive_me
-                .send_job(OutgoingJob::at(Some(sub_index), job));
-        }
-        // Like a Local Activity marker, this goes before the commands Workflow code issues in this
-        // activation, because a command that ends the Workflow must be the last one.
-        if let Some(data) = self.streams.take_marker().map(PeekedMarker::Append) {
-            self.add_cmd_to_wf_task(
-                stream_marker(data),
-                Default::default(),
-                CommandIdKind::CoreInternal,
-            );
-        }
-    }
-
     /// Returns the next activation that needs to be performed by the lang sdk. Things like unblock
     /// timer, etc. This drains the outgoing queue of activation jobs, and advances no state
     /// machines except Stream appends whose results are due. Those are queued here rather than
@@ -691,7 +673,21 @@ impl WorkflowMachines {
     /// The job list may be empty, in which case it is expected the caller handles what to do in a
     /// "no work" situation. Possibly, it may know about some work the machines don't, like queries.
     pub(crate) fn get_wf_activation(&mut self) -> WorkflowActivation {
-        self.queue_stream_results();
+        // Queue the Stream results due in this activation, each at its recorded position. Like a
+        // Local Activity marker, the marker that records the live ones goes before the commands
+        // Workflow code issues in this activation, because a command that ends the Workflow must be
+        // the last one.
+        for StreamJob { sub_index, job } in self.streams.take_jobs(self.result_activation()) {
+            self.drive_me
+                .send_job(OutgoingJob::at(Some(sub_index), job));
+        }
+        if let Some(data) = self.streams.take_marker().map(PeekedMarker::Append) {
+            self.add_cmd_to_wf_task(
+                stream_marker(data),
+                Default::default(),
+                CommandIdKind::CoreInternal,
+            );
+        }
         let jobs = if self.activation_needed() {
             self.drive_me.drain_jobs()
         } else {
