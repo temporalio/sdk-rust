@@ -1767,6 +1767,14 @@ impl<WA: Into<workflow_activation_job::Variant>> From<WA> for OutgoingJob {
         Self { variant: wa.into() }
     }
 }
+impl OutgoingJob {
+    fn is_local_result(&self) -> bool {
+        matches!(
+            &self.variant,
+            workflow_activation_job::Variant::ResolveActivity(result) if result.is_local
+        )
+    }
+}
 impl From<OutgoingJob> for WorkflowActivationJob {
     fn from(og: OutgoingJob) -> Self {
         Self {
