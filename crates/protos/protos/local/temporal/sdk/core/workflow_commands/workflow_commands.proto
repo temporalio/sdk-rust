@@ -16,6 +16,7 @@ import "temporal/api/enums/v1/workflow.proto";
 import "temporal/api/failure/v1/message.proto";
 import "temporal/api/sdk/v1/user_metadata.proto";
 import "temporal/api/sdk/v1/event_group_marker.proto";
+import "temporal/api/sdk/v1/stream.proto";
 import "temporal/api/workflow/v1/message.proto";
 import "temporal/sdk/core/child_workflow/child_workflow.proto";
 import "temporal/sdk/core/nexus/nexus.proto";
@@ -55,6 +56,7 @@ message WorkflowCommand {
         UpdateResponse update_response = 20;
         ScheduleNexusOperation schedule_nexus_operation = 21;
         RequestCancelNexusOperation request_cancel_nexus_operation = 22;
+        AppendToStream append_to_stream = 23;
     }
 }
 
@@ -422,4 +424,52 @@ message ScheduleNexusOperation {
 message RequestCancelNexusOperation {
     // Lang's incremental sequence number as passed to `ScheduleNexusOperation`
     uint32 seq = 1;
+}
+
+// Appends Records to a Stream. Core runs the append like a Local Activity: it calls the Store
+// while the Workflow Task is open, gives the result in a `ResolveStreamAppend` job, and records
+// the result in a `core_stream_append` marker, so a replay never writes the Records again.
+//
+// * Order. The appends to one Stream reach the Store one at a time, in command order.
+// * Store. A `stream` with no Store name uses the Stream runtime that the Worker has under the
+//   empty name. If the Worker has none, it uses the Worker's only runtime.
+// * Producer. Core writes the Records as the Workflow Producer of the run, for the Workflow Task
+//   in which the append started. All the attempts of that task are one Producer, and a later
+//   attempt sorts after an earlier one. Once a later attempt writes to the Stream, a Store that
+//   fences answers FENCED to the earlier attempts, and Workflow code gets a `stream_fenced`
+//   failure. So a Worker that lost its task to a retry can't write after the retry did.
+// * Resends. While the Store is down or gives no answer, Core sends the append again. The first
+//   try may have written even if its answer got lost, so the resend has the same request id. A
+//   Store keeps the last few batches of each Producer on each Stream, and answers a resend of one
+//   of them with the first offsets instead of writing the Records twice. A resend of an older
+//   batch can write again.
+// * Failures. An append that the Store refuses resolves with a failure. These fail the Workflow
+//   Task instead:
+//   - a `seq` or `stream` that isn't valid;
+//   - a Worker with no runtime for the Store;
+//   - a Store that is still unavailable at the heartbeat of the Workflow Task. Completing the task
+//     then would force a new task, which only adds events to History while the Store stays down.
+//     So Core fails the task, and the server retries it.
+// * Retries. When a Workflow Task fails or times out before History has the result of an append,
+//   its retry sends the append again. An append that started in the failed attempt writes as the
+//   retry's later attempt. A Record that the failed attempt wrote stays in the Stream, and its
+//   Producer attempt tells a reader where it came from. An append that an earlier completed task
+//   left running, and recorded in `pending_origin`, writes as the attempt that `pending_origin`
+//   names, with the same request id.
+// * Replay. Core gives the result that History has for the `seq`, in the same activation as the
+//   first run, and makes no Store call. A command for another Stream than the one in History is
+//   a nondeterminism error.
+// * End of the Workflow. The command that ends the Workflow drops each append that has no result
+//   yet, as Core does for a running Local Activity. Lang gets no result for it, and History has no
+//   marker for it. An append that already reached the Store may still write.
+// * Results nobody waits for. Until the Workflow ends, lang must accept a result even when
+//   Workflow code dropped the future that waited for it.
+message AppendToStream {
+    // Lang's incremental sequence number for appends. It starts at 1. Core fails the Workflow Task
+    // on a `seq` that isn't above the last one, because the `seq` is part of the request id, and
+    // two appends with one `seq` would look like one append sent twice.
+    uint32 seq = 1;
+    temporal.api.sdk.v1.StreamRef stream = 2;
+    // The bodies of the Records, one Record for each body.
+    repeated temporal.api.common.v1.Payload bodies = 3;
 }
