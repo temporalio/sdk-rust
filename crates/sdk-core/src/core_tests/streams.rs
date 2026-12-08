@@ -762,13 +762,10 @@ async fn a_replay_worker_makes_no_store_call_in_a_task_that_never_completed() {
     assert!(store.requests().is_empty());
 }
 
-// History holds the result of append 1 to Stream `a` from a first run that made the append,
-// received its result, and completed. Replaying Workflow code that doesn't consume that result
-// must fail as nondeterministic without calling the Store. The changed code never makes the
-// append, completes the Workflow in the activation that makes it, or targets another Stream.
-// Stream ids are only unique within a Store, so the same id in another Store is a different
-// Stream, and a command with no Store name targets the Store registered under the empty name, not
-// the one in History.
+// Replaying Workflow code that doesn't take the result History holds for append 1 must fail as
+// nondeterministic without calling the Store. Stream ids are only unique within a Store, and a
+// command with no Store name uses the runtime registered under the empty name, so the last two
+// cases target a different Stream than the one in History.
 #[rstest::rstest]
 #[case::never_makes_the_append(vec![complete()])]
 #[case::ends_before_the_result(vec![append(1, "a"), complete()])]
@@ -792,7 +789,6 @@ async fn a_recorded_result_that_workflow_code_does_not_take_is_a_nondeterminism_
     let mut opts = StartOpts::new(&store);
     opts.replay = true;
     let replay = start(t, opts);
-    // After the first activation, complete the Workflow like the first run did.
     let mut first_commands = Some(first_commands);
     let workflow = |_: &WorkflowActivation| first_commands.take().unwrap_or(vec![complete()]);
     let (_, evicted) = drive_until_evicted(&replay.worker, workflow).await;
@@ -1019,7 +1015,6 @@ async fn the_last_command_of_a_workflow_drops_each_call_with_no_result(#[case] d
     let mut activation = worker.poll_workflow_activation().await.unwrap();
     for number in 0..=last {
         if number > 1 {
-            // Release one append so this activation delivers its result.
             store.release_stream(&ending.calls[ending.taken[number - 2]].stream);
         }
         if number > 0 {
@@ -1061,7 +1056,6 @@ async fn the_last_command_of_a_workflow_drops_each_call_with_no_result(#[case] d
     for call in &ending.calls {
         store.release_stream(&call.stream);
     }
-    // Lang receives no jobs after the last command.
     let after = run.drive(|_| vec![]).await;
     assert_eq!(after, Vec::<Vec<Job>>::new(), "{ending:?}");
     worker.drain_pollers_and_shutdown_ref().await;
@@ -1605,7 +1599,6 @@ async fn a_new_worker_resends_each_append_as_the_task_that_started_it() {
     };
     run.drive(workflow).await;
     run.worker.drain_pollers_and_shutdown_ref().await;
-    // A request id joins the run id, the Producer's attempt key, and the seq.
     let resend = |seq: u32, origin: &StreamAppendOrigin| {
         let attempt = WorkflowTaskAttempt {
             started_event_id: origin.started_event_id,
@@ -2164,8 +2157,7 @@ async fn a_cancelled_local_activity_result_keeps_its_position(#[case] cancelled:
     assert_eq!(with_events(&run.replay(workflow).await), live);
 }
 
-/// Kind of a first-run call that [`replay_calls`] replays. Within an activation of the History the
-/// test builds, Local Activity results come before append results.
+/// Kind of a first-run call that [`replay_calls`] replays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
     Append,

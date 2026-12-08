@@ -1819,8 +1819,8 @@ pub(crate) enum WFMachinesError {
     #[error("Fatal error in workflow machines: {0}")]
     Fatal(String),
     /// A Stream call this Worker can't serve, or a Store outage at the Workflow Task heartbeat.
-    /// The task fails with this message as-is, so a prefix such as `StreamStoreUnavailable:`
-    /// stays at its start.
+    /// The Workflow Task fails with this message unwrapped, so it still starts with a prefix such
+    /// as `StreamStoreUnavailable:`.
     #[error("{0}")]
     Stream(String),
 }

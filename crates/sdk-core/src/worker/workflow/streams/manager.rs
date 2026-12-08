@@ -99,7 +99,8 @@ type Tasks = Arc<Mutex<HashMap<String, HashMap<u64, Task>>>>;
 
 struct Task {
     abort: AbortHandle,
-    /// The failure of the last try, while the call is waiting to retry.
+    /// The failure of the last failed try. It stays set until the call ends, so a retry still in
+    /// flight at the heartbeat fails the Workflow Task too.
     outage: Option<String>,
 }
 
@@ -128,7 +129,6 @@ impl StreamManager {
         }
     }
 
-    /// Starts and stops calls of the run `run_id`.
     pub(crate) fn dispatch(&self, run_id: &str, requests: Vec<Request>) {
         // Hold the lock across each spawn: a call that finishes immediately removes its entry, so
         // the entry must exist first.
@@ -175,7 +175,7 @@ impl StreamManager {
     pub(crate) fn outage(&self, run_id: &str) -> Option<String> {
         let tasks = self.tasks.lock();
         let run = tasks.get(run_id)?;
-        // A finished task that is still in the map produced no result, for example after a panic.
+        // A tokio task that finished but is still in the map produced no result, as after a panic.
         run.iter()
             .filter(|(_, task)| task.outage.is_some() || task.abort.is_finished())
             .min_by_key(|(call_id, _)| *call_id)
@@ -263,7 +263,6 @@ where
     R: Copy + From<AnyReason> + Into<StreamErrorReason>,
     F: Future<Output = Result<T, StreamError<R>>>,
 {
-    // The waits double from `retry_initial_interval` up to `retry_max_interval`.
     let mut waits = ExponentialBuilder::new()
         .with_min_delay(settings.retry_initial_interval)
         .with_factor(2.0)
@@ -310,7 +309,8 @@ impl Note {
         }
     }
 
-    /// Removes the task. Returns false if the run stopped the call, which then delivers no result.
+    /// Removes the call's entry from the manager. Returns false if the run stopped the call, which
+    /// then delivers no result.
     fn end(&self) -> bool {
         let mut tasks = self.tasks.lock();
         let Some(run) = tasks.get_mut(&self.run_id) else {

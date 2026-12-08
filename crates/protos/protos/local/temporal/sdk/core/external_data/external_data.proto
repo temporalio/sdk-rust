@@ -54,7 +54,8 @@ message PatchedMarkerData {
 // from the marker in the same activation.
 //
 // A marker with no results is recorded when a Workflow Task completes while an append is still
-// waiting for its result. See `pending_origin`.
+// waiting for its result, unless the task already has a Stream marker and no append that started
+// in it is still waiting. See `pending_origin`.
 message StreamAppendMarkerData {
   // The results this activation delivers to Workflow code.
   repeated StreamAppendResult appends = 1;
@@ -86,7 +87,8 @@ message StreamAppendResult {
   // The `seq` of the `AppendToStream` command.
   uint32 seq = 1;
   string stream_id = 2;
-  // The name of the Store the append writes to, empty for the runtime under the empty name.
+  // The Store name in the command's `stream`, empty if it named none. Replay checks it and
+  // `stream_id` against the command.
   string store = 3;
   // The index of the activation that delivers the result, counted from 0 within its Workflow
   // Task. Replay delivers the result in the activation with this index.

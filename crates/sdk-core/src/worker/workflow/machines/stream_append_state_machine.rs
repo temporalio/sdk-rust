@@ -15,8 +15,8 @@
 //! apart, and later attempts sort after earlier ones.
 //!
 //! A Store may fence: once a later attempt of a Producer writes to a Stream, the Store answers
-//! FENCED to earlier attempts, so a Worker that loses its task to a retry can't write after the
-//! retry does.
+//! FENCED to earlier attempts, so a Worker that loses its Workflow Task to a retry can't write
+//! after the retry does.
 //!
 //! # Request id
 //!
@@ -97,8 +97,9 @@ fsm! {
     RecordedResult --(Deliver(u64), deliver) --> ResolvedFromMarkerLookAheadWaitingMarkerEvent;
     ResolvedFromMarkerLookAheadWaitingMarkerEvent --(MarkerRecorded) --> MarkerRecorded;
 
-    // Replay reaches a new Workflow Task before History records a result for the append. The
-    // append goes live, writing as the origin attempt a marker recorded for it, if any.
+    // Replay ends, or an Update-only task's Update is accepted, with no result in History for the
+    // append, so it goes live. It writes as the attempt in its marker's `pending_origin`, if any,
+    // and otherwise as the current Workflow Task.
     WaitingResolveFromMarkerLookAhead --(StartedNonReplayWFT(LiveTask),
                                          shared on_started_non_replay_wft) --> Queued;
 }
@@ -123,7 +124,6 @@ pub(crate) struct StoreAnswer {
 /// the append's Store has a runtime.
 #[derive(Clone)]
 pub(crate) struct LiveTask {
-    /// The run's current Workflow Task.
     task: WorkflowTask,
 }
 
@@ -154,7 +154,7 @@ pub(crate) struct WaitingResolveFromMarkerLookAhead {
     bodies: Vec<Payload>,
 }
 
-/// A live append waiting for earlier appends to its Stream.
+/// A live append waiting for earlier appends to its Stream, or for a Workflow Task to open.
 #[derive(Clone)]
 pub(crate) struct Queued {
     bodies: Vec<Payload>,
@@ -471,7 +471,6 @@ impl StreamAppendMachine {
         (job, sub_index, marker)
     }
 
-    /// Whether an activation has delivered the result to Workflow code.
     pub(crate) fn is_delivered(&self) -> bool {
         matches!(
             self.state(),
@@ -504,8 +503,8 @@ impl StreamAppendMachine {
     }
 }
 
-/// A run only goes live in a Workflow Task, but if the task is missing anyway, the error fails one
-/// Workflow Task instead of panicking the Worker.
+/// Returns an error rather than panicking if `task` is `None`. A run only goes live during a
+/// Workflow Task, so that would be a bug, and it should fail a Workflow Task, not the Worker.
 fn live_task(
     data: &AppendData,
     task: Option<WorkflowTask>,
@@ -532,8 +531,6 @@ pub(crate) fn producer(run: &WorkflowProducer, task: WorkflowTask) -> Producer {
     }
 }
 
-// Each try of an append, and a resend by another Worker, builds the same id, so the Store can tell
-// a resend from a new write. See the module docs.
 fn request_id(run_id: &str, producer: &Producer, seq: u32) -> String {
     let key: String = attempt_key(producer.kind.as_ref())
         .iter()

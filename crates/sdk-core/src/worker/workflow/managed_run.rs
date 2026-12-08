@@ -74,7 +74,7 @@ pub(super) struct ManagedRun {
     /// This field is `None` when `WorkerTaskTypes.enable_local_activities` is false.
     local_activity_request_sink: Option<Rc<dyn LocalActivityRequestSink>>,
     stream_manager: RunStreams,
-    /// Set if the run is currently waiting on the execution of some local activities.
+    /// Set if the run is currently waiting on Local Activities or Stream calls.
     waiting_on_la: Option<WaitingOnLAs>,
     /// Is set to true if the machines encounter an error and the only subsequent thing we should
     /// do is be evicted.
@@ -279,8 +279,8 @@ impl ManagedRun {
 
         if activation.jobs.is_empty() {
             if self.wfm.machines.outstanding_local_work() > 0 {
-                // If the activation has no jobs but there are outstanding LAs, we need to restart
-                // the WFT heartbeat.
+                // If the activation has no jobs but Local Activities or Stream calls are
+                // outstanding, we need to restart the WFT heartbeat.
                 if let Some(ref mut lawait) = self.waiting_on_la {
                     lawait.hb_timeout_handle.abort();
                     lawait.hb_timeout_handle = sink_heartbeat_timeout_start(
@@ -295,8 +295,8 @@ impl ManagedRun {
                     return Ok(None);
                 }
             }
-            // Autocomplete dispatches enqueued LAs that could not start during query replay
-            // and establishes the normal LA heartbeat.
+            // Autocomplete dispatches enqueued Local Activities and appends that could not start
+            // during query replay, and establishes the normal heartbeat.
             return Ok(Some(ActivationOrAuto::Autocomplete {
                 run_id: self.wfm.machines.run_id.clone(),
             }));
@@ -841,7 +841,7 @@ impl ManagedRun {
                 Ok(None)
             } else {
                 // A Stream call is still waiting out a Store outage at the heartbeat, so fail the
-                // task. See the `streams::manager` docs for why it doesn't complete instead.
+                // Workflow Task. See the `streams::manager` docs for why it doesn't complete.
                 if heartbeat_timeout_pending && let Some(outage) = self.stream_manager.outage() {
                     return Err(WFMachinesError::Stream(outage));
                 }
@@ -876,8 +876,9 @@ impl ManagedRun {
                     wola.hb_timeout_handle.abort();
                 }
                 if completing_la_heartbeat || !data.query_responses.is_empty() {
-                    // Reporting a query while an LA is still running must request another WFT;
-                    // otherwise the LA could resolve without a task on which to deliver its job.
+                    // Reporting a query while a Local Activity or Stream call is still running must
+                    // request another WFT, or its result could arrive with no task to deliver it
+                    // on.
                     let hb_timeout_handle = sink_heartbeat_timeout_start(
                         self.run_id().to_string(),
                         self.local_activity_request_sink.as_deref(),
@@ -1349,7 +1350,8 @@ impl ManagedRun {
         // We only actually want to send commands back to the server if there are no more pending
         // activations and we are caught up on replay. We don't want to complete a wft if we already
         // saw the final event in the workflow, or if we are playing back for the express purpose of
-        // fulfilling a query. Eviction only reports output buffered by prior normal activations.
+        // fulfilling a query. Eviction only reports output buffered by prior normal activations, or
+        // completes the task so an append still waiting for its result doesn't let it time out.
         let should_respond = !(preview.activation_needed
             || (replaying && !data.is_forced_failure)
             || is_query_playback

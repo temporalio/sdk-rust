@@ -1,6 +1,6 @@
-//! Workflow Stream append tests against a dev server. A real server writes the History and hands
-//! out the Workflow Tasks, so these tests check the Producer and attempt rules against the attempts
-//! it actually counts.
+//! Workflow Stream append tests against a dev server. A real server writes the History and counts
+//! the Workflow Task attempts, so these tests check Producer attempts and replay against what it
+//! actually records.
 
 use crate::common::{CoreWfStarter, init_core_replay_preloaded};
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -56,7 +56,6 @@ fn complete() -> Command {
     CompleteWorkflowExecution { result: None }.into()
 }
 
-/// Counts the events of `event_type` in `history`.
 fn count_of(history: &History, event_type: EventType) -> usize {
     history
         .events
@@ -250,7 +249,6 @@ fn five_appends(
     commands
 }
 
-/// Returns the append results of `activation`, in job order.
 fn append_results(activation: &WorkflowActivation) -> Vec<ResolveStreamAppend> {
     let jobs = activation.jobs.iter().filter_map(|job| job.variant.clone());
     jobs.filter_map(|job| match job {
@@ -289,9 +287,9 @@ async fn drive_five_appends(
 
 // Workflow code sends appends to two Streams in one activation without a Store name, so they go to
 // the runtime registered under the empty name, and each Stream receives its Records in command
-// order. A replay Worker with no Stream runtime then replays the server's History. It delivers the
-// same results in the same activations, so a replay needs no Store, and it fails changed Workflow
-// code as nondeterministic.
+// order. A replay Worker with no Stream runtime then replays the server's History: it delivers the
+// same results in the same activations without a Store, and fails changed Workflow code as
+// nondeterministic.
 #[tokio::test]
 async fn appends_keep_their_order_and_replay_with_no_store() {
     let store = Arc::new(MemoryStore::default());

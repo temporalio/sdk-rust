@@ -1,7 +1,7 @@
 //! The state machine of one Stream marker command.
 //!
 //! One `core_stream_append` marker is recorded per activation with append results, holding all of
-//! them along with the activation's index. For example, if Workflow code receives the results of
+//! them, each with the activation's index. For example, if Workflow code receives the results of
 //! appends 1 and 2 in one activation and of append 3 in the next, the completion has two markers:
 //! one for 1 and 2, and one for 3. Replay then delivers 1 and 2 together and 3 after them, as the
 //! first run did. A burst of results adds one event to History, not one per append.
@@ -12,12 +12,10 @@
 //!
 //! # Why a second machine
 //!
-//! Each command sent to the server is paired with one machine, which receives the History event
-//! that answers it. An append sends no command, so the marker command is the only one its machine
-//! could own. But one marker holds the results of several appends, and a marker with no results
-//! holds none, so no append machine can own it. This machine owns it instead: it checks that
-//! History has the marker it sent, and passes the marker event to each append the marker holds.
-//! Each append's state stays in its `StreamAppendMachine`.
+//! Each command sent to the server has one machine, which receives the History event that answers
+//! it. An append sends no command, and one marker holds the results of several appends, or none,
+//! so no append machine can own the marker command. This machine owns it: it checks that History
+//! has the marker it sent and passes the marker event to each append the marker holds.
 //!
 //! A Local Activity needs no second machine, because each one has its own marker.
 //!

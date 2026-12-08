@@ -2,8 +2,8 @@
 //!
 //! [`WorkflowStreamState`] holds the state machine of each append, and decides which append to a
 //! Stream starts next, which activation delivers each result, and what each activation's marker
-//! records. It does no I/O, so tests can drive it step by step. The Worker's
-//! [`StreamManager`](super::StreamManager) runs the Store calls it requests.
+//! records. It does no I/O: the Worker's [`StreamManager`](super::StreamManager) runs the Store
+//! calls it requests.
 //!
 //! # Order
 //!
@@ -27,8 +27,8 @@
 //!
 //! A cached run can't take a result recorded by another attempt or Worker: its live appends wait
 //! for their own Store calls, and only replaying appends take results from History. So when
-//! another attempt or Worker completes a Workflow Task of the run, and the run's next task has a
-//! Stream marker, the run is evicted and its replacement replays from History.
+//! another attempt or Worker completes a Workflow Task of the run and records a Stream marker,
+//! the run is evicted and its replacement replays from History.
 
 use super::{
     StreamRuntimes, TaskState, WorkflowTask,
@@ -107,8 +107,8 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     /// The run's Producer ids. Each append fills in the Workflow Task it started in.
     producer: WorkflowProducer,
     runtimes: StreamRuntimes,
-    /// Set once a command ends the Workflow or the run is evicted. After that, no call starts and
-    /// no result is delivered.
+    /// Set once a command ends the Workflow or another attempt or Worker overtakes the cached run.
+    /// After that, no call starts and no result is delivered.
     stopped: bool,
     task: TaskState,
     /// Maps `seq` to its append, until History has the marker event with the append's result. A
@@ -160,7 +160,7 @@ impl WorkflowStreamState {
         }
     }
 
-    /// Sets the run's Workflow Task state. Opening a task starts the head of each queue.
+    /// Opening a task starts the head of each queue.
     pub(crate) fn set_task(&mut self, state: TaskState) {
         if state == TaskState::NoTask {
             self.marked = false;
@@ -372,9 +372,10 @@ impl WorkflowStreamState {
         Ok(())
     }
 
-    /// Drops every unfinished call when a command ends the Workflow or the run is evicted, as is
-    /// done for a running Local Activity. After an eviction, the replaying run resends those
-    /// appends. Results already delivered stay in their markers.
+    /// Drops every unfinished call, as for a running Local Activity, when a command ends the
+    /// Workflow or a cached run is evicted because another attempt or Worker overtook it. A
+    /// regular eviction only cancels the Store calls. Delivered appends stay until History has
+    /// their marker event, and after an eviction the replacement run resends the dropped appends.
     pub(crate) fn stop(&mut self) {
         // A call not yet handed to the manager must not start.
         self.requests

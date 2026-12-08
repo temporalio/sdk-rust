@@ -73,8 +73,8 @@ impl ActivationOrder {
         }
     }
 
-    /// Raises the index to the activation of the next recorded Local Activity or Stream result.
-    /// Then, Core doesn't send any empty activation before that one.
+    /// Raises the index to the activation of the next recorded Local Activity or Stream result, so
+    /// replay sends no empty activation before it.
     pub(super) fn advance_to_next_result(&mut self, local: Option<u64>, stream: Option<u64>) {
         if let Some(next) = local.into_iter().chain(stream).min() {
             self.index = self.index.max(next);

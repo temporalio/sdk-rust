@@ -210,7 +210,8 @@ pub(crate) struct WorkflowTask {
 /// Whether the run has a Workflow Task open, which gates its Stream calls.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum TaskState {
-    /// No call starts and no result is delivered.
+    /// No call starts and no live result is delivered. Results from History are still delivered,
+    /// and calls already running carry on.
     #[default]
     NoTask,
     /// Calls start, and new calls write as this task's attempt.
@@ -270,7 +271,7 @@ impl RunStreams {
         }
     }
 
-    /// Starts and stops the Stream calls requested by the run's `WorkflowStreamState`.
+    /// Starts and stops the Store calls requested by the run's `WorkflowStreamState`.
     pub(super) fn dispatch(&self, requests: Vec<StreamRequest>) {
         if !requests.is_empty() {
             self.streams.manager.dispatch(&self.run_id, requests);
