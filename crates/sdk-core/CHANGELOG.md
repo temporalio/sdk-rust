@@ -50,6 +50,9 @@ relevant information.
 * [lang-internal] Activity task `Start.scheduled_event_id` identifies the Workflow's
   `ActivityTaskScheduled` event. Local and standalone Activities report zero, as does a
   Workflow Activity whose task token has no valid event ID.
+* [lang-internal] The `evict_cached_workflows_on_shutdown` worker option makes Core evict each
+  cached workflow run after shutdown starts, when that run has no pending work. These evictions
+  have the new `WORKER_SHUTDOWN` reason, and shutdown waits until lang completes them.
 
 ### Changed
 * TLS now uses AWS-LC and prefers `X25519MLKEM768` hybrid post-quantum key exchange, with

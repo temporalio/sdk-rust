@@ -429,6 +429,9 @@ message RemoveFromCache {
         // The workflow is being completed with a terminal command and we sent the WFT completion
         // to server successfully.
         WORKFLOW_EXECUTION_ENDING = 10;
+        // The worker is shutting down. Core sends this reason only if lang enabled
+        // `evict_cached_workflows_on_shutdown` in the worker config.
+        WORKER_SHUTDOWN = 11;
     }
     EvictionReason reason = 2;
 }
