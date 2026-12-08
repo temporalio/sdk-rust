@@ -45,10 +45,11 @@ relevant information.
 ## [0.13.0] - 2026-12-07
 
 ### Added
-* [lang-internal] Core runs `AppendToStream` through a Stream runtime from
-  `WorkerConfig::stream_runtimes`, and records the result in a `core_stream_append` marker, so a
-  replay makes no Store call. A Store outage that lasts until the task heartbeat fails the
-  Workflow Task with `StreamStoreUnavailable:`.
+* [lang-internal] Core runs `AppendToStream` commands through the Stream runtimes in
+  `WorkerConfig::stream_runtimes` and records their results in `core_stream_append` markers, so
+  replay makes no Store call. Lang must handle the new `ResolveStreamAppend` activation job, which
+  delivers each result to Workflow code. A Store outage that lasts until the Workflow Task
+  heartbeat fails the task with `StreamStoreUnavailable:`.
 * [lang-internal] The experimental `temporalio-streams` crate provides the `StreamStore` trait,
   a validating `StreamRuntime` and `StoreLimits` for checking batches before dispatch.
 * [lang-internal] Activity task `Start.scheduled_event_id` identifies the Workflow's

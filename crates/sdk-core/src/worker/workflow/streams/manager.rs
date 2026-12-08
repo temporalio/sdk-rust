@@ -1,20 +1,20 @@
-//! Runs the Store calls of a Worker. Each call is a separate tokio task.
+//! Runs a Worker's Store calls, each in its own tokio task.
 //!
 //! # Outages
 //!
-//! A try hits an outage when the Store reports `StoreUnavailable` or gives no answer within
-//! `try_deadline`. The call then waits and sends the same request again, so the Store can tell the
-//! resend from a new write. It has no time limit of its own, because the Workflow Task sets one.
-//! At the heartbeat of the task, if a call still waits out an outage, the run fails the Workflow
-//! Task with `StreamStoreUnavailable` instead of completing it. Completing the task would force a
-//! new task, which only adds events to History while the Store is down. The server then retries
-//! the task, and its new attempt sends the append again. A call whose task ended with no answer,
-//! as after a panic, counts as an outage at the heartbeat too.
+//! A try hits an outage when the Store returns `StoreUnavailable` or doesn't answer within
+//! `try_deadline`. The call then backs off and resends the same request, so the Store can tell a
+//! resend from a new write. A call has no time limit of its own, because the Workflow Task bounds
+//! it. If a call is still waiting out an outage at the Workflow Task heartbeat, the run fails the
+//! task with `StreamStoreUnavailable` instead of completing it, since completing would force a new
+//! task that only adds events to History while the Store is down. The server then retries the
+//! task, and the new attempt resends the append. A call whose tokio task ends without an answer,
+//! as after a panic, also counts as an outage at the heartbeat.
 //!
-//! Any other answer is final. Workflow code gets it as the result, and a marker records it.
+//! Any other answer is final: it's delivered to Workflow code and recorded in a marker.
 
 use super::{StreamRuntimes, StreamSettings};
-use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
+use backon::{BackoffBuilder, ExponentialBuilder};
 use parking_lot::Mutex;
 use std::{
     collections::HashMap,
@@ -24,7 +24,6 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
 };
 use temporalio_client::jittered;
 use temporalio_common::protos::{
@@ -40,36 +39,35 @@ use temporalio_streams::{
 };
 use tokio::{runtime::Handle, task::AbortHandle};
 
-/// Maximum length in bytes of a failure message, as Workflow code gets it and a marker records it.
-/// A Store can return error text of any size, and the marker must stay under its size limit.
+/// Maximum failure message length in bytes, as delivered to Workflow code and recorded in a
+/// marker. A Store can return error text of any size, and History keeps the message in the marker.
 const MAX_FAILURE_MESSAGE_BYTES: usize = 4096;
 
 /// Maximum jitter of a retry wait, as a fraction of the wait. Client call retries use the same
 /// value.
 const RETRY_RANDOMIZATION: f64 = 0.2;
 
-/// A request to start or stop a call of a run.
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)] // Most requests start a call
 pub(crate) enum Request {
     Run(Call),
-    /// Stops the call with this id, which then gives no result.
+    /// Stops the call with this id, which then delivers no result.
     Stop(u64),
 }
 
-/// A call to start, with the request that each of its tries sends.
+/// A Store call to start.
 #[derive(Debug)]
 pub(crate) struct Call {
     pub(crate) call_id: u64,
     pub(crate) seq: u32,
-    /// The Store name of the call's ref, which selects its runtime.
+    /// The Store name from the call's ref, which selects the runtime.
     pub(crate) store: String,
     pub(crate) op: Op,
 }
 
 impl Call {
-    /// Returns an id that no other call of the process has. A late result of an evicted run must
-    /// not match a call of the run that replaced it.
+    /// Returns a call id that is unique within the process, so a late result from an evicted run
+    /// can't match a call of the run that replaced it.
     pub(in crate::worker::workflow) fn next_id() -> u64 {
         static CALL_IDS: AtomicU64 = AtomicU64::new(0);
         CALL_IDS.fetch_add(1, Ordering::Relaxed)
@@ -78,11 +76,10 @@ impl Call {
 
 #[derive(Debug)]
 pub(crate) enum Op {
-    /// An append, with the request id that every try sends.
+    /// An append request, and the request id that every try reuses.
     Append(AppendRecordsRequest, String),
 }
 
-/// The result of a call, for the run that started it.
 #[derive(Debug)]
 pub(crate) struct StreamResolution {
     pub(crate) call_id: u64,
@@ -97,12 +94,12 @@ pub(crate) enum Outcome {
 
 type Sink = Arc<dyn Fn(String, StreamResolution) + Send + Sync>;
 
-/// The running calls, keyed by run id and call id.
+/// Maps run id to the run's running calls, which are keyed by call id.
 type Tasks = Arc<Mutex<HashMap<String, HashMap<u64, Task>>>>;
 
 struct Task {
     abort: AbortHandle,
-    /// The failure of the last try, while the call waits to try again.
+    /// The failure of the last try, while the call is waiting to retry.
     outage: Option<String>,
 }
 
@@ -116,8 +113,8 @@ pub(crate) struct StreamManager {
 }
 
 impl StreamManager {
-    /// Creates a manager that runs calls on `handle`, and gives each result to `sink` with its run
-    /// id.
+    /// Creates a manager that runs calls on `handle` and passes each result, with its run id, to
+    /// `sink`.
     pub(crate) fn new(
         runtimes: StreamRuntimes,
         handle: Handle,
@@ -133,8 +130,8 @@ impl StreamManager {
 
     /// Starts and stops calls of the run `run_id`.
     pub(crate) fn dispatch(&self, run_id: &str, requests: Vec<Request>) {
-        // Hold the lock across each spawn. A call that ends immediately removes its entry, so the
-        // entry must be there first.
+        // Hold the lock across each spawn: a call that finishes immediately removes its entry, so
+        // the entry must exist first.
         let mut tasks = self.tasks.lock();
         for request in requests {
             match request {
@@ -164,7 +161,7 @@ impl StreamManager {
         }
     }
 
-    /// Stops every call of the run. The run ignores a result that a call already sent.
+    /// Stops every call of the run. The run ignores any result a call already sent.
     pub(crate) fn cancel_run(&self, run_id: &str) {
         if let Some(run) = self.tasks.lock().remove(run_id) {
             for task in run.into_values() {
@@ -173,12 +170,12 @@ impl StreamManager {
         }
     }
 
-    /// Returns the failure of the run's call that waits to retry after an outage. If several do,
-    /// it's the one with the lowest call id, so the message doesn't depend on the order of a map.
+    /// The failure of the run's call that is waiting to retry after an outage, if any. If several
+    /// are, it's the one with the lowest call id, so the message doesn't depend on map order.
     pub(crate) fn outage(&self, run_id: &str) -> Option<String> {
         let tasks = self.tasks.lock();
         let run = tasks.get(run_id)?;
-        // A finished task that is still in the map gave no result, for example after a panic.
+        // A finished task that is still in the map produced no result, for example after a panic.
         run.iter()
             .filter(|(_, task)| task.outage.is_some() || task.abort.is_finished())
             .min_by_key(|(call_id, _)| *call_id)
@@ -198,9 +195,12 @@ impl StreamManager {
         } = call;
         let Op::Append(request, _) = &op;
         let stream_id = request.r#ref.as_ref().map_or("", |stream| &stream.id);
-        let runtime = (self.runtimes.get(&store).cloned())
+        let runtime = self
+            .runtimes
+            .get(&store)
+            .cloned()
             .expect("The run starts no call on a Store with no runtime");
-        let settings = self.runtimes.settings;
+        let settings = self.runtimes.settings();
         let note = Note {
             tasks: self.tasks.clone(),
             run_id: run_id.to_string(),
@@ -251,9 +251,9 @@ async fn run(runtime: &StreamRuntime, op: Op, settings: StreamSettings, note: &N
     }
 }
 
-/// Sends the request, and sends it again while the Store reports an outage or gives no answer.
-/// The loop has no time limit, because the run fails its Workflow Task at the heartbeat. The
-/// request id lets the Store recognize a resend.
+/// Sends the request, resending while the Store reports an outage or doesn't answer. There's no
+/// time limit, because the run fails its Workflow Task at the heartbeat instead. The request id
+/// lets the Store recognize a resend.
 async fn tries<T, R, F>(
     settings: StreamSettings,
     note: &Note,
@@ -263,7 +263,13 @@ where
     R: Copy + From<AnyReason> + Into<StreamErrorReason>,
     F: Future<Output = Result<T, StreamError<R>>>,
 {
-    let mut waits = retry_waits(&settings);
+    // The waits double from `retry_initial_interval` up to `retry_max_interval`.
+    let mut waits = ExponentialBuilder::new()
+        .with_min_delay(settings.retry_initial_interval)
+        .with_factor(2.0)
+        .with_max_delay(settings.retry_max_interval)
+        .without_max_times()
+        .build();
     loop {
         let error = match tokio::time::timeout(settings.try_deadline, send()).await {
             Ok(Err(error)) if is_outage(&error) => error,
@@ -274,25 +280,10 @@ where
             )),
         };
         note.set(&error);
-        tokio::time::sleep(next_wait(&mut waits)).await;
+        // Jitter keeps many runs from retrying in lockstep.
+        let wait = jittered(waits.next().unwrap_or_default(), RETRY_RANDOMIZATION);
+        tokio::time::sleep(wait).await;
     }
-}
-
-/// Returns the waits between tries, which double from `retry_initial_interval` up to
-/// `retry_max_interval`.
-fn retry_waits(settings: &StreamSettings) -> ExponentialBackoff {
-    ExponentialBuilder::new()
-        .with_min_delay(settings.retry_initial_interval)
-        .with_factor(2.0)
-        .with_max_delay(settings.retry_max_interval)
-        .without_max_times()
-        .build()
-}
-
-/// Returns the next wait, with random jitter of up to [`RETRY_RANDOMIZATION`], so that many runs
-/// don't retry at the same moment.
-fn next_wait(waits: &mut ExponentialBackoff) -> Duration {
-    jittered(waits.next().unwrap_or_default(), RETRY_RANDOMIZATION)
 }
 
 /// A call's handle to its own entry in the manager.
@@ -304,7 +295,7 @@ struct Note {
 }
 
 impl Note {
-    /// Keeps the failure of a try while the call waits for the next one.
+    /// Records a try's failure while the call is waiting to retry.
     fn set(&self, error: &dyn fmt::Display) {
         let mut tasks = self.tasks.lock();
         let task = tasks
@@ -319,7 +310,7 @@ impl Note {
         }
     }
 
-    /// Removes the task. Returns false for a call that the run stopped, which gives no result.
+    /// Removes the task. Returns false if the run stopped the call, which then delivers no result.
     fn end(&self) -> bool {
         let mut tasks = self.tasks.lock();
         let Some(run) = tasks.get_mut(&self.run_id) else {
@@ -333,12 +324,12 @@ impl Note {
     }
 }
 
-/// Returns true if `error` reports a Store outage, so a retry may succeed.
+/// Whether `error` is a Store outage, which a retry may get past.
 pub(super) fn is_outage<R: Copy + Into<StreamErrorReason>>(error: &StreamError<R>) -> bool {
     error.reason.into() == StreamErrorReason::StoreUnavailable
 }
 
-/// Returns the reason and message of `error`, as a marker records them.
+/// Converts `error` to the reason and message that a marker records.
 pub(super) fn recorded<R: Copy + Into<StreamErrorReason>>(error: &StreamError<R>) -> StreamFailure {
     StreamFailure {
         reason: error.reason.into().as_str_name().to_string(),
@@ -346,9 +337,9 @@ pub(super) fn recorded<R: Copy + Into<StreamErrorReason>>(error: &StreamError<R>
     }
 }
 
-/// Returns the failure that Workflow code gets for a recorded one. Its type is the reason's
-/// token, and its details hold the encoded `StreamErrorDetails`. Core builds it only from what the
-/// marker holds, so a replay gives the same failure as the first run.
+/// Builds the failure Workflow code receives for `recorded`. Its type is the reason's token, and
+/// its details hold the encoded `StreamErrorDetails`. It's built only from what the marker holds,
+/// so replay gives the same failure as the original run.
 pub(super) fn failure_of(recorded: &StreamFailure) -> Failure {
     let reason = StreamErrorReason::from_str_name(&recorded.reason)
         .expect("The decode of a marker checks the reason of each failure");
@@ -382,8 +373,8 @@ pub(super) fn failure_of(recorded: &StreamFailure) -> Failure {
     }
 }
 
-/// Cuts `text` on a character boundary to at most [`MAX_FAILURE_MESSAGE_BYTES`], with `...` at the
-/// end.
+/// Truncates `text` on a character boundary to at most [`MAX_FAILURE_MESSAGE_BYTES`], ending in
+/// `...`.
 fn cut(text: String) -> String {
     if text.len() <= MAX_FAILURE_MESSAGE_BYTES {
         return text;
@@ -402,6 +393,7 @@ mod tests {
     use prost::Message;
     use prost_types::Timestamp;
     use rand::{RngExt, SeedableRng, rngs::StdRng};
+    use std::time::Duration;
     use temporalio_streams::{
         AnyError, StreamStore,
         proto::{
@@ -414,7 +406,7 @@ mod tests {
 
     type Results = mpsc::UnboundedReceiver<(String, StreamResolution)>;
 
-    /// Returns a manager of a Store that has the Stream `s`.
+    /// Creates a manager backed by a [`MemoryStore`] that has the Stream `s`.
     async fn manager() -> (Arc<MemoryStore>, StreamManager, Results) {
         let store = Arc::new(MemoryStore::default());
         let create = CreateStreamRequest {
@@ -423,7 +415,7 @@ mod tests {
         };
         store.create_stream(create, "c".to_string()).await.unwrap();
         let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
-        let runtimes = StreamRuntimes::new([("mem".to_string(), Arc::new(runtime))]);
+        let runtimes = StreamRuntimes::new([("mem".to_string(), Arc::new(runtime))]).unwrap();
         let (tx, rx) = mpsc::unbounded_channel();
         let sink = move |run_id, resolution| tx.send((run_id, resolution)).unwrap();
         let manager = StreamManager::new(runtimes, Handle::current(), sink);
@@ -529,8 +521,8 @@ mod tests {
         assert_eq!(store.requests().len(), after);
     }
 
-    /// Returns a failure message of at least `bytes` bytes. Its characters have 1 to 4 bytes, so
-    /// a cut can fall inside one.
+    /// A failure message of at least `bytes` bytes, mixing 1- to 4-byte characters so a cut can
+    /// fall inside one.
     fn message(rng: &mut StdRng, bytes: usize) -> String {
         let chars = ['x', 'é', '€', '𝄞'];
         let mut message: String = (0..rng.random_range(0..8))
@@ -544,8 +536,8 @@ mod tests {
         message
     }
 
-    // Core builds the failure from what a marker records, so a replay gives the same failure as the
-    // first run. Core cuts a long message on a character boundary, so the text stays valid UTF-8.
+    // The failure is built only from what a marker records, so replay gives the same failure as
+    // the original run. Long messages are cut on a character boundary so they stay valid UTF-8.
     #[test]
     fn a_failure_reads_back_as_the_failure_of_its_call() {
         let reasons: Vec<StreamErrorReason> = (0..)
@@ -576,8 +568,8 @@ mod tests {
                 let next = text[start.len()..].chars().next().unwrap();
                 assert!(kept.len() + next.len_utf8() > 4096, "seed {seed}");
             }
-            // The type of the failure is the token of the reason, its details hold the reason,
-            // and only an outage leaves `non_retryable` unset.
+            // The type is the reason's token, the details hold the reason, and only an outage
+            // leaves `non_retryable` unset.
             let details = StreamErrorDetails {
                 reason: reason as i32,
             };

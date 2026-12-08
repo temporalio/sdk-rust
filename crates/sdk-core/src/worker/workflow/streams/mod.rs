@@ -1,14 +1,14 @@
-//! Runs the Stream calls of Workflow code against a Stream Store. A call runs while its Workflow
-//! Task is open, as a Local Activity does, and its result comes back to the run as a local input.
+//! Stream calls made by Workflow code. Like a Local Activity, a call runs against its Store while
+//! the Workflow Task is open, and its result returns to the run as a local input.
 //!
-//! `calls` decides what runs and which activation gets each result, `manager` makes the Store
+//! `calls` decides what runs and which activation delivers each result, `manager` makes the Store
 //! calls, and `marker` encodes the History marker that records the results.
 
 mod calls;
 pub(super) mod manager;
 pub(super) mod marker;
 
-pub(in crate::worker::workflow) use calls::{Place, StreamJob, WorkflowStreamState};
+pub(in crate::worker::workflow) use calls::{StreamJob, WorkflowStreamState};
 pub(in crate::worker::workflow) use manager::Request as StreamRequest;
 pub(crate) use manager::{StreamManager, StreamResolution};
 pub(crate) use marker::{PeekedMarker, is_stream_marker, marker_details, peeked_marker};
@@ -85,46 +85,18 @@ pub struct StreamRuntimes {
 }
 
 impl StreamRuntimes {
-    /// Creates the runtimes, keyed by Store name, with the default settings. Give each runtime one
-    /// name, or the Worker won't start.
-    pub fn new(runtimes: impl IntoIterator<Item = (String, Arc<StreamRuntime>)>) -> Self {
-        Self {
-            runtimes: Arc::new(runtimes.into_iter().collect()),
-            settings: StreamSettings::default(),
-        }
-    }
-
-    pub(crate) fn get(&self, store: &str) -> Option<&Arc<StreamRuntime>> {
-        self.runtimes.get(store)
-    }
-
-    /// Returns the name of the Store that serves `stream`. A ref with no Store name uses the
-    /// runtime under the empty name. If the Worker has none, it uses the only runtime.
-    pub(crate) fn store_of(&self, stream: &StreamRef) -> Result<String, WFMachinesError> {
-        let runtimes = &self.runtimes;
-        let store = if !stream.store.is_empty() || runtimes.contains_key("") {
-            &stream.store
-        } else if let (1, Some(only)) = (runtimes.len(), runtimes.keys().next()) {
-            only
-        } else {
-            return Err(WFMachinesError::Stream(format!(
-                "A Stream call with no Store name needs a Stream runtime under the empty name or \
-                 exactly one Stream runtime, and this Worker has {}",
-                runtimes.len()
-            )));
-        };
-        if !runtimes.contains_key(store) {
-            return Err(WFMachinesError::Stream(format!(
-                "This Worker has no Stream runtime for the Store `{store}`"
-            )));
-        }
-        Ok(store.clone())
-    }
-
-    /// Both the config builder and the Worker call this, because a caller can change the config
-    /// after the builder checked it.
-    pub(crate) fn check(&self) -> Result<(), String> {
-        let longest = self.runtimes.keys().map(String::len).max().unwrap_or(0);
+    /// Creates runtimes keyed by Store name, with default settings. If a name repeats, the last
+    /// runtime wins.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamRuntimesError::StoreNameTooLong`] for a Store name over 4096 bytes, or
+    /// [`StreamRuntimesError::RuntimeUnderTwoNames`] if one runtime is registered under two names.
+    pub fn new(
+        runtimes: impl IntoIterator<Item = (String, Arc<StreamRuntime>)>,
+    ) -> Result<Self, StreamRuntimesError> {
+        let runtimes: HashMap<_, _> = runtimes.into_iter().collect();
+        let longest = runtimes.keys().map(String::len).max().unwrap_or(0);
         if longest > MAX_STORE_NAME_BYTES {
             return Err(StreamRuntimesError::StoreNameTooLong { bytes: longest });
         }
@@ -159,6 +131,23 @@ impl StreamRuntimes {
     /// Retry settings for Stream calls.
     pub fn settings(&self) -> StreamSettings {
         self.settings
+    }
+
+    /// Fails unless the Worker has a runtime for the Store of `stream`. An empty Store name
+    /// selects the runtime registered under the empty name.
+    pub(crate) fn check_store(&self, stream: &StreamRef) -> Result<(), WFMachinesError> {
+        let store = &stream.store;
+        if self.runtimes.contains_key(store) {
+            return Ok(());
+        }
+        let message = if store.is_empty() {
+            "A Stream call with no Store name needs a Stream runtime under the empty name"
+                .to_string()
+        } else {
+            // Store names in commands aren't length-checked, so only the start goes in the message.
+            format!("This Worker has no Stream runtime for the Store `{store:.256}`")
+        };
+        Err(WFMachinesError::Stream(message))
     }
 }
 
@@ -209,22 +198,22 @@ impl StreamRuntimes {
     }
 }
 
-/// A Workflow Task attempt, as the Producer of an append identifies it.
+/// A Workflow Task attempt, as identified in the Producer of an append.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct WorkflowTask {
-    /// The started event id of the last completed Workflow Task. Each attempt of a task has the
-    /// same one, so all the attempts write as one Producer.
+    /// The started event id of the last completed Workflow Task. All attempts of a task share it,
+    /// so they write as one Producer.
     pub(super) workflow_task_id: i64,
     pub(super) attempt: WorkflowTaskAttempt,
 }
 
-/// The state of the run's current Workflow Task, as its Stream calls see it.
+/// Whether the run has a Workflow Task open, which gates its Stream calls.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum TaskState {
-    /// The run has no task, so no call starts and Workflow code gets no result.
+    /// No call starts and no result is delivered.
     #[default]
     NoTask,
-    /// Calls start, and each new call writes with this task's attempt.
+    /// Calls start, and new calls write as this task's attempt.
     Open(WorkflowTask),
 }
 
@@ -241,14 +230,15 @@ impl TaskState {
     }
 }
 
-/// A Worker's Stream manager, with the local input channel that it and the heartbeat timer send to.
+/// A Worker's [`StreamManager`], plus the local input channel that it and the heartbeat timer send
+/// to.
 pub(super) struct Streams {
     manager: StreamManager,
     local_tx: UnboundedSender<LocalInput>,
 }
 
 impl Streams {
-    /// Creates the manager, which runs calls on the caller's (the Worker's) runtime.
+    /// Must be called on the Worker's tokio runtime, which then runs the Store calls.
     pub(super) fn new(config: &WorkerConfig, local_tx: UnboundedSender<LocalInput>) -> Self {
         let results = local_tx.clone();
         let sink = move |run_id, resolution| {
@@ -280,25 +270,25 @@ impl RunStreams {
         }
     }
 
-    /// Starts and stops the Stream calls that the machines decided on.
+    /// Starts and stops the Stream calls requested by the run's `WorkflowStreamState`.
     pub(super) fn dispatch(&self, requests: Vec<StreamRequest>) {
         if !requests.is_empty() {
             self.streams.manager.dispatch(&self.run_id, requests);
         }
     }
 
-    /// Stops the run's calls in the manager. The machines keep their state.
+    /// Stops the run's Store calls. The run's machines keep their state.
     pub(super) fn cancel(&self) {
         self.streams.manager.cancel_run(&self.run_id);
     }
 
-    /// Returns the failure of the run's call that waits to retry after an outage.
+    /// The failure of the run's call that is waiting to retry after an outage, if any.
     pub(super) fn outage(&self) -> Option<String> {
         self.streams.manager.outage(&self.run_id)
     }
 
-    /// Sends the run a heartbeat timeout at `deadline`. A Worker with no Local Activity manager
-    /// uses this to run the timer. Call it on the thread of the runs.
+    /// Sends the run a heartbeat timeout at `deadline`. Used for the timer when the Worker has no
+    /// Local Activity manager. Must be called on the thread that drives the runs.
     pub(super) fn heartbeat_at(&self, deadline: Instant, abort: AbortRegistration) {
         let run_id = self.run_id.clone();
         let local_tx = self.streams.local_tx.clone();
@@ -308,8 +298,8 @@ impl RunStreams {
             let input = LocalInputs::HeartbeatTimeout(run_id);
             let _ = local_tx.send(LocalInput { input, span });
         };
-        // The timer runs on the thread of the runs, so a timer that the run aborted sends nothing.
-        // A timeout that it sent before the abort arrives before the run's next task.
+        // The timer runs on the runs' thread, so an aborted timer sends nothing, and a timeout sent
+        // before the abort arrives before the run's next task.
         tokio::spawn(Abortable::new(timer, abort));
     }
 }
@@ -359,45 +349,44 @@ mod tests {
     use temporalio_streams::record::StoreLimits;
 
     #[test]
-    fn store_of_gives_the_store_that_serves_a_ref() {
-        let store_of = |names: &[&str], store: &str| {
+    fn check_store_needs_a_runtime_for_the_store_of_a_ref() {
+        let check_store = |names: &[&str], store: &str| {
             let runtimes = StreamRuntimes::new(names.iter().map(|name| {
                 let store = Arc::new(MemoryStore::default());
                 let runtime = StreamRuntime::new(store, StoreLimits::default());
                 (name.to_string(), Arc::new(runtime))
-            }));
+            }))
+            .unwrap();
             let stream = StreamRef {
                 id: "s".to_string(),
                 store: store.to_string(),
             };
-            runtimes.store_of(&stream)
+            runtimes
+                .check_store(&stream)
+                .map_err(|error| error.to_string())
         };
-        let no_default = |count: usize| {
-            Err(WFMachinesError::Stream(format!(
-                "A Stream call with no Store name needs a Stream runtime under the empty name or \
-                 exactly one Stream runtime, and this Worker has {count}"
-            )))
-        };
-        let missing = Err(WFMachinesError::Stream(
-            "This Worker has no Stream runtime for the Store `mem`".to_string(),
-        ));
+        let no_default = Err(
+            "A Stream call with no Store name needs a Stream runtime under the empty name"
+                .to_string(),
+        );
+        let missing = Err("This Worker has no Stream runtime for the Store `mem`".to_string());
         let cases = [
-            (&[][..], "", no_default(0)),
-            (&["mem", "other"][..], "", no_default(2)),
-            (&["mem"][..], "", Ok("mem".to_string())),
-            (&["", "mem"][..], "", Ok(String::new())),
-            (&["mem", "other"][..], "mem", Ok("mem".to_string())),
+            (&[][..], "", no_default.clone()),
+            (&["mem", "other"][..], "", no_default.clone()),
+            (&["mem"][..], "", no_default),
+            (&["", "mem"][..], "", Ok(())),
+            (&["mem", "other"][..], "mem", Ok(())),
             (&["", "other"][..], "mem", missing),
         ];
         for (names, store, expected) in cases {
-            assert_eq!(store_of(names, store), expected, "{names:?}, {store:?}");
+            assert_eq!(check_store(names, store), expected, "{names:?}, {store:?}");
         }
     }
 
     #[test]
-    fn the_check_refuses_a_store_name_over_4096_bytes() {
-        let check = |names: &[String]| {
-            let runtimes = StreamRuntimes::new(names.iter().map(|name| {
+    fn a_store_name_over_4096_bytes_is_refused() {
+        let new = |names: &[String]| {
+            StreamRuntimes::new(names.iter().map(|name| {
                 let store = Arc::new(MemoryStore::default());
                 let runtime = StreamRuntime::new(store, StoreLimits::default());
                 (name.clone(), Arc::new(runtime))
