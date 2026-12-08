@@ -51,11 +51,6 @@ impl ActivationOrder {
         self.has_stream_marker = true;
     }
 
-    /// Whether replay must deliver the task's results in their recorded activations.
-    pub(super) fn preserves_groups(&self, chunking_disabled: bool) -> bool {
-        chunking_disabled || self.has_stream_marker
-    }
-
     pub(super) fn has_stream_marker(&self) -> bool {
         self.has_stream_marker
     }

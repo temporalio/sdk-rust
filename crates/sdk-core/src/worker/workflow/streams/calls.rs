@@ -92,14 +92,6 @@ impl ReplayResults {
             .first()
             .is_some_and(|(index, _)| *index <= activation)
     }
-
-    fn take_due_result(&mut self, activation: u64) -> Option<(u64, CallKey)> {
-        if self.has_due_result(activation) {
-            self.ready.pop_first()
-        } else {
-            None
-        }
-    }
 }
 
 /// The Stream calls of one run. See the module docs.
@@ -169,12 +161,13 @@ impl WorkflowStreamState {
         self.start_heads();
     }
 
-    /// Handles a new `AppendToStream` command. While `replaying`, no Store call can start, so the
-    /// append waits for its result from History.
+    /// Handles a new `AppendToStream` command. A `held` append can't start a Store call yet: during
+    /// replay it waits for its result from History, on a replay Worker it never runs, and in an
+    /// Update-only task it waits until the Update is accepted.
     pub(crate) fn append(
         &mut self,
         command: AppendToStream,
-        replaying: bool,
+        held: bool,
     ) -> Result<(), WFMachinesError> {
         if self.stopped {
             return Ok(());
@@ -211,7 +204,7 @@ impl WorkflowStreamState {
             let index = append.peek(entry)?;
             self.replay.ready.insert((index, call));
             append
-        } else if replaying {
+        } else if held {
             StreamAppendMachine::replaying(seq, stream, bodies)
         } else {
             let append = StreamAppendMachine::executing(
@@ -280,7 +273,9 @@ impl WorkflowStreamState {
             return vec![];
         }
         let mut jobs = vec![];
-        while let Some((index, CallKey::Append(seq))) = self.replay.take_due_result(activation) {
+        while self.replay.has_due_result(activation)
+            && let Some((index, CallKey::Append(seq))) = self.replay.ready.pop_first()
+        {
             jobs.push(self.deliver_append(seq, index));
         }
         if self.task.is_open() {

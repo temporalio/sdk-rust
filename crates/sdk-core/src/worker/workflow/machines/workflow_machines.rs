@@ -2059,9 +2059,9 @@ impl WorkflowMachines {
     /// recorded resolutions so the task can make progress.
     fn release_held_local_activity_resolutions_if_idle(&mut self) -> Result<()> {
         if !self.activation_needed() {
-            if self
-                .activation_order
-                .preserves_groups(self.last_history_from_server.chunking_disabled)
+            // Replay must deliver this task's results in their recorded activations.
+            if self.last_history_from_server.chunking_disabled
+                || self.activation_order.has_stream_marker()
             {
                 // Advance to the next marker's activation index without sending an empty activation.
                 // Stop there so resolutions recorded in later activations remain separate.
