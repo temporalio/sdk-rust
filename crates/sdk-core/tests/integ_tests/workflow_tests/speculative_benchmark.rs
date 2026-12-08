@@ -8,7 +8,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use temporalio_client::{NamespacedClient, UntypedWorkflow, WorkflowStartOptions};
+use temporalio_client::{UntypedWorkflow, WorkflowStartOptions};
 use temporalio_common::{data_converters::RawValue, protos::temporal::api::enums::v1::EventType};
 use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::{

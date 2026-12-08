@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
-use temporalio_client::{Client, ClientOptions, Connection, NamespacedClient, UntypedWorkflow};
+use temporalio_client::{Client, ClientOptions, Connection, UntypedWorkflow};
 use temporalio_common::{data_converters::RawValue, protos::temporal::api::enums::v1::EventType};
 use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::{
