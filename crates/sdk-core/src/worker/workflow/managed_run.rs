@@ -2249,6 +2249,7 @@ mod tests {
             coresdk::{
                 AsJsonPayloadExt,
                 activity_result::{ActivityResolution, Success, activity_resolution},
+                common::extract_local_activity_marker_data,
                 workflow_activation::{
                     ResolveActivity, WorkflowActivation, workflow_activation_job::Variant,
                 },
@@ -2258,7 +2259,7 @@ mod tests {
                 },
             },
             temporal::api::{
-                command::v1::command,
+                command::v1::{Command, command},
                 common::v1::Payload,
                 enums::v1::{EventType, TimeoutType},
                 failure::v1::failure::FailureInfo,
@@ -2448,7 +2449,7 @@ mod tests {
                 )
             );
             live.push_commands_and_iterate(vec![]).unwrap();
-            record_wft_completion(&mut history, &mut live);
+            record_wft_completion(&mut history, live.machines.take_commands_for_report());
             history.add_workflow_task_scheduled_and_started();
 
             let mut replay = manager(&history);
@@ -3037,7 +3038,8 @@ mod tests {
                         live.get_next_activation().unwrap()
                     }
                     Step::CompleteWft => {
-                        record_wft_completion(&mut history, &mut live);
+                        let commands = live.machines.take_commands_for_report();
+                        record_wft_completion(&mut history, commands);
                         live.hold_local_resolutions_until_next_wft();
                         continue;
                     }
@@ -3069,7 +3071,7 @@ mod tests {
                     .unwrap();
                 live_activations.push(jobs);
             }
-            record_wft_completion(&mut history, &mut live);
+            record_wft_completion(&mut history, live.machines.take_commands_for_report());
 
             let replay_activations = replay(&history, |activation| {
                 respond(on_first_result, &job_names(activation))
@@ -3205,7 +3207,7 @@ mod tests {
                         .unwrap();
                     live_activations.push(jobs);
                 }
-                record_wft_completion(&mut history, &mut live);
+                record_wft_completion(&mut history, live.machines.take_commands_for_report());
                 assert!(live.machines.workflow_is_finished(), "{name}");
 
                 let replay_activations = replay(&history, |activation| {
@@ -3304,10 +3306,10 @@ mod tests {
             .unwrap();
         }
 
-        fn record_wft_completion(history: &mut TestHistoryBuilder, live: &mut WorkflowManager) {
+        fn record_wft_completion(history: &mut TestHistoryBuilder, commands: Vec<Command>) {
             history.add_workflow_task_completed();
             let wft_completed_id = history.current_event_id();
-            for command in live.machines.take_commands_for_report() {
+            for command in commands {
                 match command.attributes.unwrap() {
                     command::Attributes::RecordMarkerCommandAttributes(marker) => {
                         history.add(MarkerRecordedEventAttributes {
@@ -3344,6 +3346,96 @@ mod tests {
                 replay.push_commands_and_iterate(respond(&activation))?;
                 activations.push(job_names(&activation));
             }
+        }
+
+        // Each site that resolves a Local Activity records the resolution's position in its
+        // marker: a result, and the cancel of a running or a queued Local Activity. Replay needs
+        // the positions once a Stream result shares the Workflow Task. Without one, it ignores
+        // them and still gives the first run's activations.
+        #[test]
+        fn each_local_activity_marker_records_its_position() {
+            let schedule = |seq: u32, cancellation_type: ActivityCancellationType| {
+                let workflow_command::Variant::ScheduleLocalActivity(command) =
+                    schedule_local_activity_cmd(
+                        seq,
+                        &format!("local-{seq}"),
+                        cancellation_type,
+                        Duration::from_secs(10),
+                    )
+                else {
+                    unreachable!()
+                };
+                WFCommand::new(WFCommandVariant::AddLocalActivity(command))
+            };
+            let cancel = |seq: u32| {
+                WFCommand::new(WFCommandVariant::RequestCancelLocalActivity(
+                    RequestCancelLocalActivity { seq },
+                ))
+            };
+            // Local Activity 1 is running when Workflow code cancels it. Local Activity 4 is still
+            // queued, because the same activation schedules it.
+            let respond = |jobs: &[String]| match jobs {
+                [init] if init == "init" => (1..=3)
+                    .map(|seq| schedule(seq, ActivityCancellationType::TryCancel))
+                    .collect(),
+                [first, second] if first == "la-2" && second == "la-3" => vec![
+                    cancel(1),
+                    schedule(4, ActivityCancellationType::WaitCancellationCompleted),
+                    cancel(4),
+                ],
+                _ => vec![WFCommand::new(WFCommandVariant::CompleteWorkflow(
+                    Default::default(),
+                ))],
+            };
+            let mut history = TestHistoryBuilder::default();
+            history.add_by_type(EventType::WorkflowExecutionStarted);
+            history.add_workflow_task_scheduled_and_started();
+            let mut live = manager(&history);
+            let mut live_activations = vec![];
+            let init = job_names(&live.get_next_activation().unwrap());
+            live.push_commands_and_iterate(respond(&init)).unwrap();
+            live_activations.push(init);
+            resolve(&mut live, 2);
+            resolve(&mut live, 3);
+            loop {
+                let activation = live.get_next_activation().unwrap();
+                if activation.jobs.is_empty() {
+                    break;
+                }
+                let jobs = job_names(&activation);
+                live.push_commands_and_iterate(respond(&jobs)).unwrap();
+                live_activations.push(jobs);
+            }
+            assert_eq!(
+                live_activations,
+                [vec!["init"], vec!["la-2", "la-3"], vec!["la-1", "la-4"]]
+            );
+            let commands = live.machines.take_commands_for_report();
+            let positions = commands
+                .iter()
+                .filter_map(|command| match command.attributes.as_ref()? {
+                    command::Attributes::RecordMarkerCommandAttributes(marker) => {
+                        extract_local_activity_marker_data(&marker.details)
+                    }
+                    _ => None,
+                })
+                .map(|data| (data.seq, data.activation_index, data.activation_sub_index))
+                .sorted()
+                .collect::<Vec<_>>();
+            assert_eq!(
+                positions,
+                [
+                    (1, Some(2), Some(0)),
+                    (2, Some(1), Some(0)),
+                    (3, Some(1), Some(1)),
+                    (4, Some(2), Some(1)),
+                ]
+            );
+
+            record_wft_completion(&mut history, commands);
+            let replay_activations =
+                replay(&history, |activation| respond(&job_names(activation))).unwrap();
+            assert_eq!(replay_activations, live_activations);
         }
     }
 }

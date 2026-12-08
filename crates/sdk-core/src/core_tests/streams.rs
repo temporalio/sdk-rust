@@ -162,6 +162,8 @@ struct StartOpts {
     chunking_off: bool,
     /// Number of Workflow Task failures the test expects.
     fails: usize,
+    /// Number of legacy query answers the test expects.
+    legacy_queries: usize,
     configure: fn(&mut WorkerConfig),
 }
 
@@ -178,6 +180,7 @@ impl StartOpts {
             replay: false,
             chunking_off: false,
             fails: 0,
+            legacy_queries: 0,
             configure: |_| {},
         }
     }
@@ -208,6 +211,7 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
         replay,
         mut chunking_off,
         fails,
+        legacy_queries,
         configure,
     } = opts;
     let sent = Arc::new(Mutex::new(vec![]));
@@ -288,6 +292,7 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
             cfg.make_poll_stream_interminable = true;
             cfg.num_expected_completions = Some((0..).into());
             cfg.num_expected_fails = fails;
+            cfg.num_expected_legacy_query_resps = legacy_queries;
             cfg.completion_mock_fn = Some(Box::new(complete));
             cfg.expect_fail_wft_matcher = Box::new(move |_, cause, failure| {
                 fail(cause, failure);
@@ -312,6 +317,10 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
                     fail(&cause, &failure);
                     Ok(Default::default())
                 });
+            client
+                .expect_respond_legacy_query()
+                .times(legacy_queries)
+                .returning(|_, _| Ok(Default::default()));
             MocksHolder::from_wft_stream(client, input)
         }
     };
@@ -1261,6 +1270,74 @@ async fn the_answer_of_a_query_completes_a_task_that_a_running_append_keeps_open
     assert_eq!(recorded, [1]);
     assert_eq!(store.requests().len(), 1);
     run.worker.drain_pollers_and_shutdown_ref().await;
+}
+
+// Workflow Task 1 completes at its heartbeat with append 1 in flight and append 2 waiting behind
+// it, and append 1 writes before a legacy query arrives with the run's History. A legacy query
+// isn't a Workflow Task, so it must neither start append 2 nor deliver append 1's result, which
+// only the next Workflow Task can record.
+#[tokio::test]
+async fn a_legacy_query_starts_no_append_and_delivers_no_result() {
+    let store = store(&["s"]).await;
+    store.hold(Op::Append);
+    let t = history(Duration::from_secs(1));
+    let (tasks, receiver) = tokio::sync::mpsc::unbounded_channel();
+    tasks.send(task_of(&t)).unwrap();
+    let mut opts = StartOpts::new(&store);
+    opts.tasks = Some(receiver);
+    opts.legacy_queries = 1;
+    opts.configure = long_try_deadline;
+    let held = store.clone();
+    // Release append 1 once the heartbeat has completed Workflow Task 1, so its result arrives
+    // while the run has no Workflow Task.
+    opts.eager = Some(Box::new(move |_, _| {
+        held.release();
+        None
+    }));
+    let run = start(t, opts);
+    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![append(1, "s"), append(2, "s")],
+        Some(Job::QueryWorkflow(_)) => answer(activation).into_iter().collect(),
+        _ if resolves_append(activation, 2) => vec![complete()],
+        _ => vec![],
+    };
+    let init = run.worker.poll_workflow_activation().await.unwrap();
+    respond(&run.worker, &init, workflow).await;
+    // On the test's single-threaded runtime, the Store task has sent append 1's result once its
+    // record is visible, and the Worker takes such local inputs before polls.
+    let send_query = async {
+        store
+            .wait_until(|store| !store.records("s").is_empty())
+            .await;
+        // The query has History and a started event id, so the run applies the results it held
+        // for the next Workflow Task.
+        let mut query = task_of(&run.history.lock());
+        query.query = Some(WorkflowQuery {
+            query_type: "q".to_string(),
+            ..Default::default()
+        });
+        tasks.send(query).unwrap();
+    };
+    let (asked, ()) = tokio::join!(run.worker.poll_workflow_activation(), send_query);
+    let asked = asked.unwrap();
+    assert!(
+        matches!(variants(&asked)[..], [Job::QueryWorkflow(_)]),
+        "{asked:?}"
+    );
+    assert_eq!(store.requests().len(), 1);
+    respond(&run.worker, &asked, workflow).await;
+
+    tasks.send(next_task(&mut run.history.lock())).unwrap();
+    let mut live = vec![variants(&init)];
+    live.extend(run.drive(workflow).await);
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    let records = store.records("s");
+    let results = [
+        [resolved(1, records[0].offset.clone())],
+        [resolved(2, records[1].offset.clone())],
+    ];
+    assert_eq!(live[1..], results);
+    assert_eq!(run.replay(workflow).await, live);
 }
 
 #[tokio::test]
