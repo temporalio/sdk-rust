@@ -335,6 +335,8 @@ impl From<WorkflowInteractionError> for WorkflowGetResultError {
             WorkflowInteractionError::PayloadConversion(e) => Self::PayloadConversion(e),
             WorkflowInteractionError::Rpc(s) => Self::Rpc(s),
             WorkflowInteractionError::Other(e) => Self::Other(e),
+            #[cfg(feature = "experimental")]
+            WorkflowInteractionError::NexusSignalRequestIdAlreadyUsed => Self::Other(Box::new(err)),
         }
     }
 }
@@ -375,6 +377,11 @@ pub enum WorkflowInteractionError {
     /// The workflow was not found.
     #[error("Workflow not found")]
     NotFound(#[source] tonic::Status),
+
+    /// A Nexus operation already used its request ID for a signal.
+    #[cfg(feature = "experimental")]
+    #[error("An additional signal from this Nexus operation requires an explicit request ID")]
+    NexusSignalRequestIdAlreadyUsed,
 
     /// Error serializing input or deserializing output.
     #[error("Payload conversion error: {0}")]

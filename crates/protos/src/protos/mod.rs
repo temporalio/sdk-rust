@@ -2728,7 +2728,6 @@ pub mod temporal {
                     use anyhow::{anyhow, bail};
                     use http::Uri;
                     use percent_encoding::percent_decode_str;
-                    #[cfg(feature = "serde_serialize")]
                     use prost::Name;
                     #[cfg(feature = "serde_serialize")]
                     use std::collections::HashMap;
@@ -2857,37 +2856,72 @@ pub mod temporal {
                             bail!("Invalid path for nexus link, no history segment: {:?}", l);
                         }
                         let reference = if let Some(query) = path.query() {
-                            let mut eventref = workflow_event::EventReference::default();
-                            let query_parts = query.split('&').collect::<Vec<_>>();
-                            for qp in query_parts {
-                                let mut kv = qp.split('=');
-                                let key = kv.next().ok_or_else(|| {
-                                    anyhow!("Failed to parse nexus link query parameter: {:?}", l)
-                                })?;
-                                let val = kv.next().ok_or_else(|| {
+                            let mut event_id = None;
+                            let mut request_id = None;
+                            let mut event_type = EventType::default();
+                            let mut reference_type = None;
+                            for param in query.split('&') {
+                                let (key, val) = param.split_once('=').ok_or_else(|| {
                                     anyhow!("Failed to parse nexus link query parameter: {:?}", l)
                                 })?;
                                 match key {
-                                    "eventID" => {
-                                        eventref.event_id = val.parse().map_err(|_| {
-                                            anyhow!("Failed to parse nexus link event id: {:?}", l)
-                                        })?;
-                                    }
+                                    "eventID" => event_id = Some(val),
+                                    "requestID" => request_id = Some(val),
+                                    "referenceType" => reference_type = Some(val),
                                     "eventType" => {
-                                        eventref.event_type = EventType::from_str_name(val)
-                                            .unwrap_or_else(|| {
+                                        event_type =
+                                            EventType::from_str_name(val).unwrap_or_else(|| {
                                                 EventType::from_str_name(
                                                     &("EVENT_TYPE_".to_string()
                                                         + &camel_case_to_screaming_snake(val)),
                                                 )
                                                 .unwrap_or_default()
-                                            })
-                                            .into()
+                                            });
                                     }
                                     _ => continue,
                                 }
                             }
-                            Some(workflow_event::Reference::EventRef(eventref))
+                            Some(match (reference_type, request_id) {
+                                // Older event links omit referenceType.
+                                (None | Some(workflow_event::EventReference::NAME), None) => {
+                                    let event_id = event_id
+                                        .map(str::parse)
+                                        .transpose()
+                                        .map_err(|_| {
+                                            anyhow!("Failed to parse nexus link event id: {:?}", l)
+                                        })?
+                                        .unwrap_or_default();
+                                    workflow_event::Reference::EventRef(
+                                        workflow_event::EventReference {
+                                            event_id,
+                                            event_type: event_type.into(),
+                                        },
+                                    )
+                                }
+                                (
+                                    Some(workflow_event::RequestIdReference::NAME),
+                                    Some(request_id),
+                                ) if event_id.is_none() && !request_id.is_empty() => {
+                                    let request_id =
+                                        percent_decode_str(&request_id.replace('+', " "))
+                                            .decode_utf8()
+                                            .map_err(|err| {
+                                                anyhow!(
+                                                    "Invalid UTF-8 in nexus link request id: {err}"
+                                                )
+                                            })?
+                                            .into_owned();
+                                    workflow_event::Reference::RequestIdRef(
+                                        workflow_event::RequestIdReference {
+                                            request_id,
+                                            event_type: event_type.into(),
+                                        },
+                                    )
+                                }
+                                _ => {
+                                    bail!("Invalid workflow event reference for nexus link: {l:?}")
+                                }
+                            })
                         } else {
                             None
                         };
