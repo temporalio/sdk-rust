@@ -1771,18 +1771,36 @@ struct WorkflowStartedInfo {
 #[display("{variant}")]
 struct OutgoingJob {
     variant: workflow_activation_job::Variant,
+    /// Position of a Local Activity resolution or Stream result among those of its activation.
+    /// `None` for other jobs, and for a resolution whose marker has no position.
+    position: Option<u32>,
 }
 impl<WA: Into<workflow_activation_job::Variant>> From<WA> for OutgoingJob {
     fn from(wa: WA) -> Self {
-        Self { variant: wa.into() }
+        Self {
+            variant: wa.into(),
+            position: None,
+        }
     }
 }
 impl OutgoingJob {
+    /// A Local Activity resolution or Stream result that goes at `position` in its activation. See
+    /// [`DrivenWorkflow::send_job`].
+    fn at(position: Option<u32>, variant: impl Into<workflow_activation_job::Variant>) -> Self {
+        Self {
+            variant: variant.into(),
+            position,
+        }
+    }
+
+    /// Local Activity resolutions and Stream results share one slot of the job order, where they
+    /// keep the order they arrived in.
     fn is_local_result(&self) -> bool {
-        matches!(
-            &self.variant,
-            workflow_activation_job::Variant::ResolveActivity(result) if result.is_local
-        )
+        match &self.variant {
+            workflow_activation_job::Variant::ResolveActivity(result) => result.is_local,
+            workflow_activation_job::Variant::ResolveStreamAppend(_) => true,
+            _ => false,
+        }
     }
 }
 impl From<OutgoingJob> for WorkflowActivationJob {
@@ -1795,15 +1813,14 @@ impl From<OutgoingJob> for WorkflowActivationJob {
 
 /// Errors thrown inside of workflow machines
 #[derive(thiserror::Error, Debug)]
-#[cfg_attr(test, derive(PartialEq))]
 pub(crate) enum WFMachinesError {
     #[error("[TMPRL1100] Nondeterminism error: {0}")]
     Nondeterminism(String),
     #[error("Fatal error in workflow machines: {0}")]
     Fatal(String),
-    /// A Stream call that this Worker can't serve, or a Stream marker over its size limit. Core
-    /// fails the Workflow Task with this message as-is, so a prefix such as
-    /// `StreamStoreUnavailable:` stays at its start.
+    /// A Stream call this Worker can't serve, or a Store outage at the Workflow Task heartbeat.
+    /// The task fails with this message as-is, so a prefix such as `StreamStoreUnavailable:`
+    /// stays at its start.
     #[error("{0}")]
     Stream(String),
 }
@@ -1919,7 +1936,7 @@ impl LocalActivityRequestSink for LAReqSink {
 /// 3. random-seed-updates
 /// 4. signals/updates
 /// 5. all others
-/// 6. Stream and Local Activity results, in recorded activation order
+/// 6. local activity and stream results, in their recorded order
 /// 7. queries
 /// 8. evictions
 ///

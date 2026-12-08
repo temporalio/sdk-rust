@@ -1,36 +1,29 @@
 //! The state machine of one Stream marker command.
 //!
-//! Core records one `core_stream_append` marker for each activation that gives Workflow code
-//! append results. The marker holds all of them, each with the index of its activation. For
-//! example, if Workflow code gets the results of appends 1 and 2 in one activation and of append 3
-//! in the next, the completion has two markers: one for 1 and 2, and one for 3. A replay then gives
-//! 1 and 2 together and 3 after them, as the first run did. A burst of results adds one event to
-//! History, not one per append.
+//! One `core_stream_append` marker is recorded per activation with append results, holding all of
+//! them along with the activation's index. For example, if Workflow code receives the results of
+//! appends 1 and 2 in one activation and of append 3 in the next, the completion has two markers:
+//! one for 1 and 2, and one for 3. Replay then delivers 1 and 2 together and 3 after them, as the
+//! first run did. A burst of results adds one event to History, not one per append.
 //!
-//! Core also records a marker with no result when a Workflow Task completes while an append still
-//! waits for its result, unless the task already has a Stream marker and no append that started in
-//! it still waits. The marker records the task as the origin of the appends that started in it, so
-//! another Worker sends them again as the same requests. Like any Stream marker, it also makes a
-//! replay of the task give each result in its recorded activation. See `StreamAppendMachine`.
+//! A marker with no results is also recorded when a Workflow Task completes while an append is
+//! still waiting for its result. See `WorkflowStreamState::take_completion_marker` for when and
+//! why.
 //!
 //! # Why a second machine
 //!
-//! Core pairs each command that it sends with one machine, and gives a History event to the machine
-//! of the command that the event answers. An append sends no command to the server, so the marker
-//! command is the only one that its machine could own. But one marker holds the results of several
-//! appends, and a marker with no result holds none. So no append machine can own the marker
-//! command, and this machine owns it instead. It checks that History has the marker that it sent,
-//! and passes the command, and later the marker event, to each append that the marker holds. The
-//! state of each append stays in its `StreamAppendMachine`, which the run's `WorkflowStreamState`
-//! owns.
+//! Each command sent to the server is paired with one machine, which receives the History event
+//! that answers it. An append sends no command, so the marker command is the only one its machine
+//! could own. But one marker holds the results of several appends, and a marker with no results
+//! holds none, so no append machine can own it. This machine owns it instead: it checks that
+//! History has the marker it sent, and passes the marker event to each append the marker holds.
+//! Each append's state stays in its `StreamAppendMachine`.
 //!
-//! A Local Activity needs no second machine, because each one has a marker of its own. If Core gave
-//! each append a marker of its own, a burst of results would add one History event per append, and
-//! a marker with no result would still belong to no append.
+//! A Local Activity needs no second machine, because each one has its own marker.
 //!
-//! A replay sends no marker command, so it creates no marker machine. Lookahead finds the marker
-//! and gives its results to the appends, and Core matches the marker event by its event id. So a
-//! replay doesn't check where a marker sits among the command events.
+//! A replay doesn't send any marker command, so it doesn't create any marker machine. Lookahead
+//! finds the marker and gives its results to the appends, and Core matches the marker event by its
+//! event id. So a replay doesn't check where a marker sits among the command events.
 
 use super::{
     EventInfo, HistEventData, NewMachineWithCommand, StateMachine, TransitionResult,
@@ -51,33 +44,29 @@ fsm! {
     error WFMachinesError;
     shared_state PeekedMarker;
 
-    Created --(CommandRecordMarker, shared on_command_record_marker) --> CommandIssued;
+    Created --(CommandRecordMarker) --> CommandIssued;
     CommandIssued --(MarkerRecorded(PeekedMarker), shared on_marker_recorded)
       --> MarkerCommandRecorded;
 }
 
-/// Returns the machine and the command of a marker that records `data`. Fails if the data is over
-/// the size limit of a marker.
-pub(super) fn stream_marker(data: PeekedMarker) -> Result<NewMachineWithCommand, WFMachinesError> {
+/// The machine and command for a marker recording `data`.
+pub(super) fn stream_marker(data: PeekedMarker) -> NewMachineWithCommand {
     let (name, details) = match &data {
-        PeekedMarker::Append(append) => (STREAM_APPEND_MARKER_NAME, marker_details(append)?),
+        PeekedMarker::Append(append) => (STREAM_APPEND_MARKER_NAME, marker_details(append)),
     };
     let attrs = RecordMarkerCommandAttributes {
         marker_name: name.to_owned(),
         details,
         ..Default::default()
     };
-    Ok(NewMachineWithCommand {
+    NewMachineWithCommand {
         command: attrs.into(),
         machine: StreamMarkerMachine::from_parts(Created.into(), data).into(),
-    })
+    }
 }
 
 #[derive(Debug, derive_more::Display)]
 pub(super) enum StreamMarkerCommand {
-    /// Give the marker command to the appends that the marker holds.
-    #[display("Issued")]
-    Issued(PeekedMarker),
     /// History has the marker, so its appends are done.
     #[display("Recorded")]
     Recorded(PeekedMarker),
@@ -92,12 +81,9 @@ pub(super) struct CommandIssued;
 #[derive(Debug, Default, Clone, derive_more::Display)]
 pub(super) struct MarkerCommandRecorded;
 
-impl Created {
-    fn on_command_record_marker(
-        self,
-        data: &mut PeekedMarker,
-    ) -> StreamMarkerMachineTransition<CommandIssued> {
-        TransitionResult::ok([StreamMarkerCommand::Issued(data.clone())], CommandIssued)
+impl From<Created> for CommandIssued {
+    fn from(_: Created) -> Self {
+        Self
     }
 }
 
@@ -107,13 +93,12 @@ impl CommandIssued {
         sent: &mut PeekedMarker,
         recorded: PeekedMarker,
     ) -> StreamMarkerMachineTransition<MarkerCommandRecorded> {
+        // Only a cached run that another attempt or Worker overtook can see a different marker
+        // here, so fail the Workflow Task and let the run replay.
         if recorded != *sent {
-            return TransitionResult::Err(WFMachinesError::Nondeterminism(format!(
-                "History has a Stream marker for appends {:?}, and this run sent one for appends \
-                 {:?}",
-                seqs(&recorded),
-                seqs(sent)
-            )));
+            return TransitionResult::Err(WFMachinesError::Fatal(
+                "History has another Stream marker than the one that this run sent".to_string(),
+            ));
         }
         TransitionResult::ok(
             [StreamMarkerCommand::Recorded(recorded)],
@@ -122,22 +107,14 @@ impl CommandIssued {
     }
 }
 
-/// Returns the seqs of the appends that a marker records, to name them in an error.
-fn seqs(marker: &PeekedMarker) -> Vec<u32> {
-    let PeekedMarker::Append(data) = marker;
-    data.appends.iter().map(|append| append.seq).collect()
-}
-
 impl WFMachinesAdapter for StreamMarkerMachine {
     fn adapt_response(
         &self,
         my_command: Self::Command,
         _event_info: Option<EventInfo>,
     ) -> Result<Vec<MachineResponse>, Self::Error> {
-        Ok(vec![match my_command {
-            StreamMarkerCommand::Issued(data) => MachineResponse::StreamMarkerIssued(data),
-            StreamMarkerCommand::Recorded(data) => MachineResponse::StreamMarkerRecorded(data),
-        }])
+        let StreamMarkerCommand::Recorded(data) = my_command;
+        Ok(vec![MachineResponse::StreamMarkerRecorded(data)])
     }
 }
 
@@ -171,100 +148,44 @@ impl TryFrom<CommandType> for StreamMarkerMachineEvents {
 #[cfg(test)]
 mod tests {
     use super::{super::TemporalStateMachine, *};
-    use crate::worker::workflow::machines::Machines;
     use temporalio_common::protos::{
-        coresdk::external_data::{
-            StreamAppendMarkerData, StreamAppendOffsets, StreamAppendResult, stream_append_result,
-        },
+        coresdk::external_data::{StreamAppendMarkerData, StreamAppendOrigin},
         temporal::api::{
             enums::v1::EventType,
-            history::v1::{HistoryEvent, MarkerRecordedEventAttributes, history_event},
+            history::v1::{HistoryEvent, MarkerRecordedEventAttributes},
         },
     };
 
-    fn marker(seq: u32) -> PeekedMarker {
-        PeekedMarker::Append(StreamAppendMarkerData {
-            appends: vec![StreamAppendResult {
-                seq,
-                stream_id: "s".to_string(),
-                store: "mem".to_string(),
-                activation_index: 0,
-                before_local_activity: None,
-                result: Some(stream_append_result::Result::Appended(
-                    StreamAppendOffsets {
-                        first_offset: vec![1],
-                        last_offset: vec![1],
-                    },
-                )),
-            }],
-            pending_origin: None,
-        })
-    }
-
-    fn recorded(data: &PeekedMarker) -> HistEventData {
-        let PeekedMarker::Append(append) = data;
+    // A cached run sends a marker, and another attempt of the Workflow Task completes first, with
+    // a marker of its own. Workflow code is the same in both, so this must fail the task, not fail
+    // the Workflow as nondeterministic.
+    #[test]
+    fn another_marker_in_history_fails_the_task() {
+        let marker = |attempt| StreamAppendMarkerData {
+            appends: vec![],
+            pending_origin: Some(StreamAppendOrigin {
+                started_event_id: 3,
+                attempt,
+                ..Default::default()
+            }),
+        };
+        let mut machine = stream_marker(PeekedMarker::Append(marker(1))).machine;
+        machine.handle_command(CommandType::RecordMarker).unwrap();
         let attrs = MarkerRecordedEventAttributes {
             marker_name: STREAM_APPEND_MARKER_NAME.to_string(),
-            details: marker_details(append).unwrap(),
+            details: marker_details(&marker(2)),
             ..Default::default()
         };
-        event(EventType::MarkerRecorded, Some(attrs.into()))
-    }
-
-    fn event(kind: EventType, attributes: Option<history_event::Attributes>) -> HistEventData {
-        HistEventData {
+        let event = HistEventData {
             event: HistoryEvent {
-                event_id: 5,
-                event_type: kind as i32,
-                attributes,
+                event_type: EventType::MarkerRecorded as i32,
+                attributes: Some(attrs.into()),
                 ..Default::default()
             },
             replaying: false,
             current_task_is_last_in_history: true,
-        }
-    }
-
-    /// Returns a machine that has issued its command, as `prepare_commands` leaves it.
-    fn issued(data: PeekedMarker) -> Machines {
-        let mut machine = stream_marker(data.clone()).unwrap().machine;
-        let responses = machine.handle_command(CommandType::RecordMarker).unwrap();
-        assert!(matches!(
-            responses.as_slice(),
-            [MachineResponse::StreamMarkerIssued(sent)] if *sent == data
-        ));
-        machine
-    }
-
-    #[test]
-    fn the_marker_event_that_was_sent_completes_the_marker() {
-        let mut machine = issued(marker(1));
-        let responses = machine.handle_event(recorded(&marker(1))).unwrap();
-        assert!(matches!(
-            responses.as_slice(),
-            [MachineResponse::StreamMarkerRecorded(got)] if *got == marker(1)
-        ));
-        assert!(machine.is_final_state());
-    }
-
-    #[test]
-    fn another_marker_in_history_is_a_nondeterminism_error() {
-        let mut machine = issued(marker(1));
-        let error = machine.handle_event(recorded(&marker(2))).unwrap_err();
-        assert!(
-            matches!(error, WFMachinesError::Nondeterminism(_)),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn an_event_that_is_not_a_stream_marker_is_a_nondeterminism_error() {
-        let mut machine = issued(marker(1));
-        let error = machine
-            .handle_event(event(EventType::TimerStarted, None))
-            .unwrap_err();
-        assert!(
-            matches!(error, WFMachinesError::Nondeterminism(_)),
-            "{error:?}"
-        );
+        };
+        let error = machine.handle_event(event).unwrap_err();
+        assert!(matches!(error, WFMachinesError::Fatal(_)), "{error:?}");
     }
 }

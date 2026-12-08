@@ -178,10 +178,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "#[serde(skip_serializing_if = \"Option::is_none\")]",
         )
         .field_attribute(
-            "coresdk.external_data.StreamAppendResult.before_local_activity",
-            "#[serde(skip_serializing_if = \"Option::is_none\")]",
-        )
-        .field_attribute(
             "coresdk.external_data.StreamAppendOrigin.started_time",
             "#[serde(with = \"sdk_helpers::opt_timestamp\")]",
         )
@@ -198,8 +194,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for prefix in SERDE_DERIVE_PREFIXES {
         builder = builder.type_attribute(*prefix, SERDE_ATTR);
     }
-    // A Stream marker's JSON has its `oneof` cases in snake case. The attribute must come after the
-    // serde derive that the loop above adds, or rustc warns.
+    // Stream markers encode `oneof` cases in snake case. This must come after the serde derive
+    // added by the loop above, or rustc warns.
     builder = builder.type_attribute(
         "coresdk.external_data.StreamAppendResult.result",
         "#[serde(rename_all = \"snake_case\")]",

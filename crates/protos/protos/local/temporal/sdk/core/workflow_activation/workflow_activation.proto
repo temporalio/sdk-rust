@@ -48,13 +48,10 @@ import "temporal/sdk/core/nexus/nexus.proto";
 //  in that same activation (prime example: cancelling not-wait-for-cancel activities). So, we do
 //  this to ensure the LA resolution happens after that cancel (or whatever else it may be) as it
 //  normally would have when executing.
-// * Stream results go in the same slot as local activity resolutions, for the same reason. Core
-//  records both kinds in markers, and a marker entry has the index of the activation that gave the
-//  result, counted from 0 in its workflow task. When Core replays a workflow task that has a Stream
-//  marker, it gives each result in the activation with that index. Inside one activation, each
-//  Stream result comes right before the first local activity resolution that Core got after it,
-//  as its marker records, and the Stream results with the same place go in `seq` order. A Stream
-//  result that Core got after every local activity resolution of the activation comes after them.
+// * Stream results share the local activity slot, for the same reason. Within the slot, results of
+//  both kinds are in the order Core receives them. Each result's marker records the index of its
+//  activation (counted from 0 within its workflow task) and its position in the slot, and replay
+//  delivers the result in the activation with that index, at that position.
 // * Queries always go last (and, in fact, always come in their own activation)
 // * Evictions also always come in their own activation
 //
@@ -154,7 +151,7 @@ message WorkflowActivationJob {
         ResolveNexusOperationStart resolve_nexus_operation_start = 15;
         // A nexus operation resolved.
         ResolveNexusOperation resolve_nexus_operation = 16;
-        // An append to a Stream finished.
+        // A Stream append resolved.
         ResolveStreamAppend resolve_stream_append = 17;
         // Remove the workflow identified by the [WorkflowActivation] containing this job from the
         // cache after performing the activation. It is guaranteed that this will be the only job
@@ -448,14 +445,14 @@ message ResolveStreamAppend {
     uint32 seq = 1;
     oneof status {
         StreamAppended appended = 2;
-        // Why the append failed. It's an `ApplicationFailureInfo` with the type `stream_<reason>`,
-        // such as `stream_fenced`, and with `non_retryable` set. Its details are one
-        // `binary/protobuf` payload that holds a `temporal.api.stream.v1.StreamErrorDetails`.
+        // The append failed. The failure has an `ApplicationFailureInfo` with type
+        // `stream_<reason>` (such as `stream_fenced`) and `non_retryable` set. Its details are one
+        // `binary/protobuf` payload holding a `temporal.api.stream.v1.StreamErrorDetails`.
         temporal.api.failure.v1.Failure failed = 3;
     }
 }
 
-// The offsets of the first and the last Record that the append wrote.
+// Offsets of the first and last Records written by the append.
 message StreamAppended {
     bytes first_offset = 1;
     bytes last_offset = 2;
