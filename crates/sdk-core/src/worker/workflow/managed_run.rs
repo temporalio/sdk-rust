@@ -6,7 +6,8 @@ use crate::{
     protosext::{WorkflowActivationExt, protocol_messages::IncomingProtocolMessage},
     retry_logic::ValidatedRetryPolicy,
     worker::{
-        ActivitySlotKind, LEGACY_QUERY_ID, LocalActRequest, WorkflowErrorType,
+        ActivitySlotKind, LEGACY_QUERY_ID, LocalActRequest, WorkerVersioningStrategy,
+        WorkflowErrorType,
         workflow::{
             ActivationAction, ActivationCompleteOutcome, ActivationCompleteResult,
             ActivationOrAuto, BufferedTasks, CheckpointRequest, EvictionRequestResult,
@@ -181,17 +182,19 @@ impl ManagedRun {
         let metrics = basics.metrics.clone();
         let config = basics.worker_config.clone();
         let ordered_completion_supported = basics.capabilities.workflow_commands_and_events;
-        // A later server Workflow Task may run on another worker, so only a
-        // deployment-pinned execution can select the new history format.
+        // On an unversioned queue the operator must keep every Workflow worker
+        // compatible with event-driven history. Versioned workers pin the run.
         let progress_commit_supported = config.speculative_workflow_task_on_activity_completion
             && basics.capabilities.workflow_progress_commit
-            && matches!(
-                &config.versioning_strategy,
-                crate::worker::WorkerVersioningStrategy::WorkerDeploymentBased(options)
-                    if options.use_worker_versioning
-                        && options.default_versioning_behavior
+            && match &config.versioning_strategy {
+                WorkerVersioningStrategy::None { .. } => true,
+                WorkerVersioningStrategy::WorkerDeploymentBased(options) => {
+                    !options.use_worker_versioning
+                        || options.default_versioning_behavior
                             == Some(VersioningBehavior::Pinned.into())
-            );
+                }
+                WorkerVersioningStrategy::LegacyBuildIdBased { .. } => false,
+            };
         let wfm = WorkflowManager::new(basics);
         let mut me = Self {
             wfm,

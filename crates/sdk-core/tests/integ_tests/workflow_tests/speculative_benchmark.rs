@@ -1,4 +1,4 @@
-use crate::common::{CoreWfStarter, eventually};
+use crate::common::CoreWfStarter;
 use futures_util::future::join_all;
 use std::{
     env,
@@ -8,26 +8,14 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use temporalio_client::{
-    NamespacedClient, UntypedWorkflow, WorkflowStartOptions, grpc::WorkflowService,
-};
-use temporalio_common::{
-    data_converters::RawValue,
-    protos::temporal::api::{
-        enums::v1::EventType,
-        workflowservice::v1::{
-            DescribeWorkerDeploymentRequest, SetWorkerDeploymentCurrentVersionRequest,
-        },
-    },
-    worker::{VersioningBehavior, WorkerDeploymentOptions, WorkerDeploymentVersion},
-};
+use temporalio_client::{NamespacedClient, UntypedWorkflow, WorkflowStartOptions};
+use temporalio_common::{data_converters::RawValue, protos::temporal::api::enums::v1::EventType};
 use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::{
     ActivityOptions, WorkflowContext, WorkflowResult,
     activities::{ActivityContext, ActivityError},
 };
 use tokio::join;
-use tonic::IntoRequest;
 
 struct BenchmarkActivity {
     completed: Arc<AtomicUsize>,
@@ -85,15 +73,6 @@ async fn hundred_activity_db_load_benchmark() {
     let mut starter = CoreWfStarter::new("hundred_activity_db_benchmark");
     starter.workflow_options.task_timeout = Some(Duration::from_secs(1));
     starter.workflow_options.execution_timeout = Some(Duration::from_secs(180));
-    let deployment_name = format!("deployment-{}", starter.get_task_queue());
-    let version = WorkerDeploymentVersion::builder()
-        .deployment_name(deployment_name.clone())
-        .build_id("db-benchmark".to_owned())
-        .build();
-    starter.sdk_config.deployment_options = WorkerDeploymentOptions::new(version)
-        .use_worker_versioning(true)
-        .default_versioning_behavior(VersioningBehavior::Pinned)
-        .build();
     starter
         .sdk_config
         .speculative_workflow_task_on_activity_completion = speculative;
@@ -118,42 +97,6 @@ async fn hundred_activity_db_load_benchmark() {
     let shutdown = worker.inner_mut().shutdown_handle();
     let started_at = Instant::now();
     let driver = async {
-        let deployment = eventually(
-            async || {
-                client
-                    .connection()
-                    .clone()
-                    .describe_worker_deployment(
-                        DescribeWorkerDeploymentRequest {
-                            namespace: client.namespace(),
-                            deployment_name: deployment_name.clone(),
-                        }
-                        .into_request(),
-                    )
-                    .await
-            },
-            Duration::from_secs(10),
-        )
-        .await
-        .unwrap()
-        .into_inner();
-        #[allow(deprecated)]
-        client
-            .connection()
-            .clone()
-            .set_worker_deployment_current_version(
-                SetWorkerDeploymentCurrentVersionRequest {
-                    namespace: client.namespace(),
-                    deployment_name: deployment_name.clone(),
-                    version: format!("{deployment_name}.db-benchmark"),
-                    conflict_token: deployment.conflict_token,
-                    ..Default::default()
-                }
-                .into_request(),
-            )
-            .await
-            .unwrap();
-
         let mut sample_id = None;
         for batch_start in (0..workflow_count).step_by(concurrency) {
             let mut workflow_ids = Vec::with_capacity(concurrency);

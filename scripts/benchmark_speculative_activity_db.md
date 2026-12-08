@@ -1,6 +1,6 @@
 # Hundred activity persistence benchmark
 
-This benchmark runs many workflows, each with one hundred sequential ordinary activities. Activities start through the server in both modes; the workflow does not set `try_execute_locally`. With speculative execution enabled, Core processes each server-known activity completion in the cached workflow and commits its result with the next command. With it disabled, each result causes another server Workflow Task. Each activity has a 30-second start-to-close timeout. The benchmark uses a pinned worker deployment because the event-driven history format requires one.
+This benchmark runs many workflows, each with one hundred sequential ordinary activities. Activities start through the server in both modes; the workflow does not set `try_execute_locally`. With speculative execution enabled, Core processes each server-known activity completion in the cached workflow and commits its result with the next command. With it disabled, each result causes another server Workflow Task. Each activity has a 30-second start-to-close timeout. The worker uses its own unversioned task queue; no worker deployment is needed.
 
 Run the modified Temporal server with Prometheus metrics at `127.0.0.1:8000` and enable the namespace dynamic config setting:
 
@@ -19,7 +19,7 @@ The runner executes the same workload with `speculative_workflow_task_on_activit
 
 ## Hundred-activity result (December 7, 2026)
 
-Modified Temporal server with eager progress dispatch, in-memory SQLite, 100 workflows per mode, 100 activities per workflow, eight concurrent workflows. Both history assertions passed.
+Modified Temporal server with eager progress dispatch, in-memory SQLite, 100 workflows per mode, 100 activities per workflow, eight concurrent workflows. This run used a pinned worker deployment. Both history assertions passed.
 
 | Server persistence metric | Option off | Option on | Change |
 | --- | ---: | ---: | ---: |

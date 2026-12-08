@@ -267,8 +267,9 @@ pub struct WorkerConfig {
 
     /// Run the cached workflow on a successful server-known activity result
     /// without creating a server Workflow Task. Requires server and namespace
-    /// support and a pinned worker deployment. Disables Workflow Task leases
-    /// and speculative activities and timers on this worker, even on fallback.
+    /// support. Use an unversioned queue with compatible workers, or a pinned
+    /// deployment. Disables Workflow Task leases and speculative activities
+    /// and timers on this worker, even on fallback.
     #[builder(default)]
     pub speculative_workflow_task_on_activity_completion: bool,
 

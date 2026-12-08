@@ -7,26 +7,14 @@ use std::{
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
-use temporalio_client::{
-    Client, ClientOptions, Connection, NamespacedClient, UntypedWorkflow, grpc::WorkflowService,
-};
-use temporalio_common::{
-    data_converters::RawValue,
-    protos::temporal::api::{
-        enums::v1::EventType,
-        workflowservice::v1::{
-            DescribeWorkerDeploymentRequest, SetWorkerDeploymentCurrentVersionRequest,
-        },
-    },
-    worker::{VersioningBehavior, WorkerDeploymentOptions, WorkerDeploymentVersion},
-};
+use temporalio_client::{Client, ClientOptions, Connection, NamespacedClient, UntypedWorkflow};
+use temporalio_common::{data_converters::RawValue, protos::temporal::api::enums::v1::EventType};
 use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::{
     ActivityOptions, WorkflowContext, WorkflowResult,
     activities::{ActivityContext, ActivityError},
 };
 use tokio::{join, sync::Notify};
-use tonic::IntoRequest;
 
 struct HeldPrecommitActivity {
     started: Arc<Notify>,
@@ -156,15 +144,6 @@ async fn cached_activity_progress_chain(
     };
     let mut starter = CoreWfStarter::new_with_overrides(wf_name, None, client);
     starter.workflow_options.task_timeout = Some(Duration::from_secs(3));
-    let deployment_name = format!("deployment-{}", starter.get_task_queue());
-    let version = WorkerDeploymentVersion::builder()
-        .deployment_name(deployment_name.clone())
-        .build_id("progress-test".to_owned())
-        .build();
-    starter.sdk_config.deployment_options = WorkerDeploymentOptions::new(version)
-        .use_worker_versioning(true)
-        .default_versioning_behavior(VersioningBehavior::Pinned)
-        .build();
     starter
         .sdk_config
         .speculative_workflow_task_on_activity_completion = worker_opted_in;
@@ -187,41 +166,6 @@ async fn cached_activity_progress_chain(
     let client = starter.get_core_client().await;
     let shutdown = worker.inner_mut().shutdown_handle();
     let driver = async {
-        let deployment = eventually(
-            async || {
-                client
-                    .connection()
-                    .clone()
-                    .describe_worker_deployment(
-                        DescribeWorkerDeploymentRequest {
-                            namespace: client.namespace(),
-                            deployment_name: deployment_name.clone(),
-                        }
-                        .into_request(),
-                    )
-                    .await
-            },
-            Duration::from_secs(10),
-        )
-        .await
-        .unwrap()
-        .into_inner();
-        #[allow(deprecated)]
-        client
-            .connection()
-            .clone()
-            .set_worker_deployment_current_version(
-                SetWorkerDeploymentCurrentVersionRequest {
-                    namespace: client.namespace(),
-                    deployment_name: deployment_name.clone(),
-                    version: format!("{deployment_name}.progress-test"),
-                    conflict_token: deployment.conflict_token,
-                    ..Default::default()
-                }
-                .into_request(),
-            )
-            .await
-            .unwrap();
         client
             .start_workflow(
                 UntypedWorkflow::new(wf_name),
