@@ -129,6 +129,7 @@ impl StreamManager {
         }
     }
 
+    /// Starts and stops calls of the run `run_id`.
     pub(crate) fn dispatch(&self, run_id: &str, requests: Vec<Request>) {
         // Hold the lock across each spawn: a call that finishes immediately removes its entry, so
         // the entry must exist first.

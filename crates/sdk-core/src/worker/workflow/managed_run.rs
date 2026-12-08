@@ -295,8 +295,8 @@ impl ManagedRun {
                     return Ok(None);
                 }
             }
-            // Autocomplete dispatches enqueued Local Activities and appends that could not start
-            // during query replay, and establishes the normal heartbeat.
+            // Autocomplete dispatches enqueued Local Activities that could not start during query
+            // replay, and arms the heartbeat for them and any running Stream calls.
             return Ok(Some(ActivationOrAuto::Autocomplete {
                 run_id: self.wfm.machines.run_id.clone(),
             }));
@@ -3348,10 +3348,10 @@ mod tests {
             }
         }
 
-        // Each site that resolves a Local Activity records the resolution's position in its
-        // marker: a result, and the cancel of a running or a queued Local Activity. Replay needs
-        // the positions once a Stream result shares the Workflow Task. Without one, it ignores
-        // them and still gives the first run's activations.
+        // Core records the position of each Local Activity resolution in its activation, at each
+        // site that resolves one: a result, the cancel of a running Local Activity, and the cancel
+        // of a queued one. A task with no Stream marker ignores the positions, so a replay gives
+        // the same activations as the first run.
         #[test]
         fn each_local_activity_marker_records_its_position() {
             let schedule = |seq: u32, cancellation_type: ActivityCancellationType| {
@@ -3372,8 +3372,9 @@ mod tests {
                     RequestCancelLocalActivity { seq },
                 ))
             };
-            // Local Activity 1 is running when Workflow code cancels it. Local Activity 4 is still
-            // queued, because the same activation schedules it.
+            // Local Activities 2 and 3 complete. Then Workflow code cancels Local Activity 1,
+            // which is running, and Local Activity 4, which was scheduled in the same activation
+            // and so is still queued.
             let respond = |jobs: &[String]| match jobs {
                 [init] if init == "init" => (1..=3)
                     .map(|seq| schedule(seq, ActivityCancellationType::TryCancel))

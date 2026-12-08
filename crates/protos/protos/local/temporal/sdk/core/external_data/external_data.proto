@@ -53,7 +53,7 @@ message PatchedMarkerData {
 // delivers append results, holding all of that activation's results. Replay delivers the results
 // from the marker in the same activation.
 //
-// A marker with no results is recorded when a Workflow Task completes while an append is still
+// A marker with no results is recorded when a Workflow Task completes while a live append is still
 // waiting for its result, unless the task already has a Stream marker and no append that started
 // in it is still waiting. See `pending_origin`.
 message StreamAppendMarkerData {

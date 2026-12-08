@@ -405,7 +405,7 @@ impl WorkflowMachines {
 
     /// Must be called for every poll. `live_task` is the Workflow Task the poll opens, or `None`
     /// for a legacy query, which may apply history but must not start Store calls or deliver live
-    /// results. A poll with no history update, as for a new run, only opens the task.
+    /// results. If `update` carries no history, this only opens the task.
     pub(crate) fn new_work_from_server(
         &mut self,
         update: HistoryUpdate,

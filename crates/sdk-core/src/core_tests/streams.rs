@@ -1024,6 +1024,7 @@ async fn the_last_command_of_a_workflow_drops_each_call_with_no_result(#[case] d
     let mut activation = worker.poll_workflow_activation().await.unwrap();
     for number in 0..=last {
         if number > 1 {
+            // Release one append so this activation delivers its result.
             store.release_stream(&ending.calls[ending.taken[number - 2]].stream);
         }
         if number > 0 {
@@ -1329,7 +1330,9 @@ async fn a_legacy_query_starts_no_append_and_delivers_no_result() {
 
     tasks.send(next_task(&mut run.history.lock())).unwrap();
     let mut live = vec![variants(&init)];
-    live.extend(run.drive(workflow).await);
+    // A slow Workflow Task 2 completes at its heartbeat and asks for a task that never comes.
+    let drive = tokio::time::timeout(Duration::from_secs(30), run.drive(workflow));
+    live.extend(drive.await.expect("Workflow Task 2 finishes"));
     run.worker.drain_pollers_and_shutdown_ref().await;
     let records = store.records("s");
     let results = [

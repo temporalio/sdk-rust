@@ -161,9 +161,9 @@ impl WorkflowStreamState {
         self.start_heads();
     }
 
-    /// Handles a new `AppendToStream` command. A `held` append can't start a Store call yet: during
-    /// replay it waits for its result from History, on a replay Worker it never runs, and in an
-    /// Update-only task it waits until the Update is accepted.
+    /// Handles a new `AppendToStream` command. A `held` append can't start a Store call: during
+    /// replay it waits for its result from History or for replay to end, and on a replay Worker it
+    /// never runs.
     pub(crate) fn append(
         &mut self,
         command: AppendToStream,
