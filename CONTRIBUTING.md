@@ -79,6 +79,8 @@ Good pull requests are focused and easy to review:
   wording a change that goes in both changelogs separately for each. See
   [the fragment guide](changelog/README.md) for SDK categories and the comment at the
   top of the Core changelog for its headings.
+  Independently versioned crates under `contrib/` keep their own changelogs and
+  fragments; see [contrib guidance](contrib/README.md).
 * Describe what changed, why it changed, and what validation you ran.
 
 Run the relevant local checks when practical. CI must pass before a pull request can
@@ -92,29 +94,46 @@ bullet; keep each entry on one line without a leading list marker. Use `stabiliz
 when a feature is no longer experimental. Do not put pending entries in the root
 `CHANGELOG.md`. Run `cargo changelog-check` to validate fragments.
 
-PR CI accepts Rust SDK fragments or Core entries according to their audience. If
-both are changed, both checks run. Internal changes and release preparation PRs
-can use the `skip-changelog` label.
+PR CI selects the SDK and Core checks from their changed notes and validates all
+contrib changelogs. Changed contrib crates need a new fragment in their own
+fragment directory. Internal changes and release preparation PRs can use the
+`skip-changelog` label.
 
 ## Preparing a Release
 
 Install the pinned `cargo-edit` with `mise install cargo:cargo-edit`, then run:
 
 ```bash
-cargo prepare-release 1.2.0 0.11.0
+cargo prepare-release minor
+# For a compatible patch or backport:
+cargo prepare-release patch
 ```
 
-The adapter validates both changelogs before changing versions. It updates SDK
-crate versions and the Core/Protos versions first, then invokes shared fragment
-preparation for the root `CHANGELOG.md`. Preparation creates a dated SDK section
-and consumes its fragments; empty releases are allowed. Core continues to turn
-over its existing `Unreleased` section. Review and commit the manifests, changelogs,
-and fragment deletions together. If preparation fails after version updates,
-inspect the working tree before retrying.
+The adapter derives all versions from the current branch's manifests and applies
+the requested minor or patch bump to every release group. SDK crates remain in
+lockstep, Core/Protos remain in lockstep on `0.x`, and each contrib crate is bumped
+from its own `0.x` version. A minor bump resets the patch to zero. Existing version
+mismatches within a lockstep group are rejected rather than silently repaired.
+Unpublished contrib crates are bumped too; `publish = false` still prevents
+publication. Patch bumps reject contrib `breaking-changes` fragments.
 
-The Create Release workflow reads the completed SDK changelog section with the
-shared `release-notes` command, then appends GitHub-generated notes using
-`gh release create --generate-notes`. To generate the changelog portion manually:
+Preparation creates dated sections in the SDK and each contrib changelog and
+consumes their respective fragments; empty releases are allowed. Core continues
+to turn over its existing `Unreleased` section. Use `--dry-run` to validate notes
+and preview version/dependency updates without writing files. Review and commit
+the manifests, lockfile, changelogs, and fragment deletions together. If preparation
+fails after version updates, inspect the working tree before retrying.
+
+The Create Release workflow validates and generates SDK, Core, and publishable
+contrib release notes before publishing crates. Separate jobs then create Git
+tags and draft GitHub releases. SDK tags remain `v<version>`, Core tags remain
+`core-v<version>`, and contrib tags use `<package-name>-v<version>`. Draft creation
+requires the tag to exist; retrying skips existing drafts and rejects tags that
+point to another commit. SDK drafts also append GitHub-generated notes.
+The workflow delegates branch checks, notes, publishing arguments, tags, and
+drafts to the Rust `release-workflow` binary. Rust also owns changelog check
+selection and per-contrib validation; these tool-only jobs do not install protoc.
+To generate the SDK changelog portion manually:
 
 ```bash
 cargo release-notes --version 1.2.0 --output release-notes.md

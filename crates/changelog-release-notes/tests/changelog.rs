@@ -1,8 +1,4 @@
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::{fs, path::Path, process::Command};
 
 use changelog_release_notes::{
     ReleaseOptions, assemble_release, check_fragments, collect_fragments, core_notes, git, notes,
@@ -12,36 +8,9 @@ use changelog_release_notes::{
 use chrono::NaiveDate;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use tempfile::TempDir;
 
-struct Repo {
-    _temp: TempDir,
-    root: PathBuf,
-}
-
-impl Repo {
-    fn new() -> Self {
-        let temp = TempDir::new().unwrap();
-        let root = temp.path().to_path_buf();
-        git(&root, &["init", "-q"]).unwrap();
-        git(&root, &["config", "user.email", "test@example.com"]).unwrap();
-        git(&root, &["config", "user.name", "Test"]).unwrap();
-        Self { _temp: temp, root }
-    }
-    fn write(&self, path: &str, text: &str) {
-        let path = self.root.join(path);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, text).unwrap();
-    }
-    fn commit(&self) -> String {
-        git(&self.root, &["add", "."]).unwrap();
-        git(&self.root, &["commit", "-qm", "Test change"]).unwrap();
-        git(&self.root, &["rev-parse", "HEAD"])
-            .unwrap()
-            .trim()
-            .into()
-    }
-}
+mod support;
+use support::Repo;
 
 #[test]
 fn publishing_notes_use_completed_release_and_keep_late_fragments_pending() {

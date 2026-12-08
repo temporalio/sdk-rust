@@ -14,18 +14,12 @@ jobs:
     timeout-minutes: 30
     environment: release
     permissions:
-      contents: write
+      contents: read
       id-token: write
+    outputs:
+      releases: ${{ steps.publish-plan.outputs.releases }}
 
     steps:
-      - name: Require a release branch
-        shell: bash
-        run: |
-          if [[ "$GITHUB_REF" != "refs/heads/main" && ! "$GITHUB_REF_NAME" =~ ^releases/[0-9]+\.[0-9]+\.x$ ]]; then
-            echo "Publishing must be run from main or a releases/<major>.<minor>.x branch; got $GITHUB_REF."
-            exit 1
-          fi
-
       - name: Check out repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -37,52 +31,20 @@ jobs:
         with:
           mise-install-args: protoc
 
-      - name: Check for pending changelog fragments
-        run: cargo changelog-check --require-no-fragments
-
-      - name: Read release metadata
-        id: release
-        shell: bash
-        run: |
-          metadata="$(cargo metadata --format-version 1 --no-deps)"
-          version="$(jq -er '[.packages[] | select(.name == "temporalio-sdk") | .version] | if length == 1 then .[0] else error("expected one temporalio-sdk package") end' <<<"$metadata")"
-          core_version="$(jq -er '[.packages[] | select(.name == "temporalio-sdk-core") | .version] | if length == 1 then .[0] else error("expected one temporalio-sdk-core package") end' <<<"$metadata")"
-
-          if [[ "$GITHUB_REF_NAME" =~ ^releases/([0-9]+)\.([0-9]+)\.x$ ]]; then
-            release_line="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
-            if [[ "$version" != "$release_line".* ]]; then
-              echo "SDK version $version does not belong to release branch $GITHUB_REF_NAME."
-              exit 1
-            fi
-          fi
-
-          {
-            echo "version=$version"
-            echo "tag=v$version"
-            echo "core_tag=core-v$core_version"
-          } >>"$GITHUB_OUTPUT"
-
-      - name: Generate release notes
-        id: notes
-        run: |
-          previous_tag="$(git describe --tags --match 'v[0-9]*' --abbrev=0 HEAD)"
-          echo "previous_sdk_tag=$previous_tag" >> "$GITHUB_OUTPUT"
-          cargo run -p changelog-release-notes --bin changelog-tool -- release-notes \
-            --version '${{ steps.release.outputs.version }}' \
-            --output "$RUNNER_TEMP/sdk-release-notes.md"
-
-          if ! previous_core_tag="$(git describe --tags --match 'core-v[0-9]*' --abbrev=0 HEAD 2>/dev/null)"; then
-            previous_core_tag="$previous_tag"
-          fi
-          cargo run -p changelog-release-notes -- \
-            --from "$previous_core_tag" \
-            --to HEAD \
-            --changelog core \
-            >"$RUNNER_TEMP/core-release-notes.md"
-
+      - name: Validate release branch
+        run: cargo run --locked --quiet -p changelog-release-notes --bin release-workflow -- validate-branch --git-ref "$GITHUB_REF"
       - name: Plan crate publication
         id: publish-plan
-        run: cargo run --quiet -p changelog-release-notes --bin plan-release-publish >>"$GITHUB_OUTPUT"
+        run: cargo run --locked --quiet -p changelog-release-notes --bin plan-release-publish >>"$GITHUB_OUTPUT"
+
+      - name: Validate and generate all release notes before publishing
+        run: cargo run --locked --quiet -p changelog-release-notes --bin release-workflow -- notes --output-dir "$RUNNER_TEMP/release-notes"
+
+      - name: Upload release notes
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/release-notes
 
       - name: Authenticate to crates.io
         if: steps.publish-plan.outputs.packages != '[]'
@@ -94,40 +56,43 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           PUBLISH_PACKAGES: ${{ steps.publish-plan.outputs.packages }}
-        shell: bash
-        run: |
-          jq -e 'type == "array" and length > 0 and all(.[]; type == "string" and length > 0)' \
-            <<<"$PUBLISH_PACKAGES" >/dev/null
-          mapfile -t packages < <(jq -r '.[]' <<<"$PUBLISH_PACKAGES")
-          publish_args=()
-          for package in "${packages[@]}"; do
-            publish_args+=(--package "$package")
-          done
-          cargo publish "${publish_args[@]}"
+        run: cargo run --locked --quiet -p changelog-release-notes --bin release-workflow -- publish --packages "$PUBLISH_PACKAGES"
 
-      - name: Create draft SDK GitHub release
+  tag:
+    name: Tag released versions
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-release-tools
+      - name: Create tags independently of GitHub drafts
+        run: cargo run --locked --quiet -p changelog-release-notes --bin release-workflow -- tag --commit "$GITHUB_SHA" --remote origin
+
+  draft:
+    name: Draft ${{ matrix.release.package }} release
+    needs: [publish, tag]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ${{ fromJSON(needs.publish.outputs.releases) }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: release-notes
+          path: release-notes
+      - uses: ./.github/actions/setup-release-tools
+      - name: Create draft from the existing tag
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.release.outputs.tag }}
-          RELEASE_TITLE: temporalio-sdk ${{ steps.release.outputs.tag }}
-          PREVIOUS_SDK_TAG: ${{ steps.notes.outputs.previous_sdk_tag }}
-        run: |
-          gh release create "$RELEASE_TAG" \
-            --target "$GITHUB_SHA" \
-            --draft \
-            --title "$RELEASE_TITLE" \
-            --notes-file "$RUNNER_TEMP/sdk-release-notes.md" \
-            --generate-notes \
-            --notes-start-tag "$PREVIOUS_SDK_TAG"
-
-      - name: Create draft Core GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.release.outputs.core_tag }}
-          RELEASE_TITLE: temporalio-sdk-core ${{ steps.release.outputs.core_tag }}
-        run: |
-          gh release create "$RELEASE_TAG" \
-            --target "$GITHUB_SHA" \
-            --draft \
-            --title "$RELEASE_TITLE" \
-            --notes-file "$RUNNER_TEMP/core-release-notes.md"
+          RELEASE_TAG: ${{ matrix.release.tag }}
+        run: cargo run --locked --quiet -p changelog-release-notes --bin release-workflow -- draft --tag "$RELEASE_TAG" --notes-dir release-notes

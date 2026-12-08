@@ -40,7 +40,7 @@ document as your quick reference when submitting pull requests.
   - `cargo test-lint` – run clippy on unit tests
   - `cargo integ-test` – run the integration test runner
   - `cargo changelog-check` – validate Rust SDK changelog fragments
-  - `cargo prepare-release <sdk-version> <core-protos-version>` – prepare crate versions and changelogs
+  - `cargo prepare-release minor|patch` – bump all release groups and prepare their changelogs
   - `cargo release-notes --version <sdk-version>` – generate SDK publishing notes
 
 ## Building and Testing
@@ -70,6 +70,10 @@ Documentation can be generated with `cargo doc`.
   fragments under `changelog/<category>/` serve users of the Rust SDK, and
   `crates/sdk-core/CHANGELOG.md` serves users of the other Temporal SDKs, whose workers and
   clients run on Core.
+- Independently versioned crates under `contrib/` have their own `CHANGELOG.md` and
+  `changelog/<category>/` fragments. Put user-facing changes specific to those crates there,
+  not in the root SDK changelog. Internal release-tooling changes do not need user-facing
+  changelog entries. See `contrib/README.md`.
 - Keep changelog entries concise, ideally one or two sentences describing what users can observe.
   Rust SDK fragments use fun, whimsical lowercase kebab-case filenames. The folder supplies the
   category, including `stabilized` for features that are no longer experimental. Each nonempty line
@@ -114,7 +118,8 @@ Reviewers will look for:
 
 ## Where Things Are
 
-- `crates` - All crates in the workspace.
+- `contrib/` - Independently versioned crates with per-crate changelogs; see `contrib/README.md`.
+- `crates` - SDK, Core, and tooling crates.
   - `crates/client/` – clients for communicating with Temporal clusters
   - `crates/common/` – Common functionality & protobuf definitions
   - `crates/macros/` – procedural macro implementations

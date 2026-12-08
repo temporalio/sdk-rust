@@ -19,22 +19,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: Require SDK fragments unless only Core has an entry
+      - uses: ./.github/actions/setup-release-tools
+      - name: Select changelog checks
         id: select
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          set -euo pipefail
-          core=false
-          sdk=true
-          if ! git diff --quiet "$BASE_SHA" HEAD -- crates/sdk-core/CHANGELOG.md; then
-            core=true
-            if git diff --quiet "$BASE_SHA" HEAD -- changelog; then
-              sdk=false
-            fi
-          fi
-          echo "core=$core" >> "$GITHUB_OUTPUT"
-          echo "sdk=$sdk" >> "$GITHUB_OUTPUT"
+        run: cargo run --locked --quiet -p changelog-release-notes --bin changelog-tool -- select-checks --base "$BASE_SHA" >> "$GITHUB_OUTPUT"
 
   changelog-check:
     name: Changelog checkpoint
@@ -49,3 +39,17 @@ jobs:
     needs: select-checks
     if: needs.select-checks.outputs.check-core == 'true'
     uses: temporalio/.github/.github/workflows/changelog.yml@d8129c755fbd1d3f18c5a7a5420d5754acc63e3f
+
+  contrib-changelog-check:
+    name: Contrib changelogs
+    if: "!contains(github.event.pull_request.labels.*.name, 'skip-changelog')"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-release-tools
+      - name: Validate contrib notes and require fragments for changed crates
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: cargo run --locked --quiet -p changelog-release-notes --bin changelog-tool -- check-contrib --base "$BASE_SHA"
