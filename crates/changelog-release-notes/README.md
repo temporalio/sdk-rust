@@ -31,11 +31,14 @@ Commands:
   Import failures remove newly created files and restore the original checkout;
   any rollback failures are reported for manual recovery.
 
-* `check [--changelog CHANGELOG.md] [--fragments changelog] [--base <sha> --head HEAD --require-new]`
+* `check [--changelog CHANGELOG.md] [--fragments changelog] [--base <sha> --head HEAD] [--require-new | --require-no-fragments]`
   validates changelog fragments and (if provided) the changelog itself.
-  With Git revisions, it requires an added fragment rather
+  For PRs, `--require-new` requires an added fragment since `--base` rather
   than only edits or deletions. The checkout must match `--head`. The calling
   workflow handles override labels and checks out the PR's synthetic merge result.
+  For releases, run `check --require-no-fragments` on the checkout to be published.
+  It fails and lists any pending fragments. The fragment directory's `README.md`
+  does not count.
 * `prepare --version <version> --date YYYY-MM-DD [--changelog CHANGELOG.md]
   [--fragments changelog]`
   validates all pending notes, writes the dated release into the changelog, and
@@ -97,8 +100,9 @@ invoke `prepare` with the new version and release date. The tool owns changelog
 writes and fragment consumption; adapters retain Git commits and PR creation.
 If validation fails, SDK-specific version and lock changes remain in the local
 worktree for inspection. File-system failures can also leave partial preparation;
-stop before committing and inspect the changes before retrying. Fragments merged
-after preparation remain for the next release.
+stop before committing and inspect the changes before retrying. If fragments
+land after preparation but are part of the commit you intend to release, fold
+their entries into the prepared section and remove the fragment files before publishing.
 
 To migrate an SDK, build the new command from a separate sdk-rust checkout and
 invoke `update-core` with `--repo <sdk>`, `--revision <new-tool-commit>`, and
