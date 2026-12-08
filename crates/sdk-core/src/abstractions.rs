@@ -36,8 +36,7 @@ pub(crate) struct MeteredPermitDealer<SK: SlotKind> {
     metrics_ctx: MetricsContext,
     slot_metric_version: Arc<AtomicU64>,
     meter: Option<TemporalMeter>,
-    /// Only applies to permit dealers for workflow tasks. True if this permit dealer is associated
-    /// with a sticky queue poller.
+    /// True if this permit dealer is associated with a sticky queue poller.
     is_sticky_poller: bool,
     context_data: Arc<PermitDealerContextData>,
 }
@@ -212,7 +211,7 @@ where
     }
 }
 
-impl MeteredPermitDealer<WorkflowSlotKind> {
+impl<SK: SlotKind> MeteredPermitDealer<SK> {
     pub(crate) fn into_sticky(mut self) -> Self {
         self.is_sticky_poller = true;
         self
