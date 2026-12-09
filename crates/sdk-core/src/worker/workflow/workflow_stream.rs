@@ -3,7 +3,7 @@ use crate::{
     abstractions::dbg_panic,
     telemetry::metrics::workflow_type,
     worker::workflow::{
-        managed_run::RunUpdateAct,
+        managed_run::{IncomingWft, RunUpdateAct},
         run_cache::RunCache,
         streams::Streams,
         wft_extraction::{HistfetchRC, HistoryFetchReq, WFTExtractorOutput},
@@ -261,13 +261,10 @@ impl WFStream {
         // If the run already exists, possibly buffer the work and return early if we can't handle
         // it yet.
         let pwft = if let Some(rh) = self.runs.get_mut(&pwft.work.execution.run_id) {
-            if rh.stream_work_is_stale_for(&pwft.work) {
-                return Ok(rh.evict_for_stale_stream_work(pwft));
-            }
-            if let Some(w) = rh.buffer_wft_if_outstanding_work(pwft) {
-                w
-            } else {
-                return Ok(None);
+            match rh.buffer_or_return_wft(pwft) {
+                IncomingWft::Process(pwft) => pwft,
+                IncomingWft::Buffered => return Ok(None),
+                IncomingWft::Evicting(act) => return Ok(act),
             }
         } else {
             pwft

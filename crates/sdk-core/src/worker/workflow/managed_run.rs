@@ -51,6 +51,17 @@ use tracing::Span;
 type Result<T, E = WFMachinesError> = std::result::Result<T, E>;
 pub(super) type RunUpdateAct = Option<ActivationOrAuto>;
 
+/// What a run does with a new Workflow Task from the server.
+#[allow(clippy::large_enum_variant)] // The caller matches it right away
+pub(super) enum IncomingWft {
+    /// The run gives the task back to the caller to process now.
+    Process(PermittedWFT),
+    /// The run keeps the task until its outstanding work is done.
+    Buffered,
+    /// The run keeps the task for its replacement and asks for an eviction.
+    Evicting(RunUpdateAct),
+}
+
 /// Manages access to a specific workflow run. Everything inside is entirely synchronous and should
 /// remain that way.
 #[derive(derive_more::Debug)]
@@ -992,12 +1003,14 @@ impl ManagedRun {
         self.wft.is_some() || buffered || self.more_pending_work() || act_work || evict_work
     }
 
-    /// Stores some work if there is any outstanding WFT or activation for the run. If there was
-    /// not, returns the work back out inside the option.
-    pub(super) fn buffer_wft_if_outstanding_work(
-        &mut self,
-        work: PermittedWFT,
-    ) -> Option<PermittedWFT> {
+    /// Decides what the run does with a new Workflow Task from the server. The run buffers the
+    /// task while it has outstanding work. If the run missed a Workflow Task that recorded a
+    /// Stream marker, the run is out of date. Then it also stops its Stream calls and asks for an
+    /// eviction. Its replacement takes the task and replays the marker from History.
+    pub(super) fn buffer_or_return_wft(&mut self, work: PermittedWFT) -> IncomingWft {
+        if self.missed_task_with_stream_marker(&work.work) {
+            return IncomingWft::Evicting(self.evict_and_buffer(work));
+        }
         let about_to_issue_evict = self.trying_to_evict.is_some();
         let has_activation = self.activation().is_some();
         // A run can hold a WFT with nothing outstanding to lang, e.g. while it waits on local
@@ -1007,9 +1020,9 @@ impl ManagedRun {
             debug!(run_id = %self.run_id(),
                    "Got new WFT for a run with outstanding work, buffering it act: {:?} wft: {:?} about to evict: {:?}", &self.activation(), &self.wft, about_to_issue_evict);
             self.task_buffer.buffer(work);
-            None
+            IncomingWft::Buffered
         } else {
-            Some(work)
+            IncomingWft::Process(work)
         }
     }
 
@@ -1018,18 +1031,18 @@ impl ManagedRun {
         self.task_buffer.has_tasks()
     }
 
-    /// Whether another attempt or Worker completed a Workflow Task in place of this run and the
+    /// Whether another attempt or Worker completed a Workflow Task in place of this run, and the
     /// events in `work` include a Stream marker. The run's live appends can't take results from
-    /// that marker (see the `streams::calls` docs), so the run replays from History instead.
-    /// Checking up front saves a failed Workflow Task: otherwise the machines fail the task at the
-    /// recorded result, and the run replays then.
-    pub(super) fn stream_work_is_stale_for(&self, work: &PreparedWFT) -> bool {
+    /// that marker (see the `streams::calls` docs), so the run must replay from History. Checking
+    /// up front saves a failed Workflow Task. Otherwise the machines fail the task at the recorded
+    /// result, and the run replays then.
+    fn missed_task_with_stream_marker(&self, work: &PreparedWFT) -> bool {
         let machines = &self.wfm.machines;
         let update = &work.update;
         // The server hands out a task only once the previous one is over, so if the run holds an
         // unreported task, `work`'s task replaces it. A run that has reported its task keeps it
-        // until the server answers, so that case is excluded. A legacy query isn't a Workflow
-        // Task on either side.
+        // until the server answers, so that case is excluded. A legacy query task has no new
+        // History, so it can't replace a task or be replaced.
         let replaces_held_task = self.wft.is_some()
             && !self.wfm.awaiting_next_wft
             && !self.pending_work_is_legacy_query()
@@ -1053,9 +1066,9 @@ impl ManagedRun {
             && update.get_events().iter().any(is_stream_marker)
     }
 
-    /// Stops the run's Stream calls and evicts it. The replacement run processes `work`, replaying
-    /// what the other attempt or Worker recorded.
-    pub(super) fn evict_for_stale_stream_work(&mut self, work: PermittedWFT) -> RunUpdateAct {
+    /// Stops the run's Stream calls, buffers `work`, and asks for an eviction. The replacement run
+    /// processes `work` and replays what the other attempt or Worker recorded.
+    fn evict_and_buffer(&mut self, work: PermittedWFT) -> RunUpdateAct {
         // A run with a legacy query must still answer it before eviction, and a broken run
         // wouldn't hand the query to lang.
         if !self.pending_work_is_legacy_query() {
