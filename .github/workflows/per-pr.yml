@@ -122,7 +122,10 @@ jobs:
       matrix:
         include:
           - group: rust-1.88
-            crates: contrib/aws-s3driver crates/client crates/common crates/common-wasm crates/macros crates/protos crates/sdk-core crates/streams crates/workflow
+            crates: crates/client crates/common crates/common-wasm crates/macros crates/protos crates/sdk-core crates/streams crates/workflow
+            feature-args: --all-features
+          - group: rust-1.91.1
+            crates: contrib/aws-s3driver
             feature-args: --all-features
           - group: rust-1.92
             crates: crates/sdk

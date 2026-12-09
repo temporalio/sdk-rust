@@ -1,0 +1,1 @@
+Updated the S3 driver's locked AWS dependencies to include `aws-smithy-json` 0.62.7, addressing [CVE-2026-18140](https://github.com/advisories/GHSA-8ffr-xgwf-xj56), a stack-exhaustion denial of service when parsing deeply nested JSON. The S3 driver's minimum supported Rust version increases from 1.88 to 1.91.1.

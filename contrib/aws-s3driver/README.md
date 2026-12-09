@@ -11,6 +11,10 @@ trait. The `aws-sdk` feature, enabled by default, adds `AwsSdkS3StorageDriverCli
 official [`aws-sdk-s3`](https://crates.io/crates/aws-sdk-s3) crate. To bring your own client without
 depending on the AWS SDK, disable default features and implement `S3StorageDriverClient`.
 
+## Minimum Supported Rust Version
+
+This crate requires Rust **1.91.1** or later.
+
 ## Quick Start
 
 ```rust,ignore
