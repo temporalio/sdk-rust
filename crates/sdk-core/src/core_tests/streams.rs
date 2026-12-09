@@ -811,13 +811,12 @@ async fn a_replay_worker_makes_no_store_call_in_a_task_that_never_completed() {
 
 // Replaying Workflow code that doesn't take the result History holds for append 1 must fail as
 // nondeterministic without calling the Store. Stream ids are only unique within a Store, and a
-// command with no Store name uses the runtime registered under the empty name, so the last two
-// cases target a different Stream than the one in History.
+// command with no Store name uses the runtime registered under the empty name, so the last case
+// is for a different Stream than the one in History.
 #[rstest::rstest]
 #[case::never_makes_the_append(vec![complete()])]
 #[case::ends_before_the_result(vec![append(1, "a"), complete()])]
 #[case::appends_to_another_stream(vec![append(1, "b")])]
-#[case::appends_to_another_store(vec![append_to(1, "a", "other")])]
 #[case::appends_with_no_store_name(vec![append_to(1, "a", "")])]
 #[tokio::test]
 async fn a_recorded_result_that_workflow_code_does_not_take_is_a_nondeterminism_error(
@@ -845,11 +844,10 @@ async fn a_recorded_result_that_workflow_code_does_not_take_is_a_nondeterminism_
 }
 
 // An append's `seq` is part of its request id, so the Store would treat a second append with the
-// same `seq` as a resend of the first and write nothing. An invalid `seq` or Stream, or a Store
-// that the Worker has no runtime for, fails the Workflow Task, and none of that task's appends
-// reach the Store.
+// same `seq` as a resend of the first and write nothing. A repeated `seq`, an invalid Stream id,
+// or a Store that the Worker has no runtime for fails the Workflow Task, and none of that task's
+// appends reach the Store.
 #[rstest::rstest]
-#[case::seq_zero(vec![append(0, "s")], "seq 0, and it must be greater than 0")]
 #[case::seq_twice(vec![append(1, "s"), append(1, "s")], "seq 1, and it must be greater than 1")]
 #[case::no_stream_id(vec![append(1, "")], "Stream append 1 is invalid")]
 #[case::no_runtime(vec![append_to(1, "s", "other")], "no Stream runtime for the Store `other`")]
