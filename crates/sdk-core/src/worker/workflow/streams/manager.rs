@@ -607,9 +607,12 @@ mod tests {
         let (store, manager, mut results) = manager_with(settings).await;
         let down = AnyError::store_unavailable("The Store is down");
         store.fail(StoreOp::Append, down, 1);
+        let dispatched = tokio::time::Instant::now();
         manager.dispatch("r", vec![append(1), append(2)]);
         let (_, first) = results.recv().await.unwrap();
         assert_eq!(first.call_id, 2);
+        // Call 2 doesn't wait for the retry wait of call 1, so no paused time has passed.
+        assert_eq!(dispatched.elapsed(), Duration::ZERO);
         let (_, second) = results.recv().await.unwrap();
         assert_eq!(second.call_id, 1);
     }

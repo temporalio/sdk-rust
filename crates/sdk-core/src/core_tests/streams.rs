@@ -2166,11 +2166,11 @@ async fn an_update_whose_append_has_its_result_in_its_task_replays_as_its_first_
     assert_eq!(store.requests().len(), writes);
 }
 
-// A Workflow Task with only an Update arrives while append 1 is still waiting, since its result
-// isn't in History. Workflow code accepts the Update and sends append 2 to the same Stream in that
-// completion, but append 1 must still reach the Store first.
+// A new Worker receives a Workflow Task with only an Update while appends 1 to 3 are still waiting,
+// since their results aren't in History. Workflow code accepts the Update and sends append 4 to
+// the same Stream in that completion. The Store must receive all four in command order.
 #[tokio::test]
-async fn an_accepted_update_keeps_a_waiting_append_first() {
+async fn a_new_worker_starts_the_waiting_appends_in_order_before_a_new_one() {
     let store = store(&["s"]).await;
     let mut t = history(Duration::from_secs(60));
     t.add_workflow_task_completed();
@@ -2187,15 +2187,17 @@ async fn an_accepted_update_keeps_a_waiting_append_first() {
         let mut commands = vec![];
         for job in &activation.jobs {
             match &job.variant {
-                Some(Job::InitializeWorkflow(_)) => commands.push(append(1, "s")),
+                Some(Job::InitializeWorkflow(_)) => {
+                    commands.extend([append(1, "s"), append(2, "s"), append(3, "s")]);
+                }
                 Some(Job::DoUpdate(_)) => {
                     let accepted = update_response::Response::Accepted(());
                     commands.push(update_response(activation, accepted));
-                    commands.push(append(2, "s"));
+                    commands.push(append(4, "s"));
                 }
                 Some(Job::ResolveStreamAppend(_)) => {
                     results += 1;
-                    if results == 2 {
+                    if results == 4 {
                         let completed = update_response::Response::Completed(Payload::default());
                         let completed = UpdateResponse {
                             protocol_instance_id: "u".to_string(),
@@ -2217,7 +2219,7 @@ async fn an_accepted_update_keeps_a_waiting_append_first() {
         .into_iter()
         .map(|record| record.body.unwrap().data)
         .collect();
-    assert_eq!(bodies, [[1], [2]]);
+    assert_eq!(bodies, [[1], [2], [3], [4]]);
 }
 
 fn variants(activation: &WorkflowActivation) -> Vec<Job> {
