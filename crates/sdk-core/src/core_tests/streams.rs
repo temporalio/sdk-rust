@@ -3047,7 +3047,8 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
             }));
             opts
         };
-        let mut run = start(history(Duration::from_secs(1)), opts(!chunking));
+        // The short task timeout keeps the wait for each heartbeat short.
+        let mut run = start(history(Duration::from_millis(100)), opts(!chunking));
         let mut locals_rng = StdRng::seed_from_u64(seed + 1);
         let (mut earlier, mut progress, mut made) = (None, Progress::default(), HashMap::new());
         let live = loop {
