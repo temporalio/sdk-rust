@@ -15,8 +15,9 @@ use std::{
     },
     time::Duration,
 };
-use temporalio_client::worker::{
-    NamespaceDescriptionSource, SharedNamespaceWorkerTrait, WorkerCallbacks,
+use temporalio_client::{
+    request_extensions::WORKER_COMMAND_REPLY,
+    worker::{NamespaceDescriptionSource, SharedNamespaceWorkerTrait, WorkerCallbacks},
 };
 use temporalio_common::{
     protos::{
@@ -32,10 +33,12 @@ use temporalio_common::{
             },
         },
     },
+    telemetry::metrics::TemporalMeter,
     worker::WorkerTaskTypes,
 };
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 use uuid::Uuid;
 
 /// SharedNamespaceWorker is responsible for polling nexus-delivered worker commands and sending
@@ -53,8 +56,8 @@ impl SharedNamespaceWorker {
         client: Arc<dyn WorkerClient>,
         namespace: String,
         heartbeat_interval: Duration,
-        telemetry: Option<WorkerTelemetry>,
         namespace_description: Arc<NamespaceDescriptionSource>,
+        metrics_meter: Option<TemporalMeter>,
     ) -> Result<Self, anyhow::Error> {
         let reset_notify = Arc::new(Notify::new());
         let cancel = CancellationToken::new();
@@ -148,7 +151,7 @@ impl SharedNamespaceWorker {
                         }
                         Err(PollError::ShutDown) => true,
                         Err(e) => {
-                            warn!(error=?e, "Error polling nexus task for worker commands");
+                            warn!(error=?e, control_task_queue=%worker.config.task_queue, "Error polling nexus task for worker commands");
                             false
                         }
                     }
@@ -169,12 +172,18 @@ impl SharedNamespaceWorker {
                         .nexus_task_poller_behavior(PollerBehavior::SimpleMaximum(1_usize))
                         .build()
                         .expect("internal shared namespace worker options are valid");
+                    let worker_telemetry = metrics_meter
+                        .filter(|_| {
+                            std::env::var("TEMPORAL_ENABLE_WORKER_COMMAND_METRICS")
+                                .is_ok_and(|value| value.eq_ignore_ascii_case("true"))
+                        })
+                        .map(WorkerTelemetry::from_meter);
                     match Worker::new_with_pollers(
                         config,
                         None,
                         client.clone(),
                         TaskPollers::Real,
-                        telemetry,
+                        worker_telemetry,
                         None,
                         true,
                     ) {
@@ -357,8 +366,17 @@ async fn handle_worker_command_task(
         )),
     };
 
-    if let Err(e) = worker.complete_nexus_task(completion).await {
-        warn!(error=?e, "Failed to complete worker command nexus task");
+    // The span must survive error-only filters to carry context for retry errors.
+    let span = tracing::error_span!(
+        "worker_command_reply",
+        control_task_queue = %worker.config.task_queue
+    );
+    if let Err(e) = WORKER_COMMAND_REPLY
+        .scope((), worker.complete_nexus_task(completion))
+        .instrument(span)
+        .await
+    {
+        warn!(error=?e, control_task_queue=%worker.config.task_queue, "Failed to complete worker command nexus task");
     }
 }
 
@@ -436,8 +454,8 @@ mod tests {
             client,
             "test-namespace".to_string(),
             Duration::from_millis(100),
-            None,
             Arc::new(temporalio_client::worker::NamespaceDescriptionSource::unresolved()),
+            None,
         )
         .unwrap();
         shared_worker.register_callback(
@@ -651,8 +669,8 @@ mod tests {
             client.clone(),
             namespace.clone(),
             Duration::from_millis(100),
-            None,
             Arc::new(temporalio_client::worker::NamespaceDescriptionSource::unresolved()),
+            None,
         )
         .unwrap();
 

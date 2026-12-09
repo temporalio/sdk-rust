@@ -11,6 +11,12 @@ use std::time::Duration;
 #[derive(Copy, Clone, Debug)]
 pub struct IsWorkerTaskLongPoll;
 
+tokio::task_local! {
+    /// Marks Nexus replies made while completing an internal worker command.
+    #[doc(hidden)]
+    pub static WORKER_COMMAND_REPLY: ();
+}
+
 /// A request extension that, when set, and a call is being processed by a retrying client, allows
 /// the caller to request certain matching errors to short-circuit-return immediately and not follow
 /// normal retry logic.

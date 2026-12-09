@@ -1,0 +1,1 @@
+Exclude the SDK's internal worker-command worker from application worker, poller, and Nexus task metrics by default. Set `TEMPORAL_ENABLE_WORKER_COMMAND_METRICS=true` at startup to report them under `task_queue=temporal-sys-worker-commands`. Command poll and reply RPCs use `worker_commands=true`, and their retry logs and terminal warnings include the full control queue.
