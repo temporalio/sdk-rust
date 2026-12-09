@@ -150,6 +150,12 @@ impl MemoryStore {
             .expect("The wait timed out");
     }
 
+    /// The number of calls that arrived and haven't passed the holds. A call that Core cancelled
+    /// doesn't count.
+    pub fn pending_calls(&self) -> usize {
+        self.released.receiver_count()
+    }
+
     /// Records of Stream `id`, in order.
     pub fn records(&self, id: &str) -> Vec<StreamRecord> {
         let state = self.state.lock();
