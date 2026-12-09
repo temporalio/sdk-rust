@@ -15,10 +15,11 @@
 //!
 //! # Concurrency
 //!
-//! The Worker has at most `max_concurrent_requests` Store requests in flight, across all its
-//! runs. A call over the limit waits for a free slot, and a call that waits to retry gives its
-//! slot back. The wait for a slot isn't an outage. A call that waits for a slot fails its Workflow
-//! Task at the heartbeat only if an earlier try hit an outage.
+//! The Worker has at most `max_concurrent_requests` requests in flight to each Store, across all
+//! its runs. Each Store has its own limit, so a slow Store can't take the slots of another one. A
+//! call over the limit waits for a free slot, and a call that waits to retry gives its slot back.
+//! The wait for a slot isn't an outage. A call that waits for a slot fails its Workflow Task at
+//! the heartbeat only if an earlier try hit an outage.
 
 use super::{StreamRuntimes, StreamSettings};
 use backon::{BackoffBuilder, ExponentialBuilder};
@@ -118,7 +119,8 @@ pub(crate) struct StreamManager {
     handle: Handle,
     sink: Sink,
     tasks: Tasks,
-    slots: Arc<Semaphore>,
+    /// The free request slots of each Store, keyed by Store name.
+    slots: HashMap<String, Arc<Semaphore>>,
 }
 
 impl StreamManager {
@@ -129,7 +131,13 @@ impl StreamManager {
         handle: Handle,
         sink: impl Fn(String, StreamResolution) + Send + Sync + 'static,
     ) -> Self {
-        let slots = Arc::new(Semaphore::new(runtimes.settings().max_concurrent_requests));
+        let slots = runtimes
+            .stores()
+            .map(|store| {
+                let limit = runtimes.settings(store).max_concurrent_requests;
+                (store.to_string(), Arc::new(Semaphore::new(limit)))
+            })
+            .collect();
         Self {
             runtimes,
             handle,
@@ -211,7 +219,8 @@ impl StreamManager {
             .get(&store)
             .cloned()
             .expect("The run starts no call on a Store with no runtime");
-        let settings = self.runtimes.settings();
+        let settings = self.runtimes.settings(&store);
+        let slots = self.slots[&store].clone();
         let note = Note {
             tasks: self.tasks.clone(),
             run_id: run_id.to_string(),
@@ -219,7 +228,6 @@ impl StreamManager {
             what: format!("append of Stream \"{stream_id}\" on Store \"{store}\""),
         };
         let sink = self.sink.clone();
-        let slots = self.slots.clone();
         let task = self.handle.spawn(async move {
             let outcome = run(&runtime, op, settings, &slots, &note).await;
             if note.end() {
@@ -536,6 +544,59 @@ mod tests {
         ended.sort();
         assert_eq!(ended, [1, 2]);
         assert_eq!(store.requests().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_store_takes_no_slot_of_another_store() {
+        let mut stores = vec![];
+        let mut runtimes = vec![];
+        for name in ["slow", "fast"] {
+            let store = Arc::new(MemoryStore::default());
+            let create = CreateStreamRequest {
+                stream_id: "s".to_string(),
+                ..Default::default()
+            };
+            store.create_stream(&create, "c").await.unwrap();
+            let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
+            runtimes.push((name.to_string(), Arc::new(runtime)));
+            stores.push(store);
+        }
+        let worker = StreamSettings {
+            max_concurrent_requests: 2,
+            ..Default::default()
+        };
+        let slow = StreamSettings {
+            max_concurrent_requests: 1,
+            ..Default::default()
+        };
+        let runtimes = StreamRuntimes::new(runtimes)
+            .unwrap()
+            .with_settings(worker)
+            .unwrap()
+            .with_store_settings("slow", slow)
+            .unwrap();
+        let (tx, mut results) = mpsc::unbounded_channel();
+        let sink = move |run_id, resolution| tx.send((run_id, resolution)).unwrap();
+        let manager = StreamManager::new(runtimes, Handle::current(), sink);
+        stores[0].hold(StoreOp::Append);
+        let on = |call_id, store: &str| {
+            let Request::Run(mut call) = append(call_id) else {
+                unreachable!()
+            };
+            call.store = store.to_string();
+            Request::Run(call)
+        };
+        manager.dispatch("r", vec![on(1, "slow"), on(2, "slow"), on(3, "fast")]);
+        let (_, resolution) = results.recv().await.unwrap();
+        assert_eq!(resolution.call_id, 3);
+        assert_eq!(stores[0].requests().len(), 1);
+        stores[0].release();
+        let mut ended = vec![];
+        for _ in 0..2 {
+            ended.push(results.recv().await.unwrap().1.call_id);
+        }
+        ended.sort();
+        assert_eq!(ended, [1, 2]);
     }
 
     #[tokio::test(start_paused = true)]

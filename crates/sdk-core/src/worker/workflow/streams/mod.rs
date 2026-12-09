@@ -79,16 +79,24 @@ pub enum StreamRuntimesError {
          `tokio::sync::Semaphore::MAX_PERMITS`"
     )]
     MaxConcurrentRequests,
+    /// Settings name a Store that has no runtime.
+    #[error("This Worker has no Stream runtime for {store}")]
+    UnknownStore {
+        /// The Store name, quoted, or "the empty name".
+        store: String,
+    },
 }
 
 /// A Worker's Stream runtimes keyed by Store name, plus the settings for its Stream calls. A live
-/// call with no Store name uses the runtime registered under the empty name.
+/// call with no Store name uses the runtime registered under the empty name. Each Store uses its
+/// own settings if it has them, and the Worker's settings if not.
 ///
 /// Core checks each value when it's set, and nothing changes one later.
 #[derive(Clone, Debug, Default)]
 pub struct StreamRuntimes {
     runtimes: Arc<HashMap<String, Arc<StreamRuntime>>>,
     settings: StreamSettings,
+    store_settings: Arc<HashMap<String, StreamSettings>>,
 }
 
 impl StreamRuntimes {
@@ -127,7 +135,50 @@ impl StreamRuntimes {
         Ok(Self {
             runtimes: Arc::new(runtimes),
             settings: StreamSettings::default(),
+            store_settings: Default::default(),
         })
+    }
+
+    /// Sets the settings of every Store that has no settings of its own.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`StreamRuntimesError`] for the first out-of-range setting.
+    pub fn with_settings(mut self, settings: StreamSettings) -> Result<Self, StreamRuntimesError> {
+        settings.check()?;
+        self.settings = settings;
+        Ok(self)
+    }
+
+    /// Sets all the settings of one Store. The Store doesn't use the settings from
+    /// [`Self::with_settings`], not even for fields that `settings` leaves at their defaults. To
+    /// change one field, start from [`Self::settings`] for the Store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamRuntimesError::UnknownStore`] if no runtime is registered under `store`,
+    /// or the [`StreamRuntimesError`] for the first out-of-range setting.
+    pub fn with_store_settings(
+        mut self,
+        store: &str,
+        settings: StreamSettings,
+    ) -> Result<Self, StreamRuntimesError> {
+        if !self.runtimes.contains_key(store) {
+            let store = if store.is_empty() {
+                "the empty name".to_string()
+            } else {
+                format!("the Store `{store:.256}`")
+            };
+            return Err(StreamRuntimesError::UnknownStore { store });
+        }
+        settings.check()?;
+        Arc::make_mut(&mut self.store_settings).insert(store.to_string(), settings);
+        Ok(self)
+    }
+
+    /// The names of the registered Stores.
+    pub(crate) fn stores(&self) -> impl Iterator<Item = &str> {
+        self.runtimes.keys().map(String::as_str)
     }
 
     /// The runtime registered for `store`, if any.
@@ -135,9 +186,13 @@ impl StreamRuntimes {
         self.runtimes.get(store)
     }
 
-    /// The settings for Stream calls.
-    pub fn settings(&self) -> StreamSettings {
-        self.settings
+    /// The settings for the Stream calls of `store`, or the Worker's settings if `store` has none
+    /// of its own.
+    pub fn settings(&self, store: &str) -> StreamSettings {
+        self.store_settings
+            .get(store)
+            .copied()
+            .unwrap_or(self.settings)
     }
 
     /// Fails unless the Worker has a runtime for the Store of `stream`. An empty Store name
@@ -158,60 +213,57 @@ impl StreamRuntimes {
     }
 }
 
-/// Settings for how a Worker retries its Stream calls and how many requests it has in flight. A
-/// call is retried when the Store returns
+/// Settings for how a Worker retries the Stream calls to a Store, and how many requests it has in
+/// flight to that Store. [`StreamRuntimes::with_settings`] sets them for every Store that has no
+/// settings of its own, and [`StreamRuntimes::with_store_settings`] sets them for one Store.
+///
+/// A call is retried when the Store returns
 /// [`AnyReason::StoreUnavailable`](temporalio_streams::AnyReason::StoreUnavailable) or doesn't
 /// respond within `try_deadline`. If a call is still retrying when its Workflow Task heartbeats,
 /// Core fails the task rather than completing it, since a forced new task would only add events
 /// to History while the Store is down. The server retries the failed task later.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, bon::Builder)]
+#[non_exhaustive]
 pub struct StreamSettings {
     /// Wait after the first failed try, 100 ms by default, doubling after each further failure.
     /// Each wait is randomized by up to 20% so calls that failed together don't retry together.
     /// Must be nonzero and at most `retry_max_interval`.
+    #[builder(default = Duration::from_millis(100))]
     pub retry_initial_interval: Duration,
     /// Maximum wait between tries, before jitter, 2 s by default.
+    #[builder(default = Duration::from_secs(2))]
     pub retry_max_interval: Duration,
     /// How long each try waits for the Store, 5 s by default. Must be nonzero.
+    #[builder(default = Duration::from_secs(5))]
     pub try_deadline: Duration,
-    /// The most Store requests that the Worker has in flight at once, 100 by default. A call over
-    /// the limit waits for a free slot, and a call that waits to retry gives its slot back. Must
-    /// be nonzero and at most [`Semaphore::MAX_PERMITS`](tokio::sync::Semaphore::MAX_PERMITS).
+    /// The most requests that the Worker has in flight to one Store at once, 100 by default. A call
+    /// over the limit waits for a free slot, and a call that waits to retry gives its slot back.
+    /// Must be nonzero and at most
+    /// [`Semaphore::MAX_PERMITS`](tokio::sync::Semaphore::MAX_PERMITS).
+    #[builder(default = 100)]
     pub max_concurrent_requests: usize,
 }
 
 impl Default for StreamSettings {
     fn default() -> Self {
-        Self {
-            retry_initial_interval: Duration::from_millis(100),
-            retry_max_interval: Duration::from_secs(2),
-            try_deadline: Duration::from_secs(5),
-            max_concurrent_requests: 100,
-        }
+        Self::builder().build()
     }
 }
 
-#[cfg(any(feature = "test-utilities", test))]
-impl StreamRuntimes {
-    /// Replaces the settings. Only available to tests.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [`StreamRuntimesError`] for the first out-of-range setting.
-    pub fn with_settings(mut self, settings: StreamSettings) -> Result<Self, StreamRuntimesError> {
-        let first = settings.retry_initial_interval;
-        if first.is_zero() || first > settings.retry_max_interval {
+impl StreamSettings {
+    fn check(&self) -> Result<(), StreamRuntimesError> {
+        let first = self.retry_initial_interval;
+        if first.is_zero() || first > self.retry_max_interval {
             return Err(StreamRuntimesError::RetryInitialInterval);
         }
-        if settings.try_deadline.is_zero() {
+        if self.try_deadline.is_zero() {
             return Err(StreamRuntimesError::TryDeadline);
         }
-        let requests = settings.max_concurrent_requests;
+        let requests = self.max_concurrent_requests;
         if requests == 0 || requests > tokio::sync::Semaphore::MAX_PERMITS {
             return Err(StreamRuntimesError::MaxConcurrentRequests);
         }
-        self.settings = settings;
-        Ok(self)
+        Ok(())
     }
 }
 
@@ -399,6 +451,45 @@ mod tests {
         for (names, store, expected) in cases {
             assert_eq!(check_store(names, store), expected, "{names:?}, {store:?}");
         }
+    }
+
+    #[test]
+    fn a_store_uses_its_own_settings_or_else_the_workers() {
+        let runtimes = StreamRuntimes::new(["a", "b"].map(|name| {
+            let store = Arc::new(MemoryStore::default());
+            let runtime = StreamRuntime::new(store, StoreLimits::default());
+            (name.to_string(), Arc::new(runtime))
+        }))
+        .unwrap();
+        let worker = StreamSettings {
+            max_concurrent_requests: 7,
+            ..Default::default()
+        };
+        let store = StreamSettings {
+            max_concurrent_requests: 3,
+            ..Default::default()
+        };
+        let runtimes = runtimes
+            .with_store_settings("a", store)
+            .unwrap()
+            .with_settings(worker)
+            .unwrap();
+        assert_eq!(runtimes.settings("a"), store);
+        assert_eq!(runtimes.settings("b"), worker);
+        assert_eq!(
+            runtimes.clone().with_store_settings("c", store).map(drop),
+            Err(StreamRuntimesError::UnknownStore {
+                store: "the Store `c`".to_string()
+            })
+        );
+        let no_requests = StreamSettings {
+            max_concurrent_requests: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            runtimes.with_store_settings("b", no_requests).map(drop),
+            Err(StreamRuntimesError::MaxConcurrentRequests)
+        );
     }
 
     #[test]
