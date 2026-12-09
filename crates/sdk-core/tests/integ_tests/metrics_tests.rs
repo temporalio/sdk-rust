@@ -118,6 +118,27 @@ async fn worker_command_telemetry_only_exports_rpc_metrics() {
 }
 
 #[tokio::test]
+async fn worker_command_telemetry_exports_opt_in_metrics() {
+    const FLAG: &str = "TEMPORAL_ENABLE_WORKER_COMMAND_METRICS";
+    if std::env::var(FLAG).as_deref() == Ok("true") {
+        check_worker_command_telemetry(CommandTelemetryCase::OptInMetrics).await;
+        return;
+    }
+    let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .arg("worker_command_telemetry_exports_opt_in_metrics")
+        .env(FLAG, "true")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[tokio::test]
 async fn worker_command_failures_log_control_queue() {
     check_worker_command_telemetry(CommandTelemetryCase::CommandFailure).await;
 }
@@ -134,17 +155,24 @@ async fn worker_command_telemetry_preserves_application_reply_warning() {
 
 enum CommandTelemetryCase {
     Metrics,
+    OptInMetrics,
     CommandFailure,
     CommandRecovery,
     ApplicationReplyFailure,
 }
 
 async fn check_worker_command_telemetry(case: CommandTelemetryCase) {
-    let fail_rpcs = !matches!(case, CommandTelemetryCase::Metrics);
+    let opt_in = matches!(case, CommandTelemetryCase::OptInMetrics);
+    let fail_rpcs = !matches!(
+        case,
+        CommandTelemetryCase::Metrics | CommandTelemetryCase::OptInMetrics
+    );
     let worker_commands = !matches!(case, CommandTelemetryCase::ApplicationReplyFailure);
     let terminal_reply = !matches!(
         case,
-        CommandTelemetryCase::Metrics | CommandTelemetryCase::CommandRecovery
+        CommandTelemetryCase::Metrics
+            | CommandTelemetryCase::OptInMetrics
+            | CommandTelemetryCase::CommandRecovery
     );
     let (mut telemopts, addr, _aborter) = prom_metrics(None);
     let (log_consumer, mut logs) = CoreLogStreamConsumer::new(64);
@@ -398,13 +426,28 @@ async fn check_worker_command_telemetry(case: CommandTelemetryCase) {
         "{metrics}"
     );
     assert!(!metrics.contains(&command_queue_prefix), "{metrics}");
+    let command_metric_queue = "task_queue=\"temporal-sys-worker-commands\"";
+    if opt_in {
+        for name in [
+            "temporal_worker_start{",
+            "temporal_worker_task_slots_available{",
+            "temporal_worker_task_slots_used{",
+        ] {
+            assert!(
+                metrics
+                    .lines()
+                    .any(|line| { line.starts_with(name) && line.contains(command_metric_queue) }),
+                "Missing opted-in metric {name}: {metrics}",
+            );
+        }
+    }
     for line in metrics.lines().filter(|line| {
         line.starts_with("temporal_worker_")
             || line.starts_with("temporal_num_pollers{")
             || line.starts_with("temporal_nexus_")
     }) {
         assert!(
-            line.contains(&app_queue_label),
+            line.contains(&app_queue_label) || (opt_in && line.contains(command_metric_queue)),
             "Unexpected worker metric: {line}"
         );
         assert!(

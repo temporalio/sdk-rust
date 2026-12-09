@@ -1,7 +1,7 @@
 use crate::{
     WorkerClient, WorkerConfig,
     worker::{
-        PollError, PollerBehavior, TaskPollers, Worker, WorkerVersioningStrategy,
+        PollError, PollerBehavior, TaskPollers, Worker, WorkerTelemetry, WorkerVersioningStrategy,
         worker_control_task_queue,
     },
 };
@@ -32,6 +32,7 @@ use temporalio_common::{
             },
         },
     },
+    telemetry::metrics::TemporalMeter,
     worker::WorkerTaskTypes,
 };
 use tokio::sync::Notify;
@@ -54,6 +55,7 @@ impl SharedNamespaceWorker {
         namespace: String,
         heartbeat_interval: Duration,
         namespace_description: Arc<NamespaceDescriptionSource>,
+        metrics_meter: Option<TemporalMeter>,
     ) -> Result<Self, anyhow::Error> {
         let reset_notify = Arc::new(Notify::new());
         let cancel = CancellationToken::new();
@@ -168,12 +170,18 @@ impl SharedNamespaceWorker {
                         .nexus_task_poller_behavior(PollerBehavior::SimpleMaximum(1_usize))
                         .build()
                         .expect("internal shared namespace worker options are valid");
+                    let worker_telemetry = metrics_meter
+                        .filter(|_| {
+                            std::env::var("TEMPORAL_ENABLE_WORKER_COMMAND_METRICS")
+                                .is_ok_and(|value| value.eq_ignore_ascii_case("true"))
+                        })
+                        .map(WorkerTelemetry::from_meter);
                     match Worker::new_with_pollers(
                         config,
                         None,
                         client.clone(),
                         TaskPollers::Real,
-                        None,
+                        worker_telemetry,
                         None,
                         true,
                     ) {
@@ -436,6 +444,7 @@ mod tests {
             "test-namespace".to_string(),
             Duration::from_millis(100),
             Arc::new(temporalio_client::worker::NamespaceDescriptionSource::unresolved()),
+            None,
         )
         .unwrap();
         shared_worker.register_callback(
@@ -650,6 +659,7 @@ mod tests {
             namespace.clone(),
             Duration::from_millis(100),
             Arc::new(temporalio_client::worker::NamespaceDescriptionSource::unresolved()),
+            None,
         )
         .unwrap();
 
