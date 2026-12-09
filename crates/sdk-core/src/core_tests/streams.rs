@@ -1153,6 +1153,7 @@ fn fast_tries(wc: &mut WorkerConfig) {
         retry_initial_interval: Duration::from_millis(10),
         retry_max_interval: Duration::from_millis(20),
         try_deadline: Duration::from_millis(50),
+        ..Default::default()
     };
     wc.stream_runtimes = wc.stream_runtimes.clone().with_settings(settings).unwrap();
 }

@@ -72,6 +72,13 @@ pub enum StreamRuntimesError {
     /// `try_deadline` is zero, which would time out every try immediately.
     #[error("The Stream setting `try_deadline` must be more than 0")]
     TryDeadline,
+    /// `max_concurrent_requests` is zero, which would stop every call, or above the most that a
+    /// semaphore can count.
+    #[error(
+        "The Stream setting `max_concurrent_requests` must be more than 0 and at most \
+         `tokio::sync::Semaphore::MAX_PERMITS`"
+    )]
+    MaxConcurrentRequests,
 }
 
 /// A Worker's Stream runtimes keyed by Store name, plus the settings for its Stream calls. A live
@@ -128,7 +135,7 @@ impl StreamRuntimes {
         self.runtimes.get(store)
     }
 
-    /// Retry settings for Stream calls.
+    /// The settings for Stream calls.
     pub fn settings(&self) -> StreamSettings {
         self.settings
     }
@@ -151,7 +158,8 @@ impl StreamRuntimes {
     }
 }
 
-/// Retry settings for a Worker's Stream calls. A call is retried when the Store returns
+/// Settings for how a Worker retries its Stream calls and how many requests it has in flight. A
+/// call is retried when the Store returns
 /// [`AnyReason::StoreUnavailable`](temporalio_streams::AnyReason::StoreUnavailable) or doesn't
 /// respond within `try_deadline`. If a call is still retrying when its Workflow Task heartbeats,
 /// Core fails the task rather than completing it, since a forced new task would only add events
@@ -166,6 +174,10 @@ pub struct StreamSettings {
     pub retry_max_interval: Duration,
     /// How long each try waits for the Store, 5 s by default. Must be nonzero.
     pub try_deadline: Duration,
+    /// The most Store requests that the Worker has in flight at once, 100 by default. A call over
+    /// the limit waits for a free slot, and a call that waits to retry gives its slot back. Must
+    /// be nonzero and at most [`Semaphore::MAX_PERMITS`](tokio::sync::Semaphore::MAX_PERMITS).
+    pub max_concurrent_requests: usize,
 }
 
 impl Default for StreamSettings {
@@ -174,13 +186,14 @@ impl Default for StreamSettings {
             retry_initial_interval: Duration::from_millis(100),
             retry_max_interval: Duration::from_secs(2),
             try_deadline: Duration::from_secs(5),
+            max_concurrent_requests: 100,
         }
     }
 }
 
 #[cfg(any(feature = "test-utilities", test))]
 impl StreamRuntimes {
-    /// Replaces the retry settings. Only available to tests.
+    /// Replaces the settings. Only available to tests.
     ///
     /// # Errors
     ///
@@ -192,6 +205,10 @@ impl StreamRuntimes {
         }
         if settings.try_deadline.is_zero() {
             return Err(StreamRuntimesError::TryDeadline);
+        }
+        let requests = settings.max_concurrent_requests;
+        if requests == 0 || requests > tokio::sync::Semaphore::MAX_PERMITS {
+            return Err(StreamRuntimesError::MaxConcurrentRequests);
         }
         self.settings = settings;
         Ok(self)
@@ -470,5 +487,13 @@ mod tests {
             ..settings
         };
         assert_eq!(with(zero_deadline), Err(StreamRuntimesError::TryDeadline));
+        let no_calls = StreamSettings {
+            max_concurrent_requests: 0,
+            ..settings
+        };
+        assert_eq!(
+            with(no_calls),
+            Err(StreamRuntimesError::MaxConcurrentRequests)
+        );
     }
 }

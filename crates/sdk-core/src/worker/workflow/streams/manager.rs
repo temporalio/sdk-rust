@@ -12,6 +12,13 @@
 //! as after a panic, also counts as an outage at the heartbeat.
 //!
 //! Any other answer is final: it's delivered to Workflow code and recorded in a marker.
+//!
+//! # Concurrency
+//!
+//! The Worker has at most `max_concurrent_requests` Store requests in flight, across all its
+//! runs. A call over the limit waits for a free slot, and a call that waits to retry gives its
+//! slot back. The wait for a slot isn't an outage. A call that waits for a slot fails its Workflow
+//! Task at the heartbeat only if an earlier try hit an outage.
 
 use super::{StreamRuntimes, StreamSettings};
 use backon::{BackoffBuilder, ExponentialBuilder};
@@ -37,7 +44,7 @@ use temporalio_streams::{
     AnyReason, StreamError, StreamRuntime,
     proto::{AppendRecordsRequest, StreamErrorReason},
 };
-use tokio::{runtime::Handle, task::AbortHandle};
+use tokio::{runtime::Handle, sync::Semaphore, task::AbortHandle};
 
 /// Maximum failure message length in bytes, as delivered to Workflow code and recorded in a
 /// marker. A Store can return error text of any size, and History keeps the message in the marker.
@@ -111,6 +118,7 @@ pub(crate) struct StreamManager {
     handle: Handle,
     sink: Sink,
     tasks: Tasks,
+    slots: Arc<Semaphore>,
 }
 
 impl StreamManager {
@@ -121,11 +129,13 @@ impl StreamManager {
         handle: Handle,
         sink: impl Fn(String, StreamResolution) + Send + Sync + 'static,
     ) -> Self {
+        let slots = Arc::new(Semaphore::new(runtimes.settings().max_concurrent_requests));
         Self {
             runtimes,
             handle,
             sink: Arc::new(sink),
             tasks: Default::default(),
+            slots,
         }
     }
 
@@ -209,8 +219,9 @@ impl StreamManager {
             what: format!("append of Stream \"{stream_id}\" on Store \"{store}\""),
         };
         let sink = self.sink.clone();
+        let slots = self.slots.clone();
         let task = self.handle.spawn(async move {
-            let outcome = run(&runtime, op, settings, &note).await;
+            let outcome = run(&runtime, op, settings, &slots, &note).await;
             if note.end() {
                 sink(
                     note.run_id,
@@ -236,11 +247,17 @@ impl Drop for StreamManager {
     }
 }
 
-async fn run(runtime: &StreamRuntime, op: Op, settings: StreamSettings, note: &Note) -> Outcome {
+async fn run(
+    runtime: &StreamRuntime,
+    op: Op,
+    settings: StreamSettings,
+    slots: &Semaphore,
+    note: &Note,
+) -> Outcome {
     match op {
         Op::Append(request, request_id) => {
             let send = || runtime.append_records(&request, &request_id);
-            let answer = tries(settings, note, send).await;
+            let answer = tries(settings, slots, note, send).await;
             Outcome::Append(match answer {
                 Ok(appended) => stream_append_result::Result::Appended(StreamAppendOffsets {
                     first_offset: appended.first_offset,
@@ -257,6 +274,7 @@ async fn run(runtime: &StreamRuntime, op: Op, settings: StreamSettings, note: &N
 /// lets the Store recognize a resend.
 async fn tries<T, R, F>(
     settings: StreamSettings,
+    slots: &Semaphore,
     note: &Note,
     mut send: impl FnMut() -> F,
 ) -> Result<T, StreamError<R>>
@@ -271,7 +289,14 @@ where
         .without_max_times()
         .build();
     loop {
-        let error = match tokio::time::timeout(settings.try_deadline, send()).await {
+        // The wait for a slot doesn't count against `try_deadline`.
+        let slot = slots
+            .acquire()
+            .await
+            .expect("The manager never closes its slots");
+        let answer = tokio::time::timeout(settings.try_deadline, send()).await;
+        drop(slot);
+        let error = match answer {
             Ok(Err(error)) if is_outage(&error) => error,
             Ok(answer) => return answer,
             Err(_) => StreamError::store_unavailable(format!(
@@ -409,6 +434,10 @@ mod tests {
 
     /// Creates a manager backed by a [`MemoryStore`] that has the Stream `s`.
     async fn manager() -> (Arc<MemoryStore>, StreamManager, Results) {
+        manager_with(StreamSettings::default()).await
+    }
+
+    async fn manager_with(settings: StreamSettings) -> (Arc<MemoryStore>, StreamManager, Results) {
         let store = Arc::new(MemoryStore::default());
         let create = CreateStreamRequest {
             stream_id: "s".to_string(),
@@ -416,7 +445,10 @@ mod tests {
         };
         store.create_stream(&create, "c").await.unwrap();
         let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
-        let runtimes = StreamRuntimes::new([("mem".to_string(), Arc::new(runtime))]).unwrap();
+        let runtimes = StreamRuntimes::new([("mem".to_string(), Arc::new(runtime))])
+            .unwrap()
+            .with_settings(settings)
+            .unwrap();
         let (tx, rx) = mpsc::unbounded_channel();
         let sink = move |run_id, resolution| tx.send((run_id, resolution)).unwrap();
         let manager = StreamManager::new(runtimes, Handle::current(), sink);
@@ -477,6 +509,70 @@ mod tests {
         let tries = store.requests();
         assert!(tries.len() >= 2, "{tries:?}");
         assert!(tries.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_over_the_limit_waits_for_a_free_slot() {
+        let settings = StreamSettings {
+            max_concurrent_requests: 1,
+            ..Default::default()
+        };
+        let (store, manager, mut results) = manager_with(settings).await;
+        store.hold(StoreOp::Append);
+        manager.dispatch("r", vec![append(1), append(2)]);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(store.requests().len(), 1);
+        assert_eq!(manager.outage("r"), None);
+        store.release();
+        let mut ended = vec![];
+        for _ in 0..2 {
+            let (_, resolution) = results.recv().await.unwrap();
+            assert!(matches!(
+                resolution.outcome,
+                Outcome::Append(stream_append_result::Result::Appended(_))
+            ));
+            ended.push(resolution.call_id);
+        }
+        ended.sort();
+        assert_eq!(ended, [1, 2]);
+        assert_eq!(store.requests().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_gives_its_slot_back_while_it_waits_to_retry() {
+        let settings = StreamSettings {
+            max_concurrent_requests: 1,
+            ..Default::default()
+        };
+        let (store, manager, mut results) = manager_with(settings).await;
+        let down = AnyError::store_unavailable("The Store is down");
+        store.fail(StoreOp::Append, down, 1);
+        manager.dispatch("r", vec![append(1), append(2)]);
+        let (_, first) = results.recv().await.unwrap();
+        assert_eq!(first.call_id, 2);
+        let (_, second) = results.recv().await.unwrap();
+        assert_eq!(second.call_id, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_call_gives_its_slot_back() {
+        let settings = StreamSettings {
+            max_concurrent_requests: 1,
+            ..Default::default()
+        };
+        let (store, manager, mut results) = manager_with(settings).await;
+        store.hold(StoreOp::Append);
+        manager.dispatch("r", vec![append(1), append(2)]);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(store.requests().len(), 1);
+        manager.dispatch("r", vec![Request::Stop(1)]);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(store.requests().len(), 2);
+        store.release();
+        let (_, resolution) = results.recv().await.unwrap();
+        assert_eq!(resolution.call_id, 2);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(results.try_recv().is_err());
     }
 
     #[tokio::test(start_paused = true)]
