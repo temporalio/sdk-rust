@@ -609,7 +609,6 @@ pub(crate) struct WorkerHeartbeatOptions {
 }
 
 impl WorkerTelemetry {
-    #[cfg(any(feature = "test-utilities", test))]
     pub(crate) fn from_meter(meter: TemporalMeter) -> Self {
         Self {
             temporal_metric_meter: Some(meter),
@@ -758,7 +757,11 @@ impl Worker {
             (
                 MetricsContext::top_level_with_meter(
                     config.namespace.clone(),
-                    config.task_queue.clone(),
+                    if shared_namespace_worker {
+                        "temporal-sys-worker-commands".to_owned()
+                    } else {
+                        config.task_queue.clone()
+                    },
                     wt.temporal_metric_meter.clone(),
                 ),
                 wt.temporal_metric_meter.clone(),
@@ -912,6 +915,7 @@ impl Worker {
             heartbeat_manager: worker_heartbeat,
             cancel_activity_slot: cancel_activity_slot.clone(),
             client: RwLock::new(client.clone()),
+            metrics_meter: meter,
             namespace_description,
             shared_namespace_worker,
             task_types: config.task_types,
@@ -2238,6 +2242,7 @@ struct ClientWorkerRegistrator {
     /// with the worker so it can be resolved lazily once the activity task manager is constructed.
     cancel_activity_slot: Arc<OnceLock<CancelActivityCallback>>,
     client: RwLock<Arc<dyn WorkerClient>>,
+    metrics_meter: Option<TemporalMeter>,
     namespace_description: Arc<NamespaceDescriptionSource>,
     shared_namespace_worker: bool,
     task_types: WorkerTaskTypes,
@@ -2299,6 +2304,7 @@ impl ClientWorker for ClientWorkerRegistrator {
                 self.namespace().to_string(),
                 hb_mgr.heartbeat_interval,
                 self.namespace_description.clone(),
+                self.metrics_meter.clone(),
             )?))
         } else {
             bail!("Shared namespace worker creation never be called without a heartbeat manager");
