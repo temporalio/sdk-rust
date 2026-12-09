@@ -162,6 +162,8 @@ struct StartOpts {
     chunking_off: bool,
     /// Number of Workflow Task failures the test expects.
     fails: usize,
+    /// Runs on each Workflow Task failure before the mock server answers it.
+    on_fail: fn(&MemoryStore),
     /// Number of legacy query answers the test expects.
     legacy_queries: usize,
     configure: fn(&mut WorkerConfig),
@@ -180,6 +182,7 @@ impl StartOpts {
             replay: false,
             chunking_off: false,
             fails: 0,
+            on_fail: |_| {},
             legacy_queries: 0,
             configure: |_| {},
         }
@@ -211,6 +214,7 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
         replay,
         mut chunking_off,
         fails,
+        on_fail,
         legacy_queries,
         configure,
     } = opts;
@@ -278,8 +282,9 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
             ..Default::default()
         })
     };
-    let kept = failed.clone();
+    let (kept, failing) = (failed.clone(), store.clone());
     let fail = move |cause: &WorkflowTaskFailedCause, failure: &Option<Failure>| {
+        on_fail(&failing);
         let message = failure.as_ref().map(|f| f.message.clone());
         let mut failed = kept.lock();
         failed.push((*cause, message.unwrap_or_default()));
@@ -1251,8 +1256,51 @@ async fn a_completion_that_fails_at_the_heartbeat_starts_no_store_call() {
         )]
     );
     run.worker.drain_pollers_and_shutdown_ref().await;
-    assert_eq!(store.records("b"), []);
+    let requests = store.requests();
+    assert!(
+        requests
+            .iter()
+            .all(|Request::Append(append, _)| append.stream_id != "b"),
+        "{requests:?}"
+    );
     assert_eq!(calls_at(&store), ["a", "c"]);
+}
+
+// Append 1 waits out an outage on Stream "a" at the heartbeat, and append 2 waits behind it. The
+// Store recovers while Core reports the failed Workflow Task. Append 1 must not take an answer then
+// and start append 2 as the failing attempt. The retry writes append 2 with a new request id, so the
+// Stream would get its Records twice. The test blocks in the report, so it needs a second thread
+// to run the Store calls.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_that_recovers_while_a_task_fails_at_the_heartbeat_gets_no_new_append() {
+    let store = store(&["a"]).await;
+    let down = StreamError::store_unavailable("The Store is down");
+    store.fail(Op::Append, down, usize::MAX);
+    let mut opts = StartOpts::new(&store);
+    opts.fails = 1;
+    opts.configure = fast_tries;
+    opts.on_fail = |store| {
+        let unused = StreamError::store_unavailable("No call fails");
+        store.fail(Op::Append, unused, 0);
+        // Tries are at most 20ms apart, so a call that still runs writes well within this.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline && store.records("a").len() < 2 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let run = start(history(Duration::from_secs(1)), opts);
+    let workflow: Workflow = |_| vec![append(1, "a"), append(2, "a")];
+    let driven = tokio::time::timeout(Duration::from_secs(30), run.drive(workflow)).await;
+    assert_eq!(driven.expect("The call never failed its task").len(), 1);
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    let mut bodies: Vec<_> = store
+        .requests()
+        .into_iter()
+        .map(|Request::Append(append, _)| append.records)
+        .collect();
+    bodies.dedup();
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    assert_eq!(store.records("a"), []);
 }
 
 #[tokio::test]

@@ -15,7 +15,7 @@ use crate::{
             WFT_HEARTBEAT_TIMEOUT_FRACTION, WFTReportStatus, WftFailureKind, WorkflowTaskInfo,
             history_update::HistoryPaginator,
             machines::WorkflowMachines,
-            streams::{RunStreams, StreamRequest, Streams, is_stream_marker},
+            streams::{RunStreams, Streams, is_stream_marker},
         },
     },
 };
@@ -847,27 +847,23 @@ impl ManagedRun {
             let mut new_local_acts = self.wfm.drain_queued_local_activities();
             self.stamp_dispatching_task(&mut new_local_acts);
             self.sink_la_requests(new_local_acts)?;
-            let (runs, stops): (Vec<_>, Vec<_>) = self
-                .wfm
-                .machines
-                .drain_store_requests()
-                .into_iter()
-                .partition(|request| matches!(request, StreamRequest::Run(_)));
-            self.stream_manager.dispatch(stops);
-
             // A Stream call is still waiting out a Store outage at the heartbeat, so fail the
-            // Workflow Task. See the `streams::manager` docs for why it doesn't complete. The calls
-            // that this completion queued must not start. The retry sends them as a new attempt, so
-            // the Store would write their Records twice. The failure evicts the run, so no append
-            // waits for a dropped call.
+            // Workflow Task. See the `streams::manager` docs for why it doesn't complete. The run's
+            // Store calls stop now, not at the eviction after the report. Otherwise the calls that
+            // this completion queued would start, and so would the next call on a Stream whose call
+            // gets an answer meanwhile. The retry sends them as a new attempt, so the Store would
+            // write their Records twice. New Local Activities may run again on the retry, as they
+            // are at least once. The failure evicts the run, so no append waits for a dropped call.
             let outstanding = self.wfm.machines.outstanding_local_work() > 0;
             if heartbeat_timeout_pending
                 && outstanding
                 && let Some(outage) = self.stream_manager.outage()
             {
+                self.wfm.machines.abandon_stale_stream_work();
+                self.stream_manager.cancel();
                 return Err(WFMachinesError::Stream(outage));
             }
-            self.stream_manager.dispatch(runs);
+            self.dispatch_store_requests();
 
             if !outstanding {
                 Ok(None)
