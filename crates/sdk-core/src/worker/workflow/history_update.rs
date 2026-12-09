@@ -262,9 +262,15 @@ impl HistoryPaginator {
     ///
     /// If there are insufficient events to constitute two WFTs, then we will fetch pages until
     /// we have two, or until we are at the end of history.
+    ///
+    /// Ordered history needs all pages for the poll. Inline results can satisfy the two-sequence
+    /// threshold within a single task, before its completion metadata and patch markers arrive.
     pub(crate) async fn extract_next_update(&mut self) -> Result<HistoryUpdate, tonic::Status> {
         loop {
             let no_next_page = !self.get_next_page().await?;
+            if self.ordered_format && !no_next_page {
+                continue;
+            }
             let current_events = mem::take(&mut self.event_queue);
             let seen_enough_events = current_events
                 .back()
@@ -1181,8 +1187,168 @@ mod tests {
     use futures_util::TryStreamExt;
     use temporalio_common::protos::temporal::api::{
         common::v1::WorkflowExecution, enums::v1::WorkflowTaskFailedCause,
+        history::v1::TimerStartedEventAttributes,
         workflowservice::v1::GetWorkflowExecutionHistoryResponse,
     };
+
+    #[rstest::rstest]
+    #[case::page_ends_at_start(12)]
+    #[case::page_ends_before_completion(13)]
+    #[case::full_history(17)]
+    #[tokio::test]
+    async fn ordered_history_starts_task_before_inline_timer_after_commandless_task(
+        #[case] page_end: usize,
+    ) {
+        let mut history = TestHistoryBuilder::default();
+        history.add_by_type(EventType::WorkflowExecutionStarted);
+        history.add_workflow_task_scheduled_and_started();
+        let first_timer = history.add(TimerStartedEventAttributes {
+            timer_id: "1".into(),
+            workflow_task_completed_event_id: 5,
+            ..Default::default()
+        });
+        history.add(WorkflowTaskCompletedEventAttributes {
+            scheduled_event_id: 2,
+            started_event_id: 3,
+            workflow_history_format: WorkflowHistoryFormat::CommandsAndEvents as i32,
+            ..Default::default()
+        });
+
+        history.add_we_signaled("noop", vec![]);
+        history.add_full_wf_task();
+        history.add_timer_fired(first_timer, "1".into());
+        history.add_workflow_task_scheduled_and_started();
+        let inline_timer = history.add(TimerStartedEventAttributes {
+            timer_id: "2".into(),
+            workflow_task_completed_event_id: 15,
+            ..Default::default()
+        });
+        history.add_timer_fired(inline_timer, "2".into());
+        history.add(WorkflowTaskCompletedEventAttributes {
+            scheduled_event_id: 11,
+            started_event_id: 12,
+            ..Default::default()
+        });
+        history.add_workflow_task_scheduled_and_started();
+
+        let mut events = history.get_full_history_info().unwrap().into_events();
+        let remaining = events.split_off(page_end);
+        let mut client = mock_worker_client();
+        let next_page_token = if remaining.is_empty() {
+            vec![]
+        } else {
+            client
+                .expect_get_workflow_execution_history()
+                .once()
+                .return_once(move |_, _, _| {
+                    Ok(GetWorkflowExecutionHistoryResponse {
+                        history: Some(History { events: remaining }),
+                        ..Default::default()
+                    })
+                });
+            vec![1]
+        };
+        let mut paginator = HistoryPaginator::new(
+            History {
+                events: events.split_off(8),
+            },
+            8,
+            17,
+            "wf".into(),
+            "run".into(),
+            next_page_token,
+            Arc::new(client),
+        );
+        paginator.ordered_format = true;
+
+        let mut update = paginator.extract_next_update().await.unwrap();
+        assert_eq!(next_check_peek(&mut update, 8).last().unwrap().event_id, 12);
+        assert_eq!(
+            next_check_peek(&mut update, 12).last().unwrap().event_id,
+            14
+        );
+    }
+
+    #[tokio::test]
+    async fn paginated_ordered_history_keeps_flags_and_patch_lookahead() {
+        let mut history = TestHistoryBuilder::default();
+        history.add_by_type(EventType::WorkflowExecutionStarted);
+        history.add_workflow_task_scheduled_and_started();
+        let timer = history.add(TimerStartedEventAttributes {
+            timer_id: "1".into(),
+            workflow_task_completed_event_id: 8,
+            ..Default::default()
+        });
+        history.add_timer_fired(timer, "1".into());
+        history.add_local_activity_marker(1, "1", None, None, |_| {});
+        history.add_has_change_marker("after-local-result", false);
+        for event_id in [6, 7] {
+            history.modify_event(event_id, |event| {
+                let Some(Attributes::MarkerRecordedEventAttributes(attrs)) = &mut event.attributes
+                else {
+                    panic!("Expected marker at event {event_id}");
+                };
+                attrs.workflow_task_completed_event_id = 8;
+            });
+        }
+        history.add(WorkflowTaskCompletedEventAttributes {
+            scheduled_event_id: 2,
+            started_event_id: 3,
+            workflow_history_format: WorkflowHistoryFormat::CommandsAndEvents as i32,
+            ..Default::default()
+        });
+        let flag = CoreInternalFlags::IdAndTypeDeterminismChecks;
+        history.set_flags_last_wft(&[flag], &[]);
+        history.add_workflow_task_scheduled_and_started();
+
+        let mut events = history.get_full_history_info().unwrap().into_events();
+        let live_task = events.split_off(8);
+        let completed_task = events.split_off(3);
+        let mut client = mock_worker_client();
+        client
+            .expect_get_workflow_execution_history()
+            .returning(move |_, _, next_page_token| {
+                let (events, next_page_token) = match next_page_token.as_slice() {
+                    [1] => (completed_task.clone(), vec![2]),
+                    [2] => (live_task.clone(), vec![]),
+                    token => panic!("Unexpected history page token {token:?}"),
+                };
+                Ok(GetWorkflowExecutionHistoryResponse {
+                    history: Some(History { events }),
+                    next_page_token,
+                    ..Default::default()
+                })
+            });
+        let mut paginator = HistoryPaginator::new(
+            History { events },
+            3,
+            10,
+            "wf".into(),
+            "run".into(),
+            vec![1],
+            Arc::new(client),
+        );
+        paginator.ordered_format = true;
+
+        let mut update = paginator.extract_next_update().await.unwrap();
+        assert_eq!(next_check_peek(&mut update, 0).last().unwrap().event_id, 3);
+        let completion = update
+            .peek_next_wft_completed(3)
+            .expect("Ordered replay needs completion metadata at the task start");
+        assert_eq!(
+            completion.sdk_metadata.as_ref().unwrap().core_used_flags,
+            [flag as u32]
+        );
+        for result_id in [5, 6] {
+            assert_eq!(
+                next_check_peek(&mut update, 3).last().unwrap().event_id,
+                result_id
+            );
+        }
+        assert!(update.peek_next_wft_sequence(3).iter().any(|event| {
+            event.get_patch_marker_details() == Some(("after-local-result".into(), false))
+        }));
+    }
 
     impl From<HistoryInfo> for HistoryUpdate {
         fn from(v: HistoryInfo) -> Self {
