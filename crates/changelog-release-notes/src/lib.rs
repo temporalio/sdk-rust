@@ -5,12 +5,17 @@ use chrono::NaiveDate;
 use std::{
     collections::HashSet,
     fs,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     process::Command,
 };
 
 pub mod range;
+pub mod release;
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+pub(crate) mod test_support;
 mod update;
+pub mod workspace_changelog;
 pub use update::update_core;
 
 pub const CATEGORIES: [(&str, &str); 7] = [
@@ -309,20 +314,56 @@ pub fn prepare_release(
     directory: &Path,
     options: &ReleaseOptions<'_>,
 ) -> Result<usize> {
-    relative(changelog)?;
-    let fragments = collect_fragments(repo, directory)?;
-    let text = assemble_release(&read(&repo.join(changelog))?, &fragments, options)?;
-    fs::write(repo.join(changelog), text)
-        .with_context(|| format!("failed to write {}", changelog.display()))?;
-    for fragment in &fragments {
-        fs::remove_file(repo.join(&fragment.path)).with_context(|| {
-            format!(
-                "failed to consume {} after writing changelog",
-                fragment.path
-            )
-        })?;
+    PreparedChangelog::from_fragments(repo, changelog, directory, options)?.apply(repo)
+}
+
+pub struct PreparedChangelog {
+    pub path: PathBuf,
+    pub contents: String,
+    pub consumed_fragments: Vec<PathBuf>,
+}
+
+impl PreparedChangelog {
+    pub fn from_fragments(
+        repo: &Path,
+        changelog: &Path,
+        directory: &Path,
+        options: &ReleaseOptions<'_>,
+    ) -> Result<Self> {
+        let fragments = collect_fragments(repo, directory)?;
+        Self::assemble(changelog, &read(&repo.join(changelog))?, fragments, options)
     }
-    Ok(fragments.len())
+
+    pub fn assemble(
+        changelog: &Path,
+        text: &str,
+        fragments: Vec<Fragment>,
+        options: &ReleaseOptions<'_>,
+    ) -> Result<Self> {
+        relative(changelog)?;
+        Ok(Self {
+            path: changelog.to_owned(),
+            contents: assemble_release(text, &fragments, options)?,
+            consumed_fragments: fragments
+                .into_iter()
+                .map(|f| PathBuf::from(f.path))
+                .collect(),
+        })
+    }
+
+    pub fn apply(self, repo: &Path) -> Result<usize> {
+        fs::write(repo.join(&self.path), self.contents)
+            .with_context(|| format!("failed to write {}", self.path.display()))?;
+        for fragment in &self.consumed_fragments {
+            fs::remove_file(repo.join(fragment)).with_context(|| {
+                format!(
+                    "failed to consume {} after writing changelog",
+                    fragment.display()
+                )
+            })?;
+        }
+        Ok(self.consumed_fragments.len())
+    }
 }
 
 pub fn check_fragments(

@@ -31,7 +31,7 @@ sha2 = "0.11"
 thiserror = { workspace = true }
 
 [dependencies.temporalio-common]
-path = "../common"
+path = "../../crates/common"
 version = "~1.4.0"
 default-features = false
 features = ["experimental"]
@@ -70,17 +70,17 @@ tokio = { version = "1.47", features = [
 uuid = { version = "1.18", features = ["v4"] }
 
 [dev-dependencies.temporalio-client]
-path = "../client"
+path = "../../crates/client"
 
 [dev-dependencies.temporalio-macros]
-path = "../macros"
+path = "../../crates/macros"
 
 [dev-dependencies.temporalio-sdk]
-path = "../sdk"
+path = "../../crates/sdk"
 features = ["experimental"]
 
 [dev-dependencies.temporalio-workflow]
-path = "../workflow"
+path = "../../crates/workflow"
 
 [[example]]
 name = "external-storage-worker"

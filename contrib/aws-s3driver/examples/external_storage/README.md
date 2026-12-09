@@ -20,7 +20,7 @@ account or Docker. To use real S3 instead, see [Using real S3](#using-real-s3).
 
 ## Running this sample
 
-Run the `cargo` commands from the `crates/aws-s3driver/` directory.
+Run the `cargo` commands from the `contrib/aws-s3driver/` directory.
 
 1. `temporal server start-dev` to start the Temporal server.
 2. In another terminal, start the mock S3 server. It listens on `localhost:9100`, serves the

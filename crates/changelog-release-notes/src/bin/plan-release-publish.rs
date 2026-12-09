@@ -1,5 +1,7 @@
-use std::{process::Command, time::Duration};
+use std::{path::Path, time::Duration};
 
+use anyhow::{Context, Result, bail};
+use changelog_release_notes::release::{Package, Workspace};
 use reqwest::{StatusCode, blocking::Client};
 use serde::Deserialize;
 
@@ -8,44 +10,8 @@ const USER_AGENT: &str =
     "temporalio/sdk-rust release planner (https://github.com/temporalio/sdk-rust)";
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
-struct Metadata {
-    packages: Vec<Package>,
-}
-
-#[derive(Debug, Deserialize, PartialEq, Eq)]
-struct Package {
-    name: String,
-    version: String,
-    publish: Option<Vec<String>>,
-}
-
-#[derive(Debug, Deserialize, PartialEq, Eq)]
 struct IndexEntry {
     vers: String,
-}
-
-fn workspace_metadata() -> Result<Metadata, String> {
-    let output = Command::new("cargo")
-        .args(["metadata", "--format-version", "1", "--no-deps"])
-        .output()
-        .map_err(|err| format!("failed to run cargo metadata: {err}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "cargo metadata failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    serde_json::from_slice(&output.stdout)
-        .map_err(|err| format!("failed to parse cargo metadata: {err}"))
-}
-
-fn crates_io_packages(metadata: Metadata) -> impl Iterator<Item = Package> {
-    metadata.packages.into_iter().filter(|package| {
-        package
-            .publish
-            .as_ref()
-            .is_none_or(|registries| registries.iter().any(|registry| registry == "crates-io"))
-    })
 }
 
 fn sparse_index_path(name: &str) -> String {
@@ -59,10 +25,10 @@ fn sparse_index_path(name: &str) -> String {
     }
 }
 
-fn version_in_index(index: &str, version: &str) -> Result<bool, String> {
+fn version_in_index(index: &str, version: &str) -> Result<bool> {
     for line in index.lines() {
-        let entry: IndexEntry = serde_json::from_str(line)
-            .map_err(|err| format!("failed to parse sparse index entry: {err}"))?;
+        let entry: IndexEntry =
+            serde_json::from_str(line).context("failed to parse sparse index entry")?;
         if entry.vers == version {
             return Ok(true);
         }
@@ -70,49 +36,43 @@ fn version_in_index(index: &str, version: &str) -> Result<bool, String> {
     Ok(false)
 }
 
-fn version_is_published(client: &Client, package: &Package) -> Result<bool, String> {
+fn version_is_published(client: &Client, package: &Package) -> Result<bool> {
     let url = format!(
         "{CRATES_IO_SPARSE_INDEX}/{}",
         sparse_index_path(&package.name)
     );
-    let response = client.get(&url).send().map_err(|err| {
-        format!(
-            "failed to check {}@{}: {err}",
-            package.name, package.version
-        )
-    })?;
+    let response = client
+        .get(&url)
+        .send()
+        .with_context(|| format!("failed to check {}@{}", package.name, package.version))?;
     match response.status() {
         StatusCode::OK => {
-            let index = response.text().map_err(|err| {
-                format!(
-                    "failed to check {}@{}: failed to read sparse index entry: {err}",
-                    package.name, package.version
-                )
-            })?;
-            version_in_index(&index, &package.version).map_err(|err| {
-                format!(
-                    "failed to check {}@{}: {err}",
-                    package.name, package.version
-                )
-            })
+            let index = response
+                .text()
+                .context("failed to read sparse index entry")?;
+            version_in_index(&index, &package.version.to_string())
+                .with_context(|| format!("failed to check {}@{}", package.name, package.version))
         }
         StatusCode::NOT_FOUND => Ok(false),
-        status => Err(format!(
+        status => bail!(
             "failed to check {}@{}: sparse index returned unexpected HTTP status {status}",
-            package.name, package.version
-        )),
+            package.name,
+            package.version
+        ),
     }
 }
 
-fn main() -> Result<(), String> {
+fn main() -> Result<()> {
     let client = Client::builder()
         .user_agent(USER_AGENT)
         .timeout(Duration::from_secs(30))
         .build()
-        .map_err(|err| format!("failed to create crates.io client: {err}"))?;
+        .context("failed to create crates.io client")?;
 
+    let workspace = Workspace::read(Path::new("."))?;
+    let releases = workspace.releases()?;
     let mut unpublished = Vec::new();
-    for package in crates_io_packages(workspace_metadata()?) {
+    for package in workspace.packages.into_iter().filter(Package::publishable) {
         if version_is_published(&client, &package)? {
             eprintln!(
                 "{}@{} is already published; skipping.",
@@ -122,11 +82,8 @@ fn main() -> Result<(), String> {
             unpublished.push(package.name);
         }
     }
-    println!(
-        "packages={}",
-        serde_json::to_string(&unpublished)
-            .map_err(|err| format!("failed to serialize publish plan: {err}"))?
-    );
+    println!("packages={}", serde_json::to_string(&unpublished)?);
+    println!("releases={}", serde_json::to_string(&releases)?);
     Ok(())
 }
 
@@ -136,7 +93,11 @@ mod tests {
 
     #[test]
     fn selects_packages_publishable_to_crates_io() {
-        let packages = crates_io_packages(workspace_metadata().expect("workspace metadata"))
+        let packages = Workspace::read(Path::new("."))
+            .expect("workspace metadata")
+            .packages
+            .into_iter()
+            .filter(Package::publishable)
             .map(|package| package.name)
             .collect::<Vec<_>>();
 
@@ -158,9 +119,9 @@ mod tests {
         let index = r#"{"vers":"0.7.0","yanked":true}
 {"vers":"0.8.0","yanked":false}"#;
 
-        assert_eq!(version_in_index(index, "0.7.0"), Ok(true));
-        assert_eq!(version_in_index(index, "0.8.0"), Ok(true));
-        assert_eq!(version_in_index(index, "0.9.0"), Ok(false));
+        assert!(version_in_index(index, "0.7.0").unwrap());
+        assert!(version_in_index(index, "0.8.0").unwrap());
+        assert!(!version_in_index(index, "0.9.0").unwrap());
         assert!(version_in_index("not json", "0.7.0").is_err());
     }
 }

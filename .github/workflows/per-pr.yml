@@ -122,10 +122,10 @@ jobs:
       matrix:
         include:
           - group: rust-1.88
-            crates: aws-s3driver client common common-wasm macros protos sdk-core streams workflow
+            crates: contrib/aws-s3driver crates/client crates/common crates/common-wasm crates/macros crates/protos crates/sdk-core crates/streams crates/workflow
             feature-args: --all-features
           - group: rust-1.92
-            crates: sdk
+            crates: crates/sdk
             # Wasmtime raises the MSRV only for the experimental wasm-workflows feature.
             feature-args: --features experimental,otel,opentelemetry,examples,wasm-examples,dynamic-tls,testing
     steps:
@@ -141,7 +141,7 @@ jobs:
           read -ra crates <<< "${{ matrix.crates }}"
           read -ra feature_args <<< "$FEATURE_ARGS"
           for crate in "${crates[@]}"; do
-            cargo msrv verify "${feature_args[@]}" --path "crates/$crate"
+            cargo msrv verify "${feature_args[@]}" --path "$crate"
           done
 
   cgroup-tests:

@@ -46,18 +46,18 @@ tonic = { workspace = true, features = ["tls-aws-lc", "tls-native-roots"], optio
 tracing = "0.1"
 
 [dependencies.temporalio-client]
-path = "../client"
+path = "../../crates/client"
 version = "~1.4.0"
 default-features = false
 features = ["envconfig"]
 
 [dependencies.temporalio-common]
-path = "../common"
+path = "../../crates/common"
 version = "~1.4.0"
 default-features = false
 
 [dependencies.temporalio-sdk]
-path = "../sdk"
+path = "../../crates/sdk"
 version = "~1.4.0"
 default-features = false
 features = ["envconfig", "experimental"]
@@ -66,8 +66,8 @@ features = ["envconfig", "experimental"]
 futures = "0.3"
 http = "1"
 tempfile = "3"
-temporalio-macros = { path = "../macros", version = "~1.4.0" }
-temporalio-workflow = { path = "../workflow", version = "~1.4.0" }
+temporalio-macros = { path = "../../crates/macros", version = "~1.4.0" }
+temporalio-workflow = { path = "../../crates/workflow", version = "~1.4.0" }
 tokio = { version = "1.47", default-features = false, features = [
   "macros", "rt", "rt-multi-thread", "sync", "test-util", "time",
 ] }

@@ -115,6 +115,59 @@ The existing `changelog-release-notes --from <sha> --to <sha>
 [--changelog rust|core]` interface remains available. Its history traversal includes
 fragments beside the selected master changelog, allowing ranges across migration
 and assembly without duplicating notes. Rust SDK contributions use root `changelog/`
-fragments. Its `prepare-release` adapter updates crate versions, then invokes shared
-preparation for the root changelog. Core's changelog retains its Unreleased workflow.
+fragments. Its `prepare-release minor|patch` adapter derives versions from the current
+branch's manifests and applies the same bump to all three groups: lockstep SDK,
+lockstep Core/Protos, and independently versioned crates (`contrib/` members and
+`crates/streams/`). It rejects existing mismatches within lockstep groups and
+invokes shared preparation for the root and per-crate independent changelogs.
+Patch bumps reject independent crate breaking-change fragments. `--dry-run`
+validates all notes and previews version changes without
+writing files.
+
+Preparation builds a `ReleasePlan` containing version updates and fully rendered
+`PreparedChangelog` values before making changes. Applying the plan writes those
+same contents and consumes their recorded fragments without re-reading or
+re-rendering them. `ReleaseGroup` owns package classification; versions and paths
+remain typed internally, with GitHub Actions JSON formatting at the output boundary.
+
+`plan-release-publish` emits `packages` (unpublished crates.io packages) and
+`releases` (SDK, Core, and each publishable independent crate's notes paths and tag)
+as JSON-valued GitHub Actions outputs. Release metadata includes already-published
+versions so publication retries can still complete tags and drafts.
+Core's changelog retains its Unreleased workflow.
 See the repository [contributing guide](../../CONTRIBUTING.md#preparing-a-release).
+
+## Rust workspace workflow commands
+
+These commands implement repository-specific policy without adding it to the shared
+fragment format:
+
+* `changelog-tool select-checks --base <sha> [--head HEAD]` emits `sdk` and `core`
+  GitHub Actions outputs based on changed notes.
+* `changelog-tool check-independent [--base <sha>] [--head HEAD]` validates every
+  independently versioned crate's changelog and fragment directory, including
+  streams under `crates/`. With `--base`, each
+  changed independent crate must have a newly added fragment; editing an existing
+  fragment is not sufficient.
+* `release-workflow validate-branch --git-ref <ref>` requires `main` or a
+  `releases/<major>.<minor>.x` branch matching the SDK manifest version.
+* `release-workflow notes --output-dir <directory>` validates all publishable
+  release notes before writing them. Core uses the previous reachable Core tag,
+  falling back to the previous SDK tag; other crates use their completed changelogs.
+* `release-workflow publish --packages '<JSON array>'` invokes Cargo with the
+  selected packages. An empty array is a no-op for publication retries.
+* `release-workflow tag --commit <sha> --remote <remote>` validates existing
+  local and destination-remote release tags, including annotated-tag targets.
+  Missing tags are pushed together without force using an atomic push; remotes
+  without atomic-push support are rejected. Matching remote tags are left unchanged,
+  so retries preserve annotations even when those tags are absent locally.
+* `release-workflow draft --tag <tag> --notes-dir <directory>` requires an existing
+  tag and uses the package's notes. It skips existing GitHub releases and adds
+  GitHub-generated notes only for the SDK release. GitHub API errors are not
+  treated as evidence that a release is absent.
+
+Invoke these binaries with `cargo run --locked -p changelog-release-notes --bin
+<binary> -- <command>`. They also accept `--repo <directory>`. Only `publish`
+builds SDK crates and needs protoc; the other commands build just this tooling
+crate. `publish`, `tag`, and `draft` perform external writes and are intended to
+run in the release workflow after approval.

@@ -173,7 +173,7 @@ temporalio-sdk = { path = "../sdk", features = [
   "wasm-workflows",
 ] }
 temporalio-common = { path = "../common", version = "~1.4.0", default-features = false }
-temporalio-aws-lambda-worker = { path = "../aws-lambda-worker", features = ["otel"] }
+temporalio-aws-lambda-worker = { path = "../../contrib/aws-lambda-worker", features = ["otel"] }
 temporalio-workflow = { path = "../workflow", version = "~1.4.0", features = [
   "experimental",
 ] }

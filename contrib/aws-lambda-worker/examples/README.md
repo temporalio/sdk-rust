@@ -14,7 +14,7 @@ cargo lambda build --release --x86-64 -p temporalio-aws-lambda-worker \
   --example aws-lambda-worker --features otel,temporalio-common/vendored-protox \
   --output-format zip
 zip -j target/lambda/aws-lambda-worker/bootstrap.zip \
-  crates/aws-lambda-worker/examples/otel-collector-config.yaml
+  contrib/aws-lambda-worker/examples/otel-collector-config.yaml
 ```
 
 Use the resulting `bootstrap.zip` with the Lambda `provided.al2023` runtime, x86_64 architecture,
