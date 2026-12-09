@@ -162,7 +162,8 @@ struct StartOpts {
     chunking_off: bool,
     /// Number of Workflow Task failures the test expects.
     fails: usize,
-    /// Runs on each Workflow Task failure before the mock server answers it.
+    /// Runs on each Workflow Task failure before the mock server answers it. It blocks the report,
+    /// so a test that waits in it for Store calls needs a second runtime thread.
     on_fail: fn(&MemoryStore),
     /// Number of legacy query answers the test expects.
     legacy_queries: usize,
@@ -1258,20 +1259,19 @@ async fn a_completion_that_fails_at_the_heartbeat_starts_no_store_call() {
     run.worker.drain_pollers_and_shutdown_ref().await;
     let requests = store.requests();
     assert!(
-        requests
-            .iter()
-            .all(|Request::Append(append, _)| append.stream_id != "b"),
+        !requests.iter().any(
+            |request| matches!(request, Request::Append(append, _) if append.stream_id == "b")
+        ),
         "{requests:?}"
     );
     assert_eq!(calls_at(&store), ["a", "c"]);
 }
 
 // Append 1 waits out an outage on Stream "a" at the heartbeat, and append 2 waits behind it. The
-// Store recovers while Core reports the failed Workflow Task. Append 1 must not take an answer then
-// and start append 2 as the failing attempt. The retry writes append 2 with a new request id, so the
-// Stream would get its Records twice. The test blocks in the report, so it needs a second thread
-// to run the Store calls.
-#[tokio::test(flavor = "multi_thread")]
+// Store recovers while Core reports the failed Workflow Task. Append 1 must not take an answer
+// then and start append 2 as the failing attempt. The retry writes append 2 with a new request id,
+// so the Stream would get its Records twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_store_that_recovers_while_a_task_fails_at_the_heartbeat_gets_no_new_append() {
     let store = store(&["a"]).await;
     let down = StreamError::store_unavailable("The Store is down");
@@ -1283,10 +1283,7 @@ async fn a_store_that_recovers_while_a_task_fails_at_the_heartbeat_gets_no_new_a
         let unused = StreamError::store_unavailable("No call fails");
         store.fail(Op::Append, unused, 0);
         // Tries are at most 20ms apart, so a call that still runs writes well within this.
-        let deadline = Instant::now() + Duration::from_millis(500);
-        while Instant::now() < deadline && store.records("a").len() < 2 {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        wait_for_records(store, "a", 2);
     };
     let run = start(history(Duration::from_secs(1)), opts);
     let workflow: Workflow = |_| vec![append(1, "a"), append(2, "a")];
@@ -1301,6 +1298,48 @@ async fn a_store_that_recovers_while_a_task_fails_at_the_heartbeat_gets_no_new_a
     bodies.dedup();
     assert_eq!(bodies.len(), 1, "{bodies:?}");
     assert_eq!(store.records("a"), []);
+}
+
+// Append 2 waits on Stream "a" when a completion sends append 3 on Stream "b" and then an invalid
+// append. The invalid append fails the Workflow Task, and the Store answers append 2 while Core
+// reports the failure. That answer must not start append 3 as the failing attempt, or the retry
+// would write its Records again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_completion_starts_no_queued_append_when_the_store_answers() {
+    let store = store(&["a", "b", "c"]).await;
+    store.hold_stream("a");
+    let mut opts = StartOpts::new(&store);
+    opts.fails = 1;
+    opts.configure = long_try_deadline;
+    opts.on_fail = |store| {
+        store.release_stream("a");
+        wait_for_records(store, "b", 1);
+    };
+    let run = start(history(Duration::from_secs(60)), opts);
+    let init = run.worker.poll_workflow_activation().await.unwrap();
+    respond(&run.worker, &init, |_| vec![append(1, "c"), append(2, "a")]).await;
+    let resolved = run.worker.poll_workflow_activation().await.unwrap();
+    assert!(resolves_append(&resolved, 1), "{resolved:?}");
+    let invalid: Workflow = |_| vec![append(3, "b"), append(4, "")];
+    respond(&run.worker, &resolved, invalid).await;
+    let driven = tokio::time::timeout(Duration::from_secs(30), run.drive(|_| vec![])).await;
+    assert!(driven.expect("The run was never evicted").is_empty());
+    let failed = run.failed.lock().clone();
+    assert!(
+        matches!(&failed[..], [(_, failure)] if failure.contains("Stream append 4 is invalid")),
+        "{failed:?}"
+    );
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    assert_eq!(calls_at(&store), ["a", "c"]);
+    assert_eq!(store.records("a"), []);
+}
+
+/// Blocks for up to 200ms until Stream `id` has `count` Records, for use in `StartOpts::on_fail`.
+fn wait_for_records(store: &MemoryStore, id: &str, count: usize) {
+    let deadline = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < deadline && store.records(id).len() < count {
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[tokio::test]
