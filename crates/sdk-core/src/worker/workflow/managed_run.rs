@@ -676,7 +676,7 @@ impl ManagedRun {
         let rur = if is_no_report_query_fail {
             None
         } else {
-            // Core evicts the run only after it reports the failure.
+            // The eviction waits for the report, and no Store call may run until then.
             self.stop_stream_work();
             // Blow up any cached data associated with the workflow
             self.request_eviction(RequestEvictMsg {
@@ -849,10 +849,9 @@ impl ManagedRun {
             let mut new_local_acts = self.wfm.drain_queued_local_activities();
             self.stamp_dispatching_task(&mut new_local_acts);
             self.sink_la_requests(new_local_acts)?;
-            // A Stream call is still waiting out a Store outage at the heartbeat, so fail the
-            // Workflow Task. See the `streams::manager` docs for why it doesn't complete. The calls
-            // that this completion queued must not start, so the check comes before the dispatch.
-            // New Local Activities may run again on the retry, as they are at least once.
+            // Fail the task while a Stream call is in a Store outage at the heartbeat (see
+            // `StreamSettings`). The check comes before the dispatch, so the calls that this
+            // completion queued don't start. Its new Local Activities may run again on the retry.
             let outstanding = self.wfm.machines.outstanding_local_work() > 0;
             if heartbeat_timeout_pending
                 && outstanding
@@ -1281,8 +1280,8 @@ impl ManagedRun {
             }
             Err(fail) => {
                 self.am_broken = true;
-                // A broken run never goes on, but Core evicts it only after it reports the error,
-                // and a legacy query's auto-fail keeps it cached.
+                // `failed_completion` stops the Stream work too, but an `AutoFail` reaches it only
+                // later, and a legacy query's auto-fail keeps the run cached.
                 self.stop_stream_work();
 
                 if let Some(resp_chan) = fail.complete_resp_chan {

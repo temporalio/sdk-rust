@@ -340,7 +340,6 @@ impl RunStreams {
         }
     }
 
-    /// Starts and stops the Store calls requested by the run's `WorkflowStreamState`.
     pub(super) fn dispatch(&self, requests: Vec<StreamRequest>) {
         if !requests.is_empty() {
             self.streams.manager.dispatch(&self.run_id, requests);
@@ -368,8 +367,7 @@ impl RunStreams {
             let input = LocalInputs::HeartbeatTimeout(run_id);
             let _ = local_tx.send(LocalInput { input, span });
         };
-        // The timer runs on the runs' thread, so an aborted timer sends nothing, and a timeout sent
-        // before the abort arrives before the run's next task.
+        // The timer runs on the runs' thread, so a run that aborts it can't race its send.
         tokio::spawn(Abortable::new(timer, abort));
     }
 }

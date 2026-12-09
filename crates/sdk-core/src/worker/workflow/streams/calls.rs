@@ -99,8 +99,7 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     /// The run's Producer ids. Each append fills in the Workflow Task it started in.
     producer: WorkflowProducer,
     runtimes: StreamRuntimes,
-    /// Set once a command ends the Workflow or another attempt or Worker overtakes the cached run.
-    /// After that, no call starts and no result is delivered.
+    /// Set by [`Self::stop`]. After that, no call starts and no result is delivered.
     stopped: bool,
     task: TaskState,
     /// Maps `seq` to its append, until History has the marker event with the append's result. A
@@ -152,7 +151,6 @@ impl WorkflowStreamState {
         }
     }
 
-    /// Opening a task starts the head of each queue.
     pub(crate) fn set_task(&mut self, state: TaskState) {
         if state == TaskState::NoTask {
             self.marked = false;
@@ -274,10 +272,9 @@ impl WorkflowStreamState {
             jobs.push(self.deliver_append(seq, index));
         }
         if self.task.is_open() {
-            // Each result has a bounded size, but one activation can deliver any number of them,
-            // and Core doesn't limit the size of their marker. If the marker is larger than the
-            // server's blob size limit, 2 MiB by default, the server terminates the Workflow. This
-            // is a known limit for now.
+            // Core doesn't limit the size of this marker. Each result has a bounded size, and one
+            // activation delivers only a few results per Stream. A marker over the namespace's
+            // payload size limit fails the Workflow Task when Core sends the completion.
             while let Some(CallKey::Append(seq)) = self.done.pop_first() {
                 jobs.push(self.deliver_append(seq, activation));
             }
@@ -367,11 +364,7 @@ impl WorkflowStreamState {
     }
 
     /// Drops every append whose result Workflow code hasn't received, and stops its Store call, if
-    /// any. Called when a command ends the Workflow, as for a running Local Activity, and when the
-    /// run is evicted because a new Workflow Task has a Stream marker from another attempt or
-    /// Worker. The run's replacement then replays History and resends the dropped appends that
-    /// have no result there. Delivered appends stay until History has their marker event. Other
-    /// evictions only cancel the Store calls.
+    /// any. A delivered append stays until History has its marker event.
     pub(crate) fn stop(&mut self) {
         // A call not yet handed to the manager must not start.
         self.requests
@@ -456,7 +449,6 @@ impl WorkflowStreamState {
         }
     }
 
-    /// Starts the head of each queue. Called when a Workflow Task opens and when replay ends.
     fn start_heads(&mut self) {
         if !self.task.is_open() {
             return;

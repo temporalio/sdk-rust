@@ -4,7 +4,8 @@
 //! them, each with the activation's index. For example, if Workflow code receives the results of
 //! appends 1 and 2 in one activation and of append 3 in the next, the completion has two markers:
 //! one for 1 and 2, and one for 3. Replay then delivers 1 and 2 together and 3 after them, as the
-//! first run did. A burst of results adds one event to History, not one per append.
+//! first run did. Results that arrive together, from appends to several Streams, add one event to
+//! History.
 //!
 //! A marker with no results is also recorded when a Workflow Task completes while an append is
 //! still waiting for its result. See `WorkflowStreamState::take_completion_marker` for when and

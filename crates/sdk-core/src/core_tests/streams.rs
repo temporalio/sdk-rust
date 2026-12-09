@@ -1206,8 +1206,8 @@ enum Outage {
     FailsWithNoLocalActivityManager,
 }
 
-// A Store outage that lasts until the Workflow Task heartbeat fails the task, so the server retries
-// it later. Completing the task instead would only add events to History while the Store is down.
+// A Store outage that lasts until the Workflow Task heartbeat fails the task, so the server
+// retries it later.
 #[rstest::rstest]
 #[case(Outage::Fails)]
 #[case(Outage::Panics)]

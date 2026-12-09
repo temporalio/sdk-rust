@@ -5,11 +5,10 @@
 //! A try hits an outage when the Store returns `StoreUnavailable` or doesn't answer within
 //! `try_deadline`. The call then backs off and resends the same request, so the Store can tell a
 //! resend from a new write. A call has no time limit of its own, because the Workflow Task bounds
-//! it. If a call is still waiting out an outage at the Workflow Task heartbeat, the run fails the
-//! task with `StreamStoreUnavailable` instead of completing it, since completing would force a new
-//! task that only adds events to History while the Store is down. The server then retries the
-//! task, and the new attempt resends the append. A call whose tokio task ends without an answer,
-//! as after a panic, also counts as an outage at the heartbeat.
+//! it. If a call is still in an outage at the Workflow Task heartbeat, the run fails the task with
+//! `StreamStoreUnavailable` instead of completing it. [`StreamSettings`] says why. The server then
+//! retries the task, and the new attempt resends the append. A call whose tokio task ends without
+//! an answer, as after a panic, also counts as an outage at the heartbeat.
 //!
 //! Any other answer is final. It's delivered to Workflow code and recorded in a marker.
 //!

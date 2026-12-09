@@ -45,6 +45,7 @@ relevant information.
   request limit for every Store that has no settings of its own, and
   `StreamRuntimes::with_store_settings` sets them for one Store. Each Store has its own request
   limit, `max_concurrent_requests`, 100 by default. Build `StreamSettings` with its builder.
+
 ### Changed
 * [lang-internal] `StreamStore` methods borrow their request and request id, so a bridge's Store
   clones whatever it keeps past the call. `StreamRuntime` takes the same Store requests by

@@ -30,8 +30,7 @@
 //! the server. A `StreamMarkerMachine` owns the marker command instead. It passes the marker event
 //! to each append that has a result in the marker.
 //!
-//! `WorkflowStreamState` decides when an append starts, because appends to one Stream run one at a
-//! time, in command order. This machine builds the Store request.
+//! `WorkflowStreamState` decides when an append starts. This machine builds the Store request.
 //!
 //! # Lookahead
 //!
@@ -50,8 +49,7 @@
 //! If another Worker takes over the run, it replays, and its machine for that append waits in
 //! `WaitingResolveFromMarkerLookAhead`, taking its origin from the marker. Once the run is live,
 //! the machine writes as the Producer attempt of that origin, so it sends the same request id as
-//! the first Worker. If the first write reached the Store and the Store still keeps that batch,
-//! the Store answers with the first offsets instead of writing the Records again.
+//! the first Worker.
 
 use super::{OnEventWrapper, StateMachine, TransitionResult, WFMachinesError, fsm};
 use crate::worker::workflow::streams::{
