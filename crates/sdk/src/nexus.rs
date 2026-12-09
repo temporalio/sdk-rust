@@ -225,10 +225,6 @@ pub struct NexusInfo {
 
 impl TemporalNexusClient {
     /// Configured Temporal client, including the worker's converters and codecs.
-    ///
-    /// During the handler, [`Client::start_workflow`] and [`Client::signal_with_start_workflow`]
-    /// forward the incoming Nexus links and use the Nexus request ID when present. Only links
-    /// returned by the Temporal server are added to the Nexus response.
     pub fn client(&self) -> &Client {
         &self.client
     }
@@ -245,7 +241,7 @@ impl TemporalNexusClient {
 
     /// Start a workflow that completes this Nexus operation when it completes.
     ///
-    /// The Nexus request ID is used as the workflow start RPC's idempotency key.
+    /// The Nexus request ID, when present, is used as the workflow start RPC's idempotency key.
     ///
     /// The workflow ID identifies the operation, including cancellation. Do not reuse it for
     /// independent operations, since a delayed cancellation could target a later execution.
@@ -743,7 +739,8 @@ impl From<WorkflowStartError> for TemporalOperationError {
         match error {
             WorkflowStartError::Rpc(status) => status.into(),
             WorkflowStartError::PayloadConversion(error) => error.into(),
-            error @ WorkflowStartError::AlreadyStarted { .. } => {
+            error @ (WorkflowStartError::AlreadyStarted { .. }
+            | WorkflowStartError::NexusRequestIdAlreadyUsed(_)) => {
                 HandlerError::new(HandlerErrorType::Internal, error.to_string())
                     .with_retry_behavior(HandlerErrorRetryBehavior::NonRetryable)
                     .with_source(error)
@@ -764,6 +761,12 @@ impl From<WorkflowInteractionError> for TemporalOperationError {
             }
             WorkflowInteractionError::PayloadConversion(error) => error.into(),
             WorkflowInteractionError::Other(error) => Self::Unexpected(error),
+            WorkflowInteractionError::NexusRequestIdAlreadyUsed(error) => {
+                HandlerError::new(HandlerErrorType::Internal, error.to_string())
+                    .with_retry_behavior(HandlerErrorRetryBehavior::NonRetryable)
+                    .with_source(error)
+                    .into()
+            }
             error => HandlerError::new(HandlerErrorType::Internal, "Internal handler error")
                 .with_source(error)
                 .into(),
@@ -1651,7 +1654,7 @@ mod tests {
                                 send("first", Default::default()).await?;
                                 assert!(matches!(
                                     send("requires-explicit-id", Default::default()).await,
-                                    Err(WorkflowInteractionError::NexusSignalRequestIdAlreadyUsed)
+                                    Err(WorkflowInteractionError::NexusRequestIdAlreadyUsed(_))
                                 ));
                                 barrier.wait().await;
                                 for signal in ["second", "no-backlink"] {

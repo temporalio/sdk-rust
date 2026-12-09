@@ -4,7 +4,9 @@ use crate::{
 };
 use nexus_rpc::service;
 use std::time::Duration;
-use temporalio_client::{NexusOperationStartOptions, WorkflowStartOptions};
+use temporalio_client::{
+    NexusOperationStartOptions, WorkflowIdConflictPolicy, WorkflowStartOptions,
+};
 use temporalio_common::protos::temporal::api::{
     common::v1::{Link, link, link::workflow_event},
     enums::v1::EventType,
@@ -345,6 +347,7 @@ enum LinkedAction {
 #[rstest::rstest]
 #[case::signal(LinkedAction::Signal, true)]
 #[case::start(LinkedAction::Start, false)]
+#[case::start_use_existing(LinkedAction::Start, true)]
 #[case::signal_with_start_new(LinkedAction::SignalWithStart, false)]
 #[case::signal_with_start_existing(LinkedAction::SignalWithStart, true)]
 #[tokio::test]
@@ -371,7 +374,7 @@ async fn standalone_nexus_worker_workflow_links(
     };
     let service = NexusServiceHandler::new(PaymentService)
         .operation(PaymentService::quote, move |_, client, input| {
-            let options = start_options.clone();
+            let mut options = start_options.clone();
             async move {
                 let client = client.client();
                 match action {
@@ -382,6 +385,9 @@ async fn standalone_nexus_worker_workflow_links(
                             .await?;
                     }
                     LinkedAction::Start => {
+                        if existing_target {
+                            options.id_conflict_policy = WorkflowIdConflictPolicy::UseExisting;
+                        }
                         client
                             .start_workflow(SignalTarget::run, true, options)
                             .await?;
@@ -429,6 +435,12 @@ async fn standalone_nexus_worker_workflow_links(
     worker
         .run_until(async {
             assert_eq!(handle.result().await.unwrap().receipt, "quote-123");
+            if existing_target && matches!(action, LinkedAction::Start) {
+                target
+                    .signal(SignalTarget::finish, (), Default::default())
+                    .await
+                    .unwrap();
+            }
             target.get_result(Default::default()).await.unwrap();
         })
         .await
@@ -447,24 +459,25 @@ async fn standalone_nexus_worker_workflow_links(
     else {
         panic!("expected a workflow started event");
     };
-    let (linked_event, reference) = match action {
-        LinkedAction::Start => (
-            started,
-            workflow_event::Reference::EventRef(workflow_event::EventReference {
-                event_id: started.event_id,
-                event_type: EventType::WorkflowExecutionStarted.into(),
-            }),
-        ),
-        LinkedAction::Signal | LinkedAction::SignalWithStart => (
-            history
-                .iter()
-                .find(|event| event.event_type() == EventType::WorkflowExecutionSignaled)
-                .unwrap(),
-            workflow_event::Reference::RequestIdRef(workflow_event::RequestIdReference {
-                request_id: info.request_id.clone(),
-                event_type: EventType::WorkflowExecutionSignaled.into(),
-            }),
-        ),
+    let event_type = match (action, existing_target) {
+        (LinkedAction::Start, false) => EventType::WorkflowExecutionStarted,
+        (LinkedAction::Start, true) => EventType::WorkflowExecutionOptionsUpdated,
+        _ => EventType::WorkflowExecutionSignaled,
+    };
+    let linked_event = history
+        .iter()
+        .find(|event| event.event_type() == event_type)
+        .unwrap();
+    let reference = if event_type == EventType::WorkflowExecutionStarted {
+        workflow_event::Reference::EventRef(workflow_event::EventReference {
+            event_id: linked_event.event_id,
+            event_type: event_type.into(),
+        })
+    } else {
+        workflow_event::Reference::RequestIdRef(workflow_event::RequestIdReference {
+            request_id: info.request_id.clone(),
+            event_type: event_type.into(),
+        })
     };
     assert_eq!(
         info.links,

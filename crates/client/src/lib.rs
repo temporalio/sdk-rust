@@ -48,33 +48,22 @@ mod workflow_status;
 #[cfg(feature = "experimental")]
 #[doc(hidden)]
 pub mod __internal {
-    use crate::{Client, StartWorkflowExecutionRequest, errors::WorkflowInteractionError};
+    use crate::{Client, WorkflowStartOptions, errors::NexusRequestIdAlreadyUsed};
     use parking_lot::Mutex;
-    use std::{future::Future, sync::Arc};
+    use std::{
+        future::Future,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
     use temporalio_common::protos::temporal::api::common::v1::Link;
-    use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
 
     pub(super) struct NexusLinks {
         request_id: String,
-        signal_sent: AsyncMutex<bool>,
+        request_id_used: AtomicBool,
         inbound: Vec<Link>,
         outbound: Arc<Mutex<Vec<Link>>>,
-    }
-
-    impl NexusLinks {
-        pub(crate) async fn signal_request_id(
-            &self,
-        ) -> Result<Option<(&str, MutexGuard<'_, bool>)>, WorkflowInteractionError> {
-            if self.request_id.is_empty() {
-                return Ok(None);
-            }
-            // Reusing this ID for a second signal could silently deduplicate it.
-            let sent = self.signal_sent.lock().await;
-            if *sent {
-                return Err(WorkflowInteractionError::NexusSignalRequestIdAlreadyUsed);
-            }
-            Ok(Some((&self.request_id, sent)))
-        }
     }
 
     pub async fn scope_nexus_links<T, F: Future<Output = T>>(
@@ -86,7 +75,7 @@ pub mod __internal {
     ) -> T {
         let links = Arc::new(NexusLinks {
             request_id,
-            signal_sent: AsyncMutex::new(false),
+            request_id_used: AtomicBool::new(false),
             inbound,
             outbound,
         });
@@ -97,36 +86,47 @@ pub mod __internal {
         result
     }
 
-    pub(crate) fn current_nexus_links(
-        client: &impl crate::NamespacedClient,
-    ) -> Option<Arc<NexusLinks>> {
+    fn current_nexus_links(client: &impl crate::NamespacedClient) -> Option<Arc<NexusLinks>> {
         client.__sdk_client()?.nexus_links.upgrade()
+    }
+
+    pub(crate) fn claim_nexus_request_id(
+        client: &impl crate::NamespacedClient,
+        request_id: &mut String,
+    ) -> Result<(), NexusRequestIdAlreadyUsed> {
+        if let Some(nexus) = current_nexus_links(client)
+            && !nexus.request_id.is_empty()
+        {
+            // Even if the RPC fails, it may have reached the server. Don't give another call the
+            // same deduplication key and risk having it silently dropped.
+            if nexus.request_id_used.swap(true, Ordering::Relaxed) {
+                return Err(NexusRequestIdAlreadyUsed);
+            }
+            request_id.clone_from(&nexus.request_id);
+        }
+        Ok(())
     }
 
     pub(crate) fn forward_nexus_request_links(
         client: &impl crate::NamespacedClient,
         request_links: &mut Vec<Link>,
     ) {
-        if let Some(links) = current_nexus_links(client) {
-            request_links.extend(links.inbound.iter().cloned());
-        }
-    }
-
-    pub(crate) fn apply_nexus_start_context(
-        client: &impl crate::NamespacedClient,
-        request: &mut StartWorkflowExecutionRequest,
-    ) {
         if let Some(nexus) = current_nexus_links(client) {
-            // A redelivered Nexus task must reuse the caller's idempotency key.
-            if !nexus.request_id.is_empty() {
-                request.request_id.clone_from(&nexus.request_id);
-            }
             for link in &nexus.inbound {
-                if !request.links.contains(link) {
-                    request.links.push(link.clone());
+                if !request_links.contains(link) {
+                    request_links.push(link.clone());
                 }
             }
         }
+    }
+
+    pub(super) fn with_nexus_start_links(
+        client: &impl crate::NamespacedClient,
+        mut options: WorkflowStartOptions,
+    ) -> WorkflowStartOptions {
+        // The start request builder needs the links to configure UseExisting conflict handling.
+        forward_nexus_request_links(client, &mut options.links);
+        options
     }
 
     pub(crate) fn capture_nexus_response_link(
@@ -143,7 +143,7 @@ pub mod __internal {
 
 pub use crate::{proxy::HttpConnectProxyOptions, request_extensions::PayloadErrorLimits};
 #[cfg(feature = "experimental")]
-use __internal::{apply_nexus_start_context, capture_nexus_response_link};
+use __internal::{capture_nexus_response_link, claim_nexus_request_id, with_nexus_start_links};
 pub use activity::*;
 pub use async_activity_handle::{
     ActivityHeartbeatResponse, ActivityIdentifier, AsyncActivityHandle,
@@ -2014,6 +2014,8 @@ where
                         let workflow_id = options.workflow_id.clone();
                         let memo = options.encoded_memo(&data_converter).await?;
                         let user_metadata = options.encoded_user_metadata(&data_converter).await?;
+                        #[cfg(feature = "experimental")]
+                        let options = with_nexus_start_links(&client, options);
                         let mut request = build_start_workflow_request(
                             &client,
                             workflow_type,
@@ -2022,8 +2024,6 @@ where
                             user_metadata,
                             options,
                         );
-                        #[cfg(feature = "experimental")]
-                        apply_nexus_start_context(&client, &mut request);
                         let target = StoreTarget::workflow(
                             &request.namespace,
                             &request.workflow_id,
@@ -2034,6 +2034,8 @@ where
                                 .map_or("", |workflow_type| workflow_type.name.as_str()),
                         );
                         store_external_payloads(&mut request, &data_converter, &context_data, &client.namespace(), Some(target)).await?;
+                        #[cfg(feature = "experimental")]
+                        claim_nexus_request_id(&client, &mut request.request_id)?;
                         let mut request = request.into_request();
                         rpc_options.apply_to(&mut request);
                         let response = client
@@ -2127,6 +2129,8 @@ where
                         let workflow_id = options.workflow_id.clone();
                         let memo = options.encoded_memo(&data_converter).await?;
                         let user_metadata = options.encoded_user_metadata(&data_converter).await?;
+                        #[cfg(feature = "experimental")]
+                        let options = with_nexus_start_links(&client, options);
                         let mut start_request = build_start_workflow_request(
                             &client,
                             workflow_type,
@@ -2135,8 +2139,6 @@ where
                             user_metadata,
                             options,
                         );
-                        #[cfg(feature = "experimental")]
-                        apply_nexus_start_context(&client, &mut start_request);
                         if let Some(task_queue) = &mut start_request.task_queue {
                             task_queue.kind = TaskQueueKind::Normal as i32;
                         }
@@ -2180,6 +2182,8 @@ where
                                 .map_or("", |workflow_type| workflow_type.name.as_str()),
                         );
                         store_external_payloads(&mut request, &data_converter, &context_data, &client.namespace(), Some(target)).await?;
+                        #[cfg(feature = "experimental")]
+                        claim_nexus_request_id(&client, &mut request.request_id)?;
                         let mut request = request.into_request();
                         rpc_options.apply_to(&mut request);
                         let response = WorkflowService::signal_with_start_workflow_execution(
@@ -2847,10 +2851,16 @@ where
 mod tests {
     use super::*;
     use crate::callback_based::CallbackBasedGrpcService;
+    #[cfg(feature = "experimental")]
+    use crate::callback_based::GrpcSuccessResponse;
+    #[cfg(feature = "experimental")]
+    use prost::Message;
     use std::{
         sync::atomic::{AtomicUsize, Ordering},
         time::Instant,
     };
+    #[cfg(feature = "experimental")]
+    use temporalio_common::data_converters::RawValue;
     use temporalio_common::search_attributes::SearchAttributeKey;
     use tonic::{Status, metadata::Ascii};
     use url::Url;
@@ -2878,6 +2888,138 @@ mod tests {
             .service_override(service_override)
             .dns_load_balancing(None)
             .build()
+    }
+
+    #[cfg(feature = "experimental")]
+    #[rstest::rstest]
+    #[case::start("StartWorkflowExecution")]
+    #[case::signal_with_start("SignalWithStartWorkflowExecution")]
+    #[tokio::test]
+    async fn nexus_start_claims_the_request_id_for_starts_and_signals(#[case] first_rpc: &str) {
+        let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut options = connection_options_for_system_info_test(CallbackBasedGrpcService {
+            callback: Arc::new({
+                let requests = requests.clone();
+                move |request| {
+                    let (request_id, proto) = match request.rpc.as_str() {
+                        "StartWorkflowExecution" => (
+                            StartWorkflowExecutionRequest::decode(request.proto)
+                                .unwrap()
+                                .request_id,
+                            StartWorkflowExecutionResponse {
+                                run_id: "run".to_owned(),
+                                ..Default::default()
+                            }
+                            .encode_to_vec(),
+                        ),
+                        "SignalWithStartWorkflowExecution" => (
+                            SignalWithStartWorkflowExecutionRequest::decode(request.proto)
+                                .unwrap()
+                                .request_id,
+                            SignalWithStartWorkflowExecutionResponse {
+                                run_id: "run".to_owned(),
+                                ..Default::default()
+                            }
+                            .encode_to_vec(),
+                        ),
+                        "SignalWorkflowExecution" => (
+                            SignalWorkflowExecutionRequest::decode(request.proto)
+                                .unwrap()
+                                .request_id,
+                            SignalWorkflowExecutionResponse::default().encode_to_vec(),
+                        ),
+                        rpc => panic!("unexpected RPC: {rpc}"),
+                    };
+                    requests.lock().push((request.rpc, request_id));
+                    Box::pin(async move {
+                        Ok(GrpcSuccessResponse {
+                            headers: Default::default(),
+                            proto,
+                        })
+                    })
+                }
+            }),
+        });
+        options.skip_get_system_info = true;
+        let client = Client::new(
+            Connection::connect(options).await.unwrap(),
+            ClientOptions::new("test").build(),
+        )
+        .unwrap();
+
+        __internal::scope_nexus_links(
+            client,
+            "nexus-request".to_owned(),
+            Vec::new(),
+            Arc::default(),
+            |client| async move {
+                let start = |options| {
+                    client.start_workflow(
+                        UntypedWorkflow::new("workflow"),
+                        RawValue::empty(),
+                        options,
+                    )
+                };
+                let signal_with_start = |options| {
+                    client.signal_with_start_workflow(
+                        UntypedWorkflow::new("workflow"),
+                        RawValue::empty(),
+                        UntypedSignal::new("signal"),
+                        RawValue::empty(),
+                        options,
+                    )
+                };
+                let opts = || WorkflowStartOptions::new("queue", "workflow-id").build();
+                if first_rpc == "StartWorkflowExecution" {
+                    start(opts()).await.unwrap();
+                } else {
+                    signal_with_start(opts()).await.unwrap();
+                }
+                assert!(matches!(
+                    start(opts()).await,
+                    Err(WorkflowStartError::NexusRequestIdAlreadyUsed(_))
+                ));
+                assert!(matches!(
+                    signal_with_start(opts()).await,
+                    Err(WorkflowStartError::NexusRequestIdAlreadyUsed(_))
+                ));
+                let handle = client
+                    .clone()
+                    .get_workflow_handle::<UntypedWorkflow>("workflow-id");
+                assert!(matches!(
+                    handle
+                        .signal(
+                            UntypedSignal::new("signal"),
+                            RawValue::empty(),
+                            Default::default()
+                        )
+                        .await,
+                    Err(WorkflowInteractionError::NexusRequestIdAlreadyUsed(_))
+                ));
+                handle
+                    .signal(
+                        UntypedSignal::new("signal"),
+                        RawValue::empty(),
+                        WorkflowSignalOptions::builder()
+                            .request_id("explicit-signal".to_owned())
+                            .build(),
+                    )
+                    .await
+                    .unwrap();
+            },
+        )
+        .await;
+        assert_eq!(
+            requests
+                .lock()
+                .iter()
+                .map(|(rpc, id)| (rpc.as_str(), id.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (first_rpc, "nexus-request"),
+                ("SignalWorkflowExecution", "explicit-signal"),
+            ]
+        );
     }
 
     #[test]
