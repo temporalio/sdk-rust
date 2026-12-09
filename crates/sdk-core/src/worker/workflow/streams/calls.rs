@@ -25,9 +25,9 @@
 //! hasn't issued yet waits for that command. Once replay is over, every append whose result isn't
 //! in History goes live, in `seq` order.
 //!
-//! A cached run can't take a result recorded by another attempt or Worker: its live appends wait
-//! for their own Store calls, and only replaying appends take results from History. So when
-//! another attempt or Worker completes a Workflow Task of the run and records a Stream marker,
+//! The live appends of a cached run can't take a result recorded by another attempt or Worker:
+//! they wait for their own Store calls, and only replaying appends take results from History. So
+//! when another attempt or Worker completes a Workflow Task of the run and records a Stream marker,
 //! the run is evicted and its replacement replays from History.
 
 use super::{
@@ -367,10 +367,12 @@ impl WorkflowStreamState {
         Ok(())
     }
 
-    /// Drops every unfinished call, as for a running Local Activity, when a command ends the
-    /// Workflow or a cached run is evicted because another attempt or Worker overtook it. A
-    /// regular eviction only cancels the Store calls. Delivered appends stay until History has
-    /// their marker event, and after an eviction the replacement run resends the dropped appends.
+    /// Drops every append whose result Workflow code hasn't received, and stops its Store call, if
+    /// any. Called when a command ends the Workflow, as for a running Local Activity, and when the
+    /// run is evicted because a new Workflow Task has a Stream marker from another attempt or
+    /// Worker. The run's replacement then replays History and resends the dropped appends that
+    /// have no result there. Delivered appends stay until History has their marker event. Other
+    /// evictions only cancel the Store calls.
     pub(crate) fn stop(&mut self) {
         // A call not yet handed to the manager must not start.
         self.requests

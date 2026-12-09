@@ -1019,10 +1019,10 @@ impl ManagedRun {
     }
 
     /// Whether another attempt or Worker completed a Workflow Task in place of this run and the
-    /// events in `work` include a Stream marker. A cached run can't apply that marker's results
-    /// (see the `streams::calls` docs), so it must replay from History. Checking up front saves a
-    /// failed Workflow Task: otherwise the machines fail the task at the recorded result, and the
-    /// run replays then.
+    /// events in `work` include a Stream marker. The run's live appends can't take results from
+    /// that marker (see the `streams::calls` docs), so the run replays from History instead.
+    /// Checking up front saves a failed Workflow Task: otherwise the machines fail the task at the
+    /// recorded result, and the run replays then.
     pub(super) fn stream_work_is_stale_for(&self, work: &PreparedWFT) -> bool {
         let machines = &self.wfm.machines;
         let update = &work.update;
@@ -1351,8 +1351,9 @@ impl ManagedRun {
         // We only actually want to send commands back to the server if there are no more pending
         // activations and we are caught up on replay. We don't want to complete a wft if we already
         // saw the final event in the workflow, or if we are playing back for the express purpose of
-        // fulfilling a query. Eviction only reports output buffered by prior normal activations, or
-        // completes the task so an append still waiting for its result doesn't let it time out.
+        // fulfilling a query. Eviction only reports output buffered by prior normal activations.
+        // If Workflow code is still waiting for an append, eviction also completes the Workflow
+        // Task and forces a new one, so the task doesn't time out on the server.
         let should_respond = !(preview.activation_needed
             || (replaying && !data.is_forced_failure)
             || is_query_playback
