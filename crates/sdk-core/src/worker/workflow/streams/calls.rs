@@ -279,6 +279,10 @@ impl WorkflowStreamState {
             jobs.push(self.deliver_append(seq, index));
         }
         if self.task.is_open() {
+            // Each result has a bounded size, but one activation can deliver any number of them,
+            // and Core doesn't limit the size of their marker. If the marker is larger than the
+            // server's blob size limit, 2 MiB by default, the server terminates the Workflow. This
+            // is a known limit for now.
             while let Some(CallKey::Append(seq)) = self.done.pop_first() {
                 jobs.push(self.deliver_append(seq, activation));
             }

@@ -1124,12 +1124,13 @@ struct WorkflowTaskInfo {
     wf_id: String,
 }
 
-/// What kind of work a poll delivers. A legacy query isn't a Workflow Task: it may apply History,
-/// but it must not start Store calls or deliver live results.
+/// What kind of Workflow Task a poll delivers. A legacy query is a Workflow Task with no new
+/// History. The run can replay History for it, but it must not cause new commands or side effects.
 #[derive(Clone, Copy, Debug)]
 enum PollKind<'a> {
-    /// The Workflow Task the poll opens.
+    /// A Workflow Task that can do new work.
     Task(&'a WorkflowTaskInfo),
+    /// A Workflow Task that only asks for the answer to a legacy query.
     LegacyQuery,
 }
 

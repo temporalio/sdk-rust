@@ -1710,8 +1710,9 @@ impl WorkflowManager {
         messages: Vec<IncomingProtocolMessage>,
         poll: PollKind<'_>,
     ) -> Result<WorkflowActivation> {
-        // A legacy query task is not a WFT: results waiting for the next WFT must not reach lang
-        // in the query pass, or lang would receive them before that WFT's events, unlike replay.
+        // A legacy query task has no new History. Results that wait for the next Workflow Task must
+        // not reach lang in the query pass, or lang gets them before that task's events, unlike
+        // in a replay.
         let has_history_update = update.is_real();
         let is_legacy_query_task =
             matches!(poll, PollKind::LegacyQuery) && update.wft_started_id == 0;

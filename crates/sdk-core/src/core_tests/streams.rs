@@ -1275,8 +1275,8 @@ async fn the_answer_of_a_query_completes_a_task_that_a_running_append_keeps_open
 
 // Workflow Task 1 completes at its heartbeat with append 1 in flight and append 2 waiting behind
 // it, and append 1 writes before a legacy query arrives with the run's History. A legacy query
-// isn't a Workflow Task, so it must neither start append 2 nor deliver append 1's result, which
-// only the next Workflow Task can record.
+// task has no new History and must cause no side effects. So it must neither start append 2 nor
+// deliver append 1's result. Only the next Workflow Task can record that result.
 #[tokio::test]
 async fn a_legacy_query_starts_no_append_and_delivers_no_result() {
     let store = store(&["s"]).await;
