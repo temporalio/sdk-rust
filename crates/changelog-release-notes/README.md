@@ -117,10 +117,11 @@ fragments beside the selected master changelog, allowing ranges across migration
 and assembly without duplicating notes. Rust SDK contributions use root `changelog/`
 fragments. Its `prepare-release minor|patch` adapter derives versions from the current
 branch's manifests and applies the same bump to all three groups: lockstep SDK,
-lockstep Core/Protos, and independently versioned `contrib/` members. It rejects
-existing mismatches within lockstep groups and invokes shared preparation for the
-root and per-crate contrib changelogs. Patch bumps reject contrib breaking-change
-fragments. `--dry-run` validates all notes and previews version changes without
+lockstep Core/Protos, and independently versioned crates (`contrib/` members and
+`crates/streams/`). It rejects existing mismatches within lockstep groups and
+invokes shared preparation for the root and per-crate independent changelogs.
+Patch bumps reject independent crate breaking-change fragments. `--dry-run`
+validates all notes and previews version changes without
 writing files.
 
 Preparation builds a `ReleasePlan` containing version updates and fully rendered
@@ -130,7 +131,7 @@ re-rendering them. `ReleaseGroup` owns package classification; versions and path
 remain typed internally, with GitHub Actions JSON formatting at the output boundary.
 
 `plan-release-publish` emits `packages` (unpublished crates.io packages) and
-`releases` (SDK, Core, and each publishable contrib crate's notes paths and tag)
+`releases` (SDK, Core, and each publishable independent crate's notes paths and tag)
 as JSON-valued GitHub Actions outputs. Release metadata includes already-published
 versions so publication retries can still complete tags and drafts.
 Core's changelog retains its Unreleased workflow.
@@ -143,9 +144,11 @@ fragment format:
 
 * `changelog-tool select-checks --base <sha> [--head HEAD]` emits `sdk` and `core`
   GitHub Actions outputs based on changed notes.
-* `changelog-tool check-contrib [--base <sha>] [--head HEAD]` validates every contrib
-  changelog and fragment directory. With `--base`, each changed contrib crate must
-  have a newly added fragment; editing an existing fragment is not sufficient.
+* `changelog-tool check-independent [--base <sha>] [--head HEAD]` validates every
+  independently versioned crate's changelog and fragment directory, including
+  streams under `crates/`. With `--base`, each
+  changed independent crate must have a newly added fragment; editing an existing
+  fragment is not sufficient.
 * `release-workflow validate-branch --git-ref <ref>` requires `main` or a
   `releases/<major>.<minor>.x` branch matching the SDK manifest version.
 * `release-workflow notes --output-dir <directory>` validates all publishable

@@ -1,6 +1,6 @@
 use crate::{
     check_changelog, check_fragments, git,
-    release::{ReleaseGroup, Workspace},
+    release::{ReleaseGroup, Workspace, independent_release_directory},
 };
 use anyhow::{Context, Result};
 use std::{fs, path::Path};
@@ -35,24 +35,26 @@ pub fn select_checks(changed: &[String]) -> ChangelogChecks {
     let sdk_fragments = changed
         .iter()
         .any(|p| Path::new(p).starts_with("changelog"));
-    let contrib_fragments = changed.iter().any(|p| {
+    let independent_fragments = changed.iter().any(|p| {
         let parts: Vec<_> = p.split('/').collect();
-        parts.len() > 3 && parts[0] == "contrib" && parts[2] == "changelog"
+        parts.len() > 3
+            && parts[2] == "changelog"
+            && independent_release_directory(&Path::new(parts[0]).join(parts[1]))
     });
     ChangelogChecks {
-        sdk: sdk_fragments || !(core || contrib_fragments),
+        sdk: sdk_fragments || !(core || independent_fragments),
         core,
     }
 }
 
-pub fn check_contrib(repo: &Path, base: Option<&str>, head: &str) -> Result<()> {
+pub fn check_independent(repo: &Path, base: Option<&str>, head: &str) -> Result<()> {
     let workspace = Workspace::read(repo)?;
     let root = &workspace.workspace_root;
     let changed = base
         .map(|base| changed_paths(repo, base, head))
         .transpose()?;
     for package in &workspace.packages {
-        if package.group(root)? != Some(ReleaseGroup::Contrib) {
+        if package.group(root)? != Some(ReleaseGroup::Independent) {
             continue;
         }
         let directory = package.directory(root)?;
@@ -85,6 +87,17 @@ mod tests {
                 (false, false),
             ),
             (
+                vec!["crates/streams/changelog/fixed/happy-heron.md"],
+                (false, false),
+            ),
+            (
+                vec![
+                    "crates/streams/changelog/fixed/happy-heron.md",
+                    "crates/sdk-core/CHANGELOG.md",
+                ],
+                (false, true),
+            ),
+            (
                 vec![
                     "contrib/driver/changelog/fixed/happy-heron.md",
                     "changelog/added/happy-heron.md",
@@ -111,16 +124,19 @@ mod tests {
     }
 
     #[test]
-    fn requires_new_fragments_only_for_changed_contrib_crates_and_validates_all() {
+    fn requires_new_fragments_for_changed_independent_crates_in_both_directories() {
         let fixture = Repo::new();
         let repo = fixture.root.as_path();
         fixture.write(
             "Cargo.toml",
-            "[workspace]\nmembers = [\"contrib/driver\", \"contrib/other\"]\nresolver = \"3\"\n",
+            "[workspace]\nmembers = [\"contrib/driver\", \"crates/streams\"]\nresolver = \"3\"\n",
         );
-        for name in ["driver", "other"] {
-            let directory = repo.join("contrib").join(name);
-            fixture.add_package(&format!("contrib/{name}"), name, "0.1.0", false);
+        for (path, name) in [
+            ("contrib/driver", "driver"),
+            ("crates/streams", "temporalio-streams"),
+        ] {
+            let directory = repo.join(path);
+            fixture.add_package(path, name, "0.1.0", false);
             fixture.write(directory.join("CHANGELOG.md"), "# Changelog\n");
             fixture.write(
                 directory.join("changelog/fixed/existing-heron.md"),
@@ -128,7 +144,7 @@ mod tests {
             );
         }
         let base = fixture.commit();
-        assert!(check_contrib(repo, Some(&base), "HEAD").is_ok());
+        assert!(check_independent(repo, Some(&base), "HEAD").is_ok());
 
         fs::write(
             repo.join("contrib/driver/src/lib.rs"),
@@ -136,7 +152,7 @@ mod tests {
         )
         .unwrap();
         fixture.commit();
-        let error = check_contrib(repo, Some(&base), "HEAD").unwrap_err();
+        let error = check_independent(repo, Some(&base), "HEAD").unwrap_err();
         assert!(format!("{error:#}").contains("add a new changelog fragment"));
 
         fs::write(
@@ -145,7 +161,7 @@ mod tests {
         )
         .unwrap();
         fixture.commit();
-        assert!(check_contrib(repo, Some(&base), "HEAD").is_err());
+        assert!(check_independent(repo, Some(&base), "HEAD").is_err());
 
         fs::write(
             repo.join("contrib/driver/changelog/fixed/new-heron.md"),
@@ -153,13 +169,23 @@ mod tests {
         )
         .unwrap();
         fixture.commit();
-        check_contrib(repo, Some(&base), "HEAD").unwrap();
+        check_independent(repo, Some(&base), "HEAD").unwrap();
+        fixture.write("crates/streams/src/lib.rs", "pub fn changed() {}\n");
+        fixture.commit();
+        let error = check_independent(repo, Some(&base), "HEAD").unwrap_err();
+        assert!(format!("{error:#}").contains("temporalio-streams changelog"));
+        fixture.write(
+            "crates/streams/changelog/fixed/new-heron.md",
+            "A streams fix.\n",
+        );
+        fixture.commit();
+        check_independent(repo, Some(&base), "HEAD").unwrap();
         fs::write(
-            repo.join("contrib/other/changelog/fixed/existing-heron.md"),
+            repo.join("crates/streams/changelog/fixed/existing-heron.md"),
             "",
         )
         .unwrap();
-        assert!(check_contrib(repo, Some(&base), "HEAD").is_err());
+        assert!(check_independent(repo, Some(&base), "HEAD").is_err());
         assert!(changed_paths(repo, "invalid-revision", "HEAD").is_err());
     }
 }

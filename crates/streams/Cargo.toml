@@ -19,7 +19,7 @@ prost = { workspace = true }
 thiserror = "2"
 
 [dependencies.temporalio-common]
-path = "../../crates/common"
+path = "../common"
 version = "~1.4.0"
 default-features = false
 

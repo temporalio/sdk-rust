@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use changelog_release_notes::{
     ReleaseOptions, check_changelog, check_fragments, core_notes, prepare_release,
     published_changelog_release_notes, published_release_notes, update_core,
-    workspace_changelog::{changed_paths, check_contrib, select_checks},
+    workspace_changelog::{changed_paths, check_independent, select_checks},
 };
 use chrono::NaiveDate;
 use clap::{Parser, Subcommand};
@@ -28,8 +28,10 @@ enum Command {
         #[arg(long, default_value = "HEAD")]
         head: String,
     },
-    #[command(about = "Validate contrib changelogs and require new fragments for changed crates")]
-    CheckContrib {
+    #[command(
+        about = "Validate independently versioned crate changelogs and require new fragments for changed crates"
+    )]
+    CheckIndependent {
         #[arg(long)]
         base: Option<String>,
         #[arg(long, default_value = "HEAD")]
@@ -117,8 +119,8 @@ fn main() -> Result<()> {
             let checks = select_checks(&changed_paths(&repo, &base, &head)?);
             println!("sdk={}\ncore={}", checks.sdk, checks.core);
         }
-        Command::CheckContrib { base, head } => {
-            check_contrib(&repo, base.as_deref(), &head)?;
+        Command::CheckIndependent { base, head } => {
+            check_independent(&repo, base.as_deref(), &head)?;
         }
         Command::UpdateCore {
             submodule,

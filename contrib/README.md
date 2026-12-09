@@ -3,6 +3,8 @@
 These workspace members have their own `0.x.y` versions and changelogs. They are
 released alongside the Rust SDK, but their version numbers are not in lockstep
 with it or with each other. `publish = false` continues to prevent publication.
+`temporalio-streams` follows the same independent versioning policy, but lives in
+[`crates/streams/`](../crates/streams/) because Core depends on it.
 
 Every release bumps all contrib versions, even when a crate has no source changes:
 
@@ -29,7 +31,7 @@ For example:
 ```bash
 cargo changelog-check --changelog contrib/aws-s3driver/CHANGELOG.md \
   --fragments contrib/aws-s3driver/changelog
-cargo run -p changelog-release-notes --bin changelog-tool -- check-contrib
+cargo run -p changelog-release-notes --bin changelog-tool -- check-independent
 cargo release-notes --version 0.4.0 \
   --changelog contrib/aws-s3driver/CHANGELOG.md
 ```

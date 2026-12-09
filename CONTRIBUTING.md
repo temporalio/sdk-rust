@@ -79,8 +79,8 @@ Good pull requests are focused and easy to review:
   wording a change that goes in both changelogs separately for each. See
   [the fragment guide](changelog/README.md) for SDK categories and the comment at the
   top of the Core changelog for its headings.
-  Independently versioned crates under `contrib/` keep their own changelogs and
-  fragments; see [contrib guidance](contrib/README.md).
+  Independently versioned crates under `contrib/`, and `crates/streams/`, keep their
+  own changelogs and fragments; see [contrib guidance](contrib/README.md).
 * Describe what changed, why it changed, and what validation you ran.
 
 Run the relevant local checks when practical. CI must pass before a pull request can
@@ -95,9 +95,9 @@ when a feature is no longer experimental. Do not put pending entries in the root
 `CHANGELOG.md`. Run `cargo changelog-check` to validate fragments.
 
 PR CI selects the SDK and Core checks from their changed notes and validates all
-contrib changelogs. Changed contrib crates need a new fragment in their own
-fragment directory. Internal changes and release preparation PRs can use the
-`skip-changelog` label.
+independent crate changelogs. Changed independent crates need a new fragment in
+their own fragment directory. Internal changes and release preparation PRs can
+use the `skip-changelog` label.
 
 ## Preparing a Release
 
@@ -111,28 +111,32 @@ cargo prepare-release patch
 
 The adapter derives all versions from the current branch's manifests and applies
 the requested minor or patch bump to every release group. SDK crates remain in
-lockstep, Core/Protos remain in lockstep on `0.x`, and each contrib crate is bumped
-from its own `0.x` version. A minor bump resets the patch to zero. Existing version
-mismatches within a lockstep group are rejected rather than silently repaired.
-Unpublished contrib crates are bumped too; `publish = false` still prevents
-publication. Patch bumps reject contrib `breaking-changes` fragments.
+lockstep, Core/Protos remain in lockstep on `0.x`, and each independently versioned
+crate is bumped from its own `0.x` version. A minor bump resets the patch to zero.
+Existing version mismatches within a lockstep group are rejected rather than
+silently repaired.
+Independent crates include `contrib/` members and `crates/streams/`; streams stays
+under `crates/` because Core depends on it. Unpublished independent crates are
+bumped too; `publish = false` still prevents publication. Patch bumps reject their
+`breaking-changes` fragments.
 
-Preparation creates dated sections in the SDK and each contrib changelog and
-consumes their respective fragments; empty releases are allowed. Core continues
-to turn over its existing `Unreleased` section. Use `--dry-run` to validate notes
+Preparation creates dated sections in the SDK and each independent crate's
+changelog and consumes their respective fragments; empty releases are allowed.
+Core continues to turn over its existing `Unreleased` section. Use `--dry-run` to validate notes
 and preview version/dependency updates without writing files. Review and commit
 the manifests, lockfile, changelogs, and fragment deletions together. If preparation
 fails after version updates, inspect the working tree before retrying.
 
 The Create Release workflow validates and generates SDK, Core, and publishable
-contrib release notes before publishing crates. Separate jobs then create Git
-tags and draft GitHub releases. SDK tags remain `v<version>`, Core tags remain
-`core-v<version>`, and contrib tags use `<package-name>-v<version>`. Draft creation
-requires the tag to exist; retrying skips existing drafts and rejects tags that
-point to another commit. SDK drafts also append GitHub-generated notes.
+independent crate release notes before publishing crates. Separate jobs then
+create Git tags and draft GitHub releases. SDK tags remain `v<version>`, Core tags
+remain `core-v<version>`, and independent crates' tags use
+`<package-name>-v<version>`. Draft creation requires the tag to exist; retrying skips
+existing drafts and rejects tags that point to another commit. SDK drafts also
+append GitHub-generated notes.
 The workflow delegates branch checks, notes, publishing arguments, tags, and
 drafts to the Rust `release-workflow` binary. Rust also owns changelog check
-selection and per-contrib validation; these tool-only jobs do not install protoc.
+selection and independent crate validation; these tool-only jobs do not install protoc.
 To generate the SDK changelog portion manually:
 
 ```bash

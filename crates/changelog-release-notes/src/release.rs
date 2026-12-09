@@ -12,7 +12,7 @@ use std::{
 pub enum ReleaseGroup {
     Sdk,
     Core,
-    Contrib,
+    Independent,
 }
 
 impl ReleaseGroup {
@@ -20,9 +20,13 @@ impl ReleaseGroup {
         match self {
             Self::Sdk => Some("temporalio-sdk"),
             Self::Core => Some("temporalio-sdk-core"),
-            Self::Contrib => None,
+            Self::Independent => None,
         }
     }
+}
+
+pub fn independent_release_directory(directory: &Path) -> bool {
+    directory.starts_with("contrib") || directory == Path::new("crates/streams")
 }
 
 #[derive(Debug, Deserialize)]
@@ -55,8 +59,8 @@ impl Package {
     }
 
     pub fn group(&self, root: &Path) -> Result<Option<ReleaseGroup>> {
-        Ok(if self.directory(root)?.starts_with("contrib") {
-            Some(ReleaseGroup::Contrib)
+        Ok(if independent_release_directory(self.directory(root)?) {
+            Some(ReleaseGroup::Independent)
         } else if !self.publishable() {
             None
         } else if matches!(
@@ -84,7 +88,7 @@ impl Release {
         match self.group {
             ReleaseGroup::Sdk => "v".into(),
             ReleaseGroup::Core => "core-v".into(),
-            ReleaseGroup::Contrib => format!("{}-v", self.package),
+            ReleaseGroup::Independent => format!("{}-v", self.package),
         }
     }
 
@@ -150,7 +154,7 @@ impl Workspace {
             }
             let directory = match group {
                 ReleaseGroup::Sdk => Path::new(""),
-                ReleaseGroup::Core | ReleaseGroup::Contrib => package.directory(root)?,
+                ReleaseGroup::Core | ReleaseGroup::Independent => package.directory(root)?,
             };
             releases.push(Release {
                 package: package.name.clone(),
@@ -178,7 +182,7 @@ mod tests {
 
     #[test]
     fn releases_have_separate_notes_and_tags_but_skip_private_and_lockstep_packages() {
-        let workspace: Workspace = serde_json::from_value(serde_json::json!({
+        let mut workspace: Workspace = serde_json::from_value(serde_json::json!({
             "workspace_root": "/repo",
             "packages": [
                 {"name": "temporalio-sdk", "version": "1.4.0", "manifest_path": "/repo/crates/sdk/Cargo.toml"},
@@ -186,7 +190,8 @@ mod tests {
                 {"name": "temporalio-sdk-core", "version": "0.13.0", "manifest_path": "/repo/crates/sdk-core/Cargo.toml"},
                 {"name": "temporalio-protos", "version": "0.13.0", "manifest_path": "/repo/crates/protos/Cargo.toml"},
                 {"name": "driver", "version": "0.3.0", "manifest_path": "/repo/contrib/driver/Cargo.toml"},
-                {"name": "private", "version": "0.1.0", "manifest_path": "/repo/contrib/private/Cargo.toml", "publish": []}
+                {"name": "private", "version": "0.1.0", "manifest_path": "/repo/contrib/private/Cargo.toml", "publish": []},
+                {"name": "temporalio-streams", "version": "0.1.0", "manifest_path": "/repo/crates/streams/Cargo.toml", "publish": []}
             ]
         })).unwrap();
         let releases = workspace.releases().unwrap();
@@ -209,5 +214,26 @@ mod tests {
                 "changelog": "contrib/driver/CHANGELOG.md", "fragments": "contrib/driver/changelog", "core": false,
             })
         );
+        assert_eq!(
+            workspace
+                .package("temporalio-streams")
+                .unwrap()
+                .group(&workspace.workspace_root)
+                .unwrap(),
+            Some(ReleaseGroup::Independent)
+        );
+        workspace
+            .packages
+            .iter_mut()
+            .find(|p| p.name == "temporalio-streams")
+            .unwrap()
+            .publish = None;
+        let releases = workspace.releases().unwrap();
+        let streams = releases
+            .iter()
+            .find(|r| r.package == "temporalio-streams")
+            .unwrap();
+        assert_eq!(streams.tag(), "temporalio-streams-v0.1.0");
+        assert_eq!(streams.changelog, Path::new("crates/streams/CHANGELOG.md"));
     }
 }

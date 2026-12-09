@@ -59,8 +59,8 @@ jobs:
     if: needs.select-checks.outputs.check-core == 'true'
     uses: temporalio/.github/.github/workflows/changelog.yml@d8129c755fbd1d3f18c5a7a5420d5754acc63e3f
 
-  contrib-changelog-check:
-    name: Contrib changelogs
+  independent-changelog-check:
+    name: Independent crate changelogs
     if: "!contains(github.event.pull_request.labels.*.name, 'skip-changelog')"
     runs-on: ubuntu-latest
     steps:
@@ -68,7 +68,7 @@ jobs:
         with:
           fetch-depth: 0
       - uses: ./.github/actions/setup-release-tools
-      - name: Validate contrib notes and require fragments for changed crates
+      - name: Validate independent crate notes and require fragments for changed crates
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: cargo run --locked --quiet -p changelog-release-notes --bin changelog-tool -- check-contrib --base "$BASE_SHA"
+        run: cargo run --locked --quiet -p changelog-release-notes --bin changelog-tool -- check-independent --base "$BASE_SHA"

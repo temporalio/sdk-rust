@@ -384,7 +384,7 @@ mod tests {
             group: match prefix {
                 "v" => ReleaseGroup::Sdk,
                 "core-v" => ReleaseGroup::Core,
-                _ => ReleaseGroup::Contrib,
+                _ => ReleaseGroup::Independent,
             },
             changelog: "CHANGELOG.md".into(),
             fragments: "changelog".into(),

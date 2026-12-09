@@ -70,8 +70,8 @@ Documentation can be generated with `cargo doc`.
   fragments under `changelog/<category>/` serve users of the Rust SDK, and
   `crates/sdk-core/CHANGELOG.md` serves users of the other Temporal SDKs, whose workers and
   clients run on Core.
-- Independently versioned crates under `contrib/` have their own `CHANGELOG.md` and
-  `changelog/<category>/` fragments. Put user-facing changes specific to those crates there,
+- Independently versioned crates under `contrib/`, and `crates/streams/`, have their own
+  `CHANGELOG.md` and `changelog/<category>/` fragments. Put user-facing changes specific to those crates there,
   not in the root SDK changelog. Internal release-tooling changes do not need user-facing
   changelog entries. See `contrib/README.md`.
 - Keep changelog entries concise, ideally one or two sentences describing what users can observe.
@@ -124,6 +124,7 @@ Reviewers will look for:
   - `crates/common/` – Common functionality & protobuf definitions
   - `crates/macros/` – procedural macro implementations
   - `crates/sdk/` – Rust SDK built on top of core
+  - `crates/streams/` – Core's stream runtime; independently versioned with its own changelog
   - `crates/sdk-core/` – implementation of the core SDK
       - `crates/sdk-core/tests/` – integration, heavy, and manual tests
   - `crates/sdk-core-c-bridge/` – C interface for core

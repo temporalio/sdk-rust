@@ -49,7 +49,7 @@ impl Bump {
 }
 
 #[derive(Parser)]
-#[command(about = "Prepare SDK, Core/Protos, and independently versioned contrib releases")]
+#[command(about = "Prepare SDK, Core/Protos, and independently versioned releases")]
 struct Args {
     #[arg(value_enum)]
     bump: Bump,
@@ -106,7 +106,7 @@ impl ReleasePlan {
             if has_changelog {
                 let directory = match group {
                     ReleaseGroup::Sdk => Path::new(""),
-                    ReleaseGroup::Core | ReleaseGroup::Contrib => package.directory(root)?,
+                    ReleaseGroup::Core | ReleaseGroup::Independent => package.directory(root)?,
                 };
                 let path = directory.join("CHANGELOG.md");
                 if group == ReleaseGroup::Core {
@@ -120,7 +120,7 @@ impl ReleasePlan {
                 } else {
                     let fragments = directory.join("changelog");
                     let pending = collect_fragments(root, &fragments)?;
-                    if group == ReleaseGroup::Contrib
+                    if group == ReleaseGroup::Independent
                         && bump == Bump::Patch
                         && pending
                             .iter()
@@ -259,18 +259,18 @@ mod tests {
 
     fn workspace() -> Repo {
         let repo = Repo::new();
-        repo.write("Cargo.toml", "[workspace]\nmembers = [\"crates/sdk\", \"crates/common\", \"crates/sdk-core\", \"crates/protos\", \"contrib/driver\", \"contrib/private\"]\nresolver = \"3\"\n");
+        repo.write("Cargo.toml", "[workspace]\nmembers = [\"crates/sdk\", \"crates/common\", \"crates/sdk-core\", \"crates/protos\", \"contrib/driver\", \"crates/streams\"]\nresolver = \"3\"\n");
         for (directory, name, version, publish) in [
             ("crates/sdk", "temporalio-sdk", "1.4.2", true),
             ("crates/common", "temporalio-common", "1.4.2", true),
             ("crates/sdk-core", "temporalio-sdk-core", "0.13.2", true),
             ("crates/protos", "temporalio-protos", "0.13.2", true),
             ("contrib/driver", "driver", "0.3.5", true),
-            ("contrib/private", "private", "0.1.0", false),
+            ("crates/streams", "temporalio-streams", "0.1.0", false),
         ] {
             repo.add_package(directory, name, version, publish);
         }
-        for directory in ["", "contrib/driver", "contrib/private"] {
+        for directory in ["", "contrib/driver", "crates/streams"] {
             repo.write(Path::new(directory).join("CHANGELOG.md"), "# Changelog\n");
             repo.write(
                 Path::new(directory).join("changelog/fixed/happy-heron.md"),
@@ -285,7 +285,7 @@ mod tests {
     fn plans_all_groups_and_applies_the_prepared_changelogs_without_rereading() {
         let repo = workspace();
         let workspace = Workspace::read(&repo.root).unwrap();
-        for (bump, sdk, core, driver, private) in [
+        for (bump, sdk, core, driver, streams) in [
             (Bump::Minor, "1.5.0", "0.14.0", "0.4.0", "0.2.0"),
             (Bump::Patch, "1.4.3", "0.13.3", "0.3.6", "0.1.1"),
         ] {
@@ -296,7 +296,7 @@ mod tests {
                 ("temporalio-sdk-core", core),
                 ("temporalio-protos", core),
                 ("driver", driver),
-                ("private", private),
+                ("temporalio-streams", streams),
             ];
             for (name, version) in expected {
                 assert!(plan.version_updates.contains(&VersionUpdate {
@@ -332,6 +332,15 @@ mod tests {
                         .join("contrib/driver/changelog/fixed/happy-heron.md")
                         .exists()
                 );
+                let streams_notes =
+                    fs::read_to_string(repo.root.join("crates/streams/CHANGELOG.md")).unwrap();
+                assert!(streams_notes.contains(&format!("## [{streams}]")));
+                assert!(
+                    !repo
+                        .root
+                        .join("crates/streams/changelog/fixed/happy-heron.md")
+                        .exists()
+                );
             }
         }
     }
@@ -340,7 +349,7 @@ mod tests {
     fn rejects_invalid_plans_without_writing_any_release_files() {
         let repo = workspace();
         repo.write(
-            "contrib/driver/changelog/breaking-changes/badger.md",
+            "crates/streams/changelog/breaking-changes/badger.md",
             "Breaking.\n",
         );
         let mut workspace = Workspace::read(&repo.root).unwrap();
