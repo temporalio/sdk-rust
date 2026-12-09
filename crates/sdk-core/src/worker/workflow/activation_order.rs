@@ -41,8 +41,8 @@ pub(super) struct ActivationOrder {
 
 impl ActivationOrder {
     pub(super) fn start_task(&mut self) {
-        // `local_result` survives: queued Local Activity results keep their recorded index until
-        // they're delivered.
+        // `local_result` stays, because queued Local Activity results keep their recorded index
+        // until they're delivered.
         self.index = 0;
         self.has_stream_marker = false;
     }
@@ -86,7 +86,7 @@ impl ActivationOrder {
         if !self.has_stream_marker {
             return self.index;
         }
-        // One chunk of History can move the index past several recorded activations. Only the
+        // One chunk of History can raise the index past several recorded activations. Only the
         // earliest one's results go in this activation.
         [next_local_marker, ready_stream, self.local_result]
             .into_iter()

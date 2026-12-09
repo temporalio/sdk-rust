@@ -14,7 +14,7 @@
 //! attempts are one Producer. The attempt (its started event id, number and start time) tells them
 //! apart, and later attempts sort after earlier ones.
 //!
-//! A Store may fence: once a later attempt of a Producer writes to a Stream, the Store answers
+//! A Store may fence. Once a later attempt of a Producer writes to a Stream, the Store answers
 //! FENCED to earlier attempts, so a Worker that loses its Workflow Task to a retry can't write
 //! after the retry does.
 //!
@@ -43,7 +43,7 @@
 //! # An append that runs past the end of its Workflow Task
 //!
 //! A Workflow Task can complete while an append is `Queued` or `Writing`, for example at a
-//! heartbeat. On the same Worker the append carries on, and its result arrives in a later Workflow
+//! heartbeat. On the same Worker the append continues, and its result arrives in a later Workflow
 //! Task. The completion holds a marker with no results that records the task as the append's
 //! `pending_origin`.
 //!
@@ -564,7 +564,7 @@ mod tests {
     }
 
     // A run is evicted while its Store call is running, and its replacement starts its own call
-    // for the same append. The late answer to the first call carries the old call id, so it must
+    // for the same append. The late answer to the first call has the old call id, so it must
     // not match the new run's call.
     #[test]
     fn an_answer_to_another_call_resolves_nothing() {

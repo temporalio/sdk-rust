@@ -403,7 +403,7 @@ impl WorkflowMachines {
             .and_then(|(st, et)| et.duration_since(st).ok())
     }
 
-    /// Must be called for every poll. If `update` carries no history, this does nothing else.
+    /// Must be called for every poll. If `update` has no history, this does nothing else.
     pub(crate) fn new_work_from_server(
         &mut self,
         update: HistoryUpdate,
@@ -2078,7 +2078,7 @@ impl WorkflowMachines {
                     }
                     self.apply_local_activity_peeked_resolutions(false)?;
                 }
-                // No Local Activity result is due, so move on to the next Stream result.
+                // No Local Activity result is due, so raise the index to the next Stream result.
                 if !self.activation_needed() {
                     self.activation_order
                         .advance_to_next_result(None, self.streams.next_ready_activation());

@@ -14,7 +14,7 @@
 //!
 //! Each command sent to the server has one machine, which receives the History event that answers
 //! it. An append sends no command, and one marker holds the results of several appends, or none,
-//! so no append machine can own the marker command. This machine owns it: it checks that History
+//! so no append machine can own the marker command. This machine owns it. It checks that History
 //! has the marker it sent and passes the marker event to each append the marker holds.
 //!
 //! A Local Activity needs no second machine, because each one has its own marker.

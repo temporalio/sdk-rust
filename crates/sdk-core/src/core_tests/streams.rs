@@ -736,7 +736,7 @@ async fn an_append_writes_as_its_workflow_task_and_replays_from_its_marker() {
 // A History can end in a Workflow Task that never completed. The machines treat that task as
 // live, but a replay Worker must still not call the Store for its appends. The eviction at the end
 // of the replay can cancel a call before it reaches the Store, so the test also checks the
-// completions: a live append would hold the task open, and the completion that ends it would carry
+// completions. A live append would hold the task open, and the completion that ends it would have
 // a Stream marker.
 #[tokio::test]
 async fn a_replay_worker_makes_no_store_call_in_a_task_that_never_completed() {
@@ -838,8 +838,8 @@ async fn an_append_that_is_not_valid_fails_its_task(
     assert!(store.requests().is_empty());
 }
 
-// A Worker can serve several Stores that each have a Stream with the same id. An append that names
-// a Store writes only to that Store.
+// A Worker can serve several Stores that each have a Stream with the same id. An append with a
+// Store name writes only to that Store.
 #[tokio::test]
 async fn a_named_append_writes_to_its_own_store() {
     let (named, other) = (store(&["s"]).await, store(&["s"]).await);
@@ -1618,7 +1618,7 @@ async fn the_retry_of_a_failed_task_writes_above_the_failed_attempt() {
         .map(|record| writer(record.producer))
         .collect();
     assert_eq!(writers, [(id.clone(), 3, 1), (id, 6, 2)]);
-    // Each request id carries the key of a single attempt, so the Store can't mistake the retry's
+    // Each request id has the key of a single attempt, so the Store can't mistake the retry's
     // append for a resend of the failed attempt's append.
     let mut attempts = HashMap::new();
     for Request::Append(append, request_id) in store.requests() {
@@ -1719,7 +1719,7 @@ async fn a_new_worker_resends_an_append_with_no_result_as_its_first_request(
 // Workflow Tasks 1 and 2 each complete while an append they started is still in flight, so each
 // marker records the origin of its own append. A new Worker replays both markers and resends each
 // append with the Producer attempt and request id of the Workflow Task that started it. The marker
-// of task 2 must not move the origin of append 1 to task 2.
+// of task 2 must not change the origin of append 1 to task 2.
 #[tokio::test]
 async fn a_new_worker_resends_each_append_as_the_task_that_started_it() {
     let store = store(&["a", "b"]).await;
@@ -1905,9 +1905,9 @@ async fn a_cached_run_that_meets_another_workers_task_replays_from_history(
     assert_eq!(store.records("s"), []);
 }
 
-// A Workflow Task that directly follows the run's own completion, even one that arrives while that
-// completion is still being reported, has no marker from another attempt or Worker, so the cached
-// run continues without a replay.
+// A Workflow Task that comes directly after the run's own completion, even one that arrives while
+// that completion is still being reported, has no marker from another attempt or Worker, so the
+// cached run continues without a replay.
 #[tokio::test]
 async fn a_task_that_comes_while_core_reports_a_completion_keeps_the_run() {
     let store = store(&["s"]).await;
@@ -2524,7 +2524,7 @@ async fn stream_markers_preserve_recorded_result_groups() {
                 let mut picked: Vec<(Kind, u64, Option<u32>)> = (0..rng.random_range(1..=3))
                     .map(|_| (kind(&mut rng), rng.random_range(0..4), None))
                     .collect();
-                // Seqs follow the order in which Workflow code makes the calls.
+                // Seqs are in the order in which Workflow code makes the calls.
                 let mut made: Vec<(Kind, u64, u32)> = (0..rng.random_range(0..=2))
                     .map(|_| {
                         let after = rng.random_range(0..picked.len());
@@ -2675,10 +2675,10 @@ struct Earlier {
     at: usize,
 }
 
-/// Returns the commands of `script` for `activation`: answers each query, rejects each Update,
+/// Returns the commands of `script` for `activation`. It answers each query, rejects each Update,
 /// and takes the next step for an activation with any other job.
 ///
-/// The last step waits until every Local Activity has its result; see [`script`] for why.
+/// The last step waits until every Local Activity has its result. See [`script`] for why.
 ///
 /// On a Worker that takes the run over, an activation that repeats activations from the `earlier`
 /// Worker takes the same steps they took.
@@ -2984,7 +2984,7 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
                 at: 0,
             });
             (progress, made) = (Progress::default(), HashMap::new());
-            // The History already carries the flags from the first completion.
+            // The History already has the flags from the first completion.
             let history = run.history.lock().clone();
             run = start(history, opts(false));
         };

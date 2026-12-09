@@ -465,7 +465,7 @@ message RequestCancelNexusOperation {
 //   it in History. An append that already reached the Store may still write.
 message AppendToStream {
     // Lang's incremental sequence number for appends, starting at 1. The Workflow Task fails if a
-    // `seq` isn't greater than the previous one: the `seq` is part of the request id, so two
+    // `seq` isn't greater than the previous one. The `seq` is part of the request id, so two
     // appends with the same `seq` would look like one append sent twice.
     uint32 seq = 1;
     temporal.api.sdk.v1.StreamRef stream = 2;

@@ -11,7 +11,7 @@
 //! task, and the new attempt resends the append. A call whose tokio task ends without an answer,
 //! as after a panic, also counts as an outage at the heartbeat.
 //!
-//! Any other answer is final: it's delivered to Workflow code and recorded in a marker.
+//! Any other answer is final. It's delivered to Workflow code and recorded in a marker.
 //!
 //! # Concurrency
 //!
@@ -149,7 +149,7 @@ impl StreamManager {
 
     /// Starts and stops calls of the run `run_id`.
     pub(crate) fn dispatch(&self, run_id: &str, requests: Vec<Request>) {
-        // Hold the lock across each spawn: a call that finishes immediately removes its entry, so
+        // Hold the lock across each spawn. A call that finishes immediately removes its entry, so
         // the entry must exist first.
         let mut tasks = self.tasks.lock();
         for request in requests {

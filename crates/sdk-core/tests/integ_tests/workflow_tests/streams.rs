@@ -179,7 +179,7 @@ async fn workflow_task_producers_survive_eviction_and_replace_only_failed_attemp
             _ => None,
         })
         .collect();
-    // Both requests for append 2 carry the same Producer and request id.
+    // Both requests for append 2 have the same Producer and request id.
     assert_eq!(writes.len(), 2);
     assert_eq!(writes[0], writes[1]);
 
@@ -286,7 +286,7 @@ async fn drive_five_appends(
 
 // Workflow code sends appends to two Streams in one activation without a Store name, so they go to
 // the runtime registered under the empty name, and each Stream receives its Records in command
-// order. A replay Worker with no Stream runtime then replays the server's History: it delivers the
+// order. A replay Worker with no Stream runtime then replays the server's History. It delivers the
 // same results in the same activations without a Store, and fails changed Workflow code as
 // nondeterministic.
 #[tokio::test]

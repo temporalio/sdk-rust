@@ -2,8 +2,8 @@
 //!
 //! [`WorkflowStreamState`] holds the state machine of each append, and decides which append to a
 //! Stream starts next, which activation delivers each result, and what each activation's marker
-//! records. It does no I/O: the Worker's [`StreamManager`](super::StreamManager) runs the Store
-//! calls it requests.
+//! records. It does no I/O. The Worker's [`StreamManager`](super::StreamManager) runs the Store
+//! calls that it requests.
 //!
 //! # Order
 //!
@@ -25,8 +25,8 @@
 //! hasn't issued yet waits for that command. Once replay is over, every append whose result isn't
 //! in History goes live, in `seq` order.
 //!
-//! The live appends of a cached run can't take a result recorded by another attempt or Worker:
-//! they wait for their own Store calls, and only replaying appends take results from History. So
+//! The live appends of a cached run can't take a result recorded by another attempt or Worker.
+//! They wait for their own Store calls, and only replaying appends take results from History. So
 //! when another attempt or Worker completes a Workflow Task of the run and records a Stream marker,
 //! the run is evicted and its replacement replays from History.
 
@@ -161,7 +161,7 @@ impl WorkflowStreamState {
         self.start_heads();
     }
 
-    /// Handles a new `AppendToStream` command. A `held` append can't start a Store call: during
+    /// Handles a new `AppendToStream` command. A `held` append can't start a Store call. During
     /// replay it waits for its result from History or for replay to end, and on a replay Worker it
     /// never runs.
     pub(crate) fn append(
