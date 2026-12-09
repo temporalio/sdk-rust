@@ -15,7 +15,7 @@ use crate::{
             WFT_HEARTBEAT_TIMEOUT_FRACTION, WFTReportStatus, WftFailureKind, WorkflowTaskInfo,
             history_update::HistoryPaginator,
             machines::WorkflowMachines,
-            streams::{RunStreams, Streams, is_stream_marker},
+            streams::{RunStreams, StreamRequest, Streams, is_stream_marker},
         },
     },
 };
@@ -847,16 +847,31 @@ impl ManagedRun {
             let mut new_local_acts = self.wfm.drain_queued_local_activities();
             self.stamp_dispatching_task(&mut new_local_acts);
             self.sink_la_requests(new_local_acts)?;
-            self.dispatch_store_requests();
+            let (runs, stops): (Vec<_>, Vec<_>) = self
+                .wfm
+                .machines
+                .drain_store_requests()
+                .into_iter()
+                .partition(|request| matches!(request, StreamRequest::Run(_)));
+            self.stream_manager.dispatch(stops);
 
-            if self.wfm.machines.outstanding_local_work() == 0 {
+            // A Stream call is still waiting out a Store outage at the heartbeat, so fail the
+            // Workflow Task. See the `streams::manager` docs for why it doesn't complete. The calls
+            // that this completion queued must not start. The retry sends them as a new attempt, so
+            // the Store would write their Records twice. The failure evicts the run, so no append
+            // waits for a dropped call.
+            let outstanding = self.wfm.machines.outstanding_local_work() > 0;
+            if heartbeat_timeout_pending
+                && outstanding
+                && let Some(outage) = self.stream_manager.outage()
+            {
+                return Err(WFMachinesError::Stream(outage));
+            }
+            self.stream_manager.dispatch(runs);
+
+            if !outstanding {
                 Ok(None)
             } else {
-                // A Stream call is still waiting out a Store outage at the heartbeat, so fail the
-                // Workflow Task. See the `streams::manager` docs for why it doesn't complete.
-                if heartbeat_timeout_pending && let Some(outage) = self.stream_manager.outage() {
-                    return Err(WFMachinesError::Stream(outage));
-                }
                 let wft_timeout: Duration = self
                     .wfm
                     .machines

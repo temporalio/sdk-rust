@@ -1218,6 +1218,43 @@ async fn a_call_in_an_outage_fails_its_task_at_the_heartbeat(#[case] outage: Out
     run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
+// The heartbeat comes while Workflow code holds an activation and append 2 waits out an outage on
+// Stream "a". So the completion of that activation fails the Workflow Task. Append 3 in that
+// completion must not reach the Store. The retry writes it as a new attempt with a new request id,
+// so the Stream would get its Records twice.
+#[tokio::test]
+async fn a_completion_that_fails_at_the_heartbeat_starts_no_store_call() {
+    let store = store(&["a", "b", "c"]).await;
+    store.hold_stream("a");
+    let mut opts = StartOpts::new(&store);
+    opts.fails = 1;
+    opts.configure = fast_tries;
+    let run = start(history(Duration::from_secs(1)), opts);
+    let init = run.worker.poll_workflow_activation().await.unwrap();
+    respond(&run.worker, &init, |_| vec![append(1, "c"), append(2, "a")]).await;
+    let resolved = run.worker.poll_workflow_activation().await.unwrap();
+    assert!(resolves_append(&resolved, 1), "{resolved:?}");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    respond(&run.worker, &resolved, |_| vec![append(3, "b")]).await;
+    let driven = tokio::time::timeout(Duration::from_secs(30), run.drive(|_| vec![])).await;
+    assert!(driven.expect("The run was never evicted").is_empty());
+    let message = format!(
+        "StreamStoreUnavailable: append of Stream \"a\" on Store \"{STORE}\": \
+         stream_store_unavailable: The Store gave no answer in 50ms"
+    );
+    let failed = run.failed.lock().clone();
+    assert_eq!(
+        failed,
+        [(
+            WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure,
+            message
+        )]
+    );
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    assert_eq!(store.records("b"), []);
+    assert_eq!(calls_at(&store), ["a", "c"]);
+}
+
 #[tokio::test]
 async fn the_answer_of_a_query_completes_a_task_that_a_running_append_keeps_open() {
     let store = store(&["s"]).await;
