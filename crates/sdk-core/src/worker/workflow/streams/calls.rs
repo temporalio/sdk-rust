@@ -43,7 +43,7 @@ use std::{
     fmt,
 };
 use temporalio_common::protos::coresdk::{
-    external_data::{StreamAppendMarkerData, StreamAppendOrigin, StreamAppendResult},
+    external_data::{StreamAppendMarkerData, StreamAppendResult},
     workflow_activation::workflow_activation_job,
     workflow_commands::AppendToStream,
 };
@@ -179,14 +179,9 @@ impl WorkflowStreamState {
         } = command;
         // A repeated seq would give two appends one request id, and a Store would treat the
         // second as a resend of the first.
-        if seq == 0 {
-            return Err(WFMachinesError::Fatal(
-                "Stream append has seq 0, and a seq starts at 1".to_string(),
-            ));
-        }
         if seq <= self.last_append {
             return Err(WFMachinesError::Fatal(format!(
-                "Stream append {seq} came after append {}",
+                "Stream append has seq {seq}, and it must be greater than {}",
                 self.last_append
             )));
         }
@@ -415,16 +410,6 @@ impl WorkflowStreamState {
         (!self.marker.appends.is_empty()).then(|| std::mem::take(&mut self.marker))
     }
 
-    /// The current Workflow Task as an origin, if Workflow code is still waiting for the result
-    /// of an append that started in it.
-    fn pending_origin(&self) -> Option<StreamAppendOrigin> {
-        let task = self.task.task()?;
-        self.appends
-            .values()
-            .any(|append| !append.is_delivered() && append.origin() == Some(task))
-            .then(|| task.into())
-    }
-
     /// Returns the marker with no results that a Workflow Task completion needs while a live
     /// append is unfinished, in two cases:
     ///
@@ -437,7 +422,11 @@ impl WorkflowStreamState {
         if self.done.is_empty() && self.outstanding() == 0 {
             return None;
         }
-        let pending_origin = self.pending_origin();
+        let started_here = |task: &WorkflowTask| {
+            let mut appends = self.appends.values();
+            appends.any(|append| !append.is_delivered() && append.origin() == Some(*task))
+        };
+        let pending_origin = self.task.task().filter(started_here).map(Into::into);
         if self.marked && pending_origin.is_none() {
             return None;
         }

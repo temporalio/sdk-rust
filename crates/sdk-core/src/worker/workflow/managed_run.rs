@@ -1523,7 +1523,7 @@ impl ManagedRun {
     /// answer could start a queued one. The retry sends them again as a new attempt, so the Store
     /// would write their Records twice.
     fn stop_stream_work(&mut self) {
-        self.wfm.machines.abandon_stale_stream_work();
+        self.wfm.machines.abandon_stream_work();
         self.stream_manager.cancel();
     }
 

@@ -16,7 +16,7 @@ use temporalio_common::protos::{
         workflow_activation::{ResolveStreamAppend, StreamAppended, resolve_stream_append},
     },
     temporal::api::{
-        common::v1::{Payload, Payloads},
+        common::v1::Payloads,
         history::v1::{HistoryEvent, MarkerRecordedEventAttributes, history_event},
     },
 };
@@ -51,15 +51,12 @@ pub(crate) fn append_job(entry: &StreamAppendResult) -> ResolveStreamAppend {
     }
 }
 
-/// Marker data contains no maps, so serializing can't fail.
-fn json(value: &impl Serialize) -> Payload {
-    value
-        .as_json_payload()
-        .expect("The data of a Stream marker has a JSON form")
-}
-
 pub(crate) fn marker_details(data: &impl Serialize) -> HashMap<String, Payloads> {
-    HashMap::from([(MARKER_DATA_KEY.to_string(), json(data).into())])
+    // Marker data contains no maps, so serializing can't fail.
+    let data = data
+        .as_json_payload()
+        .expect("The data of a Stream marker has a JSON form");
+    HashMap::from([(MARKER_DATA_KEY.to_string(), data.into())])
 }
 
 pub(crate) fn is_stream_marker(event: &HistoryEvent) -> bool {
@@ -233,8 +230,7 @@ mod tests {
                 "seq": 99, "stream_id": "s", "store": "mem", "activation_index": 0,
                 "activation_sub_index": 0, "result": result,
             });
-            let data = json(&json!({"appends": [entry]}));
-            let details = HashMap::from([("data".to_string(), data.into())]);
+            let details = marker_details(&json!({"appends": [entry]}));
             match peeked_marker(&event(details)) {
                 Some(Err(WFMachinesError::Fatal(message))) => message,
                 other => panic!("expected a fatal marker error, got {other:?}"),

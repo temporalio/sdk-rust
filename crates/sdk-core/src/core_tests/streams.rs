@@ -849,8 +849,8 @@ async fn a_recorded_result_that_workflow_code_does_not_take_is_a_nondeterminism_
 // that the Worker has no runtime for, fails the Workflow Task, and none of that task's appends
 // reach the Store.
 #[rstest::rstest]
-#[case::seq_zero(vec![append(0, "s")], "Stream append has seq 0")]
-#[case::seq_twice(vec![append(1, "s"), append(1, "s")], "Stream append 1 came after append 1")]
+#[case::seq_zero(vec![append(0, "s")], "seq 0, and it must be greater than 0")]
+#[case::seq_twice(vec![append(1, "s"), append(1, "s")], "seq 1, and it must be greater than 1")]
 #[case::no_stream_id(vec![append(1, "")], "Stream append 1 is invalid")]
 #[case::no_runtime(vec![append_to(1, "s", "other")], "no Stream runtime for the Store `other`")]
 #[tokio::test]

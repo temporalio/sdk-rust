@@ -544,9 +544,10 @@ impl WorkflowMachines {
         self.streams.take_requests()
     }
 
-    /// A stale or broken run cannot continue from its live append state. Its caller cancels the
-    /// Store I/O for the whole run, so no queued request should reach the Stream manager.
-    pub(crate) fn abandon_stale_stream_work(&mut self) {
+    /// A stale or broken run, or one whose Workflow Task failed, cannot continue from its live
+    /// append state. Its caller cancels the Store I/O for the whole run, so no queued request
+    /// should reach the Stream manager.
+    pub(crate) fn abandon_stream_work(&mut self) {
         self.streams.stop();
         self.streams.take_requests();
     }

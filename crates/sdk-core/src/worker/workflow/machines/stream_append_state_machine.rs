@@ -246,8 +246,19 @@ impl Queued {
         let origin = data
             .origin
             .expect("A dispatched append has a Workflow Task");
-        let producer = producer(&run, origin);
-        let request_id = request_id(&run.run_id, &producer, data.seq);
+        let run_id = run.run_id.clone();
+        let producer = Producer {
+            kind: Some(Kind::Workflow(WorkflowProducer {
+                workflow_task_id: origin.workflow_task_id,
+                attempt: Some(origin.attempt),
+                ..run
+            })),
+        };
+        let attempt: String = attempt_key(producer.kind.as_ref())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let request_id = format!("{run_id}/{attempt}/{}", data.seq);
         let request = AppendRecordsRequest {
             stream_ref: Some(data.stream.clone()),
             producer: Some(producer),
@@ -518,25 +529,6 @@ fn live_task(
     })?;
     runtimes.check_store(&data.stream)?;
     Ok(LiveTask { task })
-}
-
-/// The Producer of an append by `run` that started in `task`.
-pub(crate) fn producer(run: &WorkflowProducer, task: WorkflowTask) -> Producer {
-    Producer {
-        kind: Some(Kind::Workflow(WorkflowProducer {
-            workflow_task_id: task.workflow_task_id,
-            attempt: Some(task.attempt),
-            ..run.clone()
-        })),
-    }
-}
-
-fn request_id(run_id: &str, producer: &Producer, seq: u32) -> String {
-    let key: String = attempt_key(producer.kind.as_ref())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    format!("{run_id}/{key}/{seq}")
 }
 
 #[cfg(test)]
