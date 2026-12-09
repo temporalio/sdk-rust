@@ -676,6 +676,8 @@ impl ManagedRun {
         let rur = if is_no_report_query_fail {
             None
         } else {
+            // Core evicts the run only after it reports the failure.
+            self.stop_stream_work();
             // Blow up any cached data associated with the workflow
             self.request_eviction(RequestEvictMsg {
                 run_id: self.run_id().to_string(),
@@ -1078,8 +1080,7 @@ impl ManagedRun {
         // A run with a legacy query must still answer it before eviction, and a broken run
         // wouldn't hand the query to lang.
         if !self.pending_work_is_legacy_query() {
-            self.wfm.machines.abandon_stale_stream_work();
-            self.stream_manager.cancel();
+            self.stop_stream_work();
             // If the run went on, the machines would fail its Workflow Task at the recorded Stream
             // results.
             self.am_broken = true;
@@ -1280,11 +1281,9 @@ impl ManagedRun {
             }
             Err(fail) => {
                 self.am_broken = true;
-                // The error evicts the run, but only after Core reports it. Until then an answer
-                // could start a queued Store call, and the Store would write its Records again
-                // when the retry sends it as a new attempt.
-                self.wfm.machines.abandon_stale_stream_work();
-                self.stream_manager.cancel();
+                // A broken run never goes on, but Core evicts it only after it reports the error,
+                // and a legacy query's auto-fail keeps it cached.
+                self.stop_stream_work();
 
                 if let Some(resp_chan) = fail.complete_resp_chan {
                     // Automatically fail the workflow task in the event we couldn't update machines
@@ -1517,6 +1516,15 @@ impl ManagedRun {
                 .notify_of_local_result(LocalResolution::LocalActivity(resolution))?;
         }
         Ok(())
+    }
+
+    /// Stops the run's Stream work and cancels its Store calls, for a run that is broken or about
+    /// to be evicted. Until Core drops the run, a running Store call could still write, and an
+    /// answer could start a queued one. The retry sends them again as a new attempt, so the Store
+    /// would write their Records twice.
+    fn stop_stream_work(&mut self) {
+        self.wfm.machines.abandon_stale_stream_work();
+        self.stream_manager.cancel();
     }
 
     fn dispatch_store_requests(&mut self) {

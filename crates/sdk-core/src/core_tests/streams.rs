@@ -1334,6 +1334,45 @@ async fn a_failed_completion_starts_no_queued_append_when_the_store_answers() {
     assert_eq!(store.records("a"), []);
 }
 
+// Append 2 runs on Stream "a" and append 3 waits behind it when lang fails the Workflow Task. The
+// Store answers append 2 while Core reports the failure. That answer must not start append 3 as the
+// failing attempt, or the retry would write its Records again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_completion_that_lang_fails_starts_no_queued_append_when_the_store_answers() {
+    let store = store(&["a", "c"]).await;
+    store.hold_stream("a");
+    let mut opts = StartOpts::new(&store);
+    opts.fails = 1;
+    opts.configure = long_try_deadline;
+    opts.on_fail = |store| {
+        store.release_stream("a");
+        wait_for_records(store, "a", 2);
+    };
+    let run = start(history(Duration::from_secs(60)), opts);
+    let init = run.worker.poll_workflow_activation().await.unwrap();
+    let first: Workflow = |_| vec![append(1, "c"), append(2, "a"), append(3, "a")];
+    respond(&run.worker, &init, first).await;
+    let resolved = run.worker.poll_workflow_activation().await.unwrap();
+    assert!(resolves_append(&resolved, 1), "{resolved:?}");
+    let failed = WorkflowActivationCompletion::fail(resolved.run_id, "boom".into(), None);
+    run.worker
+        .complete_workflow_activation(failed)
+        .await
+        .unwrap();
+    let driven = tokio::time::timeout(Duration::from_secs(30), run.drive(|_| vec![])).await;
+    assert!(driven.expect("The run was never evicted").is_empty());
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    let requests = store.requests();
+    // A request id ends in the append's seq.
+    assert!(
+        !requests
+            .iter()
+            .any(|request| matches!(request, Request::Append(_, id) if id.ends_with("/3"))),
+        "{requests:?}"
+    );
+    assert_eq!(store.records("a"), []);
+}
+
 /// Blocks for up to 200ms until Stream `id` has `count` Records, for use in `StartOpts::on_fail`.
 fn wait_for_records(store: &MemoryStore, id: &str, count: usize) {
     let deadline = Instant::now() + Duration::from_millis(200);
