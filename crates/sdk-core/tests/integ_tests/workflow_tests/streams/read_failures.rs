@@ -1,19 +1,26 @@
 //! Workflow Stream reads against a dev server that fail their Workflow Task, which the server
 //! retries, or that the read time ends.
 
-use super::{HEARTBEAT_TASK_TIMEOUT, STORE, append, complete, store};
+use super::{HEARTBEAT_TASK_TIMEOUT, STORE, append, complete, replay, store};
 use crate::common::CoreWfStarter;
 use std::time::Duration;
-use temporalio_common::protos::{
-    coresdk::{
-        workflow_activation::{resolve_stream_read, workflow_activation_job::Variant as Job},
-        workflow_commands::{ReadStream, workflow_command::Variant as Command},
-        workflow_completion::WorkflowActivationCompletion,
-    },
-    temporal::api::{
-        common::v1::Payload,
-        enums::v1::WorkflowTaskFailedCause,
-        history::v1::{History, history_event::Attributes},
+use temporalio_client::{UntypedSignal, UntypedWorkflow, WorkflowSignalOptions};
+use temporalio_common::{
+    data_converters::RawValue,
+    protos::{
+        coresdk::{
+            workflow_activation::{
+                WorkflowActivation, remove_from_cache::EvictionReason, resolve_stream_read,
+                workflow_activation_job::Variant as Job,
+            },
+            workflow_commands::{ReadStream, workflow_command::Variant as Command},
+            workflow_completion::WorkflowActivationCompletion,
+        },
+        temporal::api::{
+            common::v1::Payload,
+            enums::v1::{EventType, WorkflowTaskFailedCause},
+            history::v1::{History, history_event::Attributes},
+        },
     },
 };
 use temporalio_sdk_core::test_help::stream_store::{MemoryStore, Op};
@@ -231,6 +238,79 @@ async fn a_read_waits_on_the_store_only_within_its_read_time() {
         panic!("{waits:?}");
     };
     assert!(!wait.is_zero() && wait < read_time, "{wait:?}");
+}
+
+// History can end in a Workflow Task that never completed, as it does while Workflow code holds
+// the task's activation. The machines treat that task as live, but a replay Worker must still not
+// call the Store for its reads and appends. The eviction at the end of the replay could cancel such
+// a call before it reaches the Store, so the test also checks that no Stream result reaches
+// Workflow code.
+#[tokio::test]
+async fn a_replay_worker_makes_no_store_call_in_a_task_that_never_completed() {
+    let (store, runtimes) = store().await;
+    let mut starter = CoreWfStarter::new("a_replay_worker_makes_no_store_call");
+    let core = starter.get_core_worker().await;
+    let run_id = starter.start_wf().await;
+    let handle = starter
+        .get_core_client()
+        .await
+        .get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
+    let respond = |commands: Vec<Command>| {
+        let completion = WorkflowActivationCompletion::from_cmds(run_id.clone(), commands);
+        core.complete_workflow_activation(completion)
+    };
+    let drive = async {
+        core.poll_workflow_activation().await.unwrap();
+        respond(vec![]).await.unwrap();
+        let options = WorkflowSignalOptions::default();
+        handle
+            .signal(UntypedSignal::new("go"), RawValue::empty(), options)
+            .await
+            .unwrap();
+        let signaled = core.poll_workflow_activation().await.unwrap();
+        let history = starter.get_history().await;
+        respond(vec![complete()]).await.unwrap();
+        (signaled, history)
+    };
+    let (signaled, history) = tokio::time::timeout(Duration::from_secs(20), drive)
+        .await
+        .unwrap();
+    assert!(
+        matches!(signaled.jobs[..], [ref job] if matches!(job.variant, Some(Job::SignalWorkflow(_)))),
+        "{signaled:?}"
+    );
+    let last = history.events.last().map(|event| event.event_type());
+    assert_eq!(last, Some(EventType::WorkflowTaskStarted));
+
+    let workflow = |activation: &WorkflowActivation| match activation.jobs[0].variant {
+        Some(Job::SignalWorkflow(_)) => {
+            vec![read(1, "s", &[], Duration::ZERO), append(1, "s", STORE)]
+        }
+        _ => vec![],
+    };
+    let replay = replay(&history, Some(runtimes), workflow);
+    let (activations, eviction) = tokio::time::timeout(Duration::from_secs(20), replay)
+        .await
+        .unwrap();
+    let jobs: Vec<Vec<String>> = activations
+        .iter()
+        .map(|activation| {
+            let jobs = activation
+                .jobs
+                .iter()
+                .filter_map(|job| job.variant.as_ref());
+            jobs.map(|job| format!("{job:?}").split('(').next().unwrap().to_string())
+                .collect()
+        })
+        .collect();
+    assert_eq!(jobs, [["InitializeWorkflow"], ["SignalWorkflow"]]);
+    assert_eq!(
+        eviction.reason(),
+        EvictionReason::LangRequested,
+        "{eviction:?}"
+    );
+    let requests = store.requests();
+    assert!(requests.is_empty(), "{requests:?}");
 }
 
 // Read 1 has no wait, and the Store holds its first try past the read time, so the read asks the

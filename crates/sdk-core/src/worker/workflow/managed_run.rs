@@ -2385,8 +2385,8 @@ mod tests {
                     ResolveActivity, WorkflowActivation, workflow_activation_job::Variant,
                 },
                 workflow_commands::{
-                    ActivityCancellationType, ReadStream, RequestCancelActivity,
-                    RequestCancelLocalActivity, UpdateResponse, update_response, workflow_command,
+                    ActivityCancellationType, RequestCancelActivity, RequestCancelLocalActivity,
+                    UpdateResponse, update_response, workflow_command,
                 },
             },
             temporal::api::{
@@ -2398,7 +2398,6 @@ mod tests {
                 workflowservice::v1::get_system_info_response::Capabilities,
             },
         };
-        use temporalio_streams::proto::sdk::StreamRef;
 
         #[derive(Clone, Copy, Debug)]
         enum Activity {
@@ -2529,8 +2528,8 @@ mod tests {
         }
 
         // A History can end in events that no Workflow Task completes, and the machines treat
-        // them as live. A replay Worker must not queue any Local Activity or Stream call for them.
-        // The test checks the run's requests, because a replay Worker drops them anyway.
+        // them as live. A replay Worker must not queue any Local Activity for them. The test
+        // checks the run's requests, because a replay Worker drops them anyway.
         #[test]
         fn a_replay_worker_starts_no_local_activity_after_the_last_completed_task() {
             let mut history = TestHistoryBuilder::default();
@@ -2541,24 +2540,9 @@ mod tests {
             config.replay_only = true;
             let mut replay = manager_of(&history, config);
             replay.get_next_activation().unwrap();
-            let read = ReadStream {
-                seq: 1,
-                stream: Some(StreamRef {
-                    id: "s".into(),
-                    store: "mem".into(),
-                }),
-                ..Default::default()
-            };
             let local = FanoutWorkflow::default().schedule(Activity::Work(1));
-            replay
-                .push_commands_and_iterate(vec![
-                    local,
-                    WFCommand::new(WFCommandVariant::ReadStream(read)),
-                ])
-                .unwrap();
+            replay.push_commands_and_iterate(vec![local]).unwrap();
             assert!(replay.drain_queued_local_activities().is_empty());
-            let calls = replay.machines.drain_store_calls(Duration::from_secs(10));
-            assert!(calls.is_empty());
         }
 
         #[test]
