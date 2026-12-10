@@ -57,7 +57,7 @@ use temporalio_common::{
             command::v1::command::Attributes,
             common::v1::Payload,
             enums::v1::{CommandType, WorkflowTaskFailedCause},
-            failure::v1::{Failure, failure::FailureInfo},
+            failure::v1::Failure,
             history::v1::{
                 MarkerRecordedEventAttributes, WorkflowExecutionUpdateAcceptedEventAttributes,
                 WorkflowExecutionUpdateCompletedEventAttributes,
@@ -651,82 +651,6 @@ fn producer(run_id: &str, workflow_task_id: i64, attempt: WorkflowTaskAttempt) -
     }
 }
 
-#[tokio::test]
-async fn an_append_writes_as_its_workflow_task_and_replays_from_its_marker() {
-    let store = store(&["s"]).await;
-    let t = history(Duration::from_secs(60));
-    let run_id = t.get_orig_run_id().to_string();
-    let started_time = t.get_full_history_info().unwrap().events()[2].event_time;
-    let run = start(t, StartOpts::new(&store));
-    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
-        Some(Job::InitializeWorkflow(_)) => vec![append(1, "s")],
-        _ => vec![complete()],
-    };
-    let live = run.drive(workflow).await;
-
-    let records = store.records("s");
-    let attempt = WorkflowTaskAttempt {
-        started_event_id: 3,
-        attempt: 1,
-        started_time,
-    };
-    assert_eq!(records[0].producer, Some(producer(&run_id, 0, attempt)));
-    let bodies: Vec<&[u8]> = records
-        .iter()
-        .map(|record| &record.body.as_ref().unwrap().data[..])
-        .collect();
-    assert_eq!(bodies, [[1]]);
-    let offset = records[0].offset.clone();
-    assert_eq!(live[1], [resolved(1, offset.clone())]);
-    // The marker for the activation that delivers the result precedes that activation's commands.
-    let expected = StreamAppendMarkerData {
-        appends: vec![self::appended(1, "s", offset, 1)],
-    };
-    let sent = &run.sent()[0];
-    assert_eq!(markers(sent), [expected]);
-    let types = [
-        CommandType::RecordMarker,
-        CommandType::CompleteWorkflowExecution,
-    ];
-    assert_eq!(command_types(sent), types);
-    run.worker.drain_pollers_and_shutdown_ref().await;
-    let writes = store.requests().len();
-    assert_eq!(run.replay(workflow).await, live);
-    assert_eq!(store.requests().len(), writes);
-}
-
-// The Store rejects an append to a Stream that nobody created. Workflow code receives the failure
-// as the result of the append, and a replay builds the same failure from the marker.
-#[tokio::test]
-async fn an_append_that_the_store_rejects_resolves_with_a_failure_and_replays() {
-    let store = store(&["s"]).await;
-    let run = start(history(Duration::from_secs(60)), StartOpts::new(&store));
-    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
-        Some(Job::InitializeWorkflow(_)) => vec![append(1, "missing")],
-        _ => vec![complete()],
-    };
-    let live = run.drive(workflow).await;
-    run.worker.drain_pollers_and_shutdown_ref().await;
-    let [Job::ResolveStreamAppend(result)] = &live[1][..] else {
-        panic!("{live:?}");
-    };
-    let Some(resolve_stream_append::Status::Failed(failure)) = &result.status else {
-        panic!("{result:?}");
-    };
-    let Some(FailureInfo::ApplicationFailureInfo(info)) = &failure.failure_info else {
-        panic!("{failure:?}");
-    };
-    assert_eq!(info.r#type, "stream_not_found");
-    let [marker]: [StreamAppendMarkerData; 1] = markers(&run.sent()[0]).try_into().unwrap();
-    let Some(stream_append_result::Result::Failure(recorded)) = &marker.appends[0].result else {
-        panic!("{marker:?}");
-    };
-    assert_eq!(recorded.reason, "STREAM_ERROR_REASON_NOT_FOUND");
-    let requests = store.requests().len();
-    assert_eq!(run.replay(workflow).await, live);
-    assert_eq!(store.requests().len(), requests);
-}
-
 // A History can end in a Workflow Task that never completed. The machines treat that task as
 // live, but a replay Worker must still not call the Store for its appends. The eviction at the end
 // of the replay can cancel a call before it reaches the Store, so the test also checks the
@@ -768,39 +692,6 @@ async fn a_replay_worker_makes_no_store_call_in_a_task_that_never_completed() {
     assert!(!sent.is_empty());
     let markers: Vec<_> = sent.iter().flat_map(markers).collect();
     assert_eq!(markers, [], "{sent:?}");
-    assert!(store.requests().is_empty());
-}
-
-// Replaying Workflow code that doesn't take the result History holds for append 1 must fail as
-// nondeterministic without calling the Store. Stream ids are only unique within a Store, and a
-// command with no Store name uses the runtime registered under the empty name, so the last case
-// is for a different Stream than the one in History.
-#[rstest::rstest]
-#[case::never_makes_the_append(vec![complete()])]
-#[case::ends_before_the_result(vec![append(1, "a"), complete()])]
-#[case::appends_to_another_stream(vec![append(1, "b")])]
-#[case::appends_with_no_store_name(vec![append_to(1, "a", "")])]
-#[tokio::test]
-async fn a_recorded_result_that_workflow_code_does_not_take_is_a_nondeterminism_error(
-    #[case] first_commands: Vec<Command>,
-) {
-    let store = store(&["a"]).await;
-    let mut t = history(Duration::from_secs(60));
-    t.add_workflow_task_completed();
-    let completed = t.current_event_id();
-    let marker = StreamAppendMarkerData {
-        appends: vec![appended(1, "a", vec![1], 1)],
-    };
-    add_stream_marker(&mut t, completed, &marker);
-    t.add_workflow_execution_completed();
-    let mut opts = StartOpts::new(&store);
-    opts.replay = true;
-    let replay = start(t, opts);
-    let mut first_commands = Some(first_commands);
-    let workflow = |_: &WorkflowActivation| first_commands.take().unwrap_or(vec![complete()]);
-    let (_, evicted) = drive_until_evicted(&replay.worker, workflow).await;
-    replay.worker.drain_pollers_and_shutdown_ref().await;
-    assert_eq!(evicted, Some(EvictionReason::Nondeterminism));
     assert!(store.requests().is_empty());
 }
 

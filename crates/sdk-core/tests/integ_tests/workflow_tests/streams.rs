@@ -4,7 +4,7 @@
 
 use crate::common::{CoreWfStarter, init_core_replay_preloaded};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
@@ -40,6 +40,7 @@ use temporalio_common::{
         temporal::api::{
             common::v1::Payload,
             enums::v1::EventType,
+            failure::v1::failure::FailureInfo,
             history::v1::{History, history_event::Attributes},
         },
     },
@@ -52,7 +53,10 @@ use temporalio_sdk_core::{
 use temporalio_streams::{
     StreamRuntime, StreamStore,
     attempt::{ATTEMPT_KEY_LEN, attempt_key, producer_key},
-    proto::{CreateStreamRequest, producer::Kind as ProducerKind, sdk::StreamRef},
+    proto::{
+        CreateStreamRequest, Producer, WorkflowProducer, WorkflowTaskAttempt,
+        producer::Kind as ProducerKind, sdk::StreamRef,
+    },
     record::StoreLimits,
 };
 use tokio::sync::Notify;
@@ -239,14 +243,23 @@ async fn workflow_task_producers_survive_eviction_and_replace_only_failed_attemp
     assert_eq!(count_of(&history, EventType::WorkflowTaskFailed), 1);
 }
 
+/// Returns the command for append `seq` to Stream `id` in Store `store`, with a single Record whose
+/// body is the seq.
+fn append_to(seq: u32, id: &str, store: &str) -> Command {
+    AppendToStream {
+        seq,
+        stream: Some(StreamRef {
+            id: id.to_string(),
+            store: store.to_string(),
+        }),
+        bodies: vec![Payload::from(seq.to_be_bytes().to_vec())],
+    }
+    .into()
+}
+
 /// The Workflow for [`appends_keep_their_order_and_replay_with_no_store`]. Its first activation
-/// sends five appends with no Store name, each to the Stream `stream_of` picks for its seq, and it
-/// completes once `seen` counts all five results.
-fn five_appends(
-    activation: &WorkflowActivation,
-    seen: &mut u32,
-    stream_of: fn(u32) -> &'static str,
-) -> Vec<Command> {
+/// sends `init`, and it completes once `seen` counts six append results.
+fn six_appends(activation: &WorkflowActivation, seen: &mut u32, init: &[Command]) -> Vec<Command> {
     let mut commands = vec![];
     for job in activation
         .jobs
@@ -254,22 +267,12 @@ fn five_appends(
         .filter_map(|job| job.variant.as_ref())
     {
         match job {
-            Job::InitializeWorkflow(_) => commands.extend((1..=5).map(|seq| -> Command {
-                AppendToStream {
-                    seq,
-                    stream: Some(StreamRef {
-                        id: stream_of(seq).to_string(),
-                        store: String::new(),
-                    }),
-                    bodies: vec![Payload::from(seq.to_be_bytes().to_vec())],
-                }
-                .into()
-            })),
+            Job::InitializeWorkflow(_) => commands.extend_from_slice(init),
             Job::ResolveStreamAppend(_) => *seen += 1,
             other => panic!("unexpected job {other:?}"),
         }
     }
-    if *seen == 5 {
+    if *seen == 6 {
         commands.push(complete());
     }
     commands
@@ -284,11 +287,11 @@ fn append_results(activation: &WorkflowActivation) -> Vec<ResolveStreamAppend> {
     .collect()
 }
 
-/// Runs [`five_appends`] on `worker` until the run is evicted or the Worker shuts down. Returns
+/// Runs [`six_appends`] on `worker` until the run is evicted or the Worker shuts down. Returns
 /// each activation's append results and the eviction reason, if any.
-async fn drive_five_appends(
+async fn drive_six_appends(
     worker: &Worker,
-    stream_of: fn(u32) -> &'static str,
+    init: &[Command],
 ) -> (Vec<Vec<ResolveStreamAppend>>, Option<EvictionReason>) {
     let (mut seen, mut results) = (0, vec![]);
     while let Ok(activation) = worker.poll_workflow_activation().await {
@@ -301,7 +304,7 @@ async fn drive_five_appends(
             return (results, Some(eviction.reason()));
         }
         results.push(append_results(&activation));
-        let commands = five_appends(&activation, &mut seen, stream_of);
+        let commands = six_appends(&activation, &mut seen, init);
         let completion = WorkflowActivationCompletion::from_cmds(run_id, commands);
         worker
             .complete_workflow_activation(completion)
@@ -311,11 +314,12 @@ async fn drive_five_appends(
     (results, None)
 }
 
-// Workflow code sends appends to two Streams in one activation without a Store name, so they go to
-// the runtime registered under the empty name, and each Stream receives its Records in command
-// order. A replay Worker with no Stream runtime then replays the server's History. It delivers the
-// same results in the same activations without a Store, and fails changed Workflow code as
-// nondeterministic.
+// Workflow code sends appends to three Streams in one activation without a Store name, so they go
+// to the runtime registered under the empty name. Each Stream receives its Records in command
+// order, with the Producer of the Workflow Task as the server recorded it, and the append to a
+// Stream that nobody created resolves with the Store's failure. A replay Worker with no Stream
+// runtime then replays the server's History. It delivers the same results in the same activations
+// from the Stream markers, and fails changed Workflow code as nondeterministic.
 #[tokio::test]
 async fn appends_keep_their_order_and_replay_with_no_store() {
     let store = Arc::new(MemoryStore::default());
@@ -331,13 +335,19 @@ async fn appends_keep_their_order_and_replay_with_no_store() {
     let mut starter = CoreWfStarter::new("stream_append_order");
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
     let core = starter.get_core_worker().await;
-    starter.start_wf().await;
-    let alternating = |seq: u32| if seq % 2 == 1 { "s" } else { "t" };
-    let drive = drive_five_appends(&core, alternating);
+    let run_id = starter.start_wf().await;
+    let stream_of = |seq: u32| match seq {
+        6 => "missing",
+        _ if seq % 2 == 1 => "s",
+        _ => "t",
+    };
+    let init: Vec<_> = (1..=6)
+        .map(|seq| append_to(seq, stream_of(seq), ""))
+        .collect();
+    let drive = drive_six_appends(&core, &init);
     let (live, _) = tokio::time::timeout(Duration::from_secs(60), drive)
         .await
         .unwrap();
-    assert_eq!(live.iter().map(Vec::len).sum::<usize>(), 5, "{live:?}");
 
     let seqs = |id: &str| -> Vec<Vec<u8>> {
         let records = store.records(id).into_iter();
@@ -346,24 +356,116 @@ async fn appends_keep_their_order_and_replay_with_no_store() {
     let body = |seq: u32| seq.to_be_bytes().to_vec();
     assert_eq!(seqs("s"), [body(1), body(3), body(5)]);
     assert_eq!(seqs("t"), [body(2), body(4)]);
+    let records = [store.records("s"), store.records("t")].concat();
+    let offset_of = |seq: u32| {
+        let mut records = records.iter();
+        let record = records.find(|record| record.body.as_ref().unwrap().data == body(seq));
+        record.map(|record| &record.offset)
+    };
+    let results = live.concat();
+    assert_eq!(results.len(), 6, "{live:?}");
+    for result in &results {
+        match &result.status {
+            Some(resolve_stream_append::Status::Appended(offsets)) => {
+                let offset = offset_of(result.seq);
+                assert_eq!(Some(&offsets.first_offset), offset, "{result:?}");
+                assert_eq!(Some(&offsets.last_offset), offset, "{result:?}");
+            }
+            Some(resolve_stream_append::Status::Failed(failure)) => {
+                assert_eq!(result.seq, 6);
+                let Some(FailureInfo::ApplicationFailureInfo(info)) = &failure.failure_info else {
+                    panic!("{failure:?}");
+                };
+                assert_eq!(info.r#type, "stream_not_found");
+                assert!(info.non_retryable);
+            }
+            None => panic!("{result:?}"),
+        }
+    }
 
+    // Every append went out in the run's first Workflow Task, so each Record has the Producer of
+    // that task as the server recorded it.
     let history = starter.get_history().await;
-    let replay = |stream_of| {
+    let Some(Attributes::WorkflowTaskScheduledEventAttributes(scheduled)) =
+        &history.events[1].attributes
+    else {
+        panic!("{history:?}");
+    };
+    let started = &history.events[2];
+    let producer = Producer {
+        kind: Some(ProducerKind::Workflow(WorkflowProducer {
+            namespace: core.get_config().namespace.clone(),
+            workflow_id: starter.get_wf_id().to_string(),
+            run_id,
+            // No Workflow Task completed before the first one.
+            workflow_task_id: 0,
+            attempt: Some(WorkflowTaskAttempt {
+                started_event_id: started.event_id,
+                attempt: scheduled.attempt,
+                started_time: started.event_time,
+            }),
+        })),
+    };
+    for record in &records {
+        assert_eq!(record.producer.as_ref(), Some(&producer));
+    }
+    // Each activation that delivers results records them in a Stream marker, with the index of the
+    // activation in its Workflow Task. The marker goes before the activation's commands, so the
+    // completion of the Workflow comes after every marker.
+    let events: Vec<(EventType, BTreeSet<(u32, u64)>)> = history
+        .events
+        .iter()
+        .map(|event| match &event.attributes {
+            Some(Attributes::MarkerRecordedEventAttributes(marker)) => {
+                let data = &marker.details["data"].payloads[0];
+                let data = StreamAppendMarkerData::from_json_payload(data).unwrap();
+                let entries = data.appends.iter();
+                let entries = entries.map(|entry| (entry.seq, entry.activation_index));
+                (event.event_type(), entries.collect())
+            }
+            _ => (event.event_type(), BTreeSet::new()),
+        })
+        .collect();
+    let mut expected = vec![
+        (EventType::WorkflowExecutionStarted, BTreeSet::new()),
+        (EventType::WorkflowTaskScheduled, BTreeSet::new()),
+        (EventType::WorkflowTaskStarted, BTreeSet::new()),
+        (EventType::WorkflowTaskCompleted, BTreeSet::new()),
+    ];
+    for (index, results) in live.iter().enumerate().skip(1) {
+        let entries = results.iter().map(|result| (result.seq, index as u64));
+        expected.push((EventType::MarkerRecorded, entries.collect()));
+    }
+    expected.push((EventType::WorkflowExecutionCompleted, BTreeSet::new()));
+    assert_eq!(events, expected);
+
+    let replay = |init: Vec<Command>| {
         let history = HistoryForReplay::new(history.clone(), "fake".to_owned());
         async move {
             let worker = init_core_replay_preloaded("stream_append_order_replay", [history]);
-            let replay = drive_five_appends(&worker, stream_of);
+            let replay = drive_six_appends(&worker, &init);
             tokio::time::timeout(Duration::from_secs(60), replay)
                 .await
                 .unwrap()
         }
     };
-    let (replayed, evicted) = replay(alternating).await;
+    // The replay Worker has no Stream runtime, so a Store call would fail the replay. A replay
+    // that reaches the end of History is evicted as `LangRequested`.
+    let (replayed, evicted) = replay(init.clone()).await;
     assert_eq!(replayed, live);
-    assert_ne!(evicted, Some(EvictionReason::Nondeterminism));
-    // The changed Workflow sends append 3 to the other Stream.
-    let (_, evicted) = replay(|seq| if seq % 2 == 1 && seq != 3 { "s" } else { "t" }).await;
-    assert_eq!(evicted, Some(EvictionReason::Nondeterminism));
+    assert_eq!(evicted, Some(EvictionReason::LangRequested));
+    // Changed Workflow code sends append 3 to Stream `t`, or to Stream `s` of another Store, or
+    // sends no append, or completes before the results.
+    let mut other_stream = init.clone();
+    other_stream[2] = append_to(3, "t", "");
+    let mut other_store = init.clone();
+    other_store[2] = append_to(3, "s", STORE);
+    let mut ends_early = init.clone();
+    ends_early.push(complete());
+    for changed in [other_stream, other_store, vec![complete()], ends_early] {
+        let (_, evicted) = replay(changed.clone()).await;
+        assert_eq!(evicted, Some(EvictionReason::Nondeterminism), "{changed:?}");
+    }
 }
 
 /// The Workflow Task in which Workflow code issues the append.
