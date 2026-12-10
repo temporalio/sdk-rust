@@ -44,13 +44,13 @@
 //!
 //! A Workflow Task can complete while an append is `Queued` or `Writing`, for example at a
 //! heartbeat. On the same Worker the append continues, and its result arrives in a later Workflow
-//! Task. The completion holds a marker with no results that records the task as the append's
-//! `pending_origin`.
+//! Task.
 //!
 //! If another Worker takes over the run, it replays, and its machine for that append waits in
-//! `WaitingResolveFromMarkerLookAhead`, taking its origin from the marker. Once the run is live,
-//! the machine writes as the Producer attempt of that origin, so it sends the same request id as
-//! the first Worker.
+//! `WaitingResolveFromMarkerLookAhead`. Its origin is the replayed Workflow Task in which Workflow
+//! code issued the command, read from that task's events in History. The server writes those events
+//! with the ids, attempt and start time that the first Worker polled, so once the run is live, the
+//! machine writes as the same Producer attempt and sends the same request id as the first Worker.
 
 use super::{OnEventWrapper, StateMachine, TransitionResult, WFMachinesError, fsm};
 use crate::worker::workflow::streams::{
@@ -81,7 +81,7 @@ fsm! {
     shared_state AppendData;
 
     // Core creates the machine in one of these two states.
-    Executing --(Schedule, shared on_schedule) --> Queued;
+    Executing --(Schedule) --> Queued;
     Replaying --(Schedule) --> WaitingResolveFromMarkerLookAhead;
 
     // Live path: the Store call runs, and a marker records its result.
@@ -95,10 +95,9 @@ fsm! {
     RecordedResult --(Deliver(u64), deliver) --> Delivered;
 
     // Replay ends, or an Update-only task's Update is accepted, with no result in History for the
-    // append, so it goes live. It writes as the attempt in its marker's `pending_origin`, if any,
-    // and otherwise as the current Workflow Task.
-    WaitingResolveFromMarkerLookAhead --(StartedNonReplayWFT(LiveTask),
-                                         shared on_started_non_replay_wft) --> Queued;
+    // append, so it goes live.
+    WaitingResolveFromMarkerLookAhead --(StartedNonReplayWFT, on_started_non_replay_wft)
+      --> Queued;
 }
 
 #[derive(Clone)]
@@ -107,7 +106,7 @@ pub(crate) struct AppendData {
     stream: StreamRef,
     /// Workflow Task the append started in. The append writes as this task's Producer attempt,
     /// even when another Worker resends it.
-    origin: Option<WorkflowTask>,
+    origin: WorkflowTask,
 }
 
 /// The Store's answer to an append, and the result's position among its activation's Local
@@ -115,13 +114,6 @@ pub(crate) struct AppendData {
 pub(crate) struct StoreAnswer {
     result: stream_append_result::Result,
     sub_index: u32,
-}
-
-/// The Workflow Task an append goes live in. Only [`live_task`] creates one, after checking that
-/// the append's Store has a runtime.
-#[derive(Clone)]
-pub(crate) struct LiveTask {
-    task: WorkflowTask,
 }
 
 pub(crate) enum AppendCommand {
@@ -136,7 +128,6 @@ pub(crate) enum AppendCommand {
 #[derive(Clone)]
 pub(crate) struct Executing {
     bodies: Vec<Payload>,
-    live: LiveTask,
 }
 
 /// A new append of a replaying run.
@@ -183,19 +174,22 @@ impl From<Replaying> for WaitingResolveFromMarkerLookAhead {
     }
 }
 
-impl Executing {
-    fn on_schedule(self, data: &mut AppendData) -> StreamAppendMachineTransition<Queued> {
-        TransitionResult::ok([], go_live(data, self.live, self.bodies))
+impl From<Executing> for Queued {
+    fn from(executing: Executing) -> Self {
+        Self {
+            bodies: executing.bodies,
+        }
     }
 }
 
 impl WaitingResolveFromMarkerLookAhead {
-    fn on_started_non_replay_wft(
-        self,
-        data: &mut AppendData,
-        live: LiveTask,
-    ) -> StreamAppendMachineTransition<Queued> {
-        TransitionResult::ok([], go_live(data, live, self.bodies))
+    fn on_started_non_replay_wft(self) -> StreamAppendMachineTransition<Queued> {
+        TransitionResult::ok(
+            [],
+            Queued {
+                bodies: self.bodies,
+            },
+        )
     }
 
     fn on_known_result(
@@ -206,22 +200,13 @@ impl WaitingResolveFromMarkerLookAhead {
     }
 }
 
-/// Gives a live append the current Workflow Task as its origin unless it already has one from a
-/// marker.
-fn go_live(data: &mut AppendData, live: LiveTask, bodies: Vec<Payload>) -> Queued {
-    data.origin.get_or_insert(live.task);
-    Queued { bodies }
-}
-
 impl Queued {
     fn start(
         self,
         data: &mut AppendData,
         run: WorkflowProducer,
     ) -> StreamAppendMachineTransition<Writing> {
-        let origin = data
-            .origin
-            .expect("A dispatched append has a Workflow Task");
+        let origin = data.origin;
         let run_id = run.run_id.clone();
         let producer = Producer {
             kind: Some(Kind::Workflow(WorkflowProducer {
@@ -305,13 +290,13 @@ impl StreamAppendMachine {
         task: Option<WorkflowTask>,
         runtimes: &StreamRuntimes,
     ) -> Result<Self, WFMachinesError> {
+        let origin = live_task(seq, &stream, task, runtimes)?;
         let data = AppendData {
             seq,
             stream,
-            origin: None,
+            origin,
         };
-        let live = live_task(&data, task, runtimes)?;
-        let mut machine = Self::from_parts(Executing { bodies, live }.into(), data);
+        let mut machine = Self::from_parts(Executing { bodies }.into(), data);
         machine
             .on_event_mut(StreamAppendMachineEvents::Schedule)
             .expect("A new append can be scheduled");
@@ -319,13 +304,18 @@ impl StreamAppendMachine {
     }
 
     /// Creates the machine for a new command of a run that can't make Store calls, as during a
-    /// replay. It waits until [`Self::peek`] gives it the result from History, or
-    /// [`Self::encountered_non_replay_wft`] makes it live.
-    pub(crate) fn replaying(seq: u32, stream: StreamRef, bodies: Vec<Payload>) -> Self {
+    /// replay, issued in the Workflow Task `origin`. It waits until [`Self::peek`] gives it the
+    /// result from History, or [`Self::encountered_non_replay_wft`] makes it live.
+    pub(crate) fn replaying(
+        seq: u32,
+        stream: StreamRef,
+        bodies: Vec<Payload>,
+        origin: WorkflowTask,
+    ) -> Self {
         let data = AppendData {
             seq,
             stream,
-            origin: None,
+            origin,
         };
         let mut machine = Self::from_parts(Replaying { bodies }.into(), data);
         machine
@@ -336,15 +326,6 @@ impl StreamAppendMachine {
 
     pub(crate) fn stream(&self) -> &StreamRef {
         &self.shared_state.stream
-    }
-
-    pub(crate) fn origin(&self) -> Option<WorkflowTask> {
-        self.shared_state.origin
-    }
-
-    /// Sets the origin Workflow Task recorded by a marker, unless the append already has one.
-    pub(crate) fn restore_origin(&mut self, task: WorkflowTask) {
-        self.shared_state.origin.get_or_insert(task);
     }
 
     /// Makes a replayed append live once replay is over and History has no result for it. Returns
@@ -362,8 +343,9 @@ impl StreamAppendMachine {
         ) {
             return Ok(false);
         }
-        let live = live_task(&self.shared_state, task, runtimes)?;
-        self.on_event_mut(StreamAppendMachineEvents::StartedNonReplayWFT(live))
+        let data = &self.shared_state;
+        live_task(data.seq, &data.stream, task, runtimes)?;
+        self.on_event_mut(StreamAppendMachineEvents::StartedNonReplayWFT)
             .expect("A replayed append with no result can go live");
         Ok(true)
     }
@@ -465,18 +447,18 @@ impl StreamAppendMachine {
 /// Returns an error rather than panicking if `task` is `None`. A run only goes live during a
 /// Workflow Task, so that would be a bug, and it should fail a Workflow Task, not the Worker.
 fn live_task(
-    data: &AppendData,
+    seq: u32,
+    stream: &StreamRef,
     task: Option<WorkflowTask>,
     runtimes: &StreamRuntimes,
-) -> Result<LiveTask, WFMachinesError> {
+) -> Result<WorkflowTask, WFMachinesError> {
     let task = task.ok_or_else(|| {
         WFMachinesError::Fatal(format!(
-            "Stream append {} went live with no Workflow Task",
-            data.seq
+            "Stream append {seq} went live with no Workflow Task"
         ))
     })?;
-    runtimes.check_store(&data.stream)?;
-    Ok(LiveTask { task })
+    runtimes.check_store(stream)?;
+    Ok(task)
 }
 
 #[cfg(test)]

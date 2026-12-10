@@ -55,32 +55,11 @@ message PatchedMarkerData {
 // activation's results. Replay delivers the results from the marker in the same activation.
 //
 // A marker with no results is recorded when a Workflow Task completes while a live append is still
-// waiting for its result, unless the task already has a Stream marker and no append that started
-// in it is still waiting. See `pending_origin`.
+// waiting for its result, unless the task already has a Stream marker. It gives the completion an
+// event, so a replay keeps the task apart from the next one.
 message StreamAppendMarkerData {
   // The results this activation delivers to Workflow code.
   repeated StreamAppendResult appends = 1;
-  // Set when the Workflow Task completes while an append that started in it is still waiting for
-  // its result. If another Worker takes over the run, it resends that append with the same
-  // Producer attempt and request id. If the first write reached the Store and the Store still
-  // remembers that batch, it answers with the original offsets instead of writing the Records
-  // twice.
-  StreamAppendOrigin pending_origin = 2;
-}
-
-// The Workflow Task attempt in which an append started. The fields match the task fields of the
-// `WorkflowProducer` that writes the append.
-message StreamAppendOrigin {
-  // `WorkflowProducer.workflow_task_id`: the started event id of the last completed Workflow
-  // Task, or 0 during the run's first task. All attempts of a task share it, so a retry writes as
-  // the same Producer.
-  int64 workflow_task_id = 1;
-  // The started event id of this attempt.
-  int64 started_event_id = 2;
-  // Starts at 1.
-  int32 attempt = 3;
-  // The start time of this attempt.
-  google.protobuf.Timestamp started_time = 4;
 }
 
 // The result of one append, as given to Workflow code.

@@ -24,11 +24,9 @@ use futures_util::future::{AbortRegistration, Abortable};
 use std::{
     collections::HashMap,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
-use temporalio_common::protos::{
-    coresdk::external_data::StreamAppendOrigin, temporal::api::stream::v1::WorkflowTaskAttempt,
-};
+use temporalio_common::protos::temporal::api::stream::v1::WorkflowTaskAttempt;
 use temporalio_streams::{StreamRuntime, proto::sdk::StreamRef};
 use tokio::{runtime::Handle, sync::mpsc::UnboundedSender};
 use tracing::Span;
@@ -389,26 +387,24 @@ impl From<&WorkflowTaskInfo> for WorkflowTask {
     }
 }
 
-impl From<StreamAppendOrigin> for WorkflowTask {
-    fn from(origin: StreamAppendOrigin) -> Self {
+impl WorkflowTask {
+    /// The task attempt whose started event is `started_event_id`, at `started_time`, after the
+    /// last completed task started at `previous_started_event_id`. The server writes these events
+    /// with the values it gives in the poll of that attempt, so this equals the task built from
+    /// the poll.
+    pub(crate) fn from_history(
+        previous_started_event_id: i64,
+        started_event_id: i64,
+        attempt: i32,
+        started_time: SystemTime,
+    ) -> Self {
         Self {
-            workflow_task_id: origin.workflow_task_id,
+            workflow_task_id: previous_started_event_id,
             attempt: WorkflowTaskAttempt {
-                started_event_id: origin.started_event_id,
-                attempt: origin.attempt,
-                started_time: origin.started_time,
+                started_event_id,
+                attempt,
+                started_time: Some(started_time.into()),
             },
-        }
-    }
-}
-
-impl From<WorkflowTask> for StreamAppendOrigin {
-    fn from(task: WorkflowTask) -> Self {
-        Self {
-            workflow_task_id: task.workflow_task_id,
-            started_event_id: task.attempt.started_event_id,
-            attempt: task.attempt.attempt,
-            started_time: task.attempt.started_time,
         }
     }
 }

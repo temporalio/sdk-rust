@@ -447,9 +447,9 @@ message RequestCancelNexusOperation {
 //     History. An append that started in the failed attempt writes as the retry's attempt, which
 //     sorts after the failed one. Records written by the failed attempt stay in the Stream, and
 //     their Producer attempt tells readers which attempt wrote them.
-//   * Append outlives its Workflow Task: The completion's marker records that task in
-//     `pending_origin`. If the run replays before History has the result, as on another Worker,
-//     the resend writes as that attempt, with the same request id.
+//   * Append outlives its Workflow Task: If the run replays before History has the result, as on
+//     another Worker, the resend writes as the attempt of the Workflow Task that issued the
+//     command, read from History, with the same request id.
 // * Failures: An append the Store rejects resolves with a failure. These fail the Workflow Task
 //   instead:
 //   * An invalid `seq` or `stream`.

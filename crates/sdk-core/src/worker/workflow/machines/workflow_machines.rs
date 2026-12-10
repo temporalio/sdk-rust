@@ -45,7 +45,8 @@ use crate::{
             },
             nondeterminism,
             streams::{
-                PeekedMarker, StreamCall, StreamJob, TaskState, WorkflowStreamState, peeked_marker,
+                PeekedMarker, StreamCall, StreamJob, TaskState, WorkflowStreamState, WorkflowTask,
+                peeked_marker,
             },
         },
     },
@@ -120,6 +121,8 @@ pub(crate) struct WorkflowMachines {
     protocol_msgs: Vec<IncomingProtocolMessage>,
     /// EventId of the last handled WorkflowTaskStarted event
     current_started_event_id: i64,
+    /// The attempt of the last WorkflowTaskScheduled event
+    wft_attempt: i32,
     /// The event id of the next workflow task started event that the machines need to process.
     /// Eventually, this number should reach the started id in the latest history update, but
     /// we must incrementally apply the history while communicating with lang.
@@ -355,6 +358,7 @@ impl WorkflowMachines {
             metrics: basics.metrics,
             // In an ideal world one could say ..Default::default() here and it'd still work.
             current_started_event_id: 0,
+            wft_attempt: 0,
             next_started_event_id: 0,
             last_processed_event: 0,
             workflow_start_time: None,
@@ -1314,7 +1318,6 @@ impl WorkflowMachines {
             let PeekedMarker::Append(data) = data?;
             let front = self.commands.front().map(|c| self.machine(c.machine));
             if data.appends.is_empty() && !matches!(front, Some(Machines::StreamMarkerMachine(_))) {
-                self.streams.replayed_completion_marker(&data);
                 return Ok(EventHandlingOutcome::Normal);
             }
         }
@@ -1382,6 +1385,12 @@ impl WorkflowMachines {
                 }
             }
             Ok(EventType::WorkflowTaskScheduled) => {
+                if let Some(history_event::Attributes::WorkflowTaskScheduledEventAttributes(
+                    attrs,
+                )) = &event_dat.event.attributes
+                {
+                    self.wft_attempt = attrs.attempt;
+                }
                 let wf_task_sm = WorkflowTaskMachine::new(self.next_started_event_id);
                 let key = self.all_machines.insert(wf_task_sm.into());
                 self.submachine_handle_event(key, event_dat)?;
@@ -1655,6 +1664,17 @@ impl WorkflowMachines {
     /// Called when a workflow task started event has triggered. Ensures we are tracking the ID
     /// of the current started event as well as workflow time properly.
     fn task_started(&mut self, task_started_event_id: i64, time: SystemTime) {
+        // A task's started event can trigger this twice: as the last task in History, and again
+        // at its completed event.
+        if task_started_event_id != self.current_started_event_id {
+            self.streams
+                .history_task_started(WorkflowTask::from_history(
+                    self.current_started_event_id,
+                    task_started_event_id,
+                    self.wft_attempt,
+                    time,
+                ));
+        }
         self.current_started_event_id = task_started_event_id;
         self.wft_start_time = Some(time);
         self.set_current_time(time);

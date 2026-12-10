@@ -99,6 +99,9 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     /// cancels its Store calls.
     stopped: bool,
     task: TaskState,
+    /// The Workflow Task whose activations the run is processing, read from History. It's the
+    /// origin of an append that Workflow code issues during replay.
+    history_task: Option<WorkflowTask>,
     /// Maps `seq` to its append, until Workflow code receives its result.
     appends: BTreeMap<u32, StreamAppendMachine>,
     /// Maps (Store name, Stream id) to the live appends to that Stream, in command order. Only the
@@ -135,6 +138,7 @@ impl WorkflowStreamState {
             runtimes,
             stopped: false,
             task: TaskState::NoTask,
+            history_task: None,
             appends: BTreeMap::new(),
             queues: HashMap::new(),
             last_append: 0,
@@ -152,6 +156,11 @@ impl WorkflowStreamState {
         }
         self.task = state;
         self.start_heads();
+    }
+
+    /// Sets the Workflow Task whose activations come next, from its started event in History.
+    pub(crate) fn history_task_started(&mut self, task: WorkflowTask) {
+        self.history_task = Some(task);
     }
 
     /// Handles a new `AppendToStream` command. A `held` append can't start a Store call. During
@@ -186,14 +195,17 @@ impl WorkflowStreamState {
             WFMachinesError::Fatal(format!("Stream {call} is invalid: {}", error.message))
         })?;
         let recorded = self.replay.unmatched_appends.remove(&seq);
-        let append = if let Some(entry) = recorded {
+        let append = if recorded.is_some() || held {
+            let origin = self.history_task.ok_or_else(|| {
+                WFMachinesError::Fatal(format!("Stream {call} came before any Workflow Task"))
+            })?;
+            let mut append = StreamAppendMachine::replaying(seq, stream, bodies, origin);
             // Lookahead found the result before Workflow code issued the command.
-            let mut append = StreamAppendMachine::replaying(seq, stream, bodies);
-            let index = append.peek(entry)?;
-            self.replay.ready.insert((index, call));
+            if let Some(entry) = recorded {
+                let index = append.peek(entry)?;
+                self.replay.ready.insert((index, call));
+            }
             append
-        } else if held {
-            StreamAppendMachine::replaying(seq, stream, bodies)
         } else {
             let append = StreamAppendMachine::executing(
                 seq,
@@ -295,19 +307,6 @@ impl WorkflowStreamState {
         Ok(())
     }
 
-    /// Applies a replayed marker with no results, which replay sends no command for. Its
-    /// `pending_origin`, if any, is the origin of every append that is still waiting.
-    pub(crate) fn replayed_completion_marker(&mut self, data: &StreamAppendMarkerData) {
-        let Some(origin) = data.pending_origin else {
-            return;
-        };
-        let task = WorkflowTask::from(origin);
-        // An append from an earlier Workflow Task already has an origin, and keeps it.
-        for append in self.appends.values_mut() {
-            append.restore_origin(task);
-        }
-    }
-
     /// Once replay is over, makes every append whose result isn't in History live. An append that
     /// started in an earlier Workflow Task keeps that task as its origin.
     pub(crate) fn start_unrecorded_operations(&mut self) -> Result<(), WFMachinesError> {
@@ -360,29 +359,12 @@ impl WorkflowStreamState {
     }
 
     /// Returns the marker with no results that a Workflow Task completion needs while a live
-    /// append is unfinished, in two cases:
-    ///
-    /// * An append started in this task: The marker records the task as that append's origin, so
-    ///   another Worker can resend it as the same request.
-    /// * The task has no Stream marker yet: The marker gives the completion an event. With
-    ///   chunking on, replay can merge a completion that has no event into the next Workflow Task,
-    ///   and would then deliver one of that task's results one activation early.
+    /// append is unfinished and the task has no Stream marker yet. The marker gives the completion
+    /// an event. With chunking on, replay can merge a completion that has no event into the next
+    /// Workflow Task, and would then deliver one of that task's results one activation early.
     pub(crate) fn take_completion_marker(&mut self) -> Option<PeekedMarker> {
-        if self.done.is_empty() && self.outstanding() == 0 {
-            return None;
-        }
-        let started_here = |task: &WorkflowTask| {
-            let mut appends = self.appends.values();
-            appends.any(|append| append.origin() == Some(*task))
-        };
-        let pending_origin = self.task.task().filter(started_here).map(Into::into);
-        if self.marked && pending_origin.is_none() {
-            return None;
-        }
-        Some(PeekedMarker::Append(StreamAppendMarkerData {
-            pending_origin,
-            appends: vec![],
-        }))
+        let unfinished = !self.done.is_empty() || self.outstanding() > 0;
+        (unfinished && !self.marked).then(|| PeekedMarker::Append(Default::default()))
     }
 
     pub(crate) fn is_stopped(&self) -> bool {

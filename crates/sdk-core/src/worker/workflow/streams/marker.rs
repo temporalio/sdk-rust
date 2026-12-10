@@ -141,11 +141,8 @@ fn check<'a>(entries: impl Iterator<Item = Entry<'a>> + Clone) -> Result<(), WFM
 #[cfg(test)]
 mod tests {
     use super::{super::manager::recorded, *};
-    use prost_types::Timestamp;
     use serde_json::{Value, json};
-    use temporalio_common::protos::coresdk::external_data::{
-        StreamAppendOffsets, StreamAppendOrigin,
-    };
+    use temporalio_common::protos::coresdk::external_data::StreamAppendOffsets;
     use temporalio_streams::{AppendError, AppendReason};
 
     fn event(details: HashMap<String, Payloads>) -> HistoryEvent {
@@ -180,19 +177,9 @@ mod tests {
             activation_sub_index: 0,
             result: Some(result),
         };
-        let origin = StreamAppendOrigin {
-            workflow_task_id: 3,
-            started_event_id: 9,
-            attempt: 2,
-            started_time: Some(Timestamp {
-                seconds: 1,
-                nanos: 500,
-            }),
-        };
         let mut first = entry(3, "orders", appended);
         first.activation_sub_index = 2;
         let marker = StreamAppendMarkerData {
-            pending_origin: Some(origin),
             appends: vec![first, entry(4, "audit", failed)],
         };
 
@@ -212,9 +199,7 @@ mod tests {
             r#"{"seq":4,"stream_id":"audit","store":"redis","activation_index":1,"#,
             r#""activation_sub_index":0,"#,
             r#""result":{"failure":{"reason":"STREAM_ERROR_REASON_FENCED","#,
-            r#""message":"A later attempt wrote"}}}],"#,
-            r#""pending_origin":{"workflow_task_id":3,"started_event_id":9,"attempt":2,"#,
-            r#""started_time":{"seconds":1,"nanos":500}}}"#,
+            r#""message":"A later attempt wrote"}}}]}"#,
         ];
         assert_eq!(std::str::from_utf8(&data.data).unwrap(), json.concat());
         let decoded = peeked_marker(&event(details)).unwrap().unwrap();

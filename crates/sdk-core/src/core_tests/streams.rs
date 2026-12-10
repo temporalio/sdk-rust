@@ -38,8 +38,8 @@ use temporalio_common::{
             activity_task::activity_task,
             common::extract_local_activity_marker_data,
             external_data::{
-                StreamAppendMarkerData, StreamAppendOffsets, StreamAppendOrigin,
-                StreamAppendResult, stream_append_result,
+                StreamAppendMarkerData, StreamAppendOffsets, StreamAppendResult,
+                stream_append_result,
             },
             workflow_activation::{
                 ResolveStreamAppend, StreamAppended, WorkflowActivation,
@@ -388,30 +388,36 @@ fn add_stream_marker(t: &mut TestHistoryBuilder, completed: i64, data: &StreamAp
 
 /// Adds the marker written when the first Workflow Task completes at event `completed` with an
 /// append still in flight.
-fn add_origin_marker(t: &mut TestHistoryBuilder, completed: i64) {
-    add_origin_marker_of(t, completed, 0);
+/// Adds the marker with no results written when a Workflow Task completes at event `completed`
+/// while an append is still in flight.
+fn add_completion_marker(t: &mut TestHistoryBuilder, completed: i64) {
+    add_stream_marker(t, completed, &StreamAppendMarkerData::default());
 }
 
-/// Adds the marker written when a Workflow Task completes at event `completed` while an append it
-/// started is still in flight, and returns the origin the marker records. `workflow_task_id` is
-/// the started event id of the last Workflow Task completed before this one.
-fn add_origin_marker_of(
+/// The Producer attempt of an append that Workflow code issued in a Workflow Task.
+struct Origin {
+    /// The started event id of the last Workflow Task completed before this one.
+    workflow_task_id: i64,
+    attempt: WorkflowTaskAttempt,
+}
+
+/// Adds the marker of [`add_completion_marker`], and returns the origin of an append issued in
+/// the task. `workflow_task_id` is the started event id of the last Workflow Task completed before
+/// this one.
+fn add_completion_marker_of(
     t: &mut TestHistoryBuilder,
     completed: i64,
     workflow_task_id: i64,
-) -> StreamAppendOrigin {
-    let origin = StreamAppendOrigin {
+) -> Origin {
+    add_completion_marker(t, completed);
+    Origin {
         workflow_task_id,
-        started_event_id: completed - 1,
-        attempt: 1,
-        started_time: Some(t.wft_start_time()),
-    };
-    let data = StreamAppendMarkerData {
-        pending_origin: Some(origin),
-        appends: vec![],
-    };
-    add_stream_marker(t, completed, &data);
-    origin
+        attempt: WorkflowTaskAttempt {
+            started_event_id: completed - 1,
+            attempt: 1,
+            started_time: Some(t.wft_start_time()),
+        },
+    }
 }
 
 /// Returns the marker entry for append `seq` to Stream `id`, with one Record at `offset`,
@@ -717,7 +723,6 @@ async fn an_append_writes_as_its_workflow_task_and_replays_from_its_marker() {
     assert_eq!(live[1], [resolved(1, offset.clone())]);
     // The marker for the activation that delivers the result precedes that activation's commands.
     let expected = StreamAppendMarkerData {
-        pending_origin: None,
         appends: vec![self::appended(1, "s", offset, 1)],
     };
     let sent = &run.sent()[0];
@@ -828,7 +833,6 @@ async fn a_recorded_result_that_workflow_code_does_not_take_is_a_nondeterminism_
     let completed = t.current_event_id();
     let marker = StreamAppendMarkerData {
         appends: vec![appended(1, "a", vec![1], 1)],
-        ..Default::default()
     };
     add_stream_marker(&mut t, completed, &marker);
     t.add_workflow_execution_completed();
@@ -967,7 +971,7 @@ impl Ending {
         let mut t = history(task_timeout);
         t.add_workflow_task_completed();
         let completed = t.current_event_id();
-        add_origin_marker(&mut t, completed);
+        add_completion_marker(&mut t, completed);
         t.add_we_signaled("go", vec![]);
         t.add_workflow_task_scheduled_and_started();
         t
@@ -1117,10 +1121,7 @@ async fn the_last_command_of_a_workflow_drops_each_call_with_no_result(#[case] d
             let call = &ending.calls[*at];
             let offset = store.records(&call.stream)[0].offset.clone();
             let appends = vec![appended(call.seq, &call.stream, offset, activation)];
-            StreamAppendMarkerData {
-                appends,
-                ..Default::default()
-            }
+            StreamAppendMarkerData { appends }
         })
         .collect();
     let sent = run.sent();
@@ -1416,16 +1417,7 @@ async fn the_answer_of_a_query_completes_a_task_that_a_running_append_keeps_open
     let sent = run.sent();
     assert!(sent[0].force_create_new_workflow_task);
     let [marker]: [StreamAppendMarkerData; 1] = markers(&sent[0]).try_into().unwrap();
-    let origin = marker.pending_origin.unwrap();
-    assert!(marker.appends.is_empty());
-    assert_eq!(
-        (
-            origin.workflow_task_id,
-            origin.started_event_id,
-            origin.attempt
-        ),
-        (0, 3, 1)
-    );
+    assert_eq!(marker, StreamAppendMarkerData::default());
     assert_eq!(command_types(&sent[0]), [CommandType::RecordMarker]);
     assert_eq!(sent[0].query_responses.len(), 1);
     let recorded: Vec<usize> = (sent[1..].iter().flat_map(markers))
@@ -1516,7 +1508,7 @@ async fn a_legacy_query_on_a_new_run_leaves_the_append_to_the_next_task() {
     let mut t = history(Duration::from_secs(60));
     t.add_workflow_task_completed();
     let completed = t.current_event_id();
-    let origin = add_origin_marker_of(&mut t, completed, 0);
+    let origin = add_completion_marker_of(&mut t, completed, 0);
     let mut query = task_of(&t);
     query.query = Some(WorkflowQuery {
         query_type: "q".to_string(),
@@ -1551,7 +1543,7 @@ async fn a_legacy_query_on_a_new_run_leaves_the_append_to_the_next_task() {
     let (_, started_event_id, attempt) = writer(records[0].producer.clone());
     assert_eq!(
         (started_event_id, attempt),
-        (origin.started_event_id, origin.attempt)
+        (origin.attempt.started_event_id, origin.attempt.attempt)
     );
     assert_eq!(store.requests().len(), 1);
 }
@@ -1602,16 +1594,16 @@ async fn a_heartbeat_completion_while_appends_run_replays_as_the_first_run() {
     assert_eq!((store.requests().len(), request_ids.len()), (2, 2));
     assert_eq!(command_types(&sent[0]), [CommandType::RecordMarker]);
     let [marker]: [StreamAppendMarkerData; 1] = markers(&sent[0]).try_into().unwrap();
-    assert!(marker.appends.is_empty() && marker.pending_origin.is_some());
+    assert_eq!(marker, StreamAppendMarkerData::default());
     run.worker.drain_pollers_and_shutdown_ref().await;
     assert_eq!(run.replay(workflow).await, live);
 }
 
 // Workflow Tasks 2 and 3 each deliver a Signal and complete at their heartbeat with no commands
 // while appends 1 and 2 of task 1 are still in flight. Each completion still needs a Stream marker,
-// even one with no results and no origin. With chunking on, a replay merges a completion with no
-// events into the next task when the completion before it has none either, and would then deliver
-// the first result of task 4 in the activation of the second Signal. Task 1 has a Stream marker
+// even one with no results. With chunking on, a replay merges a completion with no events into the
+// next task when the completion before it has none either, and would then deliver the first result
+// of task 4 in the activation of the second Signal. Task 1 has a Stream marker
 // for the result of append 3, which must not count for tasks 2 and 3.
 #[tokio::test]
 async fn heartbeat_completions_with_no_command_keep_the_next_task_apart_on_replay() {
@@ -1655,7 +1647,8 @@ async fn heartbeat_completions_with_no_command_keep_the_next_task_apart_on_repla
     ];
     assert_eq!(live, expected);
     let sent = run.sent();
-    assert!(markers(&sent[0])[1].pending_origin.is_some());
+    // Task 1 already has an event, the marker of append 3, so it needs no marker with no results.
+    assert_eq!(markers(&sent[0]).len(), 1);
     for heartbeat in &sent[1..3] {
         assert_eq!(markers(heartbeat), [StreamAppendMarkerData::default()]);
     }
@@ -1680,7 +1673,7 @@ async fn an_eviction_completes_a_task_that_a_running_append_keeps_open() {
     assert!(last.force_create_new_workflow_task);
     // The marker records only the Workflow Task the append started in, with no result.
     let [marker]: [StreamAppendMarkerData; 1] = markers(last).try_into().unwrap();
-    assert!(marker.appends.is_empty() && marker.pending_origin.is_some());
+    assert_eq!(marker, StreamAppendMarkerData::default());
     // The eviction cancelled the append, so releasing the Store writes nothing.
     store.release();
     tokio::task::yield_now().await;
@@ -1862,12 +1855,12 @@ async fn a_new_worker_resends_each_append_as_the_task_that_started_it() {
     let run_id = t.get_orig_run_id().to_string();
     t.add_workflow_task_completed();
     let completed = t.current_event_id();
-    let first = add_origin_marker_of(&mut t, completed, 0);
+    let first = add_completion_marker_of(&mut t, completed, 0);
     t.add_we_signaled("go", vec![]);
     t.add_workflow_task_scheduled_and_started();
     t.add_workflow_task_completed();
     let completed = t.current_event_id();
-    let second = add_origin_marker_of(&mut t, completed, first.started_event_id);
+    let second = add_completion_marker_of(&mut t, completed, first.attempt.started_event_id);
     t.add_we_signaled("go", vec![]);
     t.add_workflow_task_scheduled_and_started();
     let run = start(t, StartOpts::new(&store));
@@ -1896,13 +1889,8 @@ async fn a_new_worker_resends_each_append_as_the_task_that_started_it() {
     };
     run.drive(workflow).await;
     run.worker.drain_pollers_and_shutdown_ref().await;
-    let resend = |seq: u32, origin: &StreamAppendOrigin| {
-        let attempt = WorkflowTaskAttempt {
-            started_event_id: origin.started_event_id,
-            attempt: origin.attempt,
-            started_time: origin.started_time,
-        };
-        let producer = producer(&run_id, origin.workflow_task_id, attempt);
+    let resend = |seq: u32, origin: &Origin| {
+        let producer = producer(&run_id, origin.workflow_task_id, origin.attempt);
         let key: String = attempt_key(producer.kind.as_ref())
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -1970,7 +1958,7 @@ async fn a_cached_run_that_meets_another_workers_task_replays_from_history(
     if !retried {
         other.add_workflow_task_completed();
         let completed = other.current_event_id();
-        add_origin_marker(&mut other, completed);
+        add_completion_marker(&mut other, completed);
         other.add_workflow_task_scheduled_and_started();
     }
     other.add_workflow_task_completed();
@@ -1978,14 +1966,7 @@ async fn a_cached_run_that_meets_another_workers_task_replays_from_history(
     // second activation of the retried task 1.
     let appends = vec![appended(1, "s", vec![7], u64::from(retried))];
     let completed = other.current_event_id();
-    add_stream_marker(
-        &mut other,
-        completed,
-        &StreamAppendMarkerData {
-            appends,
-            ..Default::default()
-        },
-    );
+    add_stream_marker(&mut other, completed, &StreamAppendMarkerData { appends });
     other.add_we_signaled("done", vec![]);
     let next = next_task(&mut other);
     let workflow: Workflow = |activation| match &activation.jobs[0].variant {
@@ -2161,7 +2142,6 @@ async fn an_update_whose_append_has_its_result_in_its_task_replays_as_its_first_
     let sent = run.sent();
     assert_eq!(sent.len(), 2);
     let expected = StreamAppendMarkerData {
-        pending_origin: None,
         appends: vec![self::appended(1, "s", offset, 1)],
     };
     assert_eq!(markers(&sent[1]), [expected]);
@@ -2196,7 +2176,7 @@ async fn a_new_worker_starts_the_waiting_appends_in_order_before_a_new_one() {
     let mut t = history(Duration::from_secs(60));
     t.add_workflow_task_completed();
     let completed = t.current_event_id();
-    add_origin_marker(&mut t, completed);
+    add_completion_marker(&mut t, completed);
     t.add_workflow_task_scheduled_and_started();
     let mut task = task_of(&t);
     task.add_update_request("u", t.current_event_id() - 1);
@@ -2509,7 +2489,7 @@ async fn replay_calls(
     // origin.
     let open = |call: &Call| call.kind == Kind::Append && call.after.is_none();
     if calls.iter().any(open) {
-        add_origin_marker(&mut t, task_1);
+        add_completion_marker(&mut t, task_1);
     }
     t.add_workflow_task_scheduled_and_started();
     t.add_workflow_task_completed();
@@ -2539,14 +2519,7 @@ async fn replay_calls(
             }
         }
         if !appends.is_empty() {
-            add_stream_marker(
-                &mut t,
-                completed,
-                &StreamAppendMarkerData {
-                    appends,
-                    ..Default::default()
-                },
-            );
+            add_stream_marker(&mut t, completed, &StreamAppendMarkerData { appends });
         }
     }
     t.add_workflow_execution_completed();

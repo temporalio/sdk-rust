@@ -106,9 +106,27 @@ impl TestHistoryBuilder {
         self.add_workflow_task_started();
     }
 
-    /// Add a workflow task scheduled event.
+    /// Add a workflow task scheduled event. Its attempt is one more than the failed and timed out
+    /// attempts since the last completed workflow task. That matches the server when each failure
+    /// before this task is in the history, which is not true of a transient task's later failures,
+    /// or of a failure on a sticky queue, which keeps the attempt at 1.
     pub fn add_workflow_task_scheduled(&mut self) {
-        self.workflow_task_scheduled_event_id = self.add_by_type(EventType::WorkflowTaskScheduled);
+        let retries = self
+            .events
+            .iter()
+            .rev()
+            .take_while(|e| e.event_type() != EventType::WorkflowTaskCompleted)
+            .filter(|e| {
+                matches!(
+                    e.event_type(),
+                    EventType::WorkflowTaskFailed | EventType::WorkflowTaskTimedOut
+                )
+            })
+            .count();
+        self.workflow_task_scheduled_event_id = self.add(WorkflowTaskScheduledEventAttributes {
+            attempt: i32::try_from(retries + 1).unwrap_or(i32::MAX),
+            ..Default::default()
+        });
     }
 
     /// Add a workflow task started event.
@@ -568,7 +586,9 @@ impl TestHistoryBuilder {
 
     /// Return most recent wft start time or panic if unset
     pub fn wft_start_time(&self) -> Timestamp {
-        self.events[(self.workflow_task_scheduled_event_id + 1) as usize]
+        // Event ids start at 1, so the started event, one after the scheduled event, is at the
+        // index of the scheduled event's id.
+        self.events[self.workflow_task_scheduled_event_id as usize]
             .event_time
             .unwrap()
     }

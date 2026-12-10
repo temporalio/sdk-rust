@@ -157,7 +157,9 @@ impl TryFrom<CommandType> for StreamMarkerMachineEvents {
 mod tests {
     use super::{super::TemporalStateMachine, *};
     use temporalio_common::protos::{
-        coresdk::external_data::{StreamAppendMarkerData, StreamAppendOrigin},
+        coresdk::external_data::{
+            StreamAppendMarkerData, StreamAppendOffsets, StreamAppendResult, stream_append_result,
+        },
         temporal::api::{
             enums::v1::EventType,
             history::v1::{HistoryEvent, MarkerRecordedEventAttributes},
@@ -169,13 +171,15 @@ mod tests {
     // the Workflow as nondeterministic.
     #[test]
     fn another_marker_in_history_fails_the_task() {
-        let marker = |attempt| StreamAppendMarkerData {
-            appends: vec![],
-            pending_origin: Some(StreamAppendOrigin {
-                started_event_id: 3,
-                attempt,
+        let marker = |activation_index| StreamAppendMarkerData {
+            appends: vec![StreamAppendResult {
+                seq: 1,
+                activation_index,
+                result: Some(stream_append_result::Result::Appended(
+                    StreamAppendOffsets::default(),
+                )),
                 ..Default::default()
-            }),
+            }],
         };
         let mut machine = stream_marker(PeekedMarker::Append(marker(1))).machine;
         machine.handle_command(CommandType::RecordMarker).unwrap();
