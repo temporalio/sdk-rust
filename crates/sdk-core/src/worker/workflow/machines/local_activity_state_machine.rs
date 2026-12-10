@@ -8,7 +8,7 @@ use crate::{
     worker::{
         LocalActivityExecutionResult,
         workflow::{
-            InternalFlagsRef,
+            InternalFlagsRef, OutgoingJob,
             activation_order::LocalResultSlot,
             fatal,
             machines::{HistEventData, activity_state_machine::activity_fail_info},
@@ -723,13 +723,13 @@ impl WFMachinesAdapter for LocalActivityMachine {
                     }
                 };
 
+                let resolve = ResolveActivity {
+                    seq: self.shared_state.attrs.seq,
+                    result: Some(resolution),
+                    is_local: true,
+                };
                 let mut responses = vec![
-                    ResolveActivity {
-                        seq: self.shared_state.attrs.seq,
-                        result: Some(resolution),
-                        is_local: true,
-                    }
-                    .into(),
+                    MachineResponse::PushWFJob(OutgoingJob::at(activation_sub_index, resolve)),
                     MachineResponse::UpdateWFTime(complete_time),
                 ];
 

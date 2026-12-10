@@ -39,6 +39,7 @@ use crate::{
             history_update::HistoryPaginator,
             machines::MachineError,
             managed_run::RunUpdateAct,
+            streams::{StreamResolution, Streams},
             wft_extraction::{HistoryFetchReq, WFTExtractor, WFTStreamIn},
             wft_poller::validate_wft,
             workflow_stream::{LocalInput, LocalInputs, WFStream},
@@ -190,6 +191,7 @@ impl Workflows {
     ) -> Self {
         let (local_tx, local_rx) = unbounded_channel();
         let (fetch_tx, fetch_rx) = unbounded_channel();
+        let streams = Arc::new(Streams::new(&basics.worker_config, local_tx.clone()));
         let shutdown_tok = basics.shutdown_token.clone();
         let task_queue = basics.worker_config.task_queue.clone();
         let max_eager_activity_reservations_per_workflow_task = basics
@@ -251,6 +253,7 @@ impl Workflows {
                         extracted_wft_stream,
                         locals_stream,
                         local_activity_request_sink,
+                        streams,
                     );
 
                     while let Some(output) = stream.next().await {
@@ -1121,6 +1124,16 @@ struct WorkflowTaskInfo {
     wf_id: String,
 }
 
+/// What kind of Workflow Task a poll delivers. A legacy query is a Workflow Task with no new
+/// History. The run can replay History for it, but it must not cause new commands or side effects.
+#[derive(Clone, Copy, Debug)]
+enum PollKind<'a> {
+    /// A Workflow Task that can do new work.
+    Task(&'a WorkflowTaskInfo),
+    /// A Workflow Task that only asks for the answer to a legacy query.
+    LegacyQuery,
+}
+
 /// Everything needed to tell the server a workflow task failed. Every path that fails a WFT
 /// must produce one of these via [FailedActivationWFTReport::new] and feed it to
 /// [Workflows::handle_activation_failed].
@@ -1536,13 +1549,16 @@ impl ValidatedCompletion {
 }
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum LocalResolution {
     LocalActivity(LocalActivityResolution),
+    Stream(StreamResolution),
 }
 impl LocalResolution {
     fn seq(&self) -> u32 {
         match self {
             LocalResolution::LocalActivity(lar) => lar.seq,
+            LocalResolution::Stream(resolution) => resolution.seq,
         }
     }
 
@@ -1551,6 +1567,7 @@ impl LocalResolution {
             LocalResolution::LocalActivity(lar) => {
                 matches!(lar.result, LocalActivityExecutionResult::Cancelled(_))
             }
+            LocalResolution::Stream(_) => false,
         }
     }
 }
@@ -1647,6 +1664,7 @@ enum WFCommandVariant {
     UpdateResponse(UpdateResponse),
     ScheduleNexusOperation(ScheduleNexusOperation),
     RequestCancelNexusOperation(RequestCancelNexusOperation),
+    AppendToStream(AppendToStream),
 }
 
 impl TryFrom<WorkflowCommand> for WFCommand {
@@ -1708,6 +1726,7 @@ impl TryFrom<WorkflowCommand> for WFCommand {
             workflow_command::Variant::RequestCancelNexusOperation(s) => {
                 WFCommandVariant::RequestCancelNexusOperation(s)
             }
+            workflow_command::Variant::AppendToStream(s) => WFCommandVariant::AppendToStream(s),
         };
         Ok(Self {
             variant,
@@ -1762,18 +1781,36 @@ struct WorkflowStartedInfo {
 #[display("{variant}")]
 struct OutgoingJob {
     variant: workflow_activation_job::Variant,
+    /// Position of a Local Activity resolution or Stream result among those of its activation.
+    /// `None` for other jobs, and for a resolution whose marker has no position.
+    position: Option<u32>,
 }
 impl<WA: Into<workflow_activation_job::Variant>> From<WA> for OutgoingJob {
     fn from(wa: WA) -> Self {
-        Self { variant: wa.into() }
+        Self {
+            variant: wa.into(),
+            position: None,
+        }
     }
 }
 impl OutgoingJob {
+    /// A Local Activity resolution or Stream result that goes at `position` in its activation. See
+    /// [`DrivenWorkflow::send_job`].
+    fn at(position: Option<u32>, variant: impl Into<workflow_activation_job::Variant>) -> Self {
+        Self {
+            variant: variant.into(),
+            position,
+        }
+    }
+
+    /// Local Activity resolutions and Stream results share one slot of the job order, where they
+    /// keep the order they arrived in.
     fn is_local_result(&self) -> bool {
-        matches!(
-            &self.variant,
-            workflow_activation_job::Variant::ResolveActivity(result) if result.is_local
-        )
+        match &self.variant {
+            workflow_activation_job::Variant::ResolveActivity(result) => result.is_local,
+            workflow_activation_job::Variant::ResolveStreamAppend(_) => true,
+            _ => false,
+        }
     }
 }
 impl From<OutgoingJob> for WorkflowActivationJob {
@@ -1791,6 +1828,11 @@ pub(crate) enum WFMachinesError {
     Nondeterminism(String),
     #[error("Fatal error in workflow machines: {0}")]
     Fatal(String),
+    /// A Stream call this Worker can't serve, or a Store outage at the Workflow Task heartbeat.
+    /// The Workflow Task fails with this message unwrapped, so it still starts with a prefix such
+    /// as `StreamStoreUnavailable:`.
+    #[error("{0}")]
+    Stream(String),
 }
 
 /// Helper macro to create Nondeterminism errors
@@ -1825,7 +1867,7 @@ impl WFMachinesError {
     fn evict_reason(&self) -> EvictionReason {
         match self {
             WFMachinesError::Nondeterminism(_) => EvictionReason::Nondeterminism,
-            WFMachinesError::Fatal(_) => EvictionReason::Fatal,
+            WFMachinesError::Fatal(_) | WFMachinesError::Stream(_) => EvictionReason::Fatal,
         }
     }
 
@@ -1904,7 +1946,7 @@ impl LocalActivityRequestSink for LAReqSink {
 /// 3. random-seed-updates
 /// 4. signals/updates
 /// 5. all others
-/// 6. local activity resolutions
+/// 6. local activity and stream results, in their recorded order
 /// 7. queries
 /// 8. evictions
 ///
@@ -1943,6 +1985,7 @@ fn prepare_to_ship_activation(wfa: &mut WorkflowActivation) {
                 workflow_activation_job::Variant::SignalWorkflow(_) => 3,
                 workflow_activation_job::Variant::DoUpdate(_) => 3,
                 workflow_activation_job::Variant::ResolveActivity(ra) if ra.is_local => 5,
+                workflow_activation_job::Variant::ResolveStreamAppend(_) => 5,
                 // In principle we should never actually need to sort these with the others, since
                 // queries always get their own activation, but, maintaining the semantic is
                 // reasonable.
@@ -2082,6 +2125,11 @@ mod tests {
         let mut act = WorkflowActivation {
             jobs: vec![
                 WorkflowActivationJob {
+                    variant: Some(workflow_activation_job::Variant::ResolveStreamAppend(
+                        Default::default(),
+                    )),
+                },
+                WorkflowActivationJob {
                     variant: Some(workflow_activation_job::Variant::SignalWorkflow(
                         SignalWorkflow {
                             signal_name: "1".to_string(),
@@ -2141,6 +2189,7 @@ mod tests {
                 workflow_activation_job::Variant::SignalWorkflow(ref s2),
                 workflow_activation_job::Variant::FireTimer(_),
                 workflow_activation_job::Variant::ResolveActivity(_),
+                workflow_activation_job::Variant::ResolveStreamAppend(_),
             ] if s1.signal_name == "1" && s2.signal_name == "2"
         )
     }
