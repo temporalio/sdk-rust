@@ -71,6 +71,9 @@ message NamespaceInfo {
         // True if the namespace supports attaching NexusHandler-variant callbacks
         // to standalone Nexus operations.
         bool standalone_nexus_operation_nexus_handler_callbacks = 19;
+        // True if RecordWorkerHeartbeat supports activity binding reports and
+        // automatic rescheduling of activities when their worker's heartbeat lease expires.
+        bool automatic_activity_rescheduling = 20;
     }
 
     // Namespace configured limits

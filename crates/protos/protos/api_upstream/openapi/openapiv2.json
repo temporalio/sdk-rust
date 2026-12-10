@@ -3642,7 +3642,8 @@
     },
     "/api/v1/namespaces/{namespace}/workers/heartbeat": {
       "post": {
-        "summary": "WorkerHeartbeat receive heartbeat request from the worker.",
+        "summary": "Reports heartbeats and task binding changes (for example, activity tasks that started or\ncompleted) for a worker group.",
+        "description": "Normal flow:\n- The SDK sends one request at a time.\n- Every new request increments HeartbeatVersion.current_version, even without binding changes.\n  The version orders both task binding changes and worker metadata.\n- Each request includes all binding changes since the last acknowledgment, in order.\n- The server durably saves every change in the request, returns ACCEPTED and a token.\n- The SDK sends the returned token with its next request. An empty token means nothing\n  has been acknowledged yet.\n\nTimeout or any other retryable error:\n- The SDK keeps sending heartbeats; there is no retry limit. It may send the next request\n  sooner than the regular interval, but still one at a time.\n- When building the next request, retain every unacknowledged binding operation in its\n  original order and append newer operations. Do not omit an unacknowledged addition\n  when appending its removal. Other heartbeat fields use the latest values at send time.\n- A rebuilt request uses a new version. An exact retransmission reuses its version and payload.\n\nNon-retryable error:\n- The SDK stops sending task binding reports; heartbeats without them may continue.\n\nDuplicate request:\n- The server returns success without applying the changes again.\n\nOut-of-order request:\n- If a newer version has already been applied, the server ignores the older request's\n  changes and returns success.\n\nMissing state after failover:\n- TODO: define how missing acknowledged changes are recovered before returning ACCEPTED.\n\nHeartbeat after lease expiry:\n- The server creates a new run for the group. This is transparent to the SDK.\n\nThe server ignores bindings with an unspecified operation and removals of unknown tasks.",
         "operationId": "RecordWorkerHeartbeat2",
         "responses": {
           "200": {
@@ -9227,7 +9228,8 @@
     },
     "/namespaces/{namespace}/workers/heartbeat": {
       "post": {
-        "summary": "WorkerHeartbeat receive heartbeat request from the worker.",
+        "summary": "Reports heartbeats and task binding changes (for example, activity tasks that started or\ncompleted) for a worker group.",
+        "description": "Normal flow:\n- The SDK sends one request at a time.\n- Every new request increments HeartbeatVersion.current_version, even without binding changes.\n  The version orders both task binding changes and worker metadata.\n- Each request includes all binding changes since the last acknowledgment, in order.\n- The server durably saves every change in the request, returns ACCEPTED and a token.\n- The SDK sends the returned token with its next request. An empty token means nothing\n  has been acknowledged yet.\n\nTimeout or any other retryable error:\n- The SDK keeps sending heartbeats; there is no retry limit. It may send the next request\n  sooner than the regular interval, but still one at a time.\n- When building the next request, retain every unacknowledged binding operation in its\n  original order and append newer operations. Do not omit an unacknowledged addition\n  when appending its removal. Other heartbeat fields use the latest values at send time.\n- A rebuilt request uses a new version. An exact retransmission reuses its version and payload.\n\nNon-retryable error:\n- The SDK stops sending task binding reports; heartbeats without them may continue.\n\nDuplicate request:\n- The server returns success without applying the changes again.\n\nOut-of-order request:\n- If a newer version has already been applied, the server ignores the older request's\n  changes and returns success.\n\nMissing state after failover:\n- TODO: define how missing acknowledged changes are recovered before returning ACCEPTED.\n\nHeartbeat after lease expiry:\n- The server creates a new run for the group. This is transparent to the SDK.\n\nThe server ignores bindings with an unspecified operation and removals of unknown tasks.",
         "operationId": "RecordWorkerHeartbeat",
         "responses": {
           "200": {
@@ -11913,8 +11915,16 @@
         "resourceId": {
           "type": "string",
           "description": "Resource ID for routing. Contains the worker grouping key."
+        },
+        "version": {
+          "$ref": "#/definitions/v1HeartbeatVersion"
+        },
+        "heartbeatTimeout": {
+          "type": "string",
+          "description": "Requested heartbeat timeout shared by all workers in the group.\nUnset or zero inherits the namespace default. Positive values request an override.\nNegative values disable lease tracking for this group."
         }
-      }
+      },
+      "description": "Reports heartbeats and task binding changes for a worker group.\nSee the RecordWorkerHeartbeat rpc for the full protocol (ordering, retries, acknowledgment)."
     },
     "WorkflowServiceRequestCancelActivityExecutionBody": {
       "type": "object",
@@ -15988,6 +15998,10 @@
         "effectiveRateLimit": {
           "$ref": "#/definitions/DescribeTaskQueueResponseEffectiveRateLimit"
         },
+        "fairnessEnabled": {
+          "type": "boolean",
+          "description": "Whether fairness is in effect for dispatching tasks on this task queue, as reported by\nthe root partition. When false, fairness keys and weights set on tasks do not affect\ndispatch order."
+        },
         "taskQueueStatus": {
           "$ref": "#/definitions/v1TaskQueueStatus",
           "description": "Deprecated.\nStatus of the task queue. Only populated when `include_task_queue_status` is set to true in the request."
@@ -16715,6 +16729,22 @@
         }
       },
       "description": "Contains metadata that can be attached to a variety of requests, like starting a workflow, and\ncan be propagated between, for example, workflows and activities."
+    },
+    "v1HeartbeatVersion": {
+      "type": "object",
+      "properties": {
+        "currentVersion": {
+          "type": "string",
+          "format": "int64",
+          "description": "Version of the entire heartbeat request, including task bindings and worker metadata.\nThe SDK increments it for every new request. An exact\nretransmission reuses the exact same message. The version never decreases or resets\nfor the lifetime of the group.\nThe server ignores changes if it has already saved this version or a newer version."
+        },
+        "lastAckToken": {
+          "type": "string",
+          "format": "byte",
+          "description": "Opaque token returned by the server as part of the last ACCEPTED response.\nThe worker sends this back unchanged."
+        }
+      },
+      "description": "Version information for a RecordWorkerHeartbeat request.\nUsed to handle retries, out-of-order requests, and detect missing state after failover."
     },
     "v1History": {
       "type": "object",
@@ -17581,6 +17611,10 @@
         "standaloneNexusOperationNexusHandlerCallbacks": {
           "type": "boolean",
           "description": "True if the namespace supports attaching NexusHandler-variant callbacks\nto standalone Nexus operations."
+        },
+        "automaticActivityRescheduling": {
+          "type": "boolean",
+          "description": "True if RecordWorkerHeartbeat supports activity binding reports and\nautomatic rescheduling of activities when their worker's heartbeat lease expires."
         }
       },
       "description": "Namespace capability details. Should contain what features are enabled in a namespace."
@@ -19132,7 +19166,17 @@
       }
     },
     "v1RecordWorkerHeartbeatResponse": {
-      "type": "object"
+      "type": "object",
+      "properties": {
+        "status": {
+          "$ref": "#/definitions/v1WorkerHeartbeatStatus"
+        },
+        "ackToken": {
+          "type": "string",
+          "format": "byte",
+          "description": "On ACCEPTED, the token acknowledges the originating request's version.\nThe SDK sends it back as HeartbeatVersion.last_ack_token on its next request."
+        }
+      }
     },
     "v1RegisterNamespaceRequest": {
       "type": "object",
@@ -20514,6 +20558,44 @@
       "default": "SUGGEST_CONTINUE_AS_NEW_REASON_UNSPECIFIED",
       "description": "SuggestContinueAsNewReason specifies why SuggestContinueAsNew is true.\n\n - SUGGEST_CONTINUE_AS_NEW_REASON_HISTORY_SIZE_TOO_LARGE: Workflow History size is getting too large.\n - SUGGEST_CONTINUE_AS_NEW_REASON_TOO_MANY_HISTORY_EVENTS: Workflow History event count is getting too large.\n - SUGGEST_CONTINUE_AS_NEW_REASON_TOO_MANY_UPDATES: Workflow's count of completed plus in-flight updates is too large."
     },
+    "v1TaskBinding": {
+      "type": "object",
+      "properties": {
+        "operation": {
+          "$ref": "#/definitions/v1TaskBindingOperation"
+        },
+        "taskToken": {
+          "type": "string",
+          "format": "byte",
+          "description": "Identifies a specific task attempt."
+        }
+      },
+      "description": "A change to the set of task attempts bound to a worker. An attempt is bound while the worker\nis responsible for reporting its outcome. If the worker's heartbeat lease expires while an\nattempt is bound, the server may fail the attempt without waiting for its timeout, so it can be\nretried on another worker."
+    },
+    "v1TaskBindingDelta": {
+      "type": "object",
+      "properties": {
+        "bindings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1TaskBinding"
+          },
+          "description": "Applied in order. Retain every unacknowledged operation in its original order and append\nnewer operations until acknowledged, including removals of unacknowledged additions."
+        }
+      },
+      "description": "Cumulative binding changes since the heartbeat group's last acknowledged version."
+    },
+    "v1TaskBindingOperation": {
+      "type": "string",
+      "enum": [
+        "OPERATION_UNSPECIFIED",
+        "OPERATION_ADD",
+        "OPERATION_REMOVE"
+      ],
+      "default": "OPERATION_UNSPECIFIED",
+      "description": " - OPERATION_ADD: The worker received the attempt, from a poll or eager dispatch, whether or not\nprocessing has started.\n - OPERATION_REMOVE: The worker is no longer responsible for the attempt's outcome: the server accepted its\nresult, the server reported the attempt no longer exists, or reporting was handed off\n(for example, asynchronous activity completion). A handler returning or a timed-out\nresult RPC is not enough."
+    },
     "v1TaskIdBlock": {
       "type": "object",
       "properties": {
@@ -21341,6 +21423,15 @@
       },
       "description": "Specifies client's intent to wait for Update results."
     },
+    "v1WorkerActivityInfo": {
+      "type": "object",
+      "properties": {
+        "delta": {
+          "$ref": "#/definitions/v1TaskBindingDelta"
+        }
+      },
+      "description": "Activity binding information reported by a worker."
+    },
     "v1WorkerConfig": {
       "type": "object",
       "properties": {
@@ -21632,9 +21723,22 @@
         "sessionOptions": {
           "$ref": "#/definitions/v1WorkerSessionOptions",
           "description": "The worker's session options, as sent on its polls. Lets the server recognize a multi-session worker that has\nstopped, so it can move the workflows bound to it to other workers. Unset for a worker without sessions.\nNot used in the case of single-session workers."
+        },
+        "activityInfo": {
+          "$ref": "#/definitions/v1WorkerActivityInfo",
+          "description": "Cumulative activity binding changes for RecordWorkerHeartbeatRequest's version range.\nOnly sent through RecordWorkerHeartbeat, which acknowledges the reported version.\nOnly set when the namespace advertises automatic_activity_rescheduling.\nOmitted from worker visibility responses."
         }
       },
       "description": "Worker info message, contains information about the worker and its current state.\nAll information is provided by the worker itself."
+    },
+    "v1WorkerHeartbeatStatus": {
+      "type": "string",
+      "enum": [
+        "WORKER_HEARTBEAT_STATUS_UNSPECIFIED",
+        "WORKER_HEARTBEAT_STATUS_ACCEPTED"
+      ],
+      "default": "WORKER_HEARTBEAT_STATUS_UNSPECIFIED",
+      "description": "Ack status of a heartbeat request.\nSDKs treat UNSPECIFIED or an unrecognized value as not acknowledged: retain changes and\ncontinue reporting them.\n\n - WORKER_HEARTBEAT_STATUS_ACCEPTED: Server accepted and durably recorded the changes up to the request's version."
     },
     "v1WorkerHostInfo": {
       "type": "object",

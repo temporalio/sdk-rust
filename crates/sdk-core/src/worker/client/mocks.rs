@@ -169,7 +169,8 @@ mockall::mock! {
         fn record_worker_heartbeat<'a, 'b>(
             &self,
             namespace: String,
-            heartbeat: Vec<WorkerHeartbeat>
+            heartbeat: Vec<WorkerHeartbeat>,
+            version: Option<HeartbeatVersion>
         ) -> impl Future<Output = Result<RecordWorkerHeartbeatResponse>> + Send + 'b where 'a: 'b, Self: 'b;
 
         fn replace_connection(&self, new_connection: Connection);

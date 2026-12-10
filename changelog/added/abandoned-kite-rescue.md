@@ -1,0 +1,1 @@
+On namespaces that support automatic activity rescheduling, workers report the Activity tasks they hold in their worker heartbeats, so the server can retry those Activities soon after a worker stops heartbeating instead of waiting for their timeouts.

@@ -36,6 +36,12 @@ relevant information.
 
 ## Unreleased
 
+### Added
+* Workers report the Activity tasks they hold in their worker heartbeats when the namespace
+  advertises automatic activity rescheduling, so the server can reschedule those Activities soon
+  after a worker stops heartbeating instead of waiting for their timeouts. Requires worker
+  heartbeating to be enabled.
+
 ### Changed
 * [lang-internal] `StreamStore` methods borrow their request and request id, so a bridge's Store
   clones whatever it keeps past the call. `StreamRuntime` takes the same Store requests by

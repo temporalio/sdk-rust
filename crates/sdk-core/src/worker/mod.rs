@@ -35,8 +35,8 @@ pub use tuner::TunerHolderOptionsBuilder;
 pub(crate) use tuner::{RealSysInfo, SystemResourceInfo};
 
 pub(crate) use activities::{
-    ExecutingLAId, LocalActRequest, LocalActivityExecutionResult, LocalActivityResolution,
-    NewLocalAct,
+    ActivityBindings, ExecutingLAId, LocalActRequest, LocalActivityExecutionResult,
+    LocalActivityResolution, NewLocalAct,
 };
 
 #[allow(unreachable_pub)] // re-exported in test_help::integ_helpers
@@ -467,6 +467,10 @@ pub struct Worker {
     capabilities: Arc<NamespaceCapabilities>,
     /// Handle for the spawned ShutdownWorker RPC task, awaited during shutdown.
     shutdown_rpc_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Reports the activity tasks this worker holds through worker heartbeats, so the server can
+    /// reschedule them if the worker stops heartbeating (automatic activity rescheduling). `None`
+    /// when worker heartbeating is disabled. Held here so `replace_client` can repoint it.
+    activity_bindings: Option<Arc<ActivityBindings>>,
 }
 
 /// Namespace capabilities discovered via `describe_namespace`.
@@ -502,6 +506,10 @@ impl NamespaceCapabilities {
         )))
     }
 
+    fn is_resolved(&self) -> bool {
+        self.description.get().is_some()
+    }
+
     fn capabilities(&self) -> Option<&ApiNamespaceCapabilities> {
         self.description
             .get()
@@ -530,6 +538,12 @@ impl NamespaceCapabilities {
             .is_some_and(|capabilities| capabilities.poller_autoscaling_auto_enroll)
     }
 
+    /// Returns true if workers should report the activity tasks they hold in worker heartbeats,
+    /// so the server can reschedule them when a worker stops heartbeating.
+    pub fn automatic_activity_rescheduling(&self) -> bool {
+        self.capabilities().is_some_and(activity_bindings_supported)
+    }
+
     /// Returns true if worker commands are supported in this namespace.
     pub fn worker_commands(&self) -> bool {
         self.capabilities()
@@ -554,6 +568,11 @@ impl NamespaceCapabilities {
             .filter(|limit| *limit > 0)
             .map(|limit| limit as usize)
     }
+}
+
+/// Bindings are sent in worker heartbeats, so they need both capabilities.
+pub(crate) fn activity_bindings_supported(capabilities: &ApiNamespaceCapabilities) -> bool {
+    capabilities.worker_heartbeats && capabilities.automatic_activity_rescheduling
 }
 
 /// Resolve the effective poller behavior. When no behavior was configured (`None`), pollers are
@@ -722,6 +741,22 @@ impl Worker {
 
         self.client.replace_connection(new_connection);
         *self.client_worker_registrator.client.write() = self.client.clone();
+        // TODO: Repointing only routes future binding changes to the new group. Known gaps:
+        // - Attempts already bound in the old group are never added to the new one. If the old
+        //   group stops heartbeating, its lease expires and the server reschedules attempts this
+        //   worker is still running.
+        // - Unacknowledged changes stay in the old group and are lost if its heartbeat loop has
+        //   stopped.
+        // - A completion that lands before the repoint records its removal in the old group.
+        // Fixing these needs the set of currently bound attempts, moved atomically with the
+        // repoint.
+        if let Some(bindings) = &self.activity_bindings {
+            bindings.set_group(
+                self.client
+                    .workers()
+                    .heartbeat_group(&self.config.namespace),
+            );
+        }
         self.client
             .workers()
             .register_worker(client_worker, self.config.skip_client_worker_set_check)
@@ -860,6 +895,15 @@ impl Worker {
 
         let worker_instance_key = client.worker_instance_key();
         let worker_status = Arc::new(RwLock::new(WorkerStatus::Running));
+        // The internal worker that polls for worker commands runs no activities.
+        let activity_bindings = (worker_heartbeat_options.is_some() && !shared_namespace_worker)
+            .then(|| {
+                Arc::new(ActivityBindings::new(
+                    worker_instance_key,
+                    client.workers().heartbeat_group(&config.namespace),
+                ))
+            });
+        let worker_activity_bindings = activity_bindings.clone();
         let sdk_name_and_ver = client.sdk_name_and_version();
 
         // Slot filled by the deferred build with the activity cancellation callback, so the
@@ -936,6 +980,14 @@ impl Worker {
         // can be resolved with knowledge of those capabilities.
         let task_subsystems_builder: Box<dyn FnOnce() -> TaskSubsystems + Send> = Box::new(
             move || {
+                // Set before any poller exists, since the shared namespace worker's task may not
+                // run until after the first activity arrives. Skip an unfetched description, which
+                // would read as the capability being off.
+                if let Some(bindings) = &activity_bindings
+                    && capabilities.is_resolved()
+                {
+                    bindings.set_enabled(capabilities.automatic_activity_rescheduling());
+                }
                 let (wft_stream, act_poller, nexus_poller) = match task_pollers {
                     TaskPollers::Real => {
                         let wft_stream = if config.task_types.enable_workflows {
@@ -986,6 +1038,7 @@ impl Worker {
                                 },
                                 act_poller_heartbeat.clone(),
                                 capabilities.clone(),
+                                activity_bindings.clone(),
                             );
                             Some(Box::from(ap) as BoxedActPoller)
                         } else {
@@ -1082,6 +1135,7 @@ impl Worker {
                         config.default_heartbeat_throttle_interval,
                         config.graceful_shutdown_period,
                         config.local_timeout_buffer_for_activities,
+                        activity_bindings,
                     )
                 });
 
@@ -1170,6 +1224,7 @@ impl Worker {
             status: worker_status,
             capabilities: worker_capabilities,
             shutdown_rpc_handle: Mutex::new(None),
+            activity_bindings: worker_activity_bindings,
         })
     }
 

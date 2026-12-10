@@ -43,7 +43,7 @@ use temporalio_common::protos::{
         query::v1::WorkflowQueryResult,
         sdk::v1::WorkflowTaskCompletedMetadata,
         taskqueue::v1::{PollerPoolInfo, StickyExecutionAttributes, TaskQueue, TaskQueueMetadata},
-        worker::v1::{WorkerHeartbeat, WorkerSlotsInfo},
+        worker::v1::{HeartbeatVersion, WorkerHeartbeat, WorkerSlotsInfo},
         workflowservice::v1::{get_system_info_response::Capabilities, *},
     },
 };
@@ -400,6 +400,7 @@ pub trait WorkerClient: Sync + Send {
         &self,
         namespace: String,
         worker_heartbeat: Vec<WorkerHeartbeat>,
+        version: Option<HeartbeatVersion>,
     ) -> Result<RecordWorkerHeartbeatResponse>;
 
     /// Replace the underlying connection
@@ -1071,12 +1072,15 @@ impl WorkerClient for WorkerClientBag {
         &self,
         namespace: String,
         worker_heartbeat: Vec<WorkerHeartbeat>,
+        version: Option<HeartbeatVersion>,
     ) -> Result<RecordWorkerHeartbeatResponse> {
         let request = RecordWorkerHeartbeatRequest {
             namespace,
             identity: self.identity(),
             worker_heartbeat,
             resource_id: format!("worker:{}", self.worker_grouping_key()),
+            version,
+            heartbeat_timeout: None,
         };
         Ok(self
             .client
@@ -1384,7 +1388,7 @@ mod tests {
         client.set_heartbeat_client_fields(&mut heartbeat);
 
         client
-            .record_worker_heartbeat("namespace".to_string(), vec![heartbeat])
+            .record_worker_heartbeat("namespace".to_string(), vec![heartbeat], None)
             .await
             .unwrap();
 
