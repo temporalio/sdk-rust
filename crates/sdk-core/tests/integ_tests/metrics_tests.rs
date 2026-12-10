@@ -1398,6 +1398,8 @@ async fn docker_metrics_with_prometheus(
             // Query Prometheus API for metrics
             temporalio_common::telemetry::ensure_default_crypto_provider();
             let client = reqwest::Client::new();
+            // Match the test's queue here because the shared-namespace worker can also export
+            // poller metrics when opted in, and Prometheus can return its series first.
             let query =
                 format!("temporal_sdk_{test_uid}num_pollers{{task_queue=\"{task_queue}\"}}");
             let response = client

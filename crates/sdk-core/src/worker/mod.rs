@@ -591,6 +591,7 @@ pub(crate) struct WorkerHeartbeatOptions {
 }
 
 impl WorkerTelemetry {
+    #[cfg(any(feature = "test-utilities", test))]
     pub(crate) fn from_meter(meter: TemporalMeter) -> Self {
         Self {
             temporal_metric_meter: Some(meter),
@@ -885,6 +886,7 @@ impl Worker {
                 config.clone(),
                 worker_instance_key,
                 hb_interval,
+                worker_telemetry.clone(),
                 hb_metrics,
                 capabilities.clone(),
                 heartbeat_options.environment_info,
@@ -897,7 +899,6 @@ impl Worker {
             heartbeat_manager: worker_heartbeat,
             cancel_activity_slot: cancel_activity_slot.clone(),
             client: RwLock::new(client.clone()),
-            metrics_meter: meter,
             namespace_description,
             shared_namespace_worker,
             task_types: config.task_types,
@@ -2223,7 +2224,6 @@ struct ClientWorkerRegistrator {
     /// with the worker so it can be resolved lazily once the activity task manager is constructed.
     cancel_activity_slot: Arc<OnceLock<CancelActivityCallback>>,
     client: RwLock<Arc<dyn WorkerClient>>,
-    metrics_meter: Option<TemporalMeter>,
     namespace_description: Arc<NamespaceDescriptionSource>,
     shared_namespace_worker: bool,
     task_types: WorkerTaskTypes,
@@ -2284,8 +2284,8 @@ impl ClientWorker for ClientWorkerRegistrator {
                 self.client.read().clone(),
                 self.namespace().to_string(),
                 hb_mgr.heartbeat_interval,
+                hb_mgr.telemetry.clone(),
                 self.namespace_description.clone(),
-                self.metrics_meter.clone(),
             )?))
         } else {
             bail!("Shared namespace worker creation never be called without a heartbeat manager");
@@ -2314,6 +2314,8 @@ struct HeartbeatMetrics {
 struct WorkerHeartbeatManager {
     /// Heartbeat interval, defaults to 60s
     heartbeat_interval: Duration,
+    /// Telemetry instance, needed to initialize [SharedNamespaceWorker] when replacing client
+    telemetry: Option<WorkerTelemetry>,
     /// Heartbeat callback
     heartbeat_callback: HeartbeatCallback,
     heartbeat_success_callback: HeartbeatSuccessCallback,
@@ -2325,6 +2327,7 @@ impl WorkerHeartbeatManager {
         config: WorkerConfig,
         worker_instance_key: Uuid,
         heartbeat_interval: Duration,
+        telemetry_instance: Option<WorkerTelemetry>,
         heartbeat_manager_metrics: HeartbeatMetrics,
         capabilities: Arc<NamespaceCapabilities>,
         environment_info: Option<Arc<EnvironmentInfo>>,
@@ -2511,6 +2514,7 @@ impl WorkerHeartbeatManager {
 
         WorkerHeartbeatManager {
             heartbeat_interval,
+            telemetry: telemetry_instance,
             heartbeat_callback: worker_heartbeat_callback,
             heartbeat_success_callback,
             start_time,
