@@ -101,17 +101,13 @@ use std::{
     fmt, mem,
     time::Duration,
 };
-use temporalio_common::protos::{
-    coresdk::{
-        external_data::{
-            StreamAppendMarkerData, StreamAppendResult, StreamFailure, StreamReadMarkerData,
-            StreamReadResult,
-        },
-        workflow_activation::workflow_activation_job,
-        workflow_commands::{AppendToStream, ReadStream},
-        workflow_completion,
+use temporalio_common::protos::coresdk::{
+    external_data::{
+        StreamAppendMarkerData, StreamAppendResult, StreamFailure, StreamReadMarkerData,
+        StreamReadResult,
     },
-    temporal::api::failure::v1::failure::FailureInfo,
+    workflow_activation::workflow_activation_job,
+    workflow_commands::{AppendToStream, ReadStream},
 };
 use temporalio_streams::{
     AnyReason, ReadError,
@@ -120,40 +116,6 @@ use temporalio_streams::{
         ReadRecordsRequest, StreamErrorReason, StreamRecord, WorkflowProducer, sdk::StreamRef,
     },
 };
-
-impl From<ReplayError> for WFMachinesError {
-    fn from(error: ReplayError) -> Self {
-        match error {
-            ReplayError::Gone(message) => WFMachinesError::StreamReplay(message),
-            ReplayError::Unavailable(message) | ReplayError::NoRuntime(message) => {
-                WFMachinesError::Stream(message)
-            }
-        }
-    }
-}
-
-/// The failure type of a [`WFMachinesError::StreamReplay`], which a Worker can be configured to
-/// fail the Workflow for. History keeps the type, so it must never change.
-const STREAM_REPLAY_ERROR_TYPE: &str = "StreamReplayError";
-
-pub(crate) fn set_replay_failure_type(failure: &mut workflow_completion::Failure) {
-    if let Some(FailureInfo::ApplicationFailureInfo(info)) = failure
-        .failure
-        .as_mut()
-        .and_then(|failure| failure.failure_info.as_mut())
-    {
-        info.r#type = STREAM_REPLAY_ERROR_TYPE.to_string();
-    }
-}
-
-pub(crate) fn is_stream_replay_failure(failure: &workflow_completion::Failure) -> bool {
-    let info = failure
-        .failure
-        .as_ref()
-        .and_then(|failure| failure.failure_info.as_ref());
-    matches!(info, Some(FailureInfo::ApplicationFailureInfo(info))
-        if info.r#type == STREAM_REPLAY_ERROR_TYPE)
-}
 
 /// A read and an append can have the same `seq`, so a call is keyed by both its kind and `seq`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -498,20 +460,9 @@ impl WorkflowStreamState {
                 "The `{field}` of the read is {max}, which is negative"
             )));
         }
-        let wait = match wait {
-            None => Duration::ZERO,
-            Some(prost_types::Duration { seconds, nanos }) => {
-                match (u64::try_from(seconds), u32::try_from(nanos)) {
-                    (Ok(whole), Ok(part)) if part < 1_000_000_000 => Duration::new(whole, part),
-                    _ => {
-                        return Err(invalid(format!(
-                            "The wait of the read has {seconds} seconds and {nanos} nanoseconds, \
-                             which is negative or has its nanoseconds out of range"
-                        )));
-                    }
-                }
-            }
-        };
+        let wait = wait.map(Duration::try_from).transpose();
+        let wait = wait.map_err(|_| invalid("The wait of the read is negative".to_string()))?;
+        let wait = wait.unwrap_or_default();
         // A page must fit a task that has delivered no Records yet.
         let room = self.runtimes.read_bounds.max_task_record_bytes;
         let max_bytes = match max_bytes {

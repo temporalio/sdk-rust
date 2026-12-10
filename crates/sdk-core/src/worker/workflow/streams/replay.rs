@@ -26,7 +26,7 @@ use super::{
 use crate::worker::{
     WorkerConfig,
     workflow::{
-        NextPageReq, PermittedWFT, UnstoredWftFailInfo, WftFailureKind,
+        NextPageReq, PermittedWFT, UnstoredWftFailInfo, WFMachinesError, WftFailureKind,
         history_update::{HistoryPaginator, HistoryUpdate},
         wft_extraction::{FetchedPage, HistfetchRC, WFTExtractorOutput},
     },
@@ -44,8 +44,11 @@ use std::{
     time::Duration,
 };
 use temporalio_common::protos::{
-    coresdk::external_data::{StreamReadPage, StreamReadResult, stream_read_result},
-    temporal::api::history::v1::HistoryEvent,
+    coresdk::{
+        external_data::{StreamReadPage, StreamReadResult, stream_read_result},
+        workflow_completion,
+    },
+    temporal::api::{failure::v1::failure::FailureInfo, history::v1::HistoryEvent},
 };
 use temporalio_streams::{
     AnyReason, ReadReason,
@@ -64,8 +67,38 @@ pub(crate) enum ReplayError {
     /// The Store didn't answer, or this Worker can't read from it, so another attempt may still
     /// read the Records.
     Unavailable(String),
-    /// This Worker has no Stream runtime for the entry's Store.
-    NoRuntime(String),
+}
+
+impl From<ReplayError> for WFMachinesError {
+    fn from(error: ReplayError) -> Self {
+        match error {
+            ReplayError::Gone(message) => WFMachinesError::StreamReplay(message),
+            ReplayError::Unavailable(message) => WFMachinesError::Stream(message),
+        }
+    }
+}
+
+/// The failure type of a [`WFMachinesError::StreamReplay`], which a Worker can be configured to
+/// fail the Workflow for. History keeps the type, so it must never change.
+const STREAM_REPLAY_ERROR_TYPE: &str = "StreamReplayError";
+
+pub(crate) fn set_replay_failure_type(failure: &mut workflow_completion::Failure) {
+    if let Some(FailureInfo::ApplicationFailureInfo(info)) = failure
+        .failure
+        .as_mut()
+        .and_then(|failure| failure.failure_info.as_mut())
+    {
+        info.r#type = STREAM_REPLAY_ERROR_TYPE.to_string();
+    }
+}
+
+pub(crate) fn is_stream_replay_failure(failure: &workflow_completion::Failure) -> bool {
+    let info = failure
+        .failure
+        .as_ref()
+        .and_then(|failure| failure.failure_info.as_ref());
+    matches!(info, Some(FailureInfo::ApplicationFailureInfo(info))
+        if info.r#type == STREAM_REPLAY_ERROR_TYPE)
 }
 
 /// The Records replay read for each read entry of one marker, by entry index. `None` for an entry
@@ -339,7 +372,7 @@ impl ReplayReader {
             )
         };
         let Some(runtime) = self.runtimes.get(&stream.store) else {
-            return Err(ReplayError::NoRuntime(cut(format!(
+            return Err(ReplayError::Unavailable(cut(format!(
                 "This Worker has no Stream runtime for the Store `{}`, so it can't read {}",
                 stream.store,
                 range()
@@ -927,14 +960,11 @@ mod tests {
                         cut_off += usize::from(fits(&message, seed));
                     }
                     (Some(_), Some(Err(ReplayError::Unavailable(message)))) => {
-                        let unknown = matches!(kind, Store::Outage | Store::Refuses);
+                        let unknown =
+                            matches!(kind, Store::Outage | Store::Refuses | Store::NoRuntime);
                         assert!(unknown, "seed {seed}: {kind:?}");
                         cut_off += usize::from(fits(&message, seed));
                         timed_out += usize::from(kind == Store::Outage);
-                    }
-                    (Some(_), Some(Err(ReplayError::NoRuntime(message)))) => {
-                        assert_eq!(kind, Store::NoRuntime, "seed {seed}");
-                        cut_off += usize::from(fits(&message, seed));
                     }
                     other => panic!("seed {seed}: {kind:?}: {other:?}"),
                 }
