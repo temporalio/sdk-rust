@@ -54,14 +54,6 @@ const MAX_FAILURE_MESSAGE_BYTES: usize = 4096;
 /// value.
 const RETRY_RANDOMIZATION: f64 = 0.2;
 
-#[derive(Debug)]
-#[allow(clippy::large_enum_variant)] // Most requests start a call
-pub(crate) enum Request {
-    Run(Call),
-    /// Stops the call with this id, which then delivers no result.
-    Stop(u64),
-}
-
 /// A Store call to start.
 #[derive(Debug)]
 pub(crate) struct Call {
@@ -146,36 +138,22 @@ impl StreamManager {
         }
     }
 
-    /// Starts and stops calls of the run `run_id`.
-    pub(crate) fn dispatch(&self, run_id: &str, requests: Vec<Request>) {
+    /// Starts calls of the run `run_id`.
+    pub(crate) fn dispatch(&self, run_id: &str, calls: Vec<Call>) {
         // Hold the lock across each spawn. A call that finishes immediately removes its entry, so
         // the entry must exist first.
         let mut tasks = self.tasks.lock();
-        for request in requests {
-            match request {
-                Request::Run(call) => {
-                    let call_id = call.call_id;
-                    let abort = self.spawn(run_id, call);
-                    let run = tasks.entry(run_id.to_string()).or_default();
-                    run.insert(
-                        call_id,
-                        Task {
-                            abort,
-                            outage: None,
-                        },
-                    );
-                }
-                Request::Stop(call_id) => {
-                    if let Some(run) = tasks.get_mut(run_id)
-                        && let Some(task) = run.remove(&call_id)
-                    {
-                        task.abort.abort();
-                        if run.is_empty() {
-                            tasks.remove(run_id);
-                        }
-                    }
-                }
-            }
+        for call in calls {
+            let call_id = call.call_id;
+            let abort = self.spawn(run_id, call);
+            let run = tasks.entry(run_id.to_string()).or_default();
+            run.insert(
+                call_id,
+                Task {
+                    abort,
+                    outage: None,
+                },
+            );
         }
     }
 
@@ -342,8 +320,8 @@ impl Note {
         }
     }
 
-    /// Removes the call's entry from the manager. Returns false if the run stopped the call, which
-    /// then delivers no result.
+    /// Removes the call's entry from the manager. Returns false if the run's calls were cancelled,
+    /// so the call delivers no result.
     fn end(&self) -> bool {
         let mut tasks = self.tasks.lock();
         let Some(run) = tasks.get_mut(&self.run_id) else {
@@ -478,8 +456,8 @@ mod tests {
         })
     }
 
-    fn append(call_id: u64) -> Request {
-        Request::Run(Call {
+    fn append(call_id: u64) -> Call {
+        Call {
             call_id,
             seq: 1,
             store: "mem".to_string(),
@@ -493,7 +471,7 @@ mod tests {
                 },
                 format!("r{call_id}"),
             ),
-        })
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -579,11 +557,9 @@ mod tests {
         let manager = StreamManager::new(runtimes, Handle::current(), sink);
         stores[0].hold(StoreOp::Append);
         let on = |call_id, store: &str| {
-            let Request::Run(mut call) = append(call_id) else {
-                unreachable!()
-            };
+            let mut call = append(call_id);
             call.store = store.to_string();
-            Request::Run(call)
+            call
         };
         manager.dispatch("r", vec![on(1, "slow"), on(2, "slow"), on(3, "fast")]);
         let (_, resolution) = results.recv().await.unwrap();
@@ -618,22 +594,23 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_stopped_call_gives_its_slot_back() {
+    async fn a_cancelled_call_gives_its_slot_back() {
         let settings = StreamSettings {
             max_concurrent_requests: 1,
             ..Default::default()
         };
         let (store, manager, mut results) = manager_with(settings).await;
         store.hold(StoreOp::Append);
-        manager.dispatch("r", vec![append(1), append(2)]);
+        manager.dispatch("a", vec![append(1)]);
+        manager.dispatch("b", vec![append(2)]);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(store.requests().len(), 1);
-        manager.dispatch("r", vec![Request::Stop(1)]);
+        manager.cancel_run("a");
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(store.requests().len(), 2);
         store.release();
-        let (_, resolution) = results.recv().await.unwrap();
-        assert_eq!(resolution.call_id, 2);
+        let (run_id, resolution) = results.recv().await.unwrap();
+        assert_eq!((run_id.as_str(), resolution.call_id), ("b", 2));
         tokio::time::sleep(Duration::from_secs(10)).await;
         assert!(results.try_recv().is_err());
     }
@@ -647,17 +624,16 @@ mod tests {
         manager.dispatch("b", vec![append(4)]);
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert!(manager.outage("a").is_some());
-        manager.dispatch("a", vec![Request::Stop(3)]);
-        let tries_of_3 = || {
+        manager.cancel_run("a");
+        let tries_of_a = || {
             let requests = store.requests().into_iter();
             requests
-                .filter(|StoreRequest::Append(_, id)| id == "r3")
+                .filter(|StoreRequest::Append(_, id)| id != "r4")
                 .count()
         };
-        let tries = tries_of_3();
+        let tries = tries_of_a();
         tokio::time::sleep(Duration::from_secs(10)).await;
-        assert_eq!(tries_of_3(), tries);
-        manager.cancel_run("a");
+        assert_eq!(tries_of_a(), tries);
         assert_eq!(manager.outage("a"), None);
         assert!(manager.outage("b").is_some());
         store.fail(StoreOp::Append, down(), 0);

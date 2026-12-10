@@ -45,8 +45,7 @@ use crate::{
             },
             nondeterminism,
             streams::{
-                PeekedMarker, StreamJob, StreamRequest, TaskState, WorkflowStreamState,
-                peeked_marker,
+                PeekedMarker, StreamCall, StreamJob, TaskState, WorkflowStreamState, peeked_marker,
             },
         },
     },
@@ -535,16 +534,20 @@ impl WorkflowMachines {
         self.streams.outstanding()
     }
 
-    pub(crate) fn drain_store_requests(&mut self) -> Vec<StreamRequest> {
-        self.streams.take_requests()
+    pub(crate) fn drain_store_calls(&mut self) -> Vec<StreamCall> {
+        self.streams.take_calls()
+    }
+
+    /// Whether a command ended the Workflow or the run abandoned its Stream work, so the run's
+    /// Store calls must be cancelled.
+    pub(crate) fn stream_work_stopped(&self) -> bool {
+        self.streams.is_stopped()
     }
 
     /// A stale or broken run, or one whose Workflow Task failed, cannot continue from its live
-    /// append state. Its caller cancels the Store I/O for the whole run, so no queued request
-    /// should reach the Stream manager.
+    /// append state. Its caller cancels the Store I/O for the whole run.
     pub(crate) fn abandon_stream_work(&mut self) {
         self.streams.stop();
-        self.streams.take_requests();
     }
 
     /// Returns true if the run can start a Local Activity or a Stream call now. A replay Worker

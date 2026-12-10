@@ -1360,6 +1360,27 @@ async fn a_failed_task_stops_its_store_calls_before_core_reports_it() {
     assert_eq!(run.failed.lock().len(), 1);
 }
 
+// A Workflow that ends doesn't take the results of its running appends, so their Store calls must
+// stop rather than write for a run that's over.
+#[tokio::test]
+async fn a_command_that_ends_the_workflow_stops_its_store_calls() {
+    let store = store(&["a", "c"]).await;
+    store.hold_stream("a");
+    let mut opts = StartOpts::new(&store);
+    opts.configure = long_try_deadline;
+    let run = start(history(Duration::from_secs(60)), opts);
+    let init = run.worker.poll_workflow_activation().await.unwrap();
+    respond(&run.worker, &init, |_| vec![append(1, "c"), append(2, "a")]).await;
+    let resolved = run.worker.poll_workflow_activation().await.unwrap();
+    assert!(resolves_append(&resolved, 1), "{resolved:?}");
+    store.wait_until(|store| store.pending_calls() == 1).await;
+    respond(&run.worker, &resolved, |_| vec![complete()]).await;
+    let stopped = store.wait_until(|store| store.pending_calls() == 0);
+    tokio::time::timeout(Duration::from_secs(10), stopped)
+        .await
+        .expect("The run didn't stop the call of append 2");
+}
+
 #[tokio::test]
 async fn the_answer_of_a_query_completes_a_task_that_a_running_append_keeps_open() {
     let store = store(&["s"]).await;

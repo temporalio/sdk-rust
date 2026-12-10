@@ -32,7 +32,7 @@
 
 use super::{
     StreamRuntimes, TaskState, WorkflowTask,
-    manager::{Outcome, Request, StreamResolution},
+    manager::{Call, Outcome, StreamResolution},
     marker::PeekedMarker,
 };
 use crate::worker::workflow::{
@@ -95,7 +95,8 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     /// The run's Producer ids. Each append fills in the Workflow Task it started in.
     producer: WorkflowProducer,
     runtimes: StreamRuntimes,
-    /// Set by [`Self::stop`]. After that, no call starts and no result is delivered.
+    /// Set by [`Self::stop`]. After that, no call starts and no result is delivered, and the run
+    /// cancels its Store calls.
     stopped: bool,
     task: TaskState,
     /// Maps `seq` to its append, until Workflow code receives its result.
@@ -112,8 +113,8 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     marker: StreamAppendMarkerData,
     /// True once the current Workflow Task has a Stream marker.
     marked: bool,
-    /// Calls to start and stop, until the run hands them to the manager.
-    requests: Vec<Request>,
+    /// Calls to start, until the run hands them to the manager.
+    calls: Vec<Call>,
 }
 
 impl WorkflowStreamState {
@@ -141,7 +142,7 @@ impl WorkflowStreamState {
             replay: ReplayResults::default(),
             marker: StreamAppendMarkerData::default(),
             marked: false,
-            requests: vec![],
+            calls: vec![],
         }
     }
 
@@ -324,18 +325,11 @@ impl WorkflowStreamState {
         Ok(())
     }
 
-    /// Drops every append whose result Workflow code hasn't received, and stops its Store call, if
-    /// any.
+    /// Drops every append whose result Workflow code hasn't received. The run then cancels its
+    /// Store calls.
     pub(crate) fn stop(&mut self) {
-        // A call not yet handed to the manager must not start.
-        self.requests
-            .retain(|request| matches!(request, Request::Stop(_)));
-        let appends = std::mem::take(&mut self.appends);
-        self.requests.extend(
-            appends
-                .values()
-                .filter_map(|append| append.call_id().map(Request::Stop)),
-        );
+        self.calls.clear();
+        self.appends.clear();
         self.stopped = true;
         self.queues.clear();
         self.done.clear();
@@ -391,8 +385,12 @@ impl WorkflowStreamState {
         }))
     }
 
-    pub(crate) fn take_requests(&mut self) -> Vec<Request> {
-        std::mem::take(&mut self.requests)
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    pub(crate) fn take_calls(&mut self) -> Vec<Call> {
+        std::mem::take(&mut self.calls)
     }
 
     fn deliver_append(&mut self, seq: u32, index: u64) -> StreamJob {
@@ -439,7 +437,7 @@ impl WorkflowStreamState {
             .get_mut(&seq)
             .and_then(|append| append.start(&self.producer))
         {
-            self.requests.push(Request::Run(call));
+            self.calls.push(call);
         }
     }
 }

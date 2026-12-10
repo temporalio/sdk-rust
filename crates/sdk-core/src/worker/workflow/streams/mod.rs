@@ -9,7 +9,7 @@ pub(super) mod manager;
 pub(super) mod marker;
 
 pub(in crate::worker::workflow) use calls::{StreamJob, WorkflowStreamState};
-pub(in crate::worker::workflow) use manager::Request as StreamRequest;
+pub(in crate::worker::workflow) use manager::Call as StreamCall;
 pub(crate) use manager::{StreamManager, StreamResolution};
 pub(crate) use marker::{PeekedMarker, is_stream_marker, marker_details, peeked_marker};
 
@@ -340,9 +340,9 @@ impl RunStreams {
         }
     }
 
-    pub(super) fn dispatch(&self, requests: Vec<StreamRequest>) {
-        if !requests.is_empty() {
-            self.streams.manager.dispatch(&self.run_id, requests);
+    pub(super) fn dispatch(&self, calls: Vec<StreamCall>) {
+        if !calls.is_empty() {
+            self.streams.manager.dispatch(&self.run_id, calls);
         }
     }
 

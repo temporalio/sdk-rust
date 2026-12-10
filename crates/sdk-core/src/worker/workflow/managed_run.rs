@@ -1527,8 +1527,12 @@ impl ManagedRun {
     }
 
     fn dispatch_store_requests(&mut self) {
-        self.stream_manager
-            .dispatch(self.wfm.machines.drain_store_requests());
+        if self.wfm.machines.stream_work_stopped() {
+            self.stream_manager.cancel();
+        } else {
+            self.stream_manager
+                .dispatch(self.wfm.machines.drain_store_calls());
+        }
     }
 
     fn reply_to_complete(
