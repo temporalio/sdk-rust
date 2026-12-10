@@ -25,7 +25,7 @@ use parking_lot::Mutex;
 use prost::Message;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -629,18 +629,6 @@ fn markers(completion: &WorkflowTaskCompletion) -> Vec<StreamAppendMarkerData> {
             _ => None,
         })
         .collect()
-}
-
-/// Returns the seq and activation index of every result in each Stream marker of `completion`.
-fn entries(completion: &WorkflowTaskCompletion) -> Vec<Vec<(u32, u64)>> {
-    let entries = |marker: &StreamAppendMarkerData| {
-        marker
-            .appends
-            .iter()
-            .map(|entry| (entry.seq, entry.activation_index))
-            .collect()
-    };
-    markers(completion).iter().map(entries).collect()
 }
 
 fn command_types(completion: &WorkflowTaskCompletion) -> Vec<CommandType> {
@@ -1351,53 +1339,6 @@ async fn a_command_that_ends_the_workflow_stops_its_store_calls() {
         .expect("The run didn't stop the call of append 2");
 }
 
-#[tokio::test]
-async fn the_answer_of_a_query_completes_a_task_that_a_running_append_keeps_open() {
-    let store = store(&["s"]).await;
-    store.hold(Op::Append);
-    let t = history(Duration::from_secs(60));
-    let mut opts = StartOpts::new(&store);
-    opts.configure = long_try_deadline;
-    let mut task = hist_to_poll_resp(&t, "fake_wf_id", ResponseType::AllHistory).resp;
-    let question = WorkflowQuery {
-        query_type: "q".to_string(),
-        ..Default::default()
-    };
-    task.queries.insert("q1".to_string(), question);
-    opts.responses = vec![ResponseType::Raw(task)];
-    let held = store.clone();
-    // Release the append once the server has the completion of Workflow Task 1, so the result
-    // arrives in the next task.
-    opts.served = Some(Box::new(move |_, t| {
-        held.release();
-        Some(next_task(t))
-    }));
-    let run = start(t, opts);
-    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
-        Some(Job::InitializeWorkflow(_)) => vec![append(1, "s")],
-        Some(Job::QueryWorkflow(_)) => answer(activation).into_iter().collect(),
-        _ => vec![complete()],
-    };
-    let jobs = run.drive(workflow).await;
-    assert!(matches!(
-        jobs.last().unwrap()[..],
-        [Job::ResolveStreamAppend(_)]
-    ));
-    let sent = run.sent();
-    assert!(sent[0].force_create_new_workflow_task);
-    let [marker]: [StreamAppendMarkerData; 1] = markers(&sent[0]).try_into().unwrap();
-    assert_eq!(marker, StreamAppendMarkerData::default());
-    assert_eq!(command_types(&sent[0]), [CommandType::RecordMarker]);
-    assert_eq!(sent[0].query_responses.len(), 1);
-    let recorded: Vec<usize> = (sent[1..].iter().flat_map(markers))
-        .map(|marker| marker.appends.len())
-        .filter(|len| *len > 0)
-        .collect();
-    assert_eq!(recorded, [1]);
-    assert_eq!(store.requests().len(), 1);
-    run.worker.drain_pollers_and_shutdown_ref().await;
-}
-
 // Workflow Task 1 completes at its heartbeat with append 1 in flight and append 2 waiting behind
 // it, and append 1 writes before a legacy query arrives with the run's History. A legacy query
 // task has no new History and must cause no side effects. So it must neither start append 2 nor
@@ -1515,113 +1456,6 @@ async fn a_legacy_query_on_a_new_run_leaves_the_append_to_the_next_task() {
         (origin.attempt.started_event_id, origin.attempt.attempt)
     );
     assert_eq!(store.requests().len(), 1);
-}
-
-#[tokio::test]
-async fn a_heartbeat_completion_while_appends_run_replays_as_the_first_run() {
-    let store = store(&["s1", "s2"]).await;
-    store.hold_stream("s1");
-    store.hold_stream("s2");
-    let mut opts = StartOpts::new(&store);
-    opts.configure = long_try_deadline;
-    let held = store.clone();
-    // Release append 1 once the heartbeat has completed Workflow Task 1, and append 2 once
-    // Workflow code has the result of append 1, so task 2 delivers the results in two activations.
-    opts.served = Some(Box::new(move |_, t| {
-        held.release_stream("s1");
-        Some(next_task(t))
-    }));
-    // Workflow Task 2 must not reach its heartbeat before append 2 resolves.
-    let run = start(history(Duration::from_secs(1)), opts);
-    let workflow = |activation: &WorkflowActivation| match &activation.jobs[0].variant {
-        Some(Job::InitializeWorkflow(_)) => vec![append(1, "s1"), append(2, "s2")],
-        _ if resolves_append(activation, 2) => vec![complete()],
-        _ => {
-            store.release_stream("s2");
-            vec![]
-        }
-    };
-    let live = run.drive(workflow).await;
-    let results: Vec<Vec<String>> = live
-        .iter()
-        .map(|jobs| jobs.iter().map(summary).collect())
-        .collect();
-    assert_eq!(
-        results,
-        [["InitializeWorkflow"], ["append 1"], ["append 2"]]
-    );
-    let sent = run.sent();
-    assert!(sent[0].force_create_new_workflow_task);
-    assert_eq!(entries(&sent[1]), [[(1, 0)], [(2, 1)]]);
-    assert_eq!(sent.len(), 2);
-    // Each append reaches the Store exactly once, in its own request.
-    let request_ids: HashSet<String> = store
-        .requests()
-        .into_iter()
-        .map(|Request::Append(_, request_id)| request_id)
-        .collect();
-    assert_eq!((store.requests().len(), request_ids.len()), (2, 2));
-    assert_eq!(command_types(&sent[0]), [CommandType::RecordMarker]);
-    let [marker]: [StreamAppendMarkerData; 1] = markers(&sent[0]).try_into().unwrap();
-    assert_eq!(marker, StreamAppendMarkerData::default());
-    run.worker.drain_pollers_and_shutdown_ref().await;
-    assert_eq!(run.replay(workflow).await, live);
-}
-
-// Workflow Tasks 2 and 3 each deliver a Signal and complete at their heartbeat with no commands
-// while appends 1 and 2 of task 1 are still in flight. Each completion still needs a Stream marker,
-// even one with no results. With chunking on, a replay merges a completion with no events into the
-// next task when the completion before it has none either, and would then deliver the first result
-// of task 4 in the activation of the second Signal. Task 1 has a Stream marker
-// for the result of append 3, which must not count for tasks 2 and 3.
-#[tokio::test]
-async fn heartbeat_completions_with_no_command_keep_the_next_task_apart_on_replay() {
-    let store = store(&["a", "b", "c"]).await;
-    store.hold_stream("a");
-    store.hold_stream("b");
-    let mut opts = StartOpts::new(&store);
-    opts.configure = long_try_deadline;
-    let held = store.clone();
-    // The server has a Signal for tasks 2 and 3. Release append 1 once the heartbeat has completed
-    // task 3, and append 2 once Workflow code has the result of append 1.
-    opts.served = Some(Box::new(move |number, t| {
-        match number {
-            1 | 2 => t.add_we_signaled("go", vec![]),
-            3 => held.release_stream("a"),
-            _ => {}
-        }
-        Some(next_task(t))
-    }));
-    let run = start(history(Duration::from_secs(1)), opts);
-    let workflow = |activation: &WorkflowActivation| match &activation.jobs[0].variant {
-        Some(Job::InitializeWorkflow(_)) => {
-            vec![append(1, "a"), append(2, "b"), append(3, "c")]
-        }
-        _ if resolves_append(activation, 2) => vec![complete()],
-        _ if resolves_append(activation, 1) => {
-            store.release_stream("b");
-            vec![]
-        }
-        _ => vec![],
-    };
-    let live = with_events(&run.drive(workflow).await);
-    run.worker.drain_pollers_and_shutdown_ref().await;
-    let expected = [
-        ["InitializeWorkflow"],
-        ["append 3"],
-        ["SignalWorkflow"],
-        ["SignalWorkflow"],
-        ["append 1"],
-        ["append 2"],
-    ];
-    assert_eq!(live, expected);
-    let sent = run.sent();
-    // Task 1 already has an event, the marker of append 3, so it needs no marker with no results.
-    assert_eq!(markers(&sent[0]).len(), 1);
-    for heartbeat in &sent[1..3] {
-        assert_eq!(markers(heartbeat), [StreamAppendMarkerData::default()]);
-    }
-    assert_eq!(with_events(&run.replay(workflow).await), live);
 }
 
 // Evicting a run completes the Workflow Task that its in-flight append is holding open, so the

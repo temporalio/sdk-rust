@@ -3,10 +3,14 @@
 //! actually records.
 
 use crate::common::{CoreWfStarter, init_core_replay_preloaded};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 use temporalio_client::{
-    UntypedSignal, UntypedUpdate, UntypedWorkflow, WorkflowExecuteUpdateOptions,
-    WorkflowSignalOptions,
+    UntypedQuery, UntypedSignal, UntypedUpdate, UntypedWorkflow, WorkflowExecuteUpdateOptions,
+    WorkflowQueryOptions, WorkflowSignalOptions,
 };
 use temporalio_common::{
     data_converters::RawValue,
@@ -27,9 +31,9 @@ use temporalio_common::{
                 workflow_activation_job::Variant as Job,
             },
             workflow_commands::{
-                ActivityCancellationType, AppendToStream, CompleteWorkflowExecution,
-                RequestCancelLocalActivity, ScheduleLocalActivity, StartTimer, UpdateResponse,
-                update_response, workflow_command::Variant as Command,
+                ActivityCancellationType, AppendToStream, CompleteWorkflowExecution, QueryResult,
+                QuerySuccess, RequestCancelLocalActivity, ScheduleLocalActivity, StartTimer,
+                UpdateResponse, update_response, workflow_command::Variant as Command,
             },
             workflow_completion::WorkflowActivationCompletion,
         },
@@ -581,6 +585,37 @@ async fn a_resend_after_its_task_completed_equals_the_first_request(#[case] issu
     assert!(completed.is_some() && completed < signaled, "{history:?}");
 }
 
+/// Returns the command for append `seq` to Stream `id` in [`STORE`], with one Record whose body is
+/// the seq.
+fn append(seq: u32, id: &str) -> Command {
+    AppendToStream {
+        seq,
+        stream: Some(StreamRef {
+            id: id.to_string(),
+            store: STORE.to_string(),
+        }),
+        bodies: vec![Payload::from(seq.to_be_bytes().to_vec())],
+    }
+    .into()
+}
+
+/// Summarizes each job of `activation` as `init`, `append 3`, `local 2`, `signal` or `query`.
+fn summary(activation: &WorkflowActivation) -> Vec<String> {
+    let jobs = activation
+        .jobs
+        .iter()
+        .filter_map(|job| job.variant.as_ref());
+    jobs.map(|job| match job {
+        Job::InitializeWorkflow(_) => "init".to_string(),
+        Job::ResolveStreamAppend(append) => format!("append {}", append.seq),
+        Job::ResolveActivity(local) => format!("local {}", local.seq),
+        Job::SignalWorkflow(_) => "signal".to_string(),
+        Job::QueryWorkflow(_) => "query".to_string(),
+        other => panic!("unexpected job {other:?}"),
+    })
+    .collect()
+}
+
 /// Returns the data of each Stream marker in `history`, in event order.
 fn stream_markers(history: &History) -> Vec<StreamAppendMarkerData> {
     let markers = history
@@ -671,17 +706,6 @@ async fn local_activity_and_append_results_keep_their_order(#[case] results: Loc
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
     let core = starter.get_core_worker().await;
     starter.start_wf().await;
-    let append = |seq: u32, id: &str| -> Command {
-        AppendToStream {
-            seq,
-            stream: Some(StreamRef {
-                id: id.to_string(),
-                store: STORE.to_string(),
-            }),
-            bodies: vec![Payload::from(seq.to_be_bytes().to_vec())],
-        }
-        .into()
-    };
     let local_activity = |seq: u32, cancellation_type: ActivityCancellationType| -> Command {
         ScheduleLocalActivity {
             seq,
@@ -722,19 +746,6 @@ async fn local_activity_and_append_results_keep_their_order(#[case] results: Loc
             (_, LocalResults::CancelRunning) => vec![cancel()],
             (_, LocalResults::CancelQueued) => vec![local_activity(1, wait), cancel()],
         }
-    };
-    let summary = |activation: &WorkflowActivation| -> Vec<String> {
-        let jobs = activation
-            .jobs
-            .iter()
-            .filter_map(|job| job.variant.as_ref());
-        jobs.map(|job| match job {
-            Job::InitializeWorkflow(_) => "init".to_string(),
-            Job::ResolveStreamAppend(append) => format!("append {}", append.seq),
-            Job::ResolveActivity(local) => format!("local {}", local.seq),
-            other => panic!("unexpected job {other:?}"),
-        })
-        .collect()
     };
     let run = async {
         let init = core.poll_workflow_activation().await.unwrap();
@@ -886,12 +897,7 @@ async fn an_update_handlers_append_replays_as_its_first_run() {
             Some(Job::InitializeWorkflow(_)) => vec![],
             Some(Job::DoUpdate(_)) => vec![
                 respond(update_response::Response::Accepted(())),
-                AppendToStream {
-                    seq: 1,
-                    stream: Some(stream()),
-                    bodies: vec![Payload::from(1u32.to_be_bytes().to_vec())],
-                }
-                .into(),
+                append(1, "s"),
             ],
             _ => vec![
                 respond(update_response::Response::Completed(Payload::default())),
@@ -995,5 +1001,167 @@ async fn an_update_handlers_append_replays_as_its_first_run() {
         "{replayed:?}"
     );
     assert_eq!(replayed[1..], live[1..]);
+    assert_eq!(evicted, EvictionReason::LangRequested);
+}
+
+// While appends run, Workflow Tasks complete at their heartbeat or when lang answers a query. A
+// completion with no other event gets an empty Stream marker, so a chunked replay keeps its task
+// apart from the next one. Task 1 has the marker of append 3, so it needs none. A replay with no
+// Store delivers the same activations.
+#[tokio::test]
+async fn completions_while_appends_run_replay_as_the_first_run() {
+    let (store, runtimes) = store().await;
+    for id in ["t", "u"] {
+        let create = CreateStreamRequest {
+            stream_id: id.to_string(),
+            ..Default::default()
+        };
+        store.create_stream(&create, id).await.unwrap();
+        store.hold_stream(id);
+    }
+    // The long try deadline keeps a held append from counting as an outage at the heartbeat.
+    let settings = StreamSettings::builder()
+        .try_deadline(Duration::from_secs(600))
+        .build();
+    let runtimes = runtimes.with_settings(settings).unwrap();
+    let mut starter = CoreWfStarter::new("completions_while_appends_run");
+    // The heartbeat completes a task at 80% of its timeout.
+    starter.workflow_options.task_timeout = Some(Duration::from_secs(3));
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    let core = starter.get_core_worker().await;
+    let client = starter.get_core_client().await;
+    starter.start_wf().await;
+    let handle = client.get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
+    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
+        match &activation.jobs[0].variant {
+            Some(Job::InitializeWorkflow(_)) => {
+                vec![append(1, "t"), append(2, "u"), append(3, "s")]
+            }
+            Some(Job::QueryWorkflow(query)) => vec![
+                QueryResult {
+                    query_id: query.query_id.clone(),
+                    variant: Some(
+                        QuerySuccess {
+                            response: Some(Payload::default()),
+                        }
+                        .into(),
+                    ),
+                }
+                .into(),
+            ],
+            Some(Job::ResolveStreamAppend(result)) if result.seq == 2 => vec![complete()],
+            _ => vec![],
+        }
+    };
+    let signaled = Notify::new();
+    let run = async {
+        let mut live = vec![];
+        let drive = async {
+            loop {
+                let activation = core.poll_workflow_activation().await.unwrap();
+                live.push(summary(&activation));
+                let commands = workflow(&activation);
+                let completion =
+                    WorkflowActivationCompletion::from_cmds(activation.run_id.clone(), commands);
+                core.complete_workflow_activation(completion).await.unwrap();
+                match &activation.jobs[0].variant {
+                    // The appends to `t` and `u` keep task 1 open, so the signal goes to task 2.
+                    Some(Job::InitializeWorkflow(_)) => {
+                        let options = WorkflowSignalOptions::default();
+                        handle
+                            .signal(UntypedSignal::new("go"), RawValue::empty(), options)
+                            .await
+                            .unwrap();
+                    }
+                    Some(Job::SignalWorkflow(_)) => signaled.notify_one(),
+                    Some(Job::ResolveStreamAppend(result)) if result.seq == 1 => {
+                        store.release_stream("u");
+                    }
+                    Some(Job::ResolveStreamAppend(result)) if result.seq == 2 => break,
+                    _ => {}
+                }
+            }
+        };
+        let query = async {
+            // Task 2 stays open until its heartbeat, so the server sends the query with task 3.
+            signaled.notified().await;
+            let query = UntypedQuery::<UntypedWorkflow>::new("q");
+            let options = WorkflowQueryOptions::default();
+            handle
+                .query(query, RawValue::empty(), options)
+                .await
+                .unwrap();
+            // Core reported task 3 with the answer, so the result of append 1 goes to task 4.
+            store.release_stream("t");
+        };
+        tokio::join!(drive, query);
+        let history = starter.get_history().await;
+        let (replayed, evicted) = replay_with_no_store(&history, &workflow).await;
+        (live, history, replayed, evicted)
+    };
+    let (live, history, replayed, evicted) = tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .unwrap();
+
+    let expected = [
+        ["init"],
+        ["append 3"],
+        ["signal"],
+        ["query"],
+        ["append 1"],
+        ["append 2"],
+    ];
+    assert_eq!(live, expected);
+    // Each completion is followed by its Stream markers: append 3 in task 1, an empty marker in
+    // tasks 2 and 3, and one marker for each result in task 4.
+    let types: Vec<EventType> = history
+        .events
+        .iter()
+        .map(|event| event.event_type())
+        .collect();
+    let expected = [
+        EventType::WorkflowExecutionStarted,
+        EventType::WorkflowTaskScheduled,
+        EventType::WorkflowTaskStarted,
+        EventType::WorkflowTaskCompleted,
+        EventType::MarkerRecorded,
+        EventType::WorkflowExecutionSignaled,
+        EventType::WorkflowTaskScheduled,
+        EventType::WorkflowTaskStarted,
+        EventType::WorkflowTaskCompleted,
+        EventType::MarkerRecorded,
+        EventType::WorkflowTaskScheduled,
+        EventType::WorkflowTaskStarted,
+        EventType::WorkflowTaskCompleted,
+        EventType::MarkerRecorded,
+        EventType::WorkflowTaskScheduled,
+        EventType::WorkflowTaskStarted,
+        EventType::WorkflowTaskCompleted,
+        EventType::MarkerRecorded,
+        EventType::MarkerRecorded,
+        EventType::WorkflowExecutionCompleted,
+    ];
+    assert_eq!(types, expected);
+    let place = |entry: &StreamAppendResult| (entry.seq, entry.activation_index);
+    let markers = stream_markers(&history);
+    let recorded: Vec<Vec<_>> = markers
+        .iter()
+        .map(|marker| marker.appends.iter().map(place).collect())
+        .collect();
+    assert_eq!(
+        recorded,
+        [vec![(3, 1)], vec![], vec![], vec![(1, 0)], vec![(2, 1)]]
+    );
+    // Each append reaches the Store once, with its own request id.
+    let ids: HashSet<String> = store
+        .requests()
+        .into_iter()
+        .map(|StoreRequest::Append(_, id)| id)
+        .collect();
+    assert_eq!((store.requests().len(), ids.len()), (3, 3));
+    // History has no query, so the replay has no query activation.
+    let replayed: Vec<_> = replayed.iter().map(summary).collect();
+    let without_query: Vec<_> = live.into_iter().filter(|jobs| jobs != &["query"]).collect();
+    assert_eq!(replayed, without_query);
     assert_eq!(evicted, EvictionReason::LangRequested);
 }
