@@ -103,8 +103,7 @@ use std::{
 };
 use temporalio_common::protos::coresdk::{
     external_data::{
-        StreamAppendMarkerData, StreamAppendResult, StreamFailure, StreamReadMarkerData,
-        StreamReadResult,
+        StreamAppendMarkerData, StreamAppendResult, StreamReadMarkerData, StreamReadResult,
     },
     workflow_activation::workflow_activation_job,
     workflow_commands::{AppendToStream, ReadStream},
@@ -552,7 +551,11 @@ impl WorkflowStreamState {
             .filter(|failure| failure.reason == StreamErrorReason::StoreUnavailable.as_str_name());
         if let Some(failure) = outage {
             if self.task.is_open() && self.task.task() == task {
-                return Err(read_outage(&read.stream, failure));
+                let error = ReadError::store_unavailable(failure.message.clone());
+                return Err(WFMachinesError::Stream(format!(
+                    "StreamStoreUnavailable: read of Stream \"{}\" on Store \"{}\": {error}",
+                    read.stream.id, read.stream.store
+                )));
             }
             read.state = ReadState::Waiting;
             self.run_read(seq);
@@ -1099,14 +1102,6 @@ fn stop_call(calls: &mut Vec<Call>, call: &RunningCall) {
     call.stop.abort();
 }
 
-fn read_outage(stream: &StreamRef, failure: &StreamFailure) -> WFMachinesError {
-    let error = ReadError::store_unavailable(failure.message.clone());
-    WFMachinesError::Stream(format!(
-        "StreamStoreUnavailable: read of Stream \"{}\" on Store \"{}\": {error}",
-        stream.id, stream.store
-    ))
-}
-
 fn key(stream: &StreamRef) -> (String, String) {
     (stream.store.clone(), stream.id.clone())
 }
@@ -1121,7 +1116,9 @@ mod tests {
     use std::{cell::RefCell, iter, sync::Arc};
     use temporalio_common::protos::{
         coresdk::{
-            external_data::{StreamAppendOffsets, stream_append_result, stream_read_result},
+            external_data::{
+                StreamAppendOffsets, StreamFailure, stream_append_result, stream_read_result,
+            },
             workflow_activation::{
                 ResolveStreamRead, resolve_stream_read, workflow_activation_job::Variant,
             },

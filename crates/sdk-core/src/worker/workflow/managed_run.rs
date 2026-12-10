@@ -1054,21 +1054,6 @@ impl ManagedRun {
         }
     }
 
-    fn set_read_limit(&mut self) {
-        // A replay does no live reads, so it has no read limit.
-        if self.wfm.machines.can_execute_local_work()
-            && let Some(wft) = self.wft.as_ref()
-            && let Some(timeout) = self
-                .wfm
-                .machines
-                .get_started_info()
-                .and_then(|attrs| attrs.workflow_task_timeout)
-        {
-            let read_time = self.config.stream_runtimes.read_time();
-            self.read_limit.set(read_time, wft.start_time, timeout);
-        }
-    }
-
     pub(super) fn heartbeat_timeout(&mut self) -> RunUpdateAct {
         let maybe_act = if self._heartbeat_timeout() {
             Some(ActivationOrAuto::Autocomplete {
@@ -1629,8 +1614,18 @@ impl ManagedRun {
     }
 
     fn dispatch_store_requests(&mut self) {
-        self.set_read_limit();
-        let time_left = self.read_limit.left();
+        let machines = &self.wfm.machines;
+        let timeout = machines
+            .get_started_info()
+            .and_then(|attrs| attrs.workflow_task_timeout);
+        // A replay does no live reads, so it has no read time.
+        let time_left = match (self.wft.as_ref(), timeout) {
+            (Some(wft), Some(timeout)) if machines.can_execute_local_work() => {
+                let read_time = self.config.stream_runtimes.read_time();
+                self.read_limit.left(read_time, wft.start_time, timeout)
+            }
+            _ => Duration::ZERO,
+        };
         self.dispatch_store_calls(time_left);
     }
 

@@ -502,33 +502,31 @@ impl RunStreams {
 }
 
 /// The end of the current Workflow Task's read time. A read's Store call ends at it, and a read
-/// that starts after it is a check.
+/// that starts after it is a check. `None` until the run starts the task's first Store call.
 #[derive(Debug, Default)]
-pub(super) struct ReadLimit {
-    /// `None` until the run knows the Workflow Task timeout.
-    at: Option<Instant>,
-}
+pub(super) struct ReadLimit(Option<Instant>);
 
 impl ReadLimit {
-    /// Sets the limit of a Workflow Task received at `start` with timeout `timeout`, unless it's
-    /// already set. The caller sets it once the task's replay is over, so replay takes nothing from
-    /// the read time.
-    pub(super) fn set(&mut self, read_time: Option<Duration>, start: Instant, timeout: Duration) {
+    /// Returns the read time left of a Workflow Task received at `start` with timeout `timeout`.
+    /// The first call sets the limit. The caller makes it once the task's replay is over, so
+    /// replay takes nothing from the read time.
+    pub(super) fn left(
+        &mut self,
+        read_time: Option<Duration>,
+        start: Instant,
+        timeout: Duration,
+    ) -> Duration {
         // Leaves time for the reads' results to arrive before the heartbeat.
         let latest = timeout.mul_f32(WFT_HEARTBEAT_TIMEOUT_FRACTION * READ_WAIT_SHARE);
         let time = read_time.unwrap_or(timeout / 2);
-        self.at
+        let at = self
+            .0
             .get_or_insert_with(|| (Instant::now() + time).min(start + latest));
-    }
-
-    pub(super) fn left(&self) -> Duration {
-        self.at.map_or(Duration::ZERO, |at| {
-            at.saturating_duration_since(Instant::now())
-        })
+        at.saturating_duration_since(Instant::now())
     }
 
     pub(super) fn reset(&mut self) {
-        self.at = None;
+        self.0 = None;
     }
 }
 
@@ -607,12 +605,8 @@ mod tests {
     fn the_read_limit_counts_from_when_it_is_set() {
         let mut limit = ReadLimit::default();
         let start = Instant::now() - Duration::from_millis(400);
-        limit.set(
-            Some(Duration::from_millis(250)),
-            start,
-            Duration::from_secs(60),
-        );
-        let left = limit.left();
+        let read_time = Some(Duration::from_millis(250));
+        let left = limit.left(read_time, start, Duration::from_secs(60));
         assert!(
             !left.is_zero() && left <= Duration::from_millis(250),
             "{left:?}"
