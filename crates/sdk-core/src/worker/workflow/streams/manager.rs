@@ -403,31 +403,6 @@ mod tests {
     };
     use tokio::sync::mpsc;
 
-    type Results = mpsc::UnboundedReceiver<(String, StreamResolution)>;
-
-    /// Creates a manager backed by a [`MemoryStore`] that has the Stream `s`.
-    async fn manager() -> (Arc<MemoryStore>, StreamManager, Results) {
-        manager_with(StreamSettings::default()).await
-    }
-
-    async fn manager_with(settings: StreamSettings) -> (Arc<MemoryStore>, StreamManager, Results) {
-        let store = Arc::new(MemoryStore::default());
-        let create = CreateStreamRequest {
-            stream_id: "s".to_string(),
-            ..Default::default()
-        };
-        store.create_stream(&create, "c").await.unwrap();
-        let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
-        let runtimes = StreamRuntimes::new([("mem".to_string(), Arc::new(runtime))])
-            .unwrap()
-            .with_settings(settings)
-            .unwrap();
-        let (tx, rx) = mpsc::unbounded_channel();
-        let sink = move |run_id, resolution| tx.send((run_id, resolution)).unwrap();
-        let manager = StreamManager::new(runtimes, Handle::current(), sink);
-        (store, manager, rx)
-    }
-
     fn producer() -> Option<Producer> {
         Some(Producer {
             kind: Some(Kind::Workflow(WorkflowProducer {
@@ -463,159 +438,18 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_try_with_no_answer_is_an_outage() {
-        let (store, manager, mut results) = manager().await;
-        let mut run_r = RunCalls::default();
-        store.hold(StoreOp::Append);
-        run_r.dispatch(&manager, "r", vec![append(1)]);
-        tokio::time::sleep(Duration::from_millis(5010)).await;
-        let outage = "StreamStoreUnavailable: append of Stream \"s\" on Store \"mem\": \
-                      stream_store_unavailable: The Store gave no answer in 5s";
-        assert_eq!(run_r.outage().as_deref(), Some(outage));
-        store.release();
-        let (run_id, resolution) = results.recv().await.unwrap();
-        assert_eq!(run_id, "r");
-        assert!(matches!(
-            resolution.outcome,
-            Outcome::Append(stream_append_result::Result::Appended(_))
-        ));
-        assert_eq!(run_r.outage(), None);
-        let tries = store.requests();
-        assert!(tries.len() >= 2, "{tries:?}");
-        assert!(tries.windows(2).all(|pair| pair[0] == pair[1]));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_call_over_the_limit_waits_for_a_free_slot() {
-        let settings = StreamSettings {
-            max_concurrent_requests: 1,
+    async fn a_cancel_stops_the_calls_of_a_run_and_their_outage() {
+        let store = Arc::new(MemoryStore::default());
+        let create = CreateStreamRequest {
+            stream_id: "s".to_string(),
             ..Default::default()
         };
-        let (store, manager, mut results) = manager_with(settings).await;
-        let mut run_r = RunCalls::default();
-        store.hold(StoreOp::Append);
-        run_r.dispatch(&manager, "r", vec![append(1), append(2)]);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(store.requests().len(), 1);
-        assert_eq!(run_r.outage(), None);
-        store.release();
-        let mut ended = vec![];
-        for _ in 0..2 {
-            let (_, resolution) = results.recv().await.unwrap();
-            assert!(matches!(
-                resolution.outcome,
-                Outcome::Append(stream_append_result::Result::Appended(_))
-            ));
-            ended.push(resolution.call_id);
-        }
-        ended.sort();
-        assert_eq!(ended, [1, 2]);
-        assert_eq!(store.requests().len(), 2);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_slow_store_takes_no_slot_of_another_store() {
-        let mut stores = vec![];
-        let mut runtimes = vec![];
-        for name in ["slow", "fast"] {
-            let store = Arc::new(MemoryStore::default());
-            let create = CreateStreamRequest {
-                stream_id: "s".to_string(),
-                ..Default::default()
-            };
-            store.create_stream(&create, "c").await.unwrap();
-            let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
-            runtimes.push((name.to_string(), Arc::new(runtime)));
-            stores.push(store);
-        }
-        let worker = StreamSettings {
-            max_concurrent_requests: 2,
-            ..Default::default()
-        };
-        let slow = StreamSettings {
-            max_concurrent_requests: 1,
-            ..Default::default()
-        };
-        let runtimes = StreamRuntimes::new(runtimes)
-            .unwrap()
-            .with_settings(worker)
-            .unwrap()
-            .with_store_settings("slow", slow)
-            .unwrap();
+        store.create_stream(&create, "c").await.unwrap();
+        let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
+        let runtimes = StreamRuntimes::new([("mem".to_string(), Arc::new(runtime))]).unwrap();
         let (tx, mut results) = mpsc::unbounded_channel();
         let sink = move |run_id, resolution| tx.send((run_id, resolution)).unwrap();
         let manager = StreamManager::new(runtimes, Handle::current(), sink);
-        let mut run_r = RunCalls::default();
-        stores[0].hold(StoreOp::Append);
-        let on = |call_id, store: &str| {
-            let mut call = append(call_id);
-            call.store = store.to_string();
-            call
-        };
-        run_r.dispatch(
-            &manager,
-            "r",
-            vec![on(1, "slow"), on(2, "slow"), on(3, "fast")],
-        );
-        let (_, resolution) = results.recv().await.unwrap();
-        assert_eq!(resolution.call_id, 3);
-        assert_eq!(stores[0].requests().len(), 1);
-        stores[0].release();
-        let mut ended = vec![];
-        for _ in 0..2 {
-            ended.push(results.recv().await.unwrap().1.call_id);
-        }
-        ended.sort();
-        assert_eq!(ended, [1, 2]);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_call_gives_its_slot_back_while_it_waits_to_retry() {
-        let settings = StreamSettings {
-            max_concurrent_requests: 1,
-            ..Default::default()
-        };
-        let (store, manager, mut results) = manager_with(settings).await;
-        let mut run_r = RunCalls::default();
-        let down = AnyError::store_unavailable("The Store is down");
-        store.fail(StoreOp::Append, down, 1);
-        let dispatched = tokio::time::Instant::now();
-        run_r.dispatch(&manager, "r", vec![append(1), append(2)]);
-        let (_, first) = results.recv().await.unwrap();
-        assert_eq!(first.call_id, 2);
-        // Call 2 doesn't wait for the retry wait of call 1, so no paused time has passed.
-        assert_eq!(dispatched.elapsed(), Duration::ZERO);
-        let (_, second) = results.recv().await.unwrap();
-        assert_eq!(second.call_id, 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_cancelled_call_gives_its_slot_back() {
-        let settings = StreamSettings {
-            max_concurrent_requests: 1,
-            ..Default::default()
-        };
-        let (store, manager, mut results) = manager_with(settings).await;
-        let mut run_a = RunCalls::default();
-        let mut run_b = RunCalls::default();
-        store.hold(StoreOp::Append);
-        run_a.dispatch(&manager, "a", vec![append(1)]);
-        run_b.dispatch(&manager, "b", vec![append(2)]);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(store.requests().len(), 1);
-        run_a.cancel();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(store.requests().len(), 2);
-        store.release();
-        let (run_id, resolution) = results.recv().await.unwrap();
-        assert_eq!((run_id.as_str(), resolution.call_id), ("b", 2));
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        assert!(results.try_recv().is_err());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_cancel_stops_the_calls_of_a_run_and_their_outage() {
-        let (store, manager, mut results) = manager().await;
         let mut run_a = RunCalls::default();
         let mut run_b = RunCalls::default();
         let down = || AnyError::store_unavailable("The Store is down");

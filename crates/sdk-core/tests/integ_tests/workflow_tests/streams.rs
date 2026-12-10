@@ -1493,3 +1493,192 @@ async fn a_store_outage_fails_the_task_at_its_heartbeat(#[case] outage: Outage) 
         .collect();
     assert_eq!([first_attempt, retry_attempt], attempts[..]);
 }
+
+/// What happens to append 1, which takes the only request slot of Store `slow`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FirstAppend {
+    /// The Store holds it until the test releases it.
+    Held,
+    /// Its first try fails, and it waits to retry.
+    Retrying,
+    /// The Store holds it, and the test evicts the run.
+    Evicted,
+}
+
+// Each Store has its own queue for a Stream id and its own request limit, so a slow Store holds up
+// only its own calls. Store `slow` has one request slot, Store `fast` has the Worker's two, and
+// both have the Streams `s` and `t`.
+#[rstest::rstest]
+#[case::held(FirstAppend::Held)]
+#[case::retrying(FirstAppend::Retrying)]
+#[case::evicted(FirstAppend::Evicted)]
+#[tokio::test]
+async fn stores_keep_their_own_queues_and_request_limits(#[case] first: FirstAppend) {
+    let (slow, fast) = (
+        Arc::new(MemoryStore::default()),
+        Arc::new(MemoryStore::default()),
+    );
+    for store in [&slow, &fast] {
+        for id in ["s", "t"] {
+            let create = CreateStreamRequest {
+                stream_id: id.to_string(),
+                ..Default::default()
+            };
+            store.create_stream(&create, id).await.unwrap();
+        }
+    }
+    let retrying = first == FirstAppend::Retrying;
+    if retrying {
+        slow.fail(Op::Append, StreamError::store_unavailable("down"), 1);
+        fast.hold_stream("t");
+    } else {
+        slow.hold(Op::Append);
+    }
+    let runtime = |store: &Arc<MemoryStore>| {
+        Arc::new(StreamRuntime::new(store.clone(), StoreLimits::default()))
+    };
+    // Append 1 waits about a second to retry, long after append 2 receives its result and long
+    // before the heartbeat. No held call times out.
+    let settings = |slots| {
+        StreamSettings::builder()
+            .retry_initial_interval(Duration::from_secs(1))
+            .retry_max_interval(Duration::from_secs(1))
+            .try_deadline(Duration::from_secs(600))
+            .max_concurrent_requests(slots)
+            .build()
+    };
+    let runtimes = [
+        ("slow".to_string(), runtime(&slow)),
+        ("fast".to_string(), runtime(&fast)),
+    ];
+    let runtimes = StreamRuntimes::new(runtimes)
+        .unwrap()
+        .with_settings(settings(2))
+        .unwrap()
+        .with_store_settings("slow", settings(1))
+        .unwrap();
+    let mut starter = CoreWfStarter::new("stores_keep_their_own_queues");
+    // The heartbeat at 80% of the task timeout completes the task while append 4 runs.
+    starter.workflow_options.task_timeout = Some(Duration::from_secs(3));
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    let core = starter.get_core_worker().await;
+    let client = starter.get_core_client().await;
+    let run_id = starter.start_wf().await;
+    let handle = client.get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
+    let appends = if retrying { 4 } else { 3 };
+    let drive = async {
+        let (mut resolved, mut evicted) = (Vec::<u32>::new(), false);
+        loop {
+            let activation = core.poll_workflow_activation().await.unwrap();
+            let mut commands = vec![];
+            let mut seqs = vec![];
+            for job in activation
+                .jobs
+                .iter()
+                .filter_map(|job| job.variant.as_ref())
+            {
+                match job {
+                    Job::InitializeWorkflow(_) => {
+                        commands.push(append_to(1, "s", "slow"));
+                        commands.push(append_to(2, "t", "slow"));
+                        commands.push(append_to(3, "s", "fast"));
+                        if retrying {
+                            commands.push(append_to(4, "t", "fast"));
+                        }
+                    }
+                    Job::ResolveStreamAppend(result) => {
+                        assert!(matches!(
+                            result.status,
+                            Some(resolve_stream_append::Status::Appended(_))
+                        ));
+                        seqs.push(result.seq);
+                    }
+                    Job::SignalWorkflow(_) => fast.release_stream("t"),
+                    Job::RemoveFromCache(_) if first == FirstAppend::Evicted => resolved.clear(),
+                    _ => panic!("unexpected job {job:?}"),
+                }
+            }
+            resolved.extend(&seqs);
+            let mut evict = false;
+            let mut signal = false;
+            match first {
+                // Append 2 waits for the slot that append 1 holds, and append 3 to Stream `s` of
+                // `fast` doesn't wait for append 1 to Stream `s` of `slow`.
+                FirstAppend::Held | FirstAppend::Evicted if seqs.contains(&3) && !evicted => {
+                    assert_eq!(slow.requests().len(), 1);
+                    if first == FirstAppend::Held {
+                        slow.release();
+                    } else {
+                        evict = true;
+                    }
+                }
+                // Append 1 gave its slot back while it waits to retry. Its outage fails the task
+                // only at the heartbeat, so completing this activation fails nothing.
+                FirstAppend::Retrying if seqs.contains(&2) => {
+                    assert_eq!(slow.requests().len(), 2);
+                }
+                FirstAppend::Retrying if seqs.contains(&1) => signal = true,
+                _ => {}
+            }
+            let done = resolved.len() == appends;
+            if done {
+                commands.push(complete());
+            }
+            let completion = WorkflowActivationCompletion::from_cmds(run_id.clone(), commands);
+            core.complete_workflow_activation(completion).await.unwrap();
+            if evicted && seqs.contains(&3) {
+                // The new run resends appends 1 and 2. The cancelled call of append 1 gave the
+                // only slot back, so one of the resends reaches the Store.
+                slow.wait_until(|store| store.requests().len() == 2).await;
+                assert_eq!(slow.pending_calls(), 1);
+                slow.release();
+            }
+            if evict {
+                evicted = true;
+                core.request_workflow_eviction(&run_id);
+            }
+            if signal {
+                // Append 4 keeps the task open, so the Signal comes in the task that the heartbeat
+                // starts. The outage of append 1 ended with its call, so the heartbeat completes
+                // the task instead of failing it.
+                let options = WorkflowSignalOptions::default();
+                handle
+                    .signal(UntypedSignal::new("go"), RawValue::empty(), options)
+                    .await
+                    .unwrap();
+            }
+            if done {
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), drive)
+        .await
+        .unwrap();
+
+    let bodies = |store: &MemoryStore, id| -> Vec<Vec<u8>> {
+        let records = store.records(id).into_iter();
+        records.map(|record| record.body.unwrap().data).collect()
+    };
+    let body = |seq: u32| vec![seq.to_be_bytes().to_vec()];
+    let written = [
+        bodies(&slow, "s"),
+        bodies(&slow, "t"),
+        bodies(&fast, "s"),
+        bodies(&fast, "t"),
+    ];
+    let fourth = if retrying { body(4) } else { vec![] };
+    assert_eq!(written, [body(1), body(2), body(3), fourth]);
+    if retrying {
+        // The retry of append 1 comes after append 2 and resends the same request.
+        let requests = slow.requests();
+        let ids: Vec<_> = requests
+            .iter()
+            .map(|StoreRequest::Append(append, _)| append.stream_id.as_str())
+            .collect();
+        assert_eq!(ids, ["s", "t", "s"]);
+        assert_eq!(requests[0], requests[2]);
+    }
+    let history = starter.get_history().await;
+    assert_eq!(count_of(&history, EventType::WorkflowTaskFailed), 0);
+}

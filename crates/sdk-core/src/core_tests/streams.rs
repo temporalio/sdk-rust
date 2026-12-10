@@ -653,49 +653,6 @@ async fn a_replay_worker_makes_no_store_call_in_a_task_that_never_completed() {
     assert!(store.requests().is_empty());
 }
 
-// A Worker can serve several Stores that each have a Stream with the same id. An append with a
-// Store name writes only to that Store, and doesn't wait for an append to the Stream of that id
-// in another Store.
-#[tokio::test]
-async fn a_named_append_writes_to_its_own_store() {
-    let (named, other) = (store(&["s"]).await, store(&["s"]).await);
-    named.hold_stream("s");
-    let runtime = |store: &Arc<MemoryStore>| {
-        Arc::new(StreamRuntime::new(store.clone(), StoreLimits::default()))
-    };
-    let mut opts = StartOpts::new(&named);
-    let stores = [
-        ("named".to_string(), runtime(&named)),
-        ("other".to_string(), runtime(&other)),
-    ];
-    opts.runtimes = StreamRuntimes::new(stores).unwrap();
-    let run = start(history(Duration::from_secs(60)), opts);
-    let workflow = |activation: &WorkflowActivation| match &activation.jobs[0].variant {
-        Some(Job::InitializeWorkflow(_)) => {
-            vec![append_to(1, "s", "named"), append_to(2, "s", "other")]
-        }
-        _ if resolves_append(activation, 2) => {
-            named.release_stream("s");
-            vec![]
-        }
-        _ => vec![complete()],
-    };
-    let driven = tokio::time::timeout(Duration::from_secs(30), run.drive(workflow)).await;
-    driven.expect("Append 2 waited for append 1");
-    run.worker.drain_pollers_and_shutdown_ref().await;
-    let bodies = |store: &MemoryStore| -> Vec<Vec<u8>> {
-        store
-            .records("s")
-            .into_iter()
-            .map(|record| record.body.unwrap().data)
-            .collect()
-    };
-    assert_eq!(
-        (bodies(&named), bodies(&other)),
-        (vec![vec![1]], vec![vec![2]])
-    );
-}
-
 /// Where an append stands when Workflow code sends its last command.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum AtTheEnd {
@@ -967,44 +924,6 @@ fn long_try_deadline(wc: &mut WorkerConfig) {
     wc.stream_runtimes = wc.stream_runtimes.clone().with_settings(settings).unwrap();
 }
 
-fn fast_tries(wc: &mut WorkerConfig) {
-    let settings = StreamSettings {
-        retry_initial_interval: Duration::from_millis(10),
-        retry_max_interval: Duration::from_millis(20),
-        try_deadline: Duration::from_millis(50),
-        ..Default::default()
-    };
-    wc.stream_runtimes = wc.stream_runtimes.clone().with_settings(settings).unwrap();
-}
-
-// A Store outage fails the Workflow Task only at the heartbeat. Workflow code completes an
-// activation long before it, while append 2 retries after a try with no answer. The task stays
-// open, and the append receives its result when the Store answers.
-#[tokio::test]
-async fn an_outage_before_the_heartbeat_fails_no_task() {
-    let store = store(&["a", "c"]).await;
-    store.hold_stream("a");
-    let mut opts = StartOpts::new(&store);
-    opts.configure = fast_tries;
-    let run = start(history(Duration::from_secs(60)), opts);
-    let init = run.worker.poll_workflow_activation().await.unwrap();
-    respond(&run.worker, &init, |_| vec![append(1, "c"), append(2, "a")]).await;
-    let resolved = run.worker.poll_workflow_activation().await.unwrap();
-    assert!(resolves_append(&resolved, 1), "{resolved:?}");
-    // The second request of append 2 means that its first try ended with no answer.
-    store.wait_until(|store| store.requests().len() > 2).await;
-    respond(&run.worker, &resolved, |_| vec![]).await;
-    store.release_stream("a");
-    let workflow: Workflow = |activation| match resolves_append(activation, 2) {
-        true => vec![complete()],
-        false => vec![],
-    };
-    let jobs = run.drive(workflow).await;
-    run.worker.drain_pollers_and_shutdown_ref().await;
-    assert_eq!(with_events(&jobs), [["append 2"]]);
-    assert_eq!(run.sent().len(), 1);
-}
-
 // The heartbeat is due while Workflow code holds an activation, and append 2 is in an outage on
 // Stream "a". The completion of that activation fails the Workflow Task, so its append 3 must not
 // reach the Store. The retry sends append 3 again as a new attempt, so the Store would write it
@@ -1015,7 +934,15 @@ async fn a_completion_that_fails_at_the_heartbeat_starts_no_store_call() {
     store.hold_stream("a");
     let mut opts = StartOpts::new(&store);
     opts.fails = 1;
-    opts.configure = fast_tries;
+    opts.configure = |wc| {
+        let settings = StreamSettings {
+            retry_initial_interval: Duration::from_millis(10),
+            retry_max_interval: Duration::from_millis(20),
+            try_deadline: Duration::from_millis(50),
+            ..Default::default()
+        };
+        wc.stream_runtimes = wc.stream_runtimes.clone().with_settings(settings).unwrap();
+    };
     let run = start(history(Duration::from_secs(1)), opts);
     let init = run.worker.poll_workflow_activation().await.unwrap();
     respond(&run.worker, &init, |_| vec![append(1, "c"), append(2, "a")]).await;
