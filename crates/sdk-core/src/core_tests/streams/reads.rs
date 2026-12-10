@@ -247,19 +247,9 @@ async fn a_read_result_that_arrives_first_goes_first(#[case] chunking: bool) {
     // Both results must arrive before this activation completes. The run takes inputs in queue
     // order, and the Store answers as soon as the read passes the gate, so the read result is
     // queued first.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while store.reads().is_empty() {
-        assert!(
-            Instant::now() < deadline,
-            "The read never reached the Store"
-        );
-        tokio::task::yield_now().await;
-    }
+    store.wait_until(|store| !store.reads().is_empty()).await;
     store.let_go(0..store.requests().len());
-    while store.reads_let_go() == 0 {
-        assert!(Instant::now() < deadline, "The read never passed the gate");
-        tokio::task::yield_now().await;
-    }
+    store.wait_until(|store| store.reads_let_go() > 0).await;
     let result = ActivityTaskCompletion {
         task_token: local.task_token,
         result: Some(ActivityExecutionResult::ok(vec![1].into())),
@@ -784,22 +774,18 @@ async fn a_completion_that_fails_at_a_dead_read_starts_no_store_call() {
     let resolved = run.worker.poll_workflow_activation().await.unwrap();
     assert!(resolves_append(&resolved, 2), "{resolved:?}");
     // The read's task panics as the Store records its request, and the Store drops the read's call
-    // as the task ends. Only append 3 is left, held on Stream "a". The drop sends no change to
-    // `wait_until`, so this loop checks the count itself.
+    // as the task ends. Only append 3 is left, held on Stream "a".
     let read_sent = |store: &MemoryStore| {
         store
             .requests()
             .iter()
             .any(|request| matches!(request, Request::Read(_)))
     };
-    let parked = async {
-        while !(read_sent(&store) && calls_at(&store) == ["a", "c"] && store.pending_calls() == 1) {
-            tokio::task::yield_now().await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(10), parked)
-        .await
-        .expect("The read's task never ended");
+    store
+        .wait_until(|store| {
+            read_sent(store) && calls_at(store) == ["a", "c"] && store.pending_calls() == 1
+        })
+        .await;
     respond(&run.worker, &resolved, |_| vec![append(4, "b")]).await;
     let driven = tokio::time::timeout(Duration::from_secs(10), run.drive(|_| vec![])).await;
     assert!(driven.expect("The run was never evicted").is_empty());
