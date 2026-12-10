@@ -302,6 +302,11 @@ impl LongPollBuffer<PollNexusTaskQueueResponse, NexusSlotKind> {
             let client = client.clone();
             let task_queue = task_queue.clone();
             async move {
+                let span = if worker_commands_queue {
+                    tracing::error_span!("worker_command_poll", control_task_queue = %task_queue)
+                } else {
+                    tracing::Span::none()
+                };
                 client
                     .poll_nexus_task(
                         PollOptions {
@@ -314,6 +319,7 @@ impl LongPollBuffer<PollNexusTaskQueueResponse, NexusSlotKind> {
                             worker_commands_queue,
                         },
                     )
+                    .instrument(span)
                     .await
             }
         };

@@ -1,6 +1,4 @@
-use crate::{
-    AttachMetricLabels, CallType, callback_based, dbg_panic, request_extensions::WorkerCommandRpc,
-};
+use crate::{AttachMetricLabels, CallType, callback_based, dbg_panic};
 use futures_util::{
     FutureExt, TryFutureExt,
     future::{BoxFuture, Either},
@@ -260,9 +258,6 @@ impl Service<http::Request<Body>> for GrpcMetricSvc {
             .metrics
             .clone()
             .map(|mut m| {
-                if req.extensions_mut().remove::<WorkerCommandRpc>().is_some() {
-                    m.with_new_attrs([MetricKeyValue::new("worker_commands", true)]);
-                }
                 // Attach labels from client wrapper
                 if let Some(other_labels) = req.extensions_mut().remove::<AttachMetricLabels>() {
                     m.with_new_attrs(other_labels.labels);

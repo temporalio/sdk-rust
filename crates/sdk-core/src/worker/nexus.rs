@@ -68,7 +68,6 @@ pub(super) struct NexusManager {
 
     ever_polled: AtomicBool,
     metrics: MetricsContext,
-    worker_command_queue: Option<Arc<str>>,
 }
 
 impl NexusManager {
@@ -77,7 +76,6 @@ impl NexusManager {
         metrics: MetricsContext,
         graceful_shutdown: Option<Duration>,
         shutdown_initiated_token: CancellationToken,
-        worker_command_queue: Option<Arc<str>>,
     ) -> Self {
         let source_stream =
             new_nexus_task_poller(poller, metrics.clone(), shutdown_initiated_token);
@@ -105,7 +103,6 @@ impl NexusManager {
             task_completed_notify,
             ever_polled: AtomicBool::new(false),
             metrics,
-            worker_command_queue,
         }
     }
 
@@ -144,12 +141,11 @@ impl NexusManager {
             let (did_send, maybe_net_err) = result?;
 
             if let Some(e) = maybe_net_err {
-                let task_queue = self.worker_command_queue.as_deref();
                 if e.code() == tonic::Code::NotFound {
-                    warn!(details=?e, task_queue, "Nexus task not found on completion. This \
+                    warn!(details=?e, "Nexus task not found on completion. This \
                     may happen if the operation has already been cancelled but completed anyway.");
                 } else {
-                    warn!(error=?e, task_queue, "Network error while completing Nexus task");
+                    warn!(error=?e, "Network error while completing Nexus task");
                 }
             } else if did_send {
                 // Record e2e latency if we replied to server without an RPC error
@@ -267,11 +263,12 @@ impl NexusManager {
                         });
                     }
                 }
-                let net_err = match self.reply(client, tt.clone(), Ok(c)).await {
+                let net_err = match client.complete_nexus_task(tt.clone(), c).await {
                     Ok(_) => None,
                     Err(e) => {
                         if let Some(violation) = payload_limit_violation_from(&e) {
-                            self.reply(client, tt, Err(payloads_too_large_nexus_failure(violation)))
+                            client
+                                .fail_nexus_task(tt, payloads_too_large_nexus_failure(violation))
                                 .await
                                 .err()
                         } else {
@@ -297,8 +294,8 @@ impl NexusManager {
                         e.error_type.clone(),
                     ))])
                     .nexus_task_execution_failed();
-                let maybe_net_err = self
-                    .reply(client, tt, Err(NexusTaskFailure::Legacy(e)))
+                let maybe_net_err = client
+                    .fail_nexus_task(tt, NexusTaskFailure::Legacy(e))
                     .await
                     .err();
                 (true, maybe_net_err)
@@ -349,31 +346,11 @@ impl NexusManager {
                     NexusTaskFailure::Legacy(h)
                 };
 
-                let maybe_net_err = self.reply(client, tt, Err(task_failure)).await.err();
+                let maybe_net_err = client.fail_nexus_task(tt, task_failure).await.err();
                 (true, maybe_net_err)
             }
         };
         Ok((did_send, maybe_net_err))
-    }
-
-    async fn reply(
-        &self,
-        client: &dyn WorkerClient,
-        task_token: TaskToken,
-        reply: Result<nexus::v1::Response, NexusTaskFailure>,
-    ) -> Result<(), tonic::Status> {
-        if let Some(queue) = &self.worker_command_queue {
-            return client
-                .respond_to_worker_command(task_token, reply, queue.clone())
-                .await;
-        }
-        match reply {
-            Ok(response) => client
-                .complete_nexus_task(task_token, response)
-                .await
-                .map(drop),
-            Err(error) => client.fail_nexus_task(task_token, error).await.map(drop),
-        }
     }
 
     pub(super) async fn shutdown(&self) {
