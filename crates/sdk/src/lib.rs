@@ -852,6 +852,7 @@ impl WorkerOptions {
             .plugins(plugin_info)
             .storage_drivers(storage_drivers)
             .disable_payload_error_limit(disable_payload_error_limit)
+            .nonsticky_to_sticky_poll_ratio(self.nonsticky_to_sticky_poll_ratio)
             .build()
     }
 }
@@ -2711,6 +2712,17 @@ mod tests {
             .to_core_options("ns".into(), String::new(), &DataConverter::default())
             .unwrap();
         assert_eq!(config.max_eager_activity_reservations_per_workflow_task, 7);
+    }
+
+    #[test]
+    fn nonsticky_to_sticky_poll_ratio_propagates() {
+        let config = WorkerOptions::new("task_q")
+            .register_activities(MyActivities {})
+            .nonsticky_to_sticky_poll_ratio(0.5)
+            .build()
+            .to_core_options("ns".into(), String::new(), &DataConverter::default())
+            .unwrap();
+        assert_eq!(config.nonsticky_to_sticky_poll_ratio, 0.5);
     }
 
     #[cfg(feature = "experimental")]
