@@ -1,7 +1,6 @@
 //! Tests for Workflow Stream appends. The mock server writes each completion into History, so a
 //! replay Worker can replay the same run.
 
-use self::AtTheEnd::{Answered, Runs, Taken, Waits, WithTheCommand};
 use crate::{
     StreamRuntimes, StreamSettings, Worker, WorkerConfig, init_replay_worker,
     internal_flags::CoreInternalFlags,
@@ -653,250 +652,56 @@ async fn a_replay_worker_makes_no_store_call_in_a_task_that_never_completed() {
     assert!(store.requests().is_empty());
 }
 
-/// Where an append stands when Workflow code sends its last command.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum AtTheEnd {
-    /// Its result is delivered to Workflow code in an activation.
-    Taken,
-    /// The Store responds while the last activation is outstanding, so no activation delivers the
-    /// result.
-    Answered,
-    /// The Store has received the request but hasn't responded.
-    Runs,
-    /// Queued behind an in-flight append to the same Stream.
-    Waits,
-    /// Sent in the same completion as the last command.
-    WithTheCommand,
-}
-
-#[derive(Clone, Debug)]
-struct EndingCall {
-    seq: u32,
-    stream: String,
-    state: AtTheEnd,
-}
-
-impl EndingCall {
-    fn command(&self) -> Command {
-        append(self.seq, &self.stream)
-    }
-
-    fn reaches_the_store(&self) -> bool {
-        matches!(self.state, Taken | Answered | Runs)
-    }
-}
-
-/// A Workflow that completes in Workflow Task 2, which a Signal starts, while some of its appends
-/// are unfinished. Task 1 completes with its appends still in flight, so they run again in task 2.
-#[derive(Debug)]
-struct Ending {
-    calls: Vec<EndingCall>,
-    /// Number of appends started in Workflow Task 1, which come first in `calls`.
-    in_history: usize,
-    /// Indexes into `calls` of the appends whose results Workflow code receives, in result order.
-    taken: Vec<usize>,
-}
-
-impl Ending {
-    fn with(&self, state: AtTheEnd) -> impl Iterator<Item = &EndingCall> {
-        self.calls.iter().filter(move |call| call.state == state)
-    }
-
-    /// Returns the History through the start of Workflow Task 2.
-    fn history(&self, task_timeout: Duration) -> TestHistoryBuilder {
-        let mut t = history(task_timeout);
-        t.add_workflow_task_completed();
-        let completed = t.current_event_id();
-        add_completion_marker(&mut t, completed);
-        t.add_we_signaled("go", vec![]);
-        t.add_workflow_task_scheduled_and_started();
-        t
-    }
-
-    /// Returns the Workflow's commands for activation `number`.
-    fn commands(&self, number: usize) -> Vec<Command> {
-        let mut commands = vec![];
-        if number == 0 {
-            let first = &self.calls[..self.in_history];
-            return first.iter().map(EndingCall::command).collect();
-        }
-        if number == 1 {
-            let sent =
-                (self.calls[self.in_history..].iter()).filter(|call| call.state != WithTheCommand);
-            commands.extend(sent.map(EndingCall::command));
-        }
-        if number == 1 + self.taken.len() {
-            // The last activation sends one append before the completion command and one after
-            // it. Both are unfinished, so the completion drops them.
-            let mut with_the_command = self.with(WithTheCommand).map(EndingCall::command);
-            commands.extend(with_the_command.next());
-            commands.push(complete());
-            commands.extend(with_the_command);
-        }
-        commands
-    }
-}
-
-#[rstest::rstest]
-#[case::complete(false)]
-#[case::store_outage(true)]
+// A Store outage that is pending at the heartbeat doesn't fail a completion that ends the
+// Workflow, because the last command drops the calls in the outage. The first Workflow Task
+// completed while appends 1 and 2 ran, and a Signal starts the second.
 #[tokio::test]
-async fn the_last_command_of_a_workflow_drops_each_call_with_no_result(#[case] down: bool) {
-    let mut calls = if down {
-        vec![(Runs, "running"), (Waits, "running")]
-    } else {
-        vec![
-            (Taken, "taken"),
-            (Answered, "answered"),
-            (Runs, "running"),
-            (Waits, "running"),
-            (Taken, "later_taken"),
-            (Answered, "later_answered"),
-            (Runs, "later_running"),
-        ]
-    };
-    calls.extend([
-        (WithTheCommand, "before_terminal"),
-        (WithTheCommand, "after_terminal"),
-    ]);
-    let calls = calls
-        .into_iter()
-        .enumerate()
-        .map(|(at, (state, stream))| EndingCall {
-            seq: at as u32 + 1,
-            stream: stream.to_string(),
-            state,
-        })
-        .collect();
-    let ending = Ending {
-        calls,
-        in_history: if down { 2 } else { 4 },
-        taken: if down { vec![] } else { vec![4, 0] },
-    };
-    let ids: Vec<&str> = ending
-        .calls
-        .iter()
-        .map(|call| call.stream.as_str())
-        .collect();
-    let store = store(&ids).await;
-    if down {
-        let error = StreamError::store_unavailable("The Store is down");
-        store.fail(Op::Append, error, usize::MAX);
-    } else {
-        for id in &ids {
-            store.hold_stream(id);
-        }
-    }
+async fn an_outage_at_the_heartbeat_fails_no_completion_that_ends_the_workflow() {
+    let store = store(&["running"]).await;
+    let error = StreamError::store_unavailable("The Store is down");
+    store.fail(Op::Append, error, usize::MAX);
     let mut opts = StartOpts::new(&store);
     opts.served = None;
-    // With the Store down, the task timeout is short enough that the Workflow Task heartbeat is
-    // due as soon as its timer is armed.
-    let task_timeout = if down {
-        Duration::from_millis(1)
-    } else {
-        Duration::from_secs(60)
+    // The task timeout is so short that the heartbeat is due as soon as its timer is armed.
+    let mut t = history(Duration::from_millis(1));
+    t.add_workflow_task_completed();
+    let completed = t.current_event_id();
+    add_completion_marker(&mut t, completed);
+    t.add_we_signaled("go", vec![]);
+    t.add_workflow_task_scheduled_and_started();
+    let run = start(t, opts);
+    // Append 2 waits for append 1 to the same Stream.
+    let workflow: Workflow = |activation| match activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![append(1, "running"), append(2, "running")],
+        _ => vec![
+            append(3, "before_terminal"),
+            complete(),
+            append(4, "after_terminal"),
+        ],
     };
-    let run = start(ending.history(task_timeout), opts);
-    let worker = &run.worker;
-    let mut live = vec![];
-    let last = 1 + ending.taken.len();
-    let mut activation = worker.poll_workflow_activation().await.unwrap();
-    for number in 0..=last {
-        if number > 1 {
-            // Release one append so this activation delivers its result.
-            store.release_stream(&ending.calls[ending.taken[number - 2]].stream);
-        }
-        if number > 0 {
-            activation = worker.poll_workflow_activation().await.unwrap();
-        }
-        let jobs = activation.jobs.iter();
-        live.push(
-            jobs.map(|job| job.variant.clone().unwrap())
-                .collect::<Vec<_>>(),
-        );
-        let run_id = activation.run_id.clone();
-        let completion = WorkflowActivationCompletion::from_cmds(run_id, ending.commands(number));
-        if number == last {
-            // Wait for every append that should reach the Store, then let the Store answer some
-            // of them while this activation is outstanding.
-            let reached = ending.calls.iter().filter(|call| call.reaches_the_store());
-            let reached = reached.count();
-            store
-                .wait_until(|store| calls_at(store).len() == reached)
-                .await;
-            for call in ending.with(Answered) {
-                store.release_stream(&call.stream);
-                store.wait_until(|store| written(store, call)).await;
-            }
-            if down {
-                // The in-flight append is retried only after the first retry backoff, which is far
-                // longer than the task timeout, so once the Store has the second request the
-                // heartbeat is pending. The last command must still complete the task rather than
-                // fail it because of the outage.
-                store.wait_until(|store| store.requests().len() >= 2).await;
-            }
-        }
-        worker
-            .complete_workflow_activation(completion)
-            .await
-            .unwrap();
-    }
-    // Any append the last command didn't cancel would write now, unless the Store is down.
-    for call in &ending.calls {
-        store.release_stream(&call.stream);
-    }
-    let after = run.drive(|_| vec![]).await;
-    assert_eq!(after, Vec::<Vec<Job>>::new(), "{ending:?}");
-    worker.drain_pollers_and_shutdown_ref().await;
+    let init = run.worker.poll_workflow_activation().await.unwrap();
+    respond(&run.worker, &init, workflow).await;
+    let signaled = run.worker.poll_workflow_activation().await.unwrap();
+    // Append 1 is retried only after the first retry backoff, which is far longer than the task
+    // timeout, so once the Store has its second request the heartbeat is pending.
+    store.wait_until(|store| store.requests().len() >= 2).await;
+    respond(&run.worker, &signaled, workflow).await;
+    assert_eq!(run.drive(|_| vec![]).await, Vec::<Vec<Job>>::new());
+    run.worker.drain_pollers_and_shutdown_ref().await;
 
-    // The completion holds a marker for each result Workflow code received, followed by the last
-    // command, and doesn't ask for a new Workflow Task.
-    let expected: Vec<StreamAppendMarkerData> = (1..)
-        .zip(&ending.taken)
-        .map(|(activation, at)| {
-            let call = &ending.calls[*at];
-            let offset = store.records(&call.stream)[0].offset.clone();
-            let appends = vec![appended(call.seq, &call.stream, offset, activation)];
-            StreamAppendMarkerData { appends }
-        })
-        .collect();
     let sent = run.sent();
-    assert_eq!(sent.len(), 1, "{ending:?}");
-    assert_eq!(markers(&sent[0]), expected, "{ending:?}");
-    let mut types = vec![CommandType::RecordMarker; expected.len()];
-    types.push(CommandType::CompleteWorkflowExecution);
-    assert_eq!(command_types(&sent[0]), types, "{ending:?}");
-    assert!(!sent[0].force_create_new_workflow_task, "{ending:?}");
-
-    // No Store call starts after the last command, and unanswered calls write nothing. Each append
-    // reaches the Store once, except during an outage, where it's retried.
-    let mut reached: Vec<String> = ending
-        .calls
-        .iter()
-        .filter(|call| call.reaches_the_store())
-        .map(|call| call.stream.clone())
-        .collect();
-    reached.sort();
-    assert_eq!(calls_at(&store), reached, "{ending:?}");
-    assert!(
-        down || store.requests().len() == reached.len(),
-        "{ending:?}"
-    );
-    for call in &ending.calls {
-        let answered = matches!(call.state, Taken | Answered);
-        assert_eq!(written(&store, call), answered, "{call:?}");
-    }
-
+    assert_eq!(sent.len(), 1);
+    let types = command_types(&sent[0]);
+    assert_eq!(types, [CommandType::CompleteWorkflowExecution]);
+    assert!(!sent[0].force_create_new_workflow_task);
+    assert_eq!(calls_at(&store), ["running"]);
     let requests = store.requests().len();
-    let mut number = 0;
-    let replayed = run
-        .replay(|_| {
-            number += 1;
-            ending.commands(number - 1)
-        })
-        .await;
-    assert_eq!(replayed, live, "{ending:?}");
-    assert_eq!(store.requests().len(), requests, "{ending:?}");
+    let jobs = |activation: &WorkflowActivation| -> Vec<Job> {
+        let jobs = activation.jobs.iter();
+        jobs.map(|job| job.variant.clone().unwrap()).collect()
+    };
+    assert_eq!(run.replay(workflow).await, [jobs(&init), jobs(&signaled)]);
+    assert_eq!(store.requests().len(), requests);
 }
 
 /// Returns the sorted, deduplicated ids of the Streams the Store has received requests for.
@@ -909,10 +714,6 @@ fn calls_at(store: &MemoryStore) -> Vec<String> {
     calls.sort();
     calls.dedup();
     calls
-}
-
-fn written(store: &MemoryStore, call: &EndingCall) -> bool {
-    !store.records(&call.stream).is_empty()
 }
 
 /// Keeps an append parked on a Store hold from timing out as an unanswered try.
@@ -1005,27 +806,6 @@ async fn a_failed_task_stops_its_store_calls_before_core_reports_it() {
     assert!(driven.expect("The run was never evicted").is_empty());
     run.worker.drain_pollers_and_shutdown_ref().await;
     assert_eq!(run.failed.lock().len(), 1);
-}
-
-// A Workflow that ends doesn't take the results of its running appends, so their Store calls must
-// stop rather than write for a run that's over.
-#[tokio::test]
-async fn a_command_that_ends_the_workflow_stops_its_store_calls() {
-    let store = store(&["a", "c"]).await;
-    store.hold_stream("a");
-    let mut opts = StartOpts::new(&store);
-    opts.configure = long_try_deadline;
-    let run = start(history(Duration::from_secs(60)), opts);
-    let init = run.worker.poll_workflow_activation().await.unwrap();
-    respond(&run.worker, &init, |_| vec![append(1, "c"), append(2, "a")]).await;
-    let resolved = run.worker.poll_workflow_activation().await.unwrap();
-    assert!(resolves_append(&resolved, 1), "{resolved:?}");
-    store.wait_until(|store| store.pending_calls() == 1).await;
-    respond(&run.worker, &resolved, |_| vec![complete()]).await;
-    let stopped = store.wait_until(|store| store.pending_calls() == 0);
-    tokio::time::timeout(Duration::from_secs(10), stopped)
-        .await
-        .expect("The run didn't stop the call of append 2");
 }
 
 // Workflow Task 1 completes at its heartbeat with append 1 in flight and append 2 waiting behind

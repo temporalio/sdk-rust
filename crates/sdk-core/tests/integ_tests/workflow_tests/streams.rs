@@ -1682,3 +1682,198 @@ async fn stores_keep_their_own_queues_and_request_limits(#[case] first: FirstApp
     let history = starter.get_history().await;
     assert_eq!(count_of(&history, EventType::WorkflowTaskFailed), 0);
 }
+
+// When Workflow code sends its last command, the run keeps the results that Workflow code received
+// and drops every append with no result. It cancels the running calls, never starts the queued ones
+// or those sent with the last command, and drops the results that the Store sent while the last
+// activation was outstanding.
+#[tokio::test]
+async fn the_last_command_drops_each_append_with_no_result() {
+    let ids = [
+        "taken",
+        "answered",
+        "running",
+        "later_taken",
+        "later_answered",
+        "later_running",
+        "before_terminal",
+        "after_terminal",
+    ];
+    let store = Arc::new(MemoryStore::default());
+    for id in ids {
+        let create = CreateStreamRequest {
+            stream_id: id.to_string(),
+            ..Default::default()
+        };
+        store.create_stream(&create, id).await.unwrap();
+        store.hold_stream(id);
+    }
+    let runtime = Arc::new(StreamRuntime::new(store.clone(), StoreLimits::default()));
+    // A held call doesn't time out.
+    let settings = StreamSettings::builder()
+        .try_deadline(Duration::from_secs(600))
+        .build();
+    let runtimes = StreamRuntimes::new([(STORE.to_string(), runtime)])
+        .unwrap()
+        .with_settings(settings)
+        .unwrap();
+    let mut starter = CoreWfStarter::new("last_command_drops_appends");
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    let core = starter.get_core_worker().await;
+    let run_id = starter.start_wf().await;
+    let append = |seq: u32, id: &str| append_to(seq, id, STORE);
+    // Append 4 waits for append 3 to the same Stream.
+    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
+        match activation.jobs[0].variant.as_ref() {
+            Some(Job::InitializeWorkflow(_)) => vec![
+                append(1, "taken"),
+                append(2, "answered"),
+                append(3, "running"),
+                append(4, "running"),
+            ],
+            Some(Job::ResolveStreamAppend(result)) if result.seq == 1 => vec![
+                append(5, "later_taken"),
+                append(6, "later_answered"),
+                append(7, "later_running"),
+            ],
+            Some(Job::ResolveStreamAppend(result)) if result.seq == 5 => vec![
+                append(8, "before_terminal"),
+                complete(),
+                append(9, "after_terminal"),
+            ],
+            other => panic!("unexpected job {other:?}"),
+        }
+    };
+    let drive = async {
+        let mut live = vec![];
+        let mut activation = core.poll_workflow_activation().await.unwrap();
+        for (requests, taken) in [(3, "taken"), (6, "later_taken")] {
+            live.push(append_results(&activation));
+            let commands = workflow(&activation);
+            let completion = WorkflowActivationCompletion::from_cmds(run_id.clone(), commands);
+            core.complete_workflow_activation(completion).await.unwrap();
+            store
+                .wait_until(|store| store.requests().len() == requests)
+                .await;
+            store.release_stream(taken);
+            activation = core.poll_workflow_activation().await.unwrap();
+        }
+        live.push(append_results(&activation));
+        // The Store answers appends 2 and 6 while Workflow code holds the activation that sends
+        // the last command.
+        for id in ["answered", "later_answered"] {
+            store.release_stream(id);
+            store
+                .wait_until(|store| !store.records(id).is_empty())
+                .await;
+        }
+        let commands = workflow(&activation);
+        let completion = WorkflowActivationCompletion::from_cmds(run_id.clone(), commands);
+        core.complete_workflow_activation(completion).await.unwrap();
+        // Core cancelled the calls of appends 3 and 7 before it reported the completion, so before
+        // the call above returned. The eviction after the report would cancel them too, so a later
+        // check would pass without the cancel.
+        assert_eq!(store.pending_calls(), 0);
+        // Core evicts the run once it has reported the completion.
+        let evicted = core.poll_workflow_activation().await.unwrap();
+        let eviction = matches!(evicted.jobs[0].variant, Some(Job::RemoveFromCache(_)));
+        assert!(eviction, "{evicted:?}");
+        let completion = WorkflowActivationCompletion::empty(run_id.clone());
+        core.complete_workflow_activation(completion).await.unwrap();
+        live
+    };
+    let all = async {
+        let live = drive.await;
+        let history = starter.get_history().await;
+        // A replay Worker with no Stream runtime.
+        let replay = HistoryForReplay::new(history.clone(), "fake".to_owned());
+        let worker = init_core_replay_preloaded("last_command_drops_appends_replay", [replay]);
+        let (mut replayed, mut evicted) = (vec![], None);
+        while let Ok(activation) = worker.poll_workflow_activation().await {
+            let run_id = activation.run_id.clone();
+            if let [job] = &activation.jobs[..]
+                && let Some(Job::RemoveFromCache(eviction)) = &job.variant
+            {
+                evicted = Some(eviction.reason());
+                let completion = WorkflowActivationCompletion::empty(run_id);
+                let _ = worker.complete_workflow_activation(completion).await;
+                break;
+            }
+            replayed.push(append_results(&activation));
+            let completion = WorkflowActivationCompletion::from_cmds(run_id, workflow(&activation));
+            worker
+                .complete_workflow_activation(completion)
+                .await
+                .unwrap();
+        }
+        (live, history, replayed, evicted)
+    };
+    let (live, history, replayed, evicted) = tokio::time::timeout(Duration::from_secs(60), all)
+        .await
+        .unwrap();
+
+    // Each append reached the Store at most once, and none of those that the last command found
+    // queued or sent with it did.
+    let mut called: Vec<_> = store
+        .requests()
+        .into_iter()
+        .map(|StoreRequest::Append(append, _)| append.stream_id)
+        .collect();
+    called.sort();
+    let expected = [
+        "answered",
+        "later_answered",
+        "later_running",
+        "later_taken",
+        "running",
+        "taken",
+    ];
+    assert_eq!(called, expected);
+    let written: Vec<_> = ids
+        .into_iter()
+        .filter(|id| !store.records(id).is_empty())
+        .collect();
+    assert_eq!(
+        written,
+        ["taken", "answered", "later_taken", "later_answered"]
+    );
+
+    // The only Workflow Task completion records appends 1 and 5 in the activations that delivered
+    // them, before the last command.
+    let completed = history
+        .events
+        .iter()
+        .position(|event| event.event_type() == EventType::WorkflowTaskCompleted)
+        .unwrap();
+    let types: Vec<_> = history.events[completed + 1..]
+        .iter()
+        .map(|event| event.event_type())
+        .collect();
+    let marker = EventType::MarkerRecorded;
+    assert_eq!(
+        types,
+        [marker, marker, EventType::WorkflowExecutionCompleted]
+    );
+    let recorded: Vec<Vec<(u32, u64)>> = history
+        .events
+        .iter()
+        .filter_map(|event| match &event.attributes {
+            Some(Attributes::MarkerRecordedEventAttributes(marker)) => {
+                let data = &marker.details["data"].payloads[0];
+                let data = StreamAppendMarkerData::from_json_payload(data).unwrap();
+                let entries = data.appends.iter();
+                Some(
+                    entries
+                        .map(|entry| (entry.seq, entry.activation_index))
+                        .collect(),
+                )
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(recorded, [[(1, 1)], [(5, 2)]]);
+
+    // The replay gives the same activations and reaches the end of History.
+    assert_eq!(replayed, live);
+    assert_eq!(evicted, Some(EvictionReason::LangRequested));
+}
