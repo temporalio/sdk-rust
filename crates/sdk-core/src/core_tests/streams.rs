@@ -695,33 +695,6 @@ async fn a_replay_worker_makes_no_store_call_in_a_task_that_never_completed() {
     assert!(store.requests().is_empty());
 }
 
-// An append's `seq` is part of its request id, so the Store would treat a second append with the
-// same `seq` as a resend of the first and write nothing. A repeated `seq`, an invalid Stream id,
-// or a Store that the Worker has no runtime for fails the Workflow Task, and none of that task's
-// appends reach the Store.
-#[rstest::rstest]
-#[case::seq_twice(vec![append(1, "s"), append(1, "s")], "seq 1, and it must be greater than 1")]
-#[case::no_stream_id(vec![append(1, "")], "Stream append 1 is invalid")]
-#[case::no_runtime(vec![append_to(1, "s", "other")], "no Stream runtime for the Store `other`")]
-#[tokio::test]
-async fn an_append_that_is_not_valid_fails_its_task(
-    #[case] commands: Vec<Command>,
-    #[case] message: &str,
-) {
-    let store = store(&["s"]).await;
-    let mut opts = StartOpts::new(&store);
-    opts.fails = 1;
-    let run = start(history(Duration::from_secs(60)), opts);
-    run.drive(|_| commands.clone()).await;
-    run.worker.drain_pollers_and_shutdown_ref().await;
-    let failed = run.failed.lock().clone();
-    assert!(
-        matches!(&failed[..], [(_, failure)] if failure.contains(message)),
-        "{failed:?}"
-    );
-    assert!(store.requests().is_empty());
-}
-
 // A Worker can serve several Stores that each have a Stream with the same id. An append with a
 // Store name writes only to that Store, and doesn't wait for an append to the Stream of that id
 // in another Store.

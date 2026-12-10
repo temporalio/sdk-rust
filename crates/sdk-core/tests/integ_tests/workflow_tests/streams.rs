@@ -39,7 +39,7 @@ use temporalio_common::{
         },
         temporal::api::{
             common::v1::Payload,
-            enums::v1::EventType,
+            enums::v1::{EventType, WorkflowTaskFailedCause},
             failure::v1::failure::FailureInfo,
             history::v1::{History, history_event::Attributes},
         },
@@ -1266,4 +1266,76 @@ async fn completions_while_appends_run_replay_as_the_first_run() {
     let without_query: Vec<_> = live.into_iter().filter(|jobs| jobs != &["query"]).collect();
     assert_eq!(replayed, without_query);
     assert_eq!(evicted, EvictionReason::LangRequested);
+}
+
+// An append's `seq` is part of its request id, so the Store would take a second append with the
+// same `seq` for a resend of the first. A repeated `seq`, an invalid Stream id, or a Store that the
+// Worker has no runtime for fails the Workflow Task, and no append of that task reaches the Store.
+// The Worker has a runtime only for the Store `mem`.
+#[rstest::rstest]
+#[case::seq_twice(
+    vec![append_to(1, "s", STORE), append_to(1, "s", STORE)],
+    "seq 1, and it must be greater than 1"
+)]
+#[case::no_stream_id(vec![append_to(1, "", STORE)], "Stream append 1 is invalid")]
+#[case::no_runtime(vec![append_to(1, "s", "other")], "no Stream runtime for the Store `other`")]
+#[case::no_default_runtime(
+    vec![append_to(1, "s", "")],
+    "needs a Stream runtime under the empty name"
+)]
+#[tokio::test]
+async fn an_append_that_is_not_valid_fails_its_workflow_task(
+    #[case] commands: Vec<Command>,
+    #[case] message: &str,
+) {
+    let (store, runtimes) = store().await;
+    let mut starter = CoreWfStarter::new("append_not_valid");
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    let core = starter.get_core_worker().await;
+    starter.start_wf().await;
+    let drive = async {
+        let mut evicted = false;
+        loop {
+            let activation = core.poll_workflow_activation().await.unwrap();
+            let (commands, done) = match &activation.jobs[0].variant {
+                Some(Job::InitializeWorkflow(_)) if !evicted => (commands.clone(), false),
+                // Core evicts the run once it has reported the failure, so the next task is the
+                // retry.
+                Some(Job::RemoveFromCache(_)) => {
+                    evicted = true;
+                    (vec![], false)
+                }
+                Some(Job::InitializeWorkflow(_)) => (vec![complete()], true),
+                other => panic!("unexpected job {other:?}"),
+            };
+            let completion = WorkflowActivationCompletion::from_cmds(activation.run_id, commands);
+            core.complete_workflow_activation(completion).await.unwrap();
+            if done {
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), drive)
+        .await
+        .unwrap();
+
+    let history = starter.get_history().await;
+    let failures: Vec<_> = history
+        .events
+        .iter()
+        .filter_map(|event| match &event.attributes {
+            Some(Attributes::WorkflowTaskFailedEventAttributes(failed)) => Some(failed),
+            _ => None,
+        })
+        .collect();
+    let [failed] = &failures[..] else {
+        panic!("{history:?}");
+    };
+    assert_eq!(
+        failed.cause(),
+        WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure
+    );
+    let failure = failed.failure.as_ref().unwrap();
+    assert!(failure.message.contains(message), "{failure:?}");
+    assert_eq!(store.requests(), []);
 }
