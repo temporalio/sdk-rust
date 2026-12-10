@@ -47,8 +47,11 @@ use temporalio_common::protos::{
     },
 };
 use temporalio_streams::{
-    AnyReason, ReadError, ReadPage, StreamError, StreamRuntime,
-    proto::{AppendRecordsRequest, ReadRecordsRequest, StreamErrorReason, sdk::StreamRef},
+    AnyReason, ReadError, StreamError, StreamRuntime,
+    proto::{
+        AppendRecordsRequest, ReadRecordsRequest, ReadRecordsResponse, StreamErrorReason,
+        sdk::StreamRef,
+    },
 };
 use tokio::{runtime::Handle, sync::Semaphore, task::AbortHandle, time::Instant};
 
@@ -337,11 +340,11 @@ async fn read_page(
     let no_answer = |time: Duration| {
         StreamError::store_unavailable(format!("The Store gave no answer in {time:?}"))
     };
-    let done = |answer: Result<ReadPage, ReadError>| {
-        let page = answer.and_then(|page| {
+    let done = |answer: Result<ReadRecordsResponse, ReadError>| {
+        let records = answer.and_then(|page| {
             // The runtime returns one Record even if it's over the request's `max_bytes`, but a
             // Record over the Workflow Task limit would fit in no task.
-            if super::read::record_bytes(&page.response.records) > super::MAX_TASK_RECORD_BYTES {
+            if super::read::record_bytes(&page.records) > super::MAX_TASK_RECORD_BYTES {
                 return Err(ReadError::new(
                     AnyReason::Unsupported,
                     format!(
@@ -350,10 +353,10 @@ async fn read_page(
                     ),
                 ));
             }
-            Ok(page)
+            Ok(page.records)
         });
-        let page = page.map_err(|error| recorded(&error));
-        ReadDone::new(&stream, seq, after_offset.clone(), page)
+        let records = records.map_err(|error| recorded(&error));
+        ReadDone::new(&stream, seq, after_offset.clone(), records)
     };
     if !check {
         let wait = asked.min(stop_after.mul_f32(READ_WAIT_SHARE));
@@ -379,7 +382,7 @@ async fn read_page(
                 request.wait = (!wait.is_zero()).then(|| wait.try_into().unwrap_or(longest));
                 // The Store can take the whole wait to answer, so the try's deadline includes it.
                 let deadline = settings.try_deadline.saturating_add(wait);
-                let read = runtime.read_records_with_more(&request);
+                let read = runtime.read_records(&request);
                 let answer = tokio::time::timeout(deadline, read).await;
                 drop(slot);
                 let page = match answer.unwrap_or_else(|_| Err(no_answer(deadline))) {
@@ -393,7 +396,7 @@ async fn read_page(
                 };
                 outage = None;
                 let left = wait_until.map(|at| at.saturating_duration_since(Instant::now()));
-                if !page.response.records.is_empty() || left.is_some_and(|left| left.is_zero()) {
+                if !page.records.is_empty() || left.is_some_and(|left| left.is_zero()) {
                     return Ok(page);
                 }
                 let next = asked + MIN_ASK_AGAIN;
@@ -427,7 +430,7 @@ async fn read_page(
         .acquire()
         .await
         .expect("The manager never closes its slots");
-    let read = runtime.read_records_with_more(&request);
+    let read = runtime.read_records(&request);
     let answer = tokio::time::timeout(deadline, read).await;
     done(answer.unwrap_or_else(|_| Err(no_answer(deadline))))
 }
@@ -569,10 +572,7 @@ pub(super) fn cut(text: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        super::{
-            read::After,
-            test_store::{Entry, Fault, Model, ModelStore, client},
-        },
+        super::test_store::{Entry, Fault, Model, ModelStore, client},
         *,
     };
     use crate::test_help::stream_store::{MemoryStore, Op as StoreOp, Request as StoreRequest};
@@ -761,7 +761,6 @@ mod tests {
             }
             (None, Some(stream_read_result::Result::Page(page))) => {
                 assert!(page.record_count == 0 && page.wait_cut, "{page:?}");
-                assert_eq!(done.after, After::AsBefore);
             }
             (_, other) => panic!("{other:?}"),
         }
@@ -936,8 +935,7 @@ mod tests {
     // avoid making Workflow code schedule another read while the wait is still open.
     #[tokio::test(start_paused = true)]
     async fn a_read_gives_one_answer_of_the_store_at_once_or_none_once_its_wait_is_over() {
-        let (mut ends, mut outages, mut early, mut loops, mut more, mut again) =
-            ([0; 2], 0, 0, 0, 0, 0);
+        let (mut ends, mut outages, mut early, mut loops, mut again) = ([0; 2], 0, 0, 0, 0);
         for seed in 0..100 {
             let mut rng = StdRng::seed_from_u64(seed);
             let entries = entries(&mut rng);
@@ -969,10 +967,9 @@ mod tests {
                 let wait = request
                     .wait
                     .map_or(Duration::ZERO, |wait| wait.try_into().unwrap());
-                // The runtime asks for one Record more than the page holds. An empty answer leaves
-                // the lower bound unchanged for every retry.
+                // An empty answer leaves the lower bound unchanged for every retry.
                 let rules = [
-                    request.max_records == reading.max_records + 1,
+                    request.max_records == reading.max_records,
                     request.after_offset == reading.after_offset,
                     wait <= left,
                 ];
@@ -1092,11 +1089,6 @@ mod tests {
                 if let Some(last) = records.last() {
                     cursor.clone_from(&last.offset);
                 }
-                if done.after == After::More {
-                    assert!(!records.is_empty(), "seed {seed}");
-                    assert!(!store.records_after(&cursor).is_empty(), "seed {seed}");
-                    more += 1;
-                }
                 let came = !records.is_empty();
                 got.extend(records);
                 let all = store.records_after(&after_offset);
@@ -1123,9 +1115,9 @@ mod tests {
             outages += reading.lock().outages;
         }
         // The scripts cover each way that a read ends. They also cover an outage, a Store that
-        // answers before the wait is over, a Stream that needs several reads, a page with more
-        // Records after it, and a read that polls the Store again.
-        let reached = [outages, early, loops, more, again];
+        // answers before the wait is over, a Stream that needs several reads, and a read that
+        // polls the Store again.
+        let reached = [outages, early, loops, again];
         assert!(
             ends.iter().chain(&reached).all(|count| *count > 0),
             "{ends:?} {reached:?}"

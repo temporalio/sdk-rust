@@ -61,8 +61,7 @@
 //! * Parked read: A read with a wait whose check finds no Record stops until the next Workflow
 //!   Task opens, and asks for none, so a Stream with no new Records costs no Workflow Tasks.
 //! * More Records: A completion asks for a new Workflow Task right away if a read is known to have
-//!   a result for it: a result is waiting, the read starts at the end of a page the Store had more
-//!   Records after, or the result budget held the read back.
+//!   a result for it: a result is waiting, or the result budget held the read back.
 //! * Heartbeat: Once a task's heartbeat fires, no read starts or delivers a live result until the
 //!   next task, so a read result doesn't hold up the completion. A completion with a live read
 //!   then asks for the next task, which finishes the read. So after a heartbeat that goes
@@ -89,7 +88,7 @@ use super::{
     TaskState, WorkflowTask,
     manager::{Call, Op, Outcome, ReadCall, StreamResolution},
     marker::PeekedMarker,
-    read::{After, ReadDone, read_job},
+    read::{ReadDone, read_job},
     replay::{ReplayError, offset_text, unread_page},
 };
 use crate::worker::workflow::{
@@ -321,9 +320,6 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     hold_checks: bool,
     /// The reads whose page is waiting for the next Workflow Task.
     held_pages: BTreeSet<u32>,
-    /// Maps (Store name, Stream id) to the offset of the last Record delivered from that Stream,
-    /// if the Store had more Records after it. A read from that offset is sure to have a result.
-    more_after: HashMap<(String, String), Vec<u8>>,
     /// Maps each live call whose result is waiting for an activation to the result's position
     /// among the Local Activity resolutions and Stream results of that activation.
     done: BTreeMap<CallKey, u32>,
@@ -366,7 +362,6 @@ impl WorkflowStreamState {
             task_read_results: 0,
             hold_checks: false,
             held_pages: BTreeSet::new(),
-            more_after: HashMap::new(),
             done: BTreeMap::new(),
             replay: ReplayResults::default(),
             marker: StreamAppendMarkerData::default(),
@@ -799,18 +794,9 @@ impl WorkflowStreamState {
     }
 
     /// Whether `read` is known to have a result for the next Workflow Task: its result is waiting,
-    /// it starts at the end of a page the Store had more Records after, or the result budget is
-    /// holding it back.
+    /// or the result budget is holding it back.
     fn knows_more(&self, read: &Read) -> bool {
-        match &read.state {
-            ReadState::Done(_) => true,
-            ReadState::Waiting if self.budget_holds(read) => true,
-            ReadState::Waiting | ReadState::Running(..) => self
-                .more_after
-                .get(&key(&read.stream))
-                .is_some_and(|after| *after == read.request.after_offset),
-            ReadState::WaitingForHistory | ReadState::Replayed => false,
-        }
+        matches!(read.state, ReadState::Done(_)) || self.budget_holds(read)
     }
 
     /// Whether `read` is waiting only because the current Workflow Task delivered as many read
@@ -1117,8 +1103,8 @@ impl WorkflowStreamState {
     }
 
     fn deliver_read(&mut self, seq: u32, index: u64, sub_index: u32) -> StreamJob {
-        let mut read = self.reads.remove(&seq).expect("A done read is present");
-        let ReadState::Done(done) = mem::replace(&mut read.state, ReadState::Replayed) else {
+        let read = self.reads.remove(&seq).expect("A done read is present");
+        let ReadState::Done(done) = read.state else {
             unreachable!("A deliverable read is done");
         };
         let entry = StreamReadResult {
@@ -1126,16 +1112,6 @@ impl WorkflowStreamState {
             activation_sub_index: sub_index,
             ..done.entry
         };
-        let stream = key(&read.stream);
-        match (done.after, done.records.last()) {
-            (After::More, Some(last)) => {
-                self.more_after.insert(stream, last.offset.clone());
-            }
-            (After::AsBefore, _) => {}
-            _ => {
-                self.more_after.remove(&stream);
-            }
-        }
         self.task_record_bytes += done.bytes;
         self.task_read_results += 1;
         let job = read_job(&entry, done.records).into();
@@ -1202,9 +1178,7 @@ mod tests {
         temporal::api::common::v1::Payload,
     };
     use temporalio_streams::{
-        AnyError, ReadPage, StreamRuntime,
-        proto::{ReadRecordsResponse, WorkflowTaskAttempt},
-        record::StoreLimits,
+        AnyError, StreamRuntime, proto::WorkflowTaskAttempt, record::StoreLimits,
     };
 
     fn runtimes(stores: &[&str]) -> StreamRuntimes {
@@ -1294,18 +1268,9 @@ mod tests {
             .collect()
     }
 
-    /// The Store's answer to read `seq` of `id` after `after_offset`: a page of `records`, with
-    /// more Records after it if `more`.
-    fn page(
-        seq: u32,
-        id: &str,
-        after_offset: &[u8],
-        records: Vec<StreamRecord>,
-        more: bool,
-    ) -> ReadDone {
-        let response = ReadRecordsResponse { records };
-        let answer = Ok(ReadPage { response, more });
-        ReadDone::new(&stream(id), seq, after_offset.to_vec(), answer)
+    /// The Store's answer to read `seq` of `id` after `after_offset`: a page of `records`.
+    fn page(seq: u32, id: &str, after_offset: &[u8], records: Vec<StreamRecord>) -> ReadDone {
+        ReadDone::new(&stream(id), seq, after_offset.to_vec(), Ok(records))
     }
 
     fn refused(message: &str) -> StreamFailure {
@@ -1412,7 +1377,7 @@ mod tests {
             panic!("Expected one read, got {taken:?}");
         };
         assert!(call.check);
-        answer_read(&mut live, 1, page(1, "s", b"", vec![], false), 0);
+        answer_read(&mut live, 1, page(1, "s", b"", vec![]), 0);
         assert_eq!(live.waiting_results(), 0);
         next_task(&mut live, 7);
         assert_eq!(started(&mut live), ["read 1 of s"]);
@@ -1464,12 +1429,7 @@ mod tests {
         live.read(read(1, "s", b""), false).unwrap();
         live.read(waiting_read(2, "t"), false).unwrap();
         started(&mut live);
-        answer_read(
-            &mut live,
-            1,
-            page(1, "s", b"", records(b"", 1, 1), false),
-            0,
-        );
+        answer_read(&mut live, 1, page(1, "s", b"", records(b"", 1, 1)), 0);
         finish(&mut live, 1, 1);
         answer_read(&mut live, 2, ReadDone::cut(&stream("t"), 2, vec![]), 2);
         assert_eq!(
@@ -1490,7 +1450,7 @@ mod tests {
         live.read(waiting_read(3, "u"), false).unwrap();
         live.check_open_reads();
         assert_eq!(started(&mut live), ["read 3 of u"]);
-        answer_read(&mut live, 3, page(3, "u", b"", vec![], false), 0);
+        answer_read(&mut live, 3, page(3, "u", b"", vec![]), 0);
         assert_eq!(live.waiting_results(), 0);
     }
 
@@ -1503,12 +1463,7 @@ mod tests {
         live.read(read(1, "t", b""), false).unwrap();
         started(&mut live);
         live.complete_task();
-        answer_read(
-            &mut live,
-            1,
-            page(1, "t", b"", records(b"", 1, 1), false),
-            4,
-        );
+        answer_read(&mut live, 1, page(1, "t", b"", records(b"", 1, 1)), 4);
         finish(&mut live, 1, 5);
         assert_eq!(jobs(&mut live, 2), ["append 1 at 5"]);
         assert!(live.needs_next_task());
@@ -1562,87 +1517,42 @@ mod tests {
         let late = StreamResolution {
             call_id,
             seq: 2,
-            outcome: Outcome::Read(page(2, "t", b"", records(b"", 1, 1), false)),
+            outcome: Outcome::Read(page(2, "t", b"", records(b"", 1, 1))),
         };
         assert!(!live.resolve(late, 0).unwrap());
         assert_eq!(live.waiting_results(), 0);
 
         live.set_task(TaskState::Open(task_attempt(11)));
         started(&mut live);
-        answer_read(&mut live, 2, page(2, "t", b"", vec![], false), 0);
+        answer_read(&mut live, 2, page(2, "t", b"", vec![]), 0);
         assert_eq!(live.waiting_results(), 1);
         live.stop_idle_reads();
         assert_eq!(live.waiting_results(), 1);
         assert!(live.needs_next_task());
     }
 
+    // A read the Store has no Record for asks for no Workflow Task. The completion stops it, and
+    // the next task starts it again.
     #[test]
-    fn a_read_needs_the_next_task_only_when_its_stream_has_more_for_it() {
+    fn a_completion_stops_a_read_with_no_result_until_the_next_task() {
         let mut live = calls(3);
         live.read(read(1, "s", b""), false).unwrap();
         assert_eq!(started(&mut live), ["read 1 of s"]);
-        // The Store had no Record after this page, so a read from its end doesn't need the next
-        // Workflow Task.
-        answer_read(
-            &mut live,
-            1,
-            page(1, "s", b"", records(b"", 2, 1), false),
-            0,
-        );
+        answer_read(&mut live, 1, page(1, "s", b"", records(b"", 2, 1)), 0);
         assert_eq!(jobs(&mut live, 0), ["read 1 of 2 at 0"]);
         live.read(read(2, "s", &[2]), false).unwrap();
         assert_eq!(started(&mut live), ["read 2 of s"]);
         assert!(!live.needs_next_task());
-        // The completion stops the read, and the next Workflow Task starts it again.
-        live.stop_idle_reads();
-        assert_eq!(started(&mut live), ["stop"]);
-        assert_eq!(live.take_completion_marker(false, false, false), None);
-        next_task(&mut live, 7);
-        assert_eq!(started(&mut live), ["read 2 of s"]);
-        // The Store has more Records after this page. A read from the end of the page needs the
-        // next Workflow Task, and a read from another offset doesn't.
-        answer_read(
-            &mut live,
-            2,
-            page(2, "s", &[2], records(&[2], 1, 1), true),
-            0,
-        );
-        assert_eq!(jobs(&mut live, 0), ["read 2 of 1 at 0"]);
-        live.read(read(3, "s", &[9]), false).unwrap();
-        assert!(!live.needs_next_task());
-        let mut waiting = read(4, "s", &[3]);
-        waiting.wait = Some(prost_types::Duration {
-            seconds: 1,
-            nanos: 0,
-        });
-        live.read(waiting, false).unwrap();
-        assert_eq!(started(&mut live), ["read 3 of s", "read 4 of s"]);
-        assert!(live.needs_next_task());
         live.stop_idle_reads();
         assert_eq!(started(&mut live), ["stop"]);
         // A forced completion records an empty read marker only if its task has no Stream marker.
         assert_eq!(live.take_completion_marker(true, false, false), None);
-        next_task(&mut live, 11);
-        started(&mut live);
+        next_task(&mut live, 7);
+        assert_eq!(started(&mut live), ["read 2 of s"]);
         assert_eq!(
             live.take_completion_marker(true, false, false),
             Some(PeekedMarker::Read(Default::default()))
         );
-        next_task(&mut live, 15);
-        started(&mut live);
-        // The read time cuts read 4 with an empty page. The Stream is still known to have Records
-        // after that offset, so the next read from it needs the next Workflow Task.
-        answer_read(&mut live, 4, ReadDone::cut(&stream("s"), 4, vec![3]), 0);
-        assert_eq!(jobs(&mut live, 0), ["read 4 of 0 at 0"]);
-        live.read(read(5, "s", &[3]), false).unwrap();
-        assert!(live.needs_next_task());
-        // A failed read forgets that.
-        started(&mut live);
-        let failed = ReadDone::new(&stream("s"), 5, vec![3], Err(refused("down")));
-        answer_read(&mut live, 5, failed, 0);
-        assert_eq!(jobs(&mut live, 1), ["read 5 failed at 0"]);
-        live.read(read(6, "s", &[3]), false).unwrap();
-        assert!(!live.needs_next_task());
     }
 
     // A live read needs a runtime for its Store, and a nameless one uses the runtime under the

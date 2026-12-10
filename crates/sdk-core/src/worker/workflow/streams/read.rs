@@ -7,21 +7,9 @@ use temporalio_common::protos::coresdk::{
     workflow_activation::{ResolveStreamRead, StreamPage, resolve_stream_read},
 };
 use temporalio_streams::{
-    ReadPage,
     proto::{StreamRecord, sdk::StreamRef},
     record::field_len,
 };
-
-/// What is known about the Stream after the last Record of a page.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum After {
-    /// The Store has more Records after the page.
-    More,
-    /// The Store answered without saying whether more Records follow.
-    Unknown,
-    /// The read time cut the read, so nothing new was learned.
-    AsBefore,
-}
 
 /// The result of a live read, until an activation delivers it.
 #[derive(Debug)]
@@ -33,7 +21,6 @@ pub(crate) struct ReadDone {
     pub(crate) bytes: usize,
     /// The size of `entry` in a marker's JSON, with room for its activation index and position.
     pub(crate) marker_bytes: usize,
-    pub(crate) after: After,
 }
 
 impl ReadDone {
@@ -41,24 +28,46 @@ impl ReadDone {
         stream: &StreamRef,
         seq: u32,
         after_offset: Vec<u8>,
-        answer: Result<ReadPage, StreamFailure>,
+        answer: Result<Vec<StreamRecord>, StreamFailure>,
     ) -> Self {
-        match answer {
-            Ok(ReadPage { response, more }) => {
-                let after = if more { After::More } else { After::Unknown };
-                Self::page(stream, seq, after_offset, response.records, after)
+        let (result, records) = match answer {
+            Ok(records) => {
+                let mut page = StreamReadPage {
+                    // The runtime trims a page to the read's `max_records`, which is an `i32`.
+                    record_count: records.len() as u32,
+                    ..Default::default()
+                };
+                if !records.is_empty() {
+                    page.digest = digest(&records);
+                    page.record_bytes = record_bytes(&records) as u64;
+                }
+                (stream_read_result::Result::Page(page), records)
             }
-            Err(failure) => {
-                let result = stream_read_result::Result::Failure(failure);
-                Self::of(stream, seq, after_offset, result, vec![], After::Unknown)
-            }
+            Err(failure) => (stream_read_result::Result::Failure(failure), vec![]),
+        };
+        let entry = StreamReadResult {
+            seq,
+            stream_id: stream.id.clone(),
+            store: stream.store.clone(),
+            activation_index: 0,
+            after_offset,
+            activation_sub_index: 0,
+            result: Some(result),
+        };
+        // An index and a position take at most 20 and 10 digits.
+        let marker_bytes = serde_json::to_vec(&entry).map_or(0, |json| json.len()) + 30;
+        Self {
+            entry,
+            bytes: record_bytes(&records),
+            marker_bytes,
+            records,
         }
     }
 
     /// The empty page of a read whose wait the read time cut. It keeps the read's `after_offset`,
     /// so the next read skips no Record.
     pub(crate) fn cut(stream: &StreamRef, seq: u32, after_offset: Vec<u8>) -> Self {
-        let mut done = Self::page(stream, seq, after_offset, vec![], After::AsBefore);
+        let mut done = Self::new(stream, seq, after_offset, Ok(vec![]));
         done.set_wait_cut();
         done
     }
@@ -78,54 +87,6 @@ impl ReadDone {
         match &self.entry.result {
             Some(stream_read_result::Result::Failure(failure)) => Some(failure),
             _ => None,
-        }
-    }
-
-    fn page(
-        stream: &StreamRef,
-        seq: u32,
-        after_offset: Vec<u8>,
-        records: Vec<StreamRecord>,
-        after: After,
-    ) -> Self {
-        let mut page = StreamReadPage {
-            // The runtime trims a page to the read's `max_records`, which is an `i32`.
-            record_count: records.len() as u32,
-            ..Default::default()
-        };
-        if !records.is_empty() {
-            page.digest = digest(&records);
-            page.record_bytes = record_bytes(&records) as u64;
-        }
-        let result = stream_read_result::Result::Page(page);
-        Self::of(stream, seq, after_offset, result, records, after)
-    }
-
-    fn of(
-        stream: &StreamRef,
-        seq: u32,
-        after_offset: Vec<u8>,
-        result: stream_read_result::Result,
-        records: Vec<StreamRecord>,
-        after: After,
-    ) -> Self {
-        let entry = StreamReadResult {
-            seq,
-            stream_id: stream.id.clone(),
-            store: stream.store.clone(),
-            activation_index: 0,
-            after_offset,
-            activation_sub_index: 0,
-            result: Some(result),
-        };
-        // An index and a position take at most 20 and 10 digits.
-        let marker_bytes = serde_json::to_vec(&entry).map_or(0, |json| json.len()) + 30;
-        Self {
-            entry,
-            bytes: record_bytes(&records),
-            marker_bytes,
-            records,
-            after,
         }
     }
 }
