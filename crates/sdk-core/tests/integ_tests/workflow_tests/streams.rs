@@ -239,6 +239,13 @@ async fn workflow_task_producers_survive_eviction_and_replace_only_failed_attemp
         .filter_map(|(i, (key, attempt))| (latest[key] == *attempt).then_some(i))
         .collect();
     assert_eq!(visible, [0, 1, 3]);
+    // Each request id belongs to a single attempt, so the Store can't take the retry's append 3 for
+    // a resend of the failed attempt's.
+    let mut attempts = HashMap::new();
+    for StoreRequest::Append(request, request_id) in store.requests() {
+        let attempt = attempt_key(request.producer.unwrap().kind.as_ref());
+        assert_eq!(*attempts.entry(request_id).or_insert(attempt), attempt);
+    }
     let history = starter.get_history().await;
     assert_eq!(count_of(&history, EventType::WorkflowTaskFailed), 1);
 }

@@ -1368,62 +1368,6 @@ fn writer(producer: Option<Producer>) -> (Vec<u8>, i64, i32) {
     (key, task.started_event_id, task.attempt)
 }
 
-// The Store fences off any attempt older than one that has written, so the retry of a failed
-// Workflow Task must write as a later attempt.
-#[tokio::test]
-async fn the_retry_of_a_failed_task_writes_above_the_failed_attempt() {
-    let store = store(&["s"]).await;
-    let mut t = history(Duration::from_secs(60));
-    let run_id = t.get_orig_run_id().to_string();
-    let first = task_of(&t);
-    // The server records the failure of attempt 1, and attempt 2 has new events.
-    let cause = WorkflowTaskFailedCause::Unspecified;
-    t.add_workflow_task_failed_with_failure(cause, Default::default());
-    let mut retry = next_task(&mut t);
-    retry.attempt = 2;
-    // Unlike `responses`, the channel preserves the attempt number of each Workflow Task.
-    let (tasks, receiver) = tokio::sync::mpsc::unbounded_channel();
-    let mut opts = StartOpts::new(&store);
-    opts.tasks = Some(receiver);
-    tasks.send(first).unwrap();
-    opts.fails = 1;
-    let run = start(t, opts);
-    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
-        Some(Job::InitializeWorkflow(_)) => vec![append(1, "s")],
-        _ => vec![complete()],
-    };
-    let init = run.worker.poll_workflow_activation().await.unwrap();
-    respond(&run.worker, &init, workflow).await;
-    let appended = run.worker.poll_workflow_activation().await.unwrap();
-    assert!(resolves_append(&appended, 1), "{appended:?}");
-    let failed = WorkflowActivationCompletion::fail(appended.run_id, "boom".into(), None);
-    run.worker
-        .complete_workflow_activation(failed)
-        .await
-        .unwrap();
-    assert_eq!(run.drive(workflow).await.len(), 0);
-    tasks.send(retry).unwrap();
-    let jobs = run.drive(workflow).await;
-    let offset = store.records("s")[1].offset.clone();
-    assert_eq!(jobs.last().unwrap(), &[resolved(1, offset)]);
-    let id = producer_key(&producer(&run_id, 0, Default::default())).unwrap();
-    let writers: Vec<_> = store
-        .records("s")
-        .into_iter()
-        .map(|record| writer(record.producer))
-        .collect();
-    assert_eq!(writers, [(id.clone(), 3, 1), (id, 6, 2)]);
-    // Each request id has the key of a single attempt, so the Store can't mistake the retry's
-    // append for a resend of the failed attempt's append.
-    let mut attempts = HashMap::new();
-    for Request::Append(append, request_id) in store.requests() {
-        let (_, task, attempt) = writer(append.producer);
-        let first = *attempts.entry(request_id).or_insert((task, attempt));
-        assert_eq!(first, (task, attempt));
-    }
-    run.worker.drain_pollers_and_shutdown_ref().await;
-}
-
 /// The Workflow Task a new Worker receives for a run whose append is still waiting for its result.
 #[derive(Clone, Copy, Debug)]
 enum TakenOverAt {
