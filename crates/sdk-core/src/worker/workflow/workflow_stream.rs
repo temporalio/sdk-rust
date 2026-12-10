@@ -338,7 +338,7 @@ impl WFStream {
             if let Some(w) = rh.buffer_wft_if_outstanding_work(pwft) {
                 w
             } else {
-                return Ok(None);
+                return Ok(rh.checkpoint_activity_progress());
             }
         } else {
             pwft

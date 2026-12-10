@@ -861,11 +861,22 @@ impl Workflows {
         result: Payloads,
         run_id: &str,
     ) {
+        let mut first_attempt = true;
         loop {
+            // A held result must get one bounded report attempt during graceful shutdown.
             let response = tokio::select! {
-                response = self.client.complete_activity_task(task.clone(), Some(result.clone())) => response,
-                _ = self.shutdown_token.cancelled() => return,
-            };
+                response = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    self.client.complete_activity_task(task.clone(), Some(result.clone())),
+                ) => response,
+                _ = self.shutdown_token.cancelled(), if !first_attempt => return,
+            }
+            .unwrap_or_else(|_| {
+                Err(tonic::Status::deadline_exceeded(
+                    "Activity result report timed out",
+                ))
+            });
+            first_attempt = false;
             match response {
                 Ok(_) => return,
                 Err(error) if error.code() == tonic::Code::NotFound => {

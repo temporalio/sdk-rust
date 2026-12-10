@@ -159,6 +159,7 @@ pub struct WorkerConfig {
     pub omit_completed_speculative_activity_inputs: bool,
     /// Experimental: let cancellations of previously recorded Timers and Activities, and
     /// Update acceptance and completion, commit with speculative work on compatible Servers.
+    /// Activity-driven mode disables this option, including during leased Workflow Tasks.
     #[builder(default)]
     pub defer_server_commands_during_speculation: bool,
     /// Experimental: with [`Self::defer_server_commands_during_speculation`] enabled, do not wait for
@@ -261,15 +262,15 @@ pub struct WorkerConfig {
     pub activity_result_flush_margin: Duration,
 
     /// Maximum local processing time after an activity result before a progress
-    /// commit is sent.
+    /// commit is sent. Unfinished speculative work is handed off at this deadline.
     #[builder(default = Duration::from_secs(5))]
     pub workflow_progress_local_window: Duration,
 
     /// Run the cached workflow on a successful server-known activity result
     /// without creating a server Workflow Task. Requires server and namespace
     /// support. Use an unversioned queue with compatible workers, or a pinned
-    /// deployment. Disables Workflow Task leases and speculative activities
-    /// and timers on this worker, even on fallback.
+    /// deployment. Eligible opted-in activities and timers can run speculatively during a
+    /// progress commit or during a server Workflow Task that has a lease.
     #[builder(default)]
     pub speculative_workflow_task_on_activity_completion: bool,
 
@@ -784,7 +785,7 @@ impl Worker {
     }
 
     pub(crate) fn new_with_pollers(
-        mut config: WorkerConfig,
+        config: WorkerConfig,
         sticky_queue_name: Option<String>,
         client: Arc<dyn WorkerClient>,
         task_pollers: TaskPollers,
@@ -792,9 +793,6 @@ impl Worker {
         worker_heartbeat_options: Option<WorkerHeartbeatOptions>,
         shared_namespace_worker: bool,
     ) -> Result<Worker, anyhow::Error> {
-        if config.speculative_workflow_task_on_activity_completion {
-            config.use_workflow_task_lease = false;
-        }
         let (metrics, meter) = if let Some(wt) = worker_telemetry.as_ref() {
             (
                 MetricsContext::top_level_with_meter(

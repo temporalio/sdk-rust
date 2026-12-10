@@ -100,7 +100,7 @@ async fn ordinary_activity_progress_uses_worker_option_without_workflow_scope() 
 }
 
 #[tokio::test]
-async fn activity_progress_takes_precedence_over_speculative_activities_and_timers() {
+async fn activity_progress_commits_speculative_activities_and_timers() {
     if env::var("TEMPORAL_PROGRESS_SERVER").is_err() {
         return;
     }
@@ -147,7 +147,6 @@ async fn cached_activity_progress_chain(
     starter
         .sdk_config
         .speculative_workflow_task_on_activity_completion = worker_opted_in;
-    starter.sdk_config.use_workflow_task_lease = worker_opted_in;
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     starter
@@ -252,9 +251,6 @@ async fn cached_activity_progress_chain(
             EventType::ActivityTaskCompleted,
             EventType::TimerStarted,
             EventType::TimerFired,
-            EventType::WorkflowTaskScheduled,
-            EventType::WorkflowTaskStarted,
-            EventType::WorkflowTaskCompleted,
             EventType::WorkflowExecutionCompleted,
         ]
     } else {
@@ -275,4 +271,7 @@ async fn cached_activity_progress_chain(
     assert_eq!(types, expected);
     assert_eq!(history.events[7].last_processed_event_id, 7);
     assert_eq!(history.events[10].last_processed_event_id, 10);
+    if scoped {
+        assert_eq!(history.events[12].last_processed_event_id, 12);
+    }
 }

@@ -436,22 +436,39 @@ impl ManagedRun {
         reserved_act_permits: Vec<TrackedOwnedMeteredSemPermit<ActivitySlotKind>>,
     ) {
         let run_id = self.run_id().to_owned();
+        let workflow_closed = self.workflow_is_finished();
         let mut routes = self.speculative_activities.lock();
         let mut eager_activities = Vec::new();
         for activity in tasks {
-            if let Some(route) = routes.values_mut().find(|route| {
+            if let Some((local_token, route)) = routes.iter_mut().find(|(_, route)| {
                 route.run_id == run_id
                     && route.activity_id == activity.activity_id
                     && matches!(route.phase, SpeculativeActivityPhase::Flushing)
             }) {
-                let token = TaskToken::from(activity.task_token);
-                route.phase = SpeculativeActivityPhase::Bound(token.clone());
-                route.token_binding.send_replace(Some(token));
+                let server_token = TaskToken::from(activity.task_token);
+                route.phase = SpeculativeActivityPhase::Bound(server_token.clone());
+                if let Some((_, details)) = route.last_heartbeat.take()
+                    && let Some(handle) = self.activity_tasks_handle.as_ref()
+                {
+                    handle.record_handoff_heartbeat(
+                        local_token.clone(),
+                        server_token.clone(),
+                        details,
+                    );
+                }
+                route.token_binding.send_replace(Some(server_token));
             } else {
                 eager_activities.push(activity);
             }
         }
-        routes.retain(|_, route| {
+        routes.retain(|token, route| {
+            if workflow_closed
+                && route.run_id == run_id
+                && matches!(route.phase, SpeculativeActivityPhase::Flushing)
+                && let Some(handle) = self.activity_tasks_handle.as_ref()
+            {
+                handle.cancel_speculative_activity(token.clone(), true);
+            }
             route.run_id != run_id
                 || !matches!(
                     route.phase,
@@ -480,6 +497,13 @@ impl ManagedRun {
             .as_ref()
             .is_none_or(|progress| progress.activity_task_token != activity_token)
         {
+            return None;
+        }
+        self.checkpoint_activity_progress()
+    }
+
+    pub(super) fn checkpoint_activity_progress(&mut self) -> RunUpdateAct {
+        if self.progress.is_none() {
             return None;
         }
         self.begin_checkpoint();
@@ -537,8 +561,10 @@ impl ManagedRun {
         &mut self,
         pwft: PermittedWFT,
     ) -> Result<Option<ActivationOrAuto>, RunUpdateErr> {
-        if self.wft.is_some() {
-            dbg_panic!("Trying to send a new WFT for a run which already has one!");
+        if self.wft.is_some() || self.progress.is_some() {
+            dbg_panic!(
+                "Trying to send a new WFT for a run with an active task or progress commit!"
+            );
         }
         let start_time = Instant::now();
         self.ordered_journal.clear();
@@ -547,13 +573,16 @@ impl ManagedRun {
         self.activation_offset = Duration::ZERO;
         self.checkpoint_pending = false;
         self.progress_anchor = None;
-        self.progress = None;
         self.pending_confirmed_schedules = None;
         self.pending_progress_schedules.clear();
 
         let mut work = pwft.work;
         debug!(
             task_token = %&work.task_token,
+            run_id = %work.execution.run_id,
+            started_event_id = work.update.wft_started_id,
+            lease_granted = work.workflow_task_lease_enabled,
+            lease_deadline = ?work.workflow_task_lease_deadline,
             update = ?work.update,
             has_legacy_query = %work.legacy_query.is_some(),
             messages = ?work.messages,
@@ -579,14 +608,13 @@ impl ManagedRun {
         } else {
             work.workflow_history_format
         };
-        let activity_driven = self.config.speculative_workflow_task_on_activity_completion;
         let wft_info = WorkflowTaskInfo {
             attempt: work.attempt,
             started_event_id: work.update.wft_started_id,
             started_time: work.started_time,
             workflow_history_format,
-            workflow_task_lease_enabled: work.workflow_task_lease_enabled && !activity_driven,
-            speculative_execution_disabled: work.speculative_execution_disabled || activity_driven,
+            workflow_task_lease_enabled: work.workflow_task_lease_enabled,
+            speculative_execution_disabled: work.speculative_execution_disabled,
             supports_deferred_cancellations: work.supports_deferred_cancellations,
             supports_deferred_updates: work.supports_deferred_updates,
             previous_started_event_id: work.update.previous_wft_started_id,
@@ -1091,6 +1119,10 @@ impl ManagedRun {
         used_flags: Vec<u32>,
         resp_chan: Option<oneshot::Sender<ActivationCompleteResult>>,
     ) -> RunUpdateAct {
+        if self.has_buffered_wft() {
+            return self
+                .progress_fallback(resp_chan, "Workflow Task arrived during local progress");
+        }
         let (commands, queries) = self.preprocess_command_sequence(commands);
         if !queries.is_empty() {
             return self.progress_fallback(resp_chan, "Query response in local progress");
@@ -1227,7 +1259,12 @@ impl ManagedRun {
                     .expect("progress offset fits protobuf duration"),
             ),
             items,
-            pending_activities: checkpoint.pending_activities,
+            // History cannot adopt a running activity after the progress commit closes the run.
+            pending_activities: if self.workflow_is_finished() {
+                Vec::new()
+            } else {
+                checkpoint.pending_activities
+            },
             elapsed_since_anchor_at_send: Some(
                 anchor
                     .delivered_at
@@ -1491,6 +1528,7 @@ impl ManagedRun {
     fn task_with_deferred_commands(&self) -> Option<&OutstandingTask> {
         self.wft.as_ref().filter(|task| {
             self.config.defer_server_commands_during_speculation
+                && !self.config.speculative_workflow_task_on_activity_completion
                 && !task.info.speculative_execution_disabled
         })
     }
@@ -1597,7 +1635,9 @@ impl ManagedRun {
             };
             (
                 task.info.workflow_history_format,
-                task.info.speculative_execution_disabled,
+                task.info.speculative_execution_disabled
+                    || (self.config.speculative_workflow_task_on_activity_completion
+                        && task.lease_checkpoint_after.is_none()),
                 task_started,
                 task.info.task_token.clone(),
                 None,
@@ -1633,19 +1673,15 @@ impl ManagedRun {
             return Ok(false);
         }
         let deferred = self.deferred_commands();
-        if progress_anchor_token.is_some()
-            && self
-                .wfm
-                .machines
-                .next_checkpoint_command(deferred)
-                .is_some()
-        {
-            return Ok(false);
-        }
         let Some(commands) = self.wfm.machines.speculative_start_commands(deferred) else {
             return Ok(false);
         };
-        if commands.is_empty() {
+        // Progress commits cannot journal the metadata and deferred commands skipped by
+        // speculative_start_commands. Leave a mixed batch untouched for ordinary fallback.
+        if commands.is_empty()
+            || (progress_anchor_token.is_some()
+                && commands.len() != self.wfm.machines.pending_commands().count())
+        {
             return Ok(false);
         }
         let elapsed = start_time.elapsed();
@@ -2248,6 +2284,14 @@ impl ManagedRun {
         } else {
             RetryState::Unspecified
         };
+        if self.progress.is_some() && !matches!(&completed.status, aer::Status::Completed(_)) {
+            // Progress commits only advance workflow time for successful results.
+            // Freeze the route before dropping the result so it is sent with the adopted token.
+            self.deferred_speculative_results
+                .push_front(SpeculativeResult::Activity(Box::new(completed)));
+            self.begin_checkpoint();
+            return Ok(());
+        }
         // Starts are journaled at completion, so their observed offsets may predate
         // results already in the journal (including the winner of an activity race).
         let started_offset = completed.started_offset.max(self.activation_offset);
@@ -2726,7 +2770,12 @@ impl ManagedRun {
         };
         trace!(wft=self.wft.is_some(), buffered=?buffered, more_work=?self.more_pending_work(),
                act_work, evict_work, "Does run have pending work?");
-        self.wft.is_some() || buffered || self.more_pending_work() || act_work || evict_work
+        self.wft.is_some()
+            || self.progress.is_some()
+            || buffered
+            || self.more_pending_work()
+            || act_work
+            || evict_work
     }
 
     /// Stores some work if there is any outstanding WFT or activation for the run. If there was
@@ -2739,7 +2788,11 @@ impl ManagedRun {
         let has_activation = self.activation().is_some();
         // A run can hold a WFT with nothing outstanding to lang, e.g. while it waits on local
         // activities, so the WFT is checked on its own.
-        if has_activation || about_to_issue_evict || self.wft.is_some() || self.more_pending_work()
+        if has_activation
+            || about_to_issue_evict
+            || self.wft.is_some()
+            || self.progress.is_some()
+            || self.more_pending_work()
         {
             debug!(run_id = %self.run_id(),
                    "Got new WFT for a run with outstanding work, buffering it act: {:?} wft: {:?} about to evict: {:?}", &self.activation(), &self.wft, about_to_issue_evict);
@@ -2863,6 +2916,7 @@ impl ManagedRun {
                             // If we had nothing to do, but we're trying to evict, just do that now
                             // as long as there's no other outstanding work.
                             if self.activation.is_none()
+                                && self.progress.is_none()
                                 && (self.am_broken
                                     || (!self.more_pending_work() && !waiting_for_checkpoint))
                             {
@@ -3157,14 +3211,28 @@ impl ManagedRun {
             )
             .then(|| Box::new(self.freeze_speculative_checkpoint(&data.task_token)));
             let attempt = self.wft.as_ref().map(|t| t.info.attempt).unwrap_or(1);
-            // A mixed ordered completion can put commands before WorkflowTaskCompleted.
-            // Only predict the boundary when the response confirms a completion followed
-            // by Activity schedules. Otherwise the next task must supply the actual history.
+            // The Server inserts WorkflowTaskCompleted after the last optimistic result.
+            // With no handoffs and only ordinary schedules left, no command can move
+            // that boundary and the response confirms the next event IDs.
             self.pending_confirmed_schedules = (self.progress_commit_supported
                 && workflow_history_format == WorkflowHistoryFormat::EventDriven as i32
-                && checkpoint
-                    .as_ref()
-                    .is_some_and(|c| c.journal.is_empty() && c.pending_activities.is_empty())
+                && checkpoint.as_ref().is_some_and(|c| {
+                    c.pending_activities.is_empty()
+                        && c.journal.last().is_none_or(|item| {
+                            matches!(
+                                &item.value,
+                                Some(workflow_task_command_or_event::Value::Event(event))
+                                    if matches!(
+                                        event.event_type(),
+                                        EventType::TimerFired
+                                            | EventType::ActivityTaskCompleted
+                                            | EventType::ActivityTaskFailed
+                                            | EventType::ActivityTaskTimedOut
+                                            | EventType::ActivityTaskCanceled
+                                    )
+                            )
+                        })
+                })
                 && messages.is_empty()
                 && commands
                     .iter()
