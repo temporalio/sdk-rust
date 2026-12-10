@@ -32,8 +32,8 @@ use temporalio_common::{
             },
             workflow_commands::{
                 ActivityCancellationType, AppendToStream, CompleteWorkflowExecution, QueryResult,
-                QuerySuccess, RequestCancelLocalActivity, ScheduleLocalActivity, StartTimer,
-                UpdateResponse, update_response, workflow_command::Variant as Command,
+                QuerySuccess, RequestCancelLocalActivity, ScheduleLocalActivity, UpdateResponse,
+                update_response, workflow_command::Variant as Command,
             },
             workflow_completion::WorkflowActivationCompletion,
         },
@@ -126,9 +126,10 @@ async fn workflow_task_producers_survive_eviction_and_replace_only_failed_attemp
     starter.workflow_options.task_timeout = Some(Duration::from_secs(30));
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
     let core = starter.get_core_worker().await;
+    let client = starter.get_core_client().await;
     let run_id = starter.start_wf().await;
-    let mut evicted = false;
-    let mut failed = false;
+    let handle = client.get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
+    let (mut evicted, mut failed, mut signaled) = (false, false, false);
     let drive = async {
         loop {
             let activation = core.poll_workflow_activation().await.unwrap();
@@ -136,6 +137,7 @@ async fn workflow_task_producers_survive_eviction_and_replace_only_failed_attemp
             let mut lose_response = false;
             let mut fail_task = false;
             let mut done = false;
+            let mut signal = false;
             for job in activation
                 .jobs
                 .iter()
@@ -156,13 +158,9 @@ async fn workflow_task_producers_survive_eviction_and_replace_only_failed_attemp
                                 }
                                 commands.push(append(2, "s", STORE));
                             }
-                            2 => commands.push(
-                                StartTimer {
-                                    seq: 1,
-                                    start_to_fire_timeout: Some(prost_dur!(from_millis(1))),
-                                }
-                                .into(),
-                            ),
+                            // A Signal starts the next Workflow Task once this one completes. The
+                            // retry of the failed task replays this result and sends none.
+                            2 => signal = !signaled,
                             3 if !failed => {
                                 fail_task = true;
                                 failed = true;
@@ -174,7 +172,7 @@ async fn workflow_task_producers_survive_eviction_and_replace_only_failed_attemp
                             _ => panic!("unexpected append {}", result.seq),
                         }
                     }
-                    Job::FireTimer(_) => commands.push(append(3, "s", STORE)),
+                    Job::SignalWorkflow(_) => commands.push(append(3, "s", STORE)),
                     Job::RemoveFromCache(_) => {
                         store.lose_answers(Op::Append, 0);
                         evicted = true;
@@ -194,6 +192,14 @@ async fn workflow_task_producers_survive_eviction_and_replace_only_failed_attemp
                     .wait_until(|store| store.records("s").len() >= 2)
                     .await;
                 core.request_workflow_eviction(&run_id);
+            }
+            if signal {
+                signaled = true;
+                let options = WorkflowSignalOptions::default();
+                handle
+                    .signal(UntypedSignal::new("go"), RawValue::empty(), options)
+                    .await
+                    .unwrap();
             }
             if done {
                 break;
@@ -472,7 +478,7 @@ enum IssuedIn {
     /// Attempt 2 of the run's first task. The server writes the events of this attempt only when
     /// it completes.
     Retry,
-    /// The task in which a timer fires.
+    /// A later task, which a Signal starts.
     LaterTask,
     /// A task that has only an Update, whose handler issues the append.
     UpdateOnly,
@@ -523,16 +529,11 @@ async fn a_resend_after_its_task_completed_equals_the_first_request(#[case] issu
                         IssuedIn::FirstAttempt => commands.push(append(1, "s", STORE)),
                         IssuedIn::Retry if !failed => (failed, fail) = (true, true),
                         IssuedIn::Retry => commands.push(append(1, "s", STORE)),
-                        IssuedIn::LaterTask => commands.push(
-                            StartTimer {
-                                seq: 1,
-                                start_to_fire_timeout: Some(prost_dur!(from_millis(1))),
-                            }
-                            .into(),
-                        ),
-                        IssuedIn::UpdateOnly => {}
+                        IssuedIn::LaterTask | IssuedIn::UpdateOnly => {}
                     },
-                    Job::FireTimer(_) => commands.push(append(1, "s", STORE)),
+                    Job::SignalWorkflow(signal) if signal.signal_name == "later" => {
+                        commands.push(append(1, "s", STORE));
+                    }
                     Job::DoUpdate(update) => {
                         update_id = Some(update.protocol_instance_id.clone());
                         commands.push(
@@ -606,6 +607,17 @@ async fn a_resend_after_its_task_completed_equals_the_first_request(#[case] issu
                 .unwrap();
         }
     };
+    let later = async {
+        if issued_in == IssuedIn::LaterTask {
+            // Once the first task is done, a Signal starts the task that issues the append.
+            task_done.notified().await;
+            let options = WorkflowSignalOptions::default();
+            handle
+                .signal(UntypedSignal::new("later"), RawValue::empty(), options)
+                .await
+                .unwrap();
+        }
+    };
     let signal = async {
         // The held append keeps its task open, so the server keeps the signal for the next task.
         store.wait_until(|store| !store.requests().is_empty()).await;
@@ -615,7 +627,7 @@ async fn a_resend_after_its_task_completed_equals_the_first_request(#[case] issu
             .await
             .unwrap();
     };
-    let all = async { tokio::join!(drive, update, signal) };
+    let all = async { tokio::join!(drive, update, later, signal) };
     tokio::time::timeout(Duration::from_secs(60), all)
         .await
         .unwrap();
@@ -666,10 +678,13 @@ async fn a_resend_after_its_task_completed_equals_the_first_request(#[case] issu
                 if attrs.started_event_id == attempt.started_event_id
         )
     });
-    let signaled = history
-        .events
-        .iter()
-        .position(|event| event.event_type() == EventType::WorkflowExecutionSignaled);
+    let signaled = history.events.iter().position(|event| {
+        matches!(
+            &event.attributes,
+            Some(Attributes::WorkflowExecutionSignaledEventAttributes(attrs))
+                if attrs.signal_name == "go"
+        )
+    });
     assert!(completed.is_some() && completed < signaled, "{history:?}");
 }
 
