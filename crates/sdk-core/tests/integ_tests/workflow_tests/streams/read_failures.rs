@@ -1,5 +1,5 @@
-//! Workflow Stream read failures against a dev server, so the server records the failed Workflow
-//! Tasks and their retries.
+//! Workflow Stream reads against a dev server that fail their Workflow Task, which the server
+//! retries, or that the read time ends.
 
 use super::{HEARTBEAT_TASK_TIMEOUT, STORE, append, complete, store};
 use crate::common::CoreWfStarter;
@@ -179,6 +179,58 @@ async fn a_read_outage_fails_its_workflow_task(#[case] fault: Fault) {
     );
     let history = starter.get_history().await;
     assert_eq!(task_ends(&history), [(1, Err(failure)), (2, Ok(()))]);
+}
+
+// A read asks the Store to wait for a Record only for a share of the read time it has left, so a
+// Store that keeps to that wait answers before the read time ends. Workflow code then receives an
+// empty page marked `wait_cut`, and can read again from the same offset.
+#[tokio::test]
+async fn a_read_waits_on_the_store_only_within_its_read_time() {
+    let (store, runtimes) = store().await;
+    let read_time = Duration::from_millis(200);
+    let runtimes = runtimes.with_read_time(read_time).unwrap();
+    let mut starter = CoreWfStarter::new("a_read_waits_on_the_store_only_within_its_read_time");
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    let core = starter.get_core_worker().await;
+    let run_id = starter.start_wf().await;
+    let respond = |commands: Vec<Command>| {
+        let completion = WorkflowActivationCompletion::from_cmds(run_id.clone(), commands);
+        core.complete_workflow_activation(completion)
+    };
+    let drive = async {
+        let init = core.poll_workflow_activation().await.unwrap();
+        assert!(matches!(
+            init.jobs[0].variant,
+            Some(Job::InitializeWorkflow(_))
+        ));
+        respond(vec![read(1, "s", &[], Duration::from_secs(60))])
+            .await
+            .unwrap();
+        let cut = core.poll_workflow_activation().await.unwrap();
+        let [ref job] = cut.jobs[..] else {
+            panic!("{cut:?}");
+        };
+        let Some(Job::ResolveStreamRead(result)) = &job.variant else {
+            panic!("{cut:?}");
+        };
+        let Some(resolve_stream_read::Status::Page(page)) = &result.status else {
+            panic!("{result:?}");
+        };
+        assert!(page.records.is_empty() && page.wait_cut, "{result:?}");
+        respond(vec![complete()]).await.unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(20), drive)
+        .await
+        .unwrap();
+    let waits: Vec<Duration> = store
+        .reads()
+        .iter()
+        .map(|read| read.wait.unwrap().try_into().unwrap())
+        .collect();
+    let [wait] = waits[..] else {
+        panic!("{waits:?}");
+    };
+    assert!(!wait.is_zero() && wait < read_time, "{wait:?}");
 }
 
 // Read 1 has no wait, and the Store holds its first try past the read time, so the read asks the

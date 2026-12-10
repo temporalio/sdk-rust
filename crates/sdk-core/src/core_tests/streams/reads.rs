@@ -1560,49 +1560,6 @@ async fn a_forced_completion_with_an_open_read_and_no_result_has_one_empty_marke
     run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
-// A replay starts no live read, so the read time counts from the end of the replay, and the read
-// in the live task waits on the Store for most of it. `ReadLimit`'s own test pins that the time
-// counts from the end of the replay and not from the start of the task.
-#[tokio::test]
-async fn the_read_limit_counts_from_the_end_of_the_replay() {
-    let store = store(&["s"]).await;
-    let mut opts = StartOpts::new(&store);
-    opts.served = None;
-    let run = start(after_timer_1(), opts);
-    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
-        match &activation.jobs[0].variant {
-            Some(Job::InitializeWorkflow(_)) => vec![timer(1)],
-            Some(Job::FireTimer(_)) => vec![read(1, "s", &[], Duration::from_secs(60)).into()],
-            _ => vec![complete()],
-        }
-    };
-    let replayed = run.worker.poll_workflow_activation().await.unwrap();
-    assert!(replayed.is_replaying);
-    respond(&run.worker, &replayed, workflow).await;
-    let live = run.worker.poll_workflow_activation().await.unwrap();
-    assert!(!live.is_replaying);
-    respond(&run.worker, &live, workflow).await;
-    let cut = run.worker.poll_workflow_activation().await.unwrap();
-    let [Job::ResolveStreamRead(result)] = &jobs_of(&cut)[..] else {
-        panic!("{cut:?}");
-    };
-    assert!(page_of(result).unwrap().wait_cut);
-    respond(&run.worker, &cut, workflow).await;
-    let waits: Vec<Option<Duration>> = store
-        .reads()
-        .iter()
-        .map(|read| read.wait.map(|wait| wait.try_into().unwrap()))
-        .collect();
-    let [Some(wait)] = waits[..] else {
-        panic!("{waits:?}");
-    };
-    assert!(
-        wait > Duration::from_millis(150) && wait < Duration::from_millis(250),
-        "{wait:?}"
-    );
-    run.worker.drain_pollers_and_shutdown_ref().await;
-}
-
 // A Worker's replays read Records for at most `REPLAY_READ_RUNS` runs at a time, which bounds the
 // Records the Worker holds for them. The test overrides that bound.
 #[rstest::rstest]
