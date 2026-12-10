@@ -450,7 +450,9 @@ impl WorkflowMachines {
 
     /// Adds the Records replay read for the next read markers.
     pub(crate) fn add_stream_reads(&mut self, reads: ReplayReads) {
-        reads.add_to(&mut self.last_history_from_server);
+        if let Some(held) = &mut self.last_history_from_server.stream_reads {
+            held.extend(reads);
+        }
     }
 
     /// Let this workflow know that something we've been waiting locally on has resolved, like a
@@ -624,11 +626,6 @@ impl WorkflowMachines {
 
     pub(in crate::worker::workflow) fn check_stream_read_outage(&self) -> Result<()> {
         self.streams.check_read_outage()
-    }
-
-    /// The Worker's read time, or `None` for the default.
-    pub(in crate::worker::workflow) fn stream_read_time(&self) -> Option<Duration> {
-        self.streams.read_time()
     }
 
     /// Whether the Workflow Task has a command or a message for the server. A marker command
@@ -1247,7 +1244,8 @@ impl WorkflowMachines {
                 }
                 DelayedAction::StreamMarker(event_id, data) => {
                     let update = &mut self.last_history_from_server;
-                    let records = ReplayReads::take_from(update, event_id);
+                    let reads = update.stream_reads.as_mut();
+                    let records = reads.map(|reads| reads.take(event_id)).unwrap_or_default();
                     self.streams.peeked(data, records)?;
                 }
             }

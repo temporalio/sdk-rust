@@ -9,7 +9,10 @@
 use super::*;
 use crate::{
     test_help::NAMESPACE,
-    worker::{WorkflowErrorType, streams::peeked_read_marker},
+    worker::{
+        WorkflowErrorType,
+        streams::{PeekedMarker, peeked_marker},
+    },
 };
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use std::collections::{HashSet, VecDeque};
@@ -1222,7 +1225,10 @@ fn markers_of(t: &TestHistoryBuilder, store: &MemoryStore) -> HashMap<Vec<u8>, u
     let events = t.get_full_history_info().unwrap().into_events();
     events
         .iter()
-        .filter_map(|event| peeked_read_marker(event)?.ok())
+        .filter_map(|event| match peeked_marker(event)? {
+            Ok(PeekedMarker::Read(marker)) => Some(marker),
+            _ => None,
+        })
         .map(|marker| {
             let entry = &marker.reads[0];
             let count = recorded_page(entry).map_or(0, |page| page.record_count);
@@ -1586,7 +1592,9 @@ fn recorded_markers(events: &[HistoryEvent]) -> Vec<(u64, i64)> {
             if event.event_type() == EventType::WorkflowTaskCompleted {
                 completed = event.event_id;
             }
-            let marker = peeked_read_marker(event)?.ok()?;
+            let Ok(PeekedMarker::Read(marker)) = peeked_marker(event)? else {
+                return None;
+            };
             let pages = marker.reads.iter().filter_map(recorded_page);
             let recorded = pages.map(|page| page.record_bytes).sum();
             Some((recorded, completed))

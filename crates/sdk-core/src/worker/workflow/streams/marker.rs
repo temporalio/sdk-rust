@@ -89,14 +89,6 @@ pub(crate) fn peeked_marker(event: &HistoryEvent) -> Option<Result<PeekedMarker,
     })
 }
 
-pub(crate) fn peeked_read_marker(
-    event: &HistoryEvent,
-) -> Option<Result<StreamReadMarkerData, WFMachinesError>> {
-    marker_of(event)
-        .filter(|marker| marker.marker_name == STREAM_READ_MARKER_NAME)
-        .map(decode_read)
-}
-
 fn marker_of(event: &HistoryEvent) -> Option<&MarkerRecordedEventAttributes> {
     match event.attributes.as_ref()? {
         history_event::Attributes::MarkerRecordedEventAttributes(marker)
@@ -311,8 +303,6 @@ mod tests {
         };
         assert_eq!(std::str::from_utf8(&data.data).unwrap(), json.concat());
         let event = event_of(STREAM_READ_MARKER_NAME, details);
-        let read = peeked_read_marker(&event).unwrap().unwrap();
-        assert_eq!(read, marker);
         let decoded = peeked_marker(&event).unwrap().unwrap();
         assert_eq!(decoded, PeekedMarker::Read(marker));
     }

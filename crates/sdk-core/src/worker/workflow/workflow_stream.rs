@@ -292,9 +292,10 @@ impl WFStream {
         // If the run already exists, possibly buffer the work and return early if we can't handle
         // it yet.
         let mut pwft = if let Some(rh) = self.runs.get_mut(&pwft.work.execution.run_id) {
-            // The Records were read in case the run was new to the cache, and a cached run needs
-            // none.
-            ReplayReader::forget(&mut pwft.paginator, &mut pwft.work.update);
+            // The Records were read in case the run was new to the cache. A cached run already
+            // delivered every Record of its markers.
+            pwft.paginator.stream_reader = None;
+            pwft.work.update.stream_reads = None;
             match rh.buffer_or_return_wft(pwft) {
                 IncomingWft::Process(pwft) => pwft,
                 IncomingWft::Buffered => return Ok(None),
@@ -348,7 +349,8 @@ impl WFStream {
         let mut fetch_page = |npr: Box<NextPageReq>| {
             let rc = self.history_fetch_refcounter.clone();
             // A replay reads the Records its next Workflow Task needs before fetching more History.
-            if ReplayReader::has_unread_in(&npr.paginator) {
+            let reader = npr.paginator.stream_reader.as_ref();
+            if reader.is_some_and(ReplayReader::has_unread) {
                 self.stream_records_reads
                     .push_back(StreamRecordsReq::NextPart(npr, rc));
             } else {

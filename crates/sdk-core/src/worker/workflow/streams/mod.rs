@@ -18,8 +18,6 @@ pub(in crate::worker::workflow) use calls::{StreamJob, WorkflowStreamState};
 pub(crate) use calls::{is_stream_replay_failure, set_replay_failure_type};
 pub(in crate::worker::workflow) use manager::Call as StreamCall;
 pub(crate) use manager::{RunCalls, StreamManager, StreamResolution};
-#[cfg(test)]
-pub(crate) use marker::peeked_read_marker;
 pub(crate) use marker::{PeekedMarker, is_stream_marker, marker_details, peeked_marker};
 pub(super) use replay::StreamRecordsReq;
 pub(crate) use replay::{MarkerReads, ReplayReader, ReplayReads};

@@ -1097,7 +1097,7 @@ impl ManagedRun {
                 .get_started_info()
                 .and_then(|attrs| attrs.workflow_task_timeout)
         {
-            let read_time = self.wfm.machines.stream_read_time();
+            let read_time = self.config.stream_runtimes.read_time();
             self.read_limit.set(read_time, wft.start_time, timeout);
         }
     }

@@ -21,7 +21,7 @@ use super::{
     StreamRuntimes,
     digest::{digest, is_known_format},
     manager::{cut, is_outage, next_wait, retry_waits},
-    marker::{is_read_marker, peeked_read_marker},
+    marker::{PeekedMarker, is_read_marker, peeked_marker},
 };
 use crate::worker::{
     WorkerConfig,
@@ -88,25 +88,8 @@ impl ReplayReads {
         update.stream_reads.is_none() && update.get_events().iter().any(is_read_marker)
     }
 
-    pub(crate) fn take_from(update: &mut HistoryUpdate, event_id: i64) -> MarkerReads {
-        update
-            .stream_reads
-            .as_mut()
-            .map_or_else(Vec::new, |reads| reads.take(event_id))
-    }
-
-    pub(crate) fn add_to(self, update: &mut HistoryUpdate) {
-        if let Some(reads) = &mut update.stream_reads {
-            reads.extend(self);
-        }
-    }
-
     pub(crate) fn take(&mut self, event_id: i64) -> MarkerReads {
         self.reads.remove(&event_id).unwrap_or_default()
-    }
-
-    pub(crate) fn unread(&self) -> Option<i64> {
-        self.unread
     }
 
     pub(crate) fn extend(&mut self, part: ReplayReads) {
@@ -159,7 +142,9 @@ impl StreamRecordsReq {
                 return WFTExtractorOutput::FetchResult(*pwft, rc);
             }
             Self::NextPart(mut req, rc) => {
-                let reads = ReplayReader::read_next_part(&mut req.paginator).await;
+                let reader = req.paginator.stream_reader.as_mut();
+                let reader = reader.expect("A paginator with unread Stream Records has a reader");
+                let reads = reader.read_next().await;
                 (req, FetchedPage::StreamRecords(reads), rc)
             }
             Self::HistoryPage(mut req, mut update, rc) => {
@@ -176,11 +161,8 @@ impl StreamRecordsReq {
     }
 }
 
-pub(crate) fn needs_records(entry: &StreamReadResult) -> bool {
-    unread_page(entry).is_some()
-}
-
-fn unread_page(entry: &StreamReadResult) -> Option<&StreamReadPage> {
+/// The page of `entry`, if replay must read its Records from the Store.
+pub(crate) fn unread_page(entry: &StreamReadResult) -> Option<&StreamReadPage> {
     match &entry.result {
         Some(stream_read_result::Result::Page(page)) if page.record_count > 0 => Some(page),
         _ => None,
@@ -236,7 +218,7 @@ impl ReplayReader {
     pub(crate) fn queue<'a>(&mut self, events: impl Iterator<Item = &'a HistoryEvent>) -> u64 {
         let mut recorded = 0_u64;
         for event in events {
-            let Some(Ok(data)) = peeked_read_marker(event) else {
+            let Some(Ok(PeekedMarker::Read(data))) = peeked_marker(event) else {
                 continue;
             };
             let unread = |(index, entry): (usize, &StreamReadResult)| {
@@ -340,26 +322,6 @@ impl ReplayReader {
             }
             update.stream_reads = Some(reader.read_next().await);
         }
-    }
-
-    async fn read_next_part(paginator: &mut HistoryPaginator) -> ReplayReads {
-        let reader = paginator.stream_reader.as_mut();
-        let reader = reader.expect("A paginator with unread Stream Records has their reader");
-        reader.read_next().await
-    }
-
-    pub(crate) fn has_unread_in(paginator: &HistoryPaginator) -> bool {
-        paginator
-            .stream_reader
-            .as_ref()
-            .is_some_and(ReplayReader::has_unread)
-    }
-
-    /// Drops the reader of `paginator` and the Records of `update`. A cached run needs neither,
-    /// since it already delivered every Record of its markers.
-    pub(crate) fn forget(paginator: &mut HistoryPaginator, update: &mut HistoryUpdate) {
-        paginator.stream_reader = None;
-        update.stream_reads = None;
     }
 
     async fn read_entry(
@@ -837,7 +799,7 @@ mod tests {
             let needing: Vec<(i64, usize)> = ids
                 .clone()
                 .zip(&datas)
-                .filter(|(_, data)| data.reads.iter().any(needs_records))
+                .filter(|(_, data)| data.reads.iter().any(|entry| unread_page(entry).is_some()))
                 .map(|(event_id, data)| {
                     let bytes = data.reads.iter().map(|read| page(read).record_bytes);
                     (event_id, bytes.sum::<u64>() as usize)
@@ -890,7 +852,7 @@ mod tests {
                 next += taken.len();
                 let unread = needing.get(next);
                 assert_eq!(
-                    part.unread(),
+                    part.unread,
                     unread.map(|(event_id, _)| *event_id),
                     "seed {seed}"
                 );

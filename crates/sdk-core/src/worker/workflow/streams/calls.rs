@@ -88,7 +88,7 @@ use super::{
     manager::{Call, LastTry, Op, Outcome, ReadCall, StreamResolution},
     marker::PeekedMarker,
     read::{After, ReadDone, read_job},
-    replay::{ReplayError, needs_records, offset_text},
+    replay::{ReplayError, offset_text, unread_page},
 };
 use crate::worker::workflow::{
     WFMachinesError, activation_order::LocalResultSlot,
@@ -619,7 +619,9 @@ impl WorkflowStreamState {
         if id != call_id {
             return Ok(false);
         }
-        let outage = result.failure().filter(|failure| is_outage(failure));
+        let outage = result
+            .failure()
+            .filter(|failure| failure.reason == StreamErrorReason::StoreUnavailable.as_str_name());
         if check && let Some(failure) = outage {
             if read.checked && self.task.is_open() {
                 return Err(read_outage(&read.stream, failure));
@@ -726,7 +728,7 @@ impl WorkflowStreamState {
             PeekedMarker::Read(data) => {
                 for (index, entry) in data.reads.into_iter().enumerate() {
                     let seq = entry.seq;
-                    let records = if needs_records(&entry) {
+                    let records = if unread_page(&entry).is_some() {
                         records
                             .get_mut(index)
                             .and_then(Option::take)
@@ -936,10 +938,6 @@ impl WorkflowStreamState {
             })
             .count();
         appends + reads
-    }
-
-    pub(crate) fn read_time(&self) -> Option<Duration> {
-        self.runtimes.read_time()
     }
 
     pub(crate) fn read_runs(&self) -> bool {
@@ -1272,10 +1270,6 @@ fn valid_stream(call: CallKey, stream: Option<StreamRef>) -> Result<StreamRef, W
 fn stop_call(calls: &mut Vec<Call>, call: &RunningCall) {
     calls.retain(|queued| queued.call_id != call.id);
     call.stop.abort();
-}
-
-fn is_outage(failure: &StreamFailure) -> bool {
-    failure.reason == StreamErrorReason::StoreUnavailable.as_str_name()
 }
 
 fn read_outage(stream: &StreamRef, failure: &StreamFailure) -> WFMachinesError {

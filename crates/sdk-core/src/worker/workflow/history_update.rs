@@ -98,7 +98,7 @@ impl HistoryUpdate {
     /// Records haven't been read yet. Taking a Workflow Task's events also peeks the markers of the
     /// task after it.
     fn peeks_unread_stream_records(&self, end: usize) -> bool {
-        let unread = self.stream_reads.as_ref().and_then(ReplayReads::unread);
+        let unread = self.stream_reads.as_ref().and_then(|reads| reads.unread);
         let (Some(unread), Some(taken)) = (unread, self.get_events().get(end)) else {
             return false;
         };
