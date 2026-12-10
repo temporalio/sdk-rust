@@ -77,7 +77,8 @@
 //! * Outage: A Store outage isn't an answer, so Workflow code never receives it as a result. A
 //!   read retries while its Store is down. If the Store is still down when the read time ends, or
 //!   when the read's check runs, the Store call returns the outage, which fails the Workflow Task
-//!   that started the call.
+//!   that started the call if that task is still open. Otherwise the read starts again in the
+//!   next task.
 //!
 //! A live result's position among its activation's results is the order it arrived in, as for an
 //! append. A read result that waits past the end of its Workflow Task, such as a page over the
@@ -152,8 +153,6 @@ struct Read {
     state: ReadState,
 }
 
-/// A live read goes from `Waiting` to `Running` to `Done`. It goes back to `Waiting` when a
-/// completion stops it, and when its check finds no Record.
 enum ReadState {
     /// Not yet known whether History has a result for the read.
     WaitingForHistory,
@@ -1327,6 +1326,7 @@ mod tests {
         assert!(call.check);
         answer_read(&mut live, 1, page(1, "s", b"", vec![]), 0);
         assert_eq!(live.waiting_results(), 0);
+        assert_eq!(started(&mut live), Vec::<String>::new());
         next_task(&mut live, 7);
         assert_eq!(started(&mut live), ["read 1 of s"]);
     }
@@ -1366,6 +1366,16 @@ mod tests {
         answer_read(&mut live, 1, down(), 0);
         assert_eq!(live.waiting_results(), 0);
         assert_eq!(started(&mut live), ["read 1 of s"]);
+
+        // After its task's heartbeat the outage fails nothing either, and the completion asks for
+        // the next task, which starts the read again.
+        let mut live = calls(3);
+        live.read(waiting_read(1, "s"), false).unwrap();
+        started(&mut live);
+        live.complete_task();
+        answer_read(&mut live, 1, down(), 0);
+        assert_eq!(live.waiting_results(), 0);
+        assert!(live.needs_next_task());
     }
 
     // A live result keeps the position it arrived at, whether a Store answer or the read time ends

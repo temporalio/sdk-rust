@@ -4,13 +4,14 @@
 //!
 //! A try hits an outage when the Store returns `StoreUnavailable` or doesn't answer within
 //! `try_deadline`. The call then backs off and resends the same request, so the Store can tell a
-//! resend from a new write. A call has no time limit of its own, because the Workflow Task bounds
-//! it. If a call is still in an outage at the Workflow Task heartbeat, the run fails the task with
-//! `StreamStoreUnavailable` instead of completing it. [`StreamSettings`] says why. The server then
-//! retries the task, and the new attempt resends the append. A call whose tokio task ends without
-//! an answer, as after a panic, also counts as an outage at the heartbeat. A read doesn't wait for
-//! the heartbeat: its call ends when the read time of its Workflow Task does (see [`read_page`]),
-//! and a read that is still in an outage then returns the outage, which fails the task.
+//! resend from a new write. An append has no time limit of its own, because the Workflow Task
+//! bounds it. If a call is still in an outage at the Workflow Task heartbeat, the run fails the
+//! task with `StreamStoreUnavailable` instead of completing it. [`StreamSettings`] says why. The
+//! server then retries the task, and the new attempt resends the append. A call whose tokio task
+//! ends without an answer, as after a panic, also counts as an outage at the heartbeat, unless
+//! its read stopped it before. A read doesn't wait for the heartbeat: its call ends when the read
+//! time of its Workflow Task does (see [`read_page`]), and a read that is still in an outage then
+//! returns the outage, which fails the task.
 //!
 //! Any other answer is final. It's delivered to Workflow code and recorded in a marker.
 //!
@@ -145,6 +146,15 @@ pub(crate) struct RunCalls {
 struct Running {
     abort: AbortHandle,
     state: Arc<Mutex<CallState>>,
+    /// The stop handle of a read call. A call that its read stopped is over, even if its tokio
+    /// task died before it could end the call.
+    stop: Option<futures_util::future::AbortHandle>,
+}
+
+impl Running {
+    fn is_stopped(&self) -> bool {
+        self.stop.as_ref().is_some_and(|stop| stop.is_aborted())
+    }
 }
 
 /// What a call shares with its run. Each call has its own lock, which only the call and its run
@@ -193,6 +203,7 @@ impl StreamManager {
             Op::Append(..) => None,
             Op::Read(read) => read.stop.take(),
         };
+        let stop_handle = stop.as_ref().map(AbortRegistration::handle);
         let (what, stream_id) = match &op {
             Op::Append(request, _) => ("append", &request.stream_id),
             Op::Read(read) => ("read", &read.request.stream_id),
@@ -235,6 +246,7 @@ impl StreamManager {
         Running {
             abort: task.abort_handle(),
             state,
+            stop: stop_handle,
         }
     }
 }
@@ -242,7 +254,8 @@ impl StreamManager {
 impl RunCalls {
     /// Starts calls of the run `run_id`.
     pub(crate) fn dispatch(&mut self, manager: &StreamManager, run_id: &str, calls: Vec<Call>) {
-        self.calls.retain(|_, call| !call.state.lock().ended);
+        self.calls
+            .retain(|_, call| !call.state.lock().ended && !call.is_stopped());
         for call in calls {
             let call_id = call.call_id;
             self.calls.insert(call_id, manager.spawn(run_id, call));
@@ -267,7 +280,8 @@ impl RunCalls {
                 // A tokio task that finished without ending the call produced no result, as after
                 // a panic.
                 let failed = state.outage.is_some() || call.abort.is_finished();
-                (!state.ended && failed).then(|| (*call_id, state.outage.clone()))
+                let over = state.ended || call.is_stopped();
+                (!over && failed).then(|| (*call_id, state.outage.clone()))
             })
             .min_by_key(|(call_id, _)| *call_id)
             .map(|(_, outage)| outage.unwrap_or_else(|| TASK_ENDED.to_string()))
@@ -337,9 +351,6 @@ async fn read_page(
         ..
     } = read;
     let after_offset = request.after_offset.clone();
-    let no_answer = |time: Duration| {
-        StreamError::store_unavailable(format!("The Store gave no answer in {time:?}"))
-    };
     let done = |answer: Result<ReadRecordsResponse, ReadError>| {
         let records = answer.and_then(|page| {
             // The runtime returns one Record even if it's over the request's `max_bytes`, but a
@@ -358,81 +369,98 @@ async fn read_page(
         let records = records.map_err(|error| recorded(&error));
         ReadDone::new(&stream, seq, after_offset.clone(), records)
     };
-    if !check {
-        let wait = asked.min(stop_after.mul_f32(READ_WAIT_SHARE));
-        // A time past the end of the clock never ends the wait.
-        let wait_until = Instant::now().checked_add(wait);
-        let mut waits = retry_waits(&settings);
-        let longest = prost_types::Duration {
-            seconds: i64::MAX,
-            nanos: 0,
-        };
-        let mut outage = None;
-        let tries = async {
-            loop {
-                // A read holds its slot while the Store holds its request, so also during its
-                // wait. The slot comes first, so the Store isn't asked to wait longer than the
-                // read has left.
-                let slot = slots
-                    .acquire()
-                    .await
-                    .expect("The manager never closes its slots");
-                let asked = Instant::now();
-                let wait = wait_until.map_or(wait, |at| at.saturating_duration_since(asked));
-                request.wait = (!wait.is_zero()).then(|| wait.try_into().unwrap_or(longest));
-                // The Store can take the whole wait to answer, so the try's deadline includes it.
-                let deadline = settings.try_deadline.saturating_add(wait);
-                let read = runtime.read_records(&request);
-                let answer = tokio::time::timeout(deadline, read).await;
-                drop(slot);
-                let page = match answer.unwrap_or_else(|_| Err(no_answer(deadline))) {
-                    Ok(page) => page,
-                    Err(error) if is_outage(&error) => {
-                        outage = Some(error);
-                        tokio::time::sleep(next_wait(&mut waits)).await;
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                };
-                outage = None;
-                let left = wait_until.map(|at| at.saturating_duration_since(Instant::now()));
-                if !page.records.is_empty() || left.is_some_and(|left| left.is_zero()) {
+    let check_deadline = bounds.read_check_deadline;
+    if check {
+        return done(read_once(runtime, &mut request, check_deadline, slots).await);
+    }
+    let wait = asked.min(stop_after.mul_f32(READ_WAIT_SHARE));
+    // A time past the end of the clock never ends the wait.
+    let wait_until = Instant::now().checked_add(wait);
+    let mut waits = retry_waits(&settings);
+    let longest = prost_types::Duration {
+        seconds: i64::MAX,
+        nanos: 0,
+    };
+    let mut outage = None;
+    let tries = async {
+        loop {
+            // A read holds its slot while the Store holds its request, so also during its wait.
+            // The slot comes first, so the Store isn't asked to wait longer than the read has
+            // left.
+            let slot = slots
+                .acquire()
+                .await
+                .expect("The manager never closes its slots");
+            let asked = Instant::now();
+            let wait = wait_until.map_or(wait, |at| at.saturating_duration_since(asked));
+            request.wait = (!wait.is_zero()).then(|| wait.try_into().unwrap_or(longest));
+            // The Store can take the whole wait to answer, so the try's deadline includes it.
+            let deadline = settings.try_deadline.saturating_add(wait);
+            let read = runtime.read_records(&request);
+            let answer = tokio::time::timeout(deadline, read).await;
+            drop(slot);
+            let page = match answer.unwrap_or_else(|_| Err(no_answer(deadline))) {
+                Ok(page) => page,
+                Err(error) if is_outage(&error) => {
+                    outage = Some(error);
+                    tokio::time::sleep(next_wait(&mut waits)).await;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            outage = None;
+            let left = wait_until.map(|at| at.saturating_duration_since(Instant::now()));
+            if !page.records.is_empty() || left.is_some_and(|left| left.is_zero()) {
+                return Ok(page);
+            }
+            let next = asked + MIN_ASK_AGAIN;
+            match wait_until {
+                Some(at) if next >= at => {
+                    tokio::time::sleep_until(at).await;
                     return Ok(page);
                 }
-                let next = asked + MIN_ASK_AGAIN;
-                match wait_until {
-                    Some(at) if next >= at => {
-                        tokio::time::sleep_until(at).await;
-                        return Ok(page);
-                    }
-                    _ => tokio::time::sleep_until(next).await,
-                }
-                waits = retry_waits(&settings);
+                _ => tokio::time::sleep_until(next).await,
             }
-        };
-        let answer = tokio::time::timeout(stop_after, tries).await;
-        match (answer, outage) {
-            (Ok(answer), _) => {
-                let mut done = done(answer);
-                if wait < asked && done.is_empty_page() {
-                    done.set_wait_cut();
-                }
-                return done;
-            }
-            (Err(_), Some(outage)) => return done(Err(outage)),
-            (Err(_), None) if !asked.is_zero() => return ReadDone::cut(&stream, seq, after_offset),
-            (Err(_), None) => {}
+            waits = retry_waits(&settings);
         }
+    };
+    let answer = tokio::time::timeout(stop_after, tries).await;
+    match (answer, outage) {
+        (Ok(answer), _) => {
+            let mut done = done(answer);
+            if wait < asked && done.is_empty_page() {
+                done.set_wait_cut();
+            }
+            done
+        }
+        (Err(_), Some(outage)) => done(Err(outage)),
+        (Err(_), None) if asked.is_zero() => {
+            done(read_once(runtime, &mut request, check_deadline, slots).await)
+        }
+        (Err(_), None) => ReadDone::cut(&stream, seq, after_offset),
     }
+}
+
+/// Makes one Store call with no wait and its own deadline. A check is one such call, and so is the
+/// last call of a read with no wait.
+async fn read_once(
+    runtime: &StreamRuntime,
+    request: &mut ReadRecordsRequest,
+    deadline: Duration,
+    slots: &Semaphore,
+) -> Result<ReadRecordsResponse, ReadError> {
     request.wait = None;
-    let deadline = bounds.read_check_deadline;
     let _slot = slots
         .acquire()
         .await
         .expect("The manager never closes its slots");
-    let read = runtime.read_records(&request);
+    let read = runtime.read_records(request);
     let answer = tokio::time::timeout(deadline, read).await;
-    done(answer.unwrap_or_else(|_| Err(no_answer(deadline))))
+    answer.unwrap_or_else(|_| Err(no_answer(deadline)))
+}
+
+fn no_answer(time: Duration) -> ReadError {
+    StreamError::store_unavailable(format!("The Store gave no answer in {time:?}"))
 }
 
 /// Sends the request, resending while the Store reports an outage or doesn't answer. There's no
@@ -767,6 +795,27 @@ mod tests {
         if !down {
             assert_eq!(store.reads().len(), if wait.is_zero() { 2 } else { 1 });
         }
+    }
+
+    // A read call whose Store task died counts as an outage at the heartbeat, but not once its
+    // read stopped it. The read replaces such a call with a check, and a later Workflow Task must
+    // not fail for it.
+    #[tokio::test]
+    async fn a_dead_read_call_is_no_outage_once_its_read_stopped_it() {
+        let (store, manager, _results) = manager_with(StreamSettings::default()).await;
+        store.panic_once(StoreOp::Read);
+        let (stop, registration) = futures_util::future::AbortHandle::new_pair();
+        let mut call = read(1, Duration::from_secs(30), false);
+        if let Op::Read(read) = &mut call.op {
+            read.stop = Some(registration);
+        }
+        let mut run = RunCalls::default();
+        run.dispatch(&manager, "r", vec![call]);
+        // The Store wakes the test in the poll in which the call's task dies.
+        store.wait_until(|store| !store.reads().is_empty()).await;
+        assert_eq!(run.outage().as_deref(), Some(TASK_ENDED));
+        stop.abort();
+        assert_eq!(run.outage(), None);
     }
 
     #[tokio::test(start_paused = true)]

@@ -673,7 +673,8 @@ async fn a_completion_that_fails_at_a_read_outage_starts_no_store_call() {
     store.fail(Op::Read, down, usize::MAX);
     store.release();
     // The call hands over its answer in the same poll in which its request leaves the Store, and
-    // the run applies local inputs in order. So the outage is ahead of the completion below.
+    // the test's runtime has one thread. The run applies local inputs in order, so the outage is
+    // ahead of the completion below.
     store.wait_until(|store| store.pending_calls() == 0).await;
     respond(&run.worker, &resolved, |_| vec![append(3, "b")]).await;
     let driven = tokio::time::timeout(Duration::from_secs(10), run.drive(|_| vec![])).await;
