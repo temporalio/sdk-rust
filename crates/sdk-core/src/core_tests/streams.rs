@@ -973,44 +973,6 @@ async fn a_failed_task_stops_its_store_calls_before_core_reports_it() {
     assert_eq!(run.failed.lock().len(), 1);
 }
 
-// A read whose Store task ended with no result has no answer, so its call never ends and the read
-// holds its Workflow Task open. The heartbeat then fails the task, as for an append.
-#[tokio::test]
-async fn a_panicked_read_fails_its_task_at_the_heartbeat() {
-    let store = store(&["s"]).await;
-    store.panic_once(Op::Read);
-    let mut opts = StartOpts::new(&store);
-    opts.fails = 1;
-    let run = start(history(Duration::from_secs(1)), opts);
-    let drive = run.drive(|activation| {
-        assert!(matches!(
-            activation.jobs[0].variant,
-            Some(Job::InitializeWorkflow(_))
-        ));
-        vec![
-            ReadStream {
-                seq: 1,
-                stream: Some(stream("s")),
-                wait: Some(Duration::from_secs(30).try_into().unwrap()),
-                ..Default::default()
-            }
-            .into(),
-        ]
-    });
-    tokio::time::timeout(Duration::from_secs(10), drive)
-        .await
-        .expect("The heartbeat did not fail the task");
-    assert_eq!(
-        run.failed.lock()[0],
-        (
-            WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure,
-            "StreamStoreUnavailable: A Stream Store task ended without a result".to_string(),
-        )
-    );
-    assert!(run.sent().is_empty());
-    run.worker.drain_pollers_and_shutdown_ref().await;
-}
-
 // Workflow Task 1 completes at its heartbeat with append 1 in flight and append 2 waiting behind
 // it, and append 1 writes before a legacy query arrives with the run's History. A legacy query
 // task has no new History and must cause no side effects. So it must neither start append 2 nor

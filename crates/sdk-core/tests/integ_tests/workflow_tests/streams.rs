@@ -2,6 +2,7 @@
 //! the Workflow Task attempts, so these tests check Producer attempts and replay against what it
 //! actually records.
 
+mod read_failures;
 mod read_replays;
 mod reads;
 
