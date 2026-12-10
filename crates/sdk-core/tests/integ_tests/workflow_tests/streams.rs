@@ -1595,9 +1595,11 @@ async fn stores_keep_their_own_queues_and_request_limits(#[case] first: FirstApp
             core.complete_workflow_activation(completion).await.unwrap();
             if evicted && seqs.contains(&3) {
                 // The new run resends appends 1 and 2. The cancelled call of append 1 gave the
-                // only slot back, so one of the resends reaches the Store.
-                slow.wait_until(|store| store.requests().len() == 2).await;
-                assert_eq!(slow.pending_calls(), 1);
+                // only slot back, so one of the resends reaches the Store and the other waits for
+                // the slot. The count of requests is not checked, because it is higher if Core
+                // replaced the run more than once.
+                slow.wait_until(|store| store.requests().len() > 1 && store.pending_calls() == 1)
+                    .await;
                 slow.release();
             }
             if evict {
