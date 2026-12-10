@@ -881,16 +881,6 @@ fn change_settings(wc: &mut WorkerConfig, change: impl FnOnce(&mut StreamSetting
     wc.stream_runtimes = wc.stream_runtimes.clone().with_settings(settings).unwrap();
 }
 
-fn fast_tries(wc: &mut WorkerConfig) {
-    let settings = StreamSettings {
-        retry_initial_interval: Duration::from_millis(10),
-        retry_max_interval: Duration::from_millis(20),
-        try_deadline: Duration::from_millis(50),
-        ..Default::default()
-    };
-    wc.stream_runtimes = wc.stream_runtimes.clone().with_settings(settings).unwrap();
-}
-
 /// Keeps an append parked on a Store hold from timing out as an unanswered try.
 fn long_try_deadline(wc: &mut WorkerConfig) {
     let settings = StreamSettings {

@@ -4,7 +4,10 @@
 use super::{STORE, append, complete, replay, store};
 use crate::common::CoreWfStarter;
 use std::{collections::HashSet, sync::Arc, time::Duration};
-use temporalio_client::{UntypedSignal, UntypedWorkflow, WorkflowSignalOptions};
+use temporalio_client::{
+    UntypedQuery, UntypedSignal, UntypedWorkflow, WorkflowQueryOptions, WorkflowSignalOptions,
+    WorkflowTerminateOptions,
+};
 use temporalio_common::{
     data_converters::RawValue,
     protos::{
@@ -22,15 +25,20 @@ use temporalio_common::{
         temporal::api::{
             common::v1::Payload,
             enums::v1::{EventType, WorkflowTaskFailedCause},
+            failure::v1::failure::FailureInfo,
             history::v1::{History, history_event::Attributes},
         },
     },
 };
 use temporalio_sdk_core::{
-    StreamRuntimes, Worker, WorkflowErrorType, prost_dur, test_help::stream_store::MemoryStore,
+    StreamRuntimes, StreamSettings, Worker, WorkflowErrorType, prost_dur,
+    test_help::{
+        WorkerExt,
+        stream_store::{MemoryStore, Op},
+    },
 };
 use temporalio_streams::{
-    StreamRuntime, StreamStore,
+    StreamError, StreamRuntime, StreamStore,
     proto::{
         AppendRecord, AppendRecordsRequest, ClientProducer, CreateStreamRequest, Producer,
         producer::Kind, sdk::StreamRef,
@@ -146,6 +154,33 @@ async fn run_to_completion(
         .await
         .expect("The Workflow didn't complete");
     activations
+}
+
+/// Completes each activation of `core` with the commands of `workflow` until a run leaves the
+/// cache, and returns the jobs of each activation, with the eviction's reason. With `evict_after`,
+/// evicts the run once that many activations are complete.
+async fn run_until_evicted(
+    core: &Worker,
+    workflow: impl Fn(&WorkflowActivation) -> Vec<Command>,
+    evict_after: Option<usize>,
+) -> (Vec<Vec<String>>, EvictionReason) {
+    let mut jobs = vec![];
+    loop {
+        let activation = core.poll_workflow_activation().await.unwrap();
+        let run_id = activation.run_id.clone();
+        if let Some(Job::RemoveFromCache(eviction)) = &activation.jobs[0].variant {
+            let completion = WorkflowActivationCompletion::empty(run_id);
+            core.complete_workflow_activation(completion).await.unwrap();
+            return (jobs, eviction.reason());
+        }
+        jobs.push(jobs_of(&activation));
+        let completion =
+            WorkflowActivationCompletion::from_cmds(run_id.clone(), workflow(&activation));
+        core.complete_workflow_activation(completion).await.unwrap();
+        if evict_after == Some(jobs.len()) {
+            core.request_workflow_eviction(&run_id);
+        }
+    }
 }
 
 /// Replays `history` on a replay Worker with the Stores of `runtimes`, if any, and returns the
@@ -426,50 +461,36 @@ async fn a_stream_marker_with_no_call_fails_the_workflow() {
     });
     let core = starter.get_core_worker().await;
     let client = starter.get_core_client().await;
-    let run_id = starter.start_wf().await;
+    starter.start_wf().await;
     let handle = client.get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
-    let drive = async {
-        let mut jobs = vec![];
-        let mut replaying = false;
-        loop {
-            let activation = core.poll_workflow_activation().await.unwrap();
-            jobs.push(jobs_of(&activation));
-            let commands = match &activation.jobs[0].variant {
-                Some(Job::InitializeWorkflow(_)) if replaying => vec![complete()],
-                Some(Job::InitializeWorkflow(_)) => vec![append(1, "s", STORE)],
-                _ => vec![],
-            };
-            let completion = WorkflowActivationCompletion::from_cmds(run_id.clone(), commands);
-            core.complete_workflow_activation(completion).await.unwrap();
-            match &activation.jobs[0].variant {
-                Some(Job::ResolveStreamAppend(_)) => core.request_workflow_eviction(&run_id),
-                // The Signal starts a Workflow Task for a run that isn't cached, so it replays.
-                Some(Job::RemoveFromCache(_)) if !replaying => {
-                    replaying = true;
-                    let options = WorkflowSignalOptions::default();
-                    handle
-                        .signal(UntypedSignal::new("go"), RawValue::empty(), options)
-                        .await
-                        .unwrap();
-                }
-                // Core evicts the run once it has reported the failure.
-                Some(Job::RemoveFromCache(_)) => return jobs,
-                _ => {}
-            }
-        }
+    let appends = |activation: &WorkflowActivation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![append(1, "s", STORE)],
+        _ => vec![],
     };
-    let jobs = tokio::time::timeout(Duration::from_secs(30), drive)
+    let run = async {
+        let (live, _) = run_until_evicted(&core, appends, Some(2)).await;
+        // The Signal starts a Workflow Task for a run that isn't cached, so it replays.
+        let options = WorkflowSignalOptions::default();
+        handle
+            .signal(UntypedSignal::new("go"), RawValue::empty(), options)
+            .await
+            .unwrap();
+        let replay = run_until_evicted(&core, |_| vec![complete()], None).await;
+        (live, replay)
+    };
+    let (live, replay) = tokio::time::timeout(Duration::from_secs(30), run)
         .await
         .expect("The replay never ended");
     assert_eq!(
-        jobs,
-        [
-            vec!["InitializeWorkflow"],
-            vec!["ResolveStreamAppend"],
-            vec!["RemoveFromCache"],
-            vec!["InitializeWorkflow"],
-            vec!["RemoveFromCache"],
-        ]
+        live,
+        [vec!["InitializeWorkflow"], vec!["ResolveStreamAppend"]]
+    );
+    assert_eq!(
+        replay,
+        (
+            vec![vec!["InitializeWorkflow".to_string()]],
+            EvictionReason::Nondeterminism
+        )
     );
 
     let history = starter.get_history().await;
@@ -486,4 +507,290 @@ async fn a_stream_marker_with_no_call_fails_the_workflow() {
         .count();
     assert_eq!(failures, 0);
     assert_eq!(store.records("s").len(), 1);
+}
+
+/// Why a replay can't read the Records of the read marker in History.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NoRecords {
+    /// The Stream is gone.
+    Gone,
+    /// The Stream is gone, and the Worker fails the Workflow only for nondeterminism.
+    GoneWithTheNondeterminismOptIn,
+    /// The Stream is gone, and the replay is for a query.
+    GoneForAQuery,
+    /// The Store is unavailable.
+    StoreDown,
+    /// The Workflow Task goes to another Worker, which has no runtime for the Store.
+    NoRuntime,
+}
+
+// A replay reads each read marker's Records from the Store again. Missing Records fail the
+// Workflow on a Workflow Task's first attempt if the Worker opts in with
+// `WorkflowErrorType::StreamReplay`. An unavailable Store, or a Worker with no runtime for it,
+// fails only the task, since another Worker may still read the Records. A query gets the failure
+// as its answer.
+#[rstest::rstest]
+#[case::gone(NoRecords::Gone)]
+#[case::gone_with_the_nondeterminism_opt_in(NoRecords::GoneWithTheNondeterminismOptIn)]
+#[case::gone_for_a_query(NoRecords::GoneForAQuery)]
+#[case::store_down(NoRecords::StoreDown)]
+#[case::no_runtime(NoRecords::NoRuntime)]
+#[tokio::test]
+async fn a_replay_with_no_records_fails_by_the_replay_rule(#[case] no_records: NoRecords) {
+    let (store, runtimes) = store().await;
+    fill(&store, "s", 3, 1).await;
+    let opt_in = HashSet::from([match no_records {
+        NoRecords::GoneWithTheNondeterminismOptIn => WorkflowErrorType::Nondeterminism,
+        _ => WorkflowErrorType::StreamReplay,
+    }]);
+    // A replay gives up on an unavailable Store 3 seconds after its first failed try.
+    let settings = StreamSettings::builder()
+        .retry_initial_interval(Duration::from_millis(10))
+        .retry_max_interval(Duration::from_millis(20))
+        .try_deadline(Duration::from_millis(50))
+        .build();
+    let runtimes = runtimes.with_settings(settings).unwrap();
+    let mut starter = CoreWfStarter::new("a_replay_with_no_records");
+    let of_worker = opt_in.clone();
+    starter.set_core_cfg_mutator(move |config| {
+        config.stream_runtimes = runtimes.clone();
+        config.workflow_failure_errors = of_worker.clone();
+    });
+    let core = starter.get_core_worker().await;
+    let client = starter.get_core_client().await;
+    starter.start_wf().await;
+    let handle = client.get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
+    // Workflow code reads the 3 Records of `s` in one page, and then waits.
+    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
+        match &activation.jobs[0].variant {
+            Some(Job::InitializeWorkflow(_)) => {
+                vec![
+                    ReadStream {
+                        max_records: 3,
+                        ..read(1, "s", STORE, &[])
+                    }
+                    .into(),
+                ]
+            }
+            _ => vec![],
+        }
+    };
+    let run = async {
+        let (live, _) = run_until_evicted(&core, workflow, Some(2)).await;
+        let before = starter.get_history().await;
+        match no_records {
+            NoRecords::StoreDown => {
+                let down = StreamError::store_unavailable("The Store is down");
+                store.fail(Op::Read, down, usize::MAX);
+            }
+            NoRecords::NoRuntime => {}
+            _ => store.forget("s"),
+        }
+        let worker = if no_records == NoRecords::NoRuntime {
+            // Once the first Worker shuts down, the server sends the next task to the second.
+            core.drain_pollers_and_shutdown_ref().await;
+            let other = Arc::new(MemoryStore::default());
+            let runtime = Arc::new(StreamRuntime::new(other, StoreLimits::default()));
+            let runtimes = StreamRuntimes::new([("other".to_string(), runtime)]).unwrap();
+            let mut second = starter.clone_no_worker();
+            second.set_core_cfg_mutator(move |config| {
+                config.stream_runtimes = runtimes.clone();
+                config.workflow_failure_errors = opt_in.clone();
+            });
+            second.get_core_worker().await
+        } else {
+            core.clone()
+        };
+        let replay = run_until_evicted(&worker, workflow, None);
+        let (replayed, answer) = if no_records == NoRecords::GoneForAQuery {
+            // No Workflow Task is open, so the server sends the query on its own.
+            let query = UntypedQuery::<UntypedWorkflow>::new("q");
+            let query = handle.query(query, RawValue::empty(), WorkflowQueryOptions::default());
+            let ((replayed, _), answer) = tokio::join!(replay, query);
+            (replayed, Some(answer))
+        } else {
+            let options = WorkflowSignalOptions::default();
+            handle
+                .signal(UntypedSignal::new("go"), RawValue::empty(), options)
+                .await
+                .unwrap();
+            (replay.await.0, None)
+        };
+        (live, before, replayed, answer)
+    };
+    let (live, before, replayed, answer) = tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .expect("The replay never ended");
+    assert_eq!(live, [vec!["InitializeWorkflow"], vec!["read 1 of 3"]]);
+    // The replay fails when Workflow code issues read 1.
+    assert_eq!(replayed, [vec!["InitializeWorkflow"]]);
+
+    let history = starter.get_history().await;
+    let reason = match no_records {
+        NoRecords::StoreDown => "The Store is unavailable",
+        NoRecords::NoRuntime => "This Worker has no Stream runtime",
+        _ => "The Store doesn't have the 3 Records",
+    };
+    let new_events = &history.events[before.events.len()..];
+    match no_records {
+        NoRecords::Gone => {
+            let [.., last] = new_events else {
+                panic!("{history:?}");
+            };
+            let Some(Attributes::WorkflowExecutionFailedEventAttributes(failed)) = &last.attributes
+            else {
+                panic!("{history:?}");
+            };
+            let failure = failed.failure.as_ref().unwrap();
+            let Some(FailureInfo::ApplicationFailureInfo(info)) = &failure.failure_info else {
+                panic!("{failure:?}");
+            };
+            assert_eq!(info.r#type, "StreamReplayError");
+            assert!(failure.message.contains(reason), "{failure:?}");
+        }
+        NoRecords::GoneForAQuery => {
+            let answer = format!("{:?}", answer.unwrap().unwrap_err());
+            assert!(answer.contains(reason), "{answer}");
+            assert_eq!(new_events, []);
+        }
+        _ => {
+            let failures: Vec<_> = new_events
+                .iter()
+                .filter_map(|event| match &event.attributes {
+                    Some(Attributes::WorkflowTaskFailedEventAttributes(failed)) => Some(failed),
+                    Some(Attributes::WorkflowExecutionFailedEventAttributes(_)) => {
+                        panic!("{history:?}")
+                    }
+                    _ => None,
+                })
+                .collect();
+            let [failed] = &failures[..] else {
+                panic!("{history:?}");
+            };
+            let message = &failed.failure.as_ref().unwrap().message;
+            assert!(message.contains(reason), "{message}");
+        }
+    }
+    if no_records != NoRecords::Gone {
+        handle
+            .terminate(WorkflowTerminateOptions::default())
+            .await
+            .unwrap();
+    }
+}
+
+/// How the Store keeps the replay of Workflow A from reading its first part.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Unanswered {
+    /// The Store holds the read.
+    Held,
+    /// The read blocks its thread.
+    BlocksItsThread,
+}
+
+// A replay reads its Records in a task of its own, outside the stage that each poll and History
+// fetch passes through, which handles one at a time here. So a Store that doesn't answer, or keeps
+// its thread, holds up only the Workflow whose replay reads it. Workflow A reads the 3 Records of
+// `s` and waits, and the test evicts it, so a Signal makes it replay. Workflow B has no Stream
+// call.
+#[rstest::rstest]
+#[case::held(Unanswered::Held)]
+#[case::blocks_its_thread(Unanswered::BlocksItsThread)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replay_waiting_for_its_store_holds_up_no_other_workflow(#[case] unanswered: Unanswered) {
+    let (store, runtimes) = store().await;
+    fill(&store, "s", 3, 1).await;
+    // A held read must not count as an unanswered try.
+    let settings = StreamSettings::builder()
+        .try_deadline(Duration::from_secs(600))
+        .build();
+    let runtimes = runtimes.with_settings(settings).unwrap();
+    let mut starter = CoreWfStarter::new("a_replay_waiting_for_its_store");
+    starter.set_core_cfg_mutator(move |config| {
+        config.stream_runtimes = runtimes.clone();
+        config.fetching_concurrency = 1;
+    });
+    let core = starter.get_core_worker().await;
+    let client = starter.get_core_client().await;
+    starter.start_wf().await;
+    let handle = client.get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
+    let b = format!("{}_b", starter.get_wf_id());
+    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
+        match &activation.jobs[0].variant {
+            Some(Job::InitializeWorkflow(init)) if init.workflow_id == b => vec![complete()],
+            Some(Job::InitializeWorkflow(_)) => {
+                vec![
+                    ReadStream {
+                        max_records: 3,
+                        ..read(1, "s", STORE, &[])
+                    }
+                    .into(),
+                ]
+            }
+            Some(Job::SignalWorkflow(_)) => vec![complete()],
+            _ => vec![],
+        }
+    };
+    let signal = || async {
+        let options = WorkflowSignalOptions::default();
+        handle
+            .signal(UntypedSignal::new("go"), RawValue::empty(), options)
+            .await
+            .unwrap();
+    };
+    let complete_b = |activation: WorkflowActivation| {
+        let completion =
+            WorkflowActivationCompletion::from_cmds(activation.run_id, vec![complete()]);
+        core.complete_workflow_activation(completion)
+    };
+    let run = async {
+        run_until_evicted(&core, workflow, Some(2)).await;
+        let reads = store.reads().len();
+        match unanswered {
+            Unanswered::Held => {
+                store.hold(Op::Read);
+                signal().await;
+                store.wait_until(|store| store.reads().len() > reads).await;
+                starter.start_wf_with_id(b.clone()).await;
+                let init = core.poll_workflow_activation().await.unwrap();
+                let Some(Job::InitializeWorkflow(started)) = &init.jobs[0].variant else {
+                    panic!("{init:?}");
+                };
+                assert_eq!(started.workflow_id, b);
+                assert_eq!(store.pending_calls(), 1);
+                complete_b(init).await.unwrap();
+                store.release();
+            }
+            Unanswered::BlocksItsThread => {
+                starter.start_wf_with_id(b.clone()).await;
+                let init = core.poll_workflow_activation().await.unwrap();
+                store.block_reads();
+                signal().await;
+                store.wait_until(|store| store.blocked_reads() == 1).await;
+                let completed =
+                    tokio::time::timeout(Duration::from_secs(10), complete_b(init)).await;
+                store.unblock();
+                completed
+                    .expect("The completion waited for the Store")
+                    .unwrap();
+            }
+        }
+        // B leaves the cache once it completes, and A replays to the Signal.
+        let mut replayed = vec![];
+        while replayed.last() != Some(&vec!["SignalWorkflow".to_string()]) {
+            replayed.extend(run_until_evicted(&core, workflow, None).await.0);
+        }
+        replayed
+    };
+    let replayed = tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .expect("A replay or the Workflow without a Stream call is stuck");
+    assert_eq!(
+        replayed,
+        [
+            vec!["InitializeWorkflow"],
+            vec!["read 1 of 3"],
+            vec!["SignalWorkflow"]
+        ]
+    );
 }
