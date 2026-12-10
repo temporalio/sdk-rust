@@ -28,6 +28,7 @@ pub(crate) use {digest::digest, read::record_bytes};
 
 use crate::{
     WorkerConfig,
+    telemetry::metrics::{MetricsContext, stream_store},
     worker::workflow::{
         LocalResolution, LocalResolutionMsg, RunBasics, WFMachinesError,
         WFT_HEARTBEAT_TIMEOUT_FRACTION, WorkflowTaskInfo,
@@ -465,6 +466,8 @@ pub(super) struct RunStreams {
     streams: Arc<Streams>,
     run_id: String,
     calls: RunCalls,
+    metrics: MetricsContext,
+    store_metrics: HashMap<String, MetricsContext>,
 }
 
 impl RunStreams {
@@ -473,14 +476,25 @@ impl RunStreams {
             streams,
             run_id: basics.run_id.clone(),
             calls: RunCalls::default(),
+            metrics: basics.metrics.clone(),
+            store_metrics: HashMap::new(),
         }
     }
 
     pub(super) fn dispatch(&mut self, calls: Vec<StreamCall>) {
-        if !calls.is_empty() {
-            self.calls
-                .dispatch(&self.streams.manager, &self.run_id, calls);
+        if calls.is_empty() {
+            return;
         }
+        let (of_run, of_stores) = (&self.metrics, &mut self.store_metrics);
+        let metrics = |store: &str| {
+            let new = || of_run.with_new_attrs([stream_store(store.to_string())]);
+            of_stores
+                .entry(store.to_string())
+                .or_insert_with(new)
+                .clone()
+        };
+        self.calls
+            .dispatch(&self.streams.manager, &self.run_id, calls, metrics);
     }
 
     /// Stops the run's Store calls. The run's machines keep their state.
@@ -669,6 +683,8 @@ mod tests {
                 streams,
                 run_id: "run".to_string(),
                 calls: RunCalls::default(),
+                metrics: MetricsContext::no_op(),
+                store_metrics: HashMap::new(),
             },
             local_rx,
         )
@@ -716,6 +732,8 @@ mod tests {
             streams: old_run.streams.clone(),
             run_id: old_run.run_id.clone(),
             calls: RunCalls::default(),
+            metrics: old_run.metrics.clone(),
+            store_metrics: HashMap::new(),
         };
         drop(old_limit);
         drop(old_run);
@@ -746,8 +764,10 @@ mod tests {
             Some(Fault::Silent)
         })));
         let runtime = Arc::new(StreamRuntime::new(store.clone(), StoreLimits::default()));
-        let reader =
-            ReplayReader::new(StreamRuntimes::new([("mem".to_string(), runtime)]).unwrap());
+        let reader = ReplayReader::new(
+            StreamRuntimes::new([("mem".to_string(), runtime)]).unwrap(),
+            MetricsContext::no_op(),
+        );
         let data = StreamReadMarkerData {
             reads: vec![StreamReadResult {
                 seq: 1,
