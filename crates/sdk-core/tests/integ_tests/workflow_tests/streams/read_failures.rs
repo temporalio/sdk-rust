@@ -93,6 +93,15 @@ fn task_ends(history: &History) -> Vec<(i32, TaskEnd)> {
     ends
 }
 
+fn job_names(activation: &WorkflowActivation) -> Vec<String> {
+    let jobs = activation
+        .jobs
+        .iter()
+        .filter_map(|job| job.variant.as_ref());
+    jobs.map(|job| format!("{job:?}").split('(').next().unwrap().to_string())
+        .collect()
+}
+
 /// How the Store fails the reads of the first Workflow Task.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Fault {
@@ -206,10 +215,7 @@ async fn a_read_waits_on_the_store_only_within_its_read_time() {
     };
     let drive = async {
         let init = core.poll_workflow_activation().await.unwrap();
-        assert!(matches!(
-            init.jobs[0].variant,
-            Some(Job::InitializeWorkflow(_))
-        ));
+        assert_eq!(job_names(&init), ["InitializeWorkflow"]);
         respond(vec![read(1, "s", &[], Duration::from_secs(60))])
             .await
             .unwrap();
@@ -275,10 +281,7 @@ async fn a_replay_worker_makes_no_store_call_in_a_task_that_never_completed() {
     let (signaled, history) = tokio::time::timeout(Duration::from_secs(20), drive)
         .await
         .unwrap();
-    assert!(
-        matches!(signaled.jobs[..], [ref job] if matches!(job.variant, Some(Job::SignalWorkflow(_)))),
-        "{signaled:?}"
-    );
+    assert_eq!(job_names(&signaled), ["SignalWorkflow"]);
     let last = history.events.last().map(|event| event.event_type());
     assert_eq!(last, Some(EventType::WorkflowTaskStarted));
 
@@ -292,17 +295,7 @@ async fn a_replay_worker_makes_no_store_call_in_a_task_that_never_completed() {
     let (activations, eviction) = tokio::time::timeout(Duration::from_secs(20), replay)
         .await
         .unwrap();
-    let jobs: Vec<Vec<String>> = activations
-        .iter()
-        .map(|activation| {
-            let jobs = activation
-                .jobs
-                .iter()
-                .filter_map(|job| job.variant.as_ref());
-            jobs.map(|job| format!("{job:?}").split('(').next().unwrap().to_string())
-                .collect()
-        })
-        .collect();
+    let jobs: Vec<Vec<String>> = activations.iter().map(job_names).collect();
     assert_eq!(jobs, [["InitializeWorkflow"], ["SignalWorkflow"]]);
     assert_eq!(
         eviction.reason(),
@@ -340,10 +333,7 @@ async fn a_completion_that_fails_at_a_read_outage_starts_no_store_call() {
     };
     let drive = async {
         let init = core.poll_workflow_activation().await.unwrap();
-        assert!(matches!(
-            init.jobs[0].variant,
-            Some(Job::InitializeWorkflow(_))
-        ));
+        assert_eq!(job_names(&init), ["InitializeWorkflow"]);
         respond(vec![
             read(1, "s", &[], Duration::ZERO),
             read(2, "w", &[], Duration::from_secs(60)),
@@ -352,10 +342,7 @@ async fn a_completion_that_fails_at_a_read_outage_starts_no_store_call() {
         .await
         .unwrap();
         let held = core.poll_workflow_activation().await.unwrap();
-        assert!(
-            matches!(held.jobs[..], [ref job] if matches!(job.variant, Some(Job::ResolveStreamAppend(_)))),
-            "{held:?}"
-        );
+        assert_eq!(job_names(&held), ["ResolveStreamAppend"]);
         // The third read request is read 1's call after the read time. By then the call of read 2
         // ended.
         store
@@ -368,17 +355,11 @@ async fn a_completion_that_fails_at_a_read_outage_starts_no_store_call() {
         store.wait_until(|store| store.pending_calls() == 0).await;
         respond(vec![append(2, "b", STORE)]).await.unwrap();
         let evicted = core.poll_workflow_activation().await.unwrap();
-        assert!(
-            matches!(evicted.jobs[..], [ref job] if matches!(job.variant, Some(Job::RemoveFromCache(_)))),
-            "{evicted:?}"
-        );
+        assert_eq!(job_names(&evicted), ["RemoveFromCache"]);
         store.fail(Op::Read, down(), 0);
         respond(vec![]).await.unwrap();
         let retry = core.poll_workflow_activation().await.unwrap();
-        assert!(matches!(
-            retry.jobs[0].variant,
-            Some(Job::InitializeWorkflow(_))
-        ));
+        assert_eq!(job_names(&retry), ["InitializeWorkflow"]);
         respond(vec![complete()]).await.unwrap();
     };
     tokio::time::timeout(Duration::from_secs(60), drive)
