@@ -2598,6 +2598,16 @@ fn completions(sent: &[WorkflowTaskCompletion]) -> Vec<String> {
 async fn drive_for(
     run: &Run,
     limit: Duration,
+    workflow: impl FnMut(&WorkflowActivation) -> Vec<Command>,
+) -> (bool, String) {
+    drive_for_or_until(run, limit, std::future::pending(), workflow).await
+}
+
+/// As [`drive_for`], but also stops once `until` resolves.
+async fn drive_for_or_until(
+    run: &Run,
+    limit: Duration,
+    until: impl Future<Output = ()>,
     mut workflow: impl FnMut(&WorkflowActivation) -> Vec<Command>,
 ) -> (bool, String) {
     let seen = std::cell::RefCell::new(vec![]);
@@ -2610,9 +2620,13 @@ async fn drive_for(
         seen.borrow_mut().push(jobs);
         workflow(activation)
     };
-    let left = tokio::time::timeout(limit, run.drive(watched))
-        .await
-        .is_ok();
+    let drive = async {
+        tokio::select! {
+            _ = run.drive(watched) => true,
+            () = until => false,
+        }
+    };
+    let left = tokio::time::timeout(limit, drive).await.unwrap_or(false);
     let completions = completions(&run.sent());
     let events: Vec<EventType> = run
         .history
@@ -2727,7 +2741,20 @@ async fn a_drain_that_crosses_the_read_limit_ends_with_no_wait(#[case] wait: Dur
     let store = store(&["s", "w"]).await;
     fill(&store, "s", 2).await;
     store.hold_stream("w");
-    let run = start(history(Duration::from_secs(60)), StartOpts::new(&store));
+    // Notified by a completion after which Core has nothing more to deliver: it asks for no new
+    // Workflow Task and doesn't end the Workflow.
+    let settled = Arc::new(Notify::new());
+    let mut opts = StartOpts::new(&store);
+    let notify = settled.clone();
+    opts.eager = Some(Box::new(move |completion, t| {
+        let forced = completion.force_create_new_workflow_task;
+        let types = command_types(completion);
+        if !forced && !types.contains(&CommandType::CompleteWorkflowExecution) {
+            notify.notify_one();
+        }
+        (forced && completion.return_new_workflow_task).then(|| next_task(t))
+    }));
+    let run = start(history(Duration::from_secs(60)), opts);
     let workflow = move |activation: &WorkflowActivation| -> Vec<Command> {
         match &activation.jobs[0].variant {
             Some(Job::InitializeWorkflow(_)) => vec![
@@ -2751,7 +2778,14 @@ async fn a_drain_that_crosses_the_read_limit_ends_with_no_wait(#[case] wait: Dur
     // The cut of read 1 takes one activation of its own.
     for _ in 0..5 {
         let poll = run.worker.poll_workflow_activation();
-        let Ok(Ok(activation)) = tokio::time::timeout(Duration::from_secs(3), poll).await else {
+        let next = async {
+            tokio::select! {
+                activation = poll => activation.ok(),
+                () = settled.notified() => None,
+            }
+        };
+        let next = tokio::time::timeout(Duration::from_secs(30), next).await;
+        let Some(activation) = next.expect("The run never settled") else {
             break;
         };
         if evicted(&run.worker, &activation).await {
@@ -3092,7 +3126,13 @@ async fn a_forced_completion_with_an_open_read_and_no_result_has_one_empty_marke
     task.queries.insert("q1".to_string(), question);
     let mut opts = StartOpts::new(&store);
     opts.responses = vec![ResponseType::Raw(task)];
-    opts.served = None;
+    // The server sends no other task, so nothing follows the first completion.
+    let completed = Arc::new(Notify::new());
+    let notify = completed.clone();
+    opts.eager = Some(Box::new(move |_, _| {
+        notify.notify_one();
+        None
+    }));
     let run = start(t, opts);
     let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
         match &activation.jobs[0].variant {
@@ -3103,7 +3143,8 @@ async fn a_forced_completion_with_an_open_read_and_no_result_has_one_empty_marke
             _ => vec![],
         }
     };
-    let (_, sequence) = drive_for(&run, Duration::from_secs(2), workflow).await;
+    let limit = Duration::from_secs(30);
+    let (_, sequence) = drive_for_or_until(&run, limit, completed.notified(), workflow).await;
     let sent = run.sent();
     let [completion] = &sent[..] else {
         panic!("{sequence}");
