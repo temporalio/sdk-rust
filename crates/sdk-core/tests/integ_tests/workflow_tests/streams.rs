@@ -4,19 +4,30 @@
 
 use crate::common::{CoreWfStarter, init_core_replay_preloaded};
 use std::{collections::HashMap, sync::Arc, time::Duration};
-use temporalio_common::protos::{
-    coresdk::{
-        workflow_activation::{
-            ResolveStreamAppend, WorkflowActivation, remove_from_cache::EvictionReason,
-            resolve_stream_append, workflow_activation_job::Variant as Job,
+use temporalio_client::{
+    UntypedSignal, UntypedUpdate, UntypedWorkflow, WorkflowExecuteUpdateOptions,
+    WorkflowSignalOptions,
+};
+use temporalio_common::{
+    data_converters::RawValue,
+    protos::{
+        coresdk::{
+            workflow_activation::{
+                ResolveStreamAppend, WorkflowActivation, remove_from_cache::EvictionReason,
+                resolve_stream_append, workflow_activation_job::Variant as Job,
+            },
+            workflow_commands::{
+                AppendToStream, CompleteWorkflowExecution, StartTimer, UpdateResponse,
+                update_response, workflow_command::Variant as Command,
+            },
+            workflow_completion::WorkflowActivationCompletion,
         },
-        workflow_commands::{
-            AppendToStream, CompleteWorkflowExecution, StartTimer,
-            workflow_command::Variant as Command,
+        temporal::api::{
+            common::v1::Payload,
+            enums::v1::EventType,
+            history::v1::{History, history_event::Attributes},
         },
-        workflow_completion::WorkflowActivationCompletion,
     },
-    temporal::api::{common::v1::Payload, enums::v1::EventType, history::v1::History},
 };
 use temporalio_sdk_core::{
     StreamRuntimes, StreamSettings, Worker, prost_dur,
@@ -26,9 +37,10 @@ use temporalio_sdk_core::{
 use temporalio_streams::{
     StreamRuntime, StreamStore,
     attempt::{ATTEMPT_KEY_LEN, attempt_key, producer_key},
-    proto::{CreateStreamRequest, sdk::StreamRef},
+    proto::{CreateStreamRequest, producer::Kind as ProducerKind, sdk::StreamRef},
     record::StoreLimits,
 };
+use tokio::sync::Notify;
 
 const STORE: &str = "mem";
 
@@ -337,4 +349,223 @@ async fn appends_keep_their_order_and_replay_with_no_store() {
     // The changed Workflow sends append 3 to the other Stream.
     let (_, evicted) = replay(|seq| if seq % 2 == 1 && seq != 3 { "s" } else { "t" }).await;
     assert_eq!(evicted, Some(EvictionReason::Nondeterminism));
+}
+
+/// The Workflow Task in which Workflow code issues the append.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum IssuedIn {
+    /// Attempt 1 of the run's first task.
+    FirstAttempt,
+    /// Attempt 2 of the run's first task. The server writes the events of this attempt only when
+    /// it completes.
+    Retry,
+    /// The task in which a timer fires.
+    LaterTask,
+    /// A task that has only an Update, whose handler issues the append.
+    UpdateOnly,
+}
+
+// The Store holds the append until its Workflow Task has completed at the heartbeat. Then the
+// Store writes the Record and the Worker loses the answer, and the run is evicted. The first
+// request took its Producer attempt and request id from the poll of that task. The replay takes
+// them from the task's events in History. The Store keeps a single Record only if the two requests
+// are equal, so only if the server wrote the events with the values it gave in the poll.
+#[rstest::rstest]
+#[case::first_attempt(IssuedIn::FirstAttempt)]
+#[case::retry(IssuedIn::Retry)]
+#[case::later_task(IssuedIn::LaterTask)]
+#[case::update_only(IssuedIn::UpdateOnly)]
+#[tokio::test]
+async fn a_resend_after_its_task_completed_equals_the_first_request(#[case] issued_in: IssuedIn) {
+    let (store, runtimes) = store().await;
+    store.hold(Op::Append);
+    // The long backoff and try deadline leave the resend to the replay.
+    let settings = StreamSettings::builder()
+        .retry_initial_interval(Duration::from_secs(30))
+        .retry_max_interval(Duration::from_secs(30))
+        .try_deadline(Duration::from_secs(600))
+        .build();
+    let runtimes = runtimes.with_settings(settings).unwrap();
+    let mut starter = CoreWfStarter::new("resend_after_task_completed");
+    // The heartbeat completes a task at 80% of its timeout.
+    starter.workflow_options.task_timeout = Some(Duration::from_secs(3));
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    let core = starter.get_core_worker().await;
+    let client = starter.get_core_client().await;
+    let run_id = starter.start_wf().await;
+    let handle = client.get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
+    let append = || -> Command {
+        AppendToStream {
+            seq: 1,
+            stream: Some(stream()),
+            bodies: vec![Payload::from(1u32.to_be_bytes().to_vec())],
+        }
+        .into()
+    };
+    let task_done = Notify::new();
+    let drive = async {
+        let (mut failed, mut released, mut update_id) = (false, false, None);
+        loop {
+            let activation = core.poll_workflow_activation().await.unwrap();
+            let mut commands = vec![];
+            let (mut fail, mut lose_answer, mut done) = (false, false, false);
+            for job in activation
+                .jobs
+                .iter()
+                .filter_map(|job| job.variant.as_ref())
+            {
+                match job {
+                    Job::InitializeWorkflow(_) => match issued_in {
+                        IssuedIn::FirstAttempt => commands.push(append()),
+                        IssuedIn::Retry if !failed => (failed, fail) = (true, true),
+                        IssuedIn::Retry => commands.push(append()),
+                        IssuedIn::LaterTask => commands.push(
+                            StartTimer {
+                                seq: 1,
+                                start_to_fire_timeout: Some(prost_dur!(from_millis(1))),
+                            }
+                            .into(),
+                        ),
+                        IssuedIn::UpdateOnly => {}
+                    },
+                    Job::FireTimer(_) => commands.push(append()),
+                    Job::DoUpdate(update) => {
+                        update_id = Some(update.protocol_instance_id.clone());
+                        commands.push(
+                            UpdateResponse {
+                                protocol_instance_id: update.protocol_instance_id.clone(),
+                                response: Some(update_response::Response::Accepted(())),
+                            }
+                            .into(),
+                        );
+                        commands.push(append());
+                    }
+                    // The server delivers the signal only after the task that was open when it
+                    // arrived, so the append's task has completed.
+                    Job::SignalWorkflow(_) => lose_answer = !released,
+                    Job::ResolveStreamAppend(result) => {
+                        assert!(matches!(
+                            result.status,
+                            Some(resolve_stream_append::Status::Appended(_))
+                        ));
+                        if let Some(protocol_instance_id) = update_id.clone() {
+                            let response = update_response::Response::Completed(Payload::default());
+                            commands.push(
+                                UpdateResponse {
+                                    protocol_instance_id,
+                                    response: Some(response),
+                                }
+                                .into(),
+                            );
+                        }
+                        commands.push(complete());
+                        done = true;
+                    }
+                    Job::RemoveFromCache(_) => store.lose_answers(Op::Append, 0),
+                    _ => panic!("unexpected job {job:?}"),
+                }
+            }
+            if lose_answer {
+                released = true;
+                store.lose_answers(Op::Append, usize::MAX);
+                store.release();
+            }
+            let completion = if fail {
+                WorkflowActivationCompletion::fail(run_id.clone(), "retry the task".into(), None)
+            } else {
+                WorkflowActivationCompletion::from_cmds(run_id.clone(), commands)
+            };
+            core.complete_workflow_activation(completion).await.unwrap();
+            task_done.notify_one();
+            if lose_answer {
+                store
+                    .wait_until(|store| store.records("s").len() == 1)
+                    .await;
+                core.request_workflow_eviction(&run_id);
+            }
+            if done {
+                break;
+            }
+        }
+    };
+    let update = async {
+        if issued_in == IssuedIn::UpdateOnly {
+            // Once the first task is done, no task is open, so the Update gets a task that has
+            // nothing else.
+            task_done.notified().await;
+            let update = UntypedUpdate::<UntypedWorkflow>::new("u");
+            let options = WorkflowExecuteUpdateOptions::default();
+            handle
+                .execute_update(update, RawValue::empty(), options)
+                .await
+                .unwrap();
+        }
+    };
+    let signal = async {
+        // The held append keeps its task open, so the server keeps the signal for the next task.
+        store.wait_until(|store| !store.requests().is_empty()).await;
+        let options = WorkflowSignalOptions::default();
+        handle
+            .signal(UntypedSignal::new("go"), RawValue::empty(), options)
+            .await
+            .unwrap();
+    };
+    let all = async { tokio::join!(drive, update, signal) };
+    tokio::time::timeout(Duration::from_secs(60), all)
+        .await
+        .unwrap();
+
+    let requests = store.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(requests[0], requests[1]);
+    assert_eq!(store.records("s").len(), 1);
+    // The first request has the values of the poll, which must also be those of the task's events.
+    // Two requests that are wrong in the same way would still be equal.
+    let StoreRequest::Append(request, _) = &requests[0];
+    let Some(ProducerKind::Workflow(producer)) = request.producer.clone().unwrap().kind else {
+        panic!("{request:?} has no Workflow Producer");
+    };
+    let attempt = producer.attempt.unwrap();
+    let history = starter.get_history().await;
+    // A full History has every event id from 1.
+    let started_at = attempt.started_event_id as usize - 1;
+    let started = &history.events[started_at];
+    let Some(Attributes::WorkflowTaskStartedEventAttributes(started_attrs)) = &started.attributes
+    else {
+        panic!("{started:?} is no Workflow Task started event");
+    };
+    let scheduled = &history.events[started_attrs.scheduled_event_id as usize - 1];
+    let Some(Attributes::WorkflowTaskScheduledEventAttributes(scheduled)) = &scheduled.attributes
+    else {
+        panic!("{scheduled:?} is no Workflow Task scheduled event");
+    };
+    assert_eq!(attempt.started_time, started.event_time);
+    assert_eq!(attempt.attempt, scheduled.attempt);
+    assert_eq!(
+        scheduled.attempt,
+        if issued_in == IssuedIn::Retry { 2 } else { 1 }
+    );
+    let mut earlier = history.events[..started_at].iter().rev();
+    let previous = earlier.find_map(|event| match &event.attributes {
+        Some(Attributes::WorkflowTaskCompletedEventAttributes(attrs)) => {
+            Some(attrs.started_event_id)
+        }
+        _ => None,
+    });
+    assert_eq!(producer.workflow_task_id, previous.unwrap_or(0));
+    let in_first_task = matches!(issued_in, IssuedIn::FirstAttempt | IssuedIn::Retry);
+    assert_eq!(previous.is_none(), in_first_task);
+    // The append's task completed before the signal, so before the eviction.
+    let completed = history.events.iter().position(|event| {
+        matches!(
+            &event.attributes,
+            Some(Attributes::WorkflowTaskCompletedEventAttributes(attrs))
+                if attrs.started_event_id == attempt.started_event_id
+        )
+    });
+    let signaled = history
+        .events
+        .iter()
+        .position(|event| event.event_type() == EventType::WorkflowExecutionSignaled);
+    assert!(completed.is_some() && completed < signaled, "{history:?}");
 }
