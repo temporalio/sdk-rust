@@ -2352,45 +2352,6 @@ async fn the_replays_of_a_worker_read_for_a_bounded_number_of_runs(#[case] runs:
     assert_eq!(store.most_pending_calls(), runs);
 }
 
-// A read with no Store name goes to the runtime under the empty name. Its marker records the empty
-// name, and a replay reads from that runtime.
-#[tokio::test]
-async fn a_read_with_no_store_name_reads_the_store_under_the_empty_name_and_replays_from_it() {
-    let store = store(&["s"]).await;
-    fill(&store, "s", 3).await;
-    let mut opts = StartOpts::new(&store);
-    opts.configure = Box::new(the_store_under_the_empty_name);
-    let run = start(history(Duration::from_secs(60)), opts);
-    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
-        match &activation.jobs[0].variant {
-            Some(Job::InitializeWorkflow(_)) => {
-                let mut nameless = read(1, "s", &[], Duration::ZERO);
-                nameless.stream.as_mut().unwrap().store.clear();
-                vec![nameless.into()]
-            }
-            _ => vec![complete()],
-        }
-    };
-    let live = run.drive(workflow).await;
-    run.worker.drain_pollers_and_shutdown_ref().await;
-    assert_eq!(records_of(&live), store.records("s"));
-    let stores: Vec<String> = run
-        .sent()
-        .iter()
-        .flat_map(read_markers)
-        .flat_map(|marker| marker.reads.into_iter().map(|entry| entry.store))
-        .collect();
-    assert_eq!(stores, [""]);
-    let mut opts = StartOpts::new(&store);
-    opts.replay = true;
-    opts.configure = Box::new(the_store_under_the_empty_name);
-    let replay = start(run.history.lock().clone(), opts);
-    let (replayed, evicted) = drive_until_evicted(&replay.worker, workflow).await;
-    assert_eq!(evicted, Some(EvictionReason::LangRequested), "{replayed:?}");
-    assert_eq!(replayed, live);
-    replay.worker.drain_pollers_and_shutdown_ref().await;
-}
-
 // A Workflow Task delivers at most 16 MiB of Records. A Record of exactly that size reaches
 // Workflow code, and one byte more fails the read with `stream_unsupported`. Replay matches.
 #[rstest::rstest]
@@ -2539,30 +2500,4 @@ async fn a_read_issued_after_a_heartbeat_gets_its_page_in_the_next_task() {
         })
         .collect();
     assert_eq!(pages, [1]);
-}
-
-// Replaying Workflow code that reads from another offset than History has is a nondeterminism
-// error.
-#[tokio::test]
-async fn a_replayed_read_from_another_offset_is_a_nondeterminism_error() {
-    let store = store(&["s"]).await;
-    fill(&store, "s", 2).await;
-    let reader = |after_offset: Vec<u8>| {
-        move |activation: &WorkflowActivation| match &activation.jobs[0].variant {
-            Some(Job::InitializeWorkflow(_)) => {
-                vec![read(1, "s", &after_offset, Duration::ZERO).into()]
-            }
-            _ => vec![complete()],
-        }
-    };
-    let run = start(history(Duration::from_secs(60)), StartOpts::new(&store));
-    run.drive(reader(vec![])).await;
-    run.worker.drain_pollers_and_shutdown_ref().await;
-    let mut opts = StartOpts::new(&store);
-    opts.replay = true;
-    let replay = start(run.history.lock().clone(), opts);
-    let offset = store.records("s")[0].offset.clone();
-    let (_, evicted) = drive_until_evicted(&replay.worker, reader(offset)).await;
-    replay.worker.drain_pollers_and_shutdown_ref().await;
-    assert_eq!(evicted, Some(EvictionReason::Nondeterminism));
 }

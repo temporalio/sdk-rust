@@ -1128,25 +1128,14 @@ mod tests {
         AnyError, StreamRuntime, proto::WorkflowTaskAttempt, record::StoreLimits,
     };
 
-    fn runtimes(stores: &[&str]) -> StreamRuntimes {
-        StreamRuntimes::new(stores.iter().map(|name| {
-            let store = Arc::new(MemoryStore::default());
-            let runtime = StreamRuntime::new(store, StoreLimits::default());
-            (name.to_string(), Arc::new(runtime))
-        }))
-        .unwrap()
-    }
-
-    /// The calls of a new run with a runtime for each of `stores`, in the Workflow Task that
-    /// started at event `task`.
-    fn calls_with(stores: &[&str], task: i64) -> WorkflowStreamState {
-        let mut calls = WorkflowStreamState::new("n", "w", "r", runtimes(stores));
+    /// The calls of a new run with a runtime for the Store `mem`, in the Workflow Task that started
+    /// at event `task`.
+    fn calls(task: i64) -> WorkflowStreamState {
+        let runtime = StreamRuntime::new(Arc::new(MemoryStore::default()), StoreLimits::default());
+        let runtimes = StreamRuntimes::new([("mem".to_string(), Arc::new(runtime))]).unwrap();
+        let mut calls = WorkflowStreamState::new("n", "w", "r", runtimes);
         calls.set_task(TaskState::Open(task_attempt(task)));
         calls
-    }
-
-    fn calls(task: i64) -> WorkflowStreamState {
-        calls_with(&["mem"], task)
     }
 
     fn next_task(calls: &mut WorkflowStreamState, task: i64) {
@@ -1479,56 +1468,6 @@ mod tests {
         );
     }
 
-    // A live read needs a runtime for its Store, and a nameless one uses the runtime under the
-    // empty name. A replayed read needs no runtime, but must name the Store History recorded.
-    #[test]
-    fn a_read_needs_its_runtime_only_when_it_goes_live() {
-        let nameless = || {
-            let mut command = read(1, "s", b"");
-            command.stream.as_mut().unwrap().store.clear();
-            command
-        };
-        let mut live = calls_with(&["", "mem"], 3);
-        live.read(nameless(), false).unwrap();
-        let taken = live.take_calls(Duration::MAX);
-        let [Call { store, .. }] = taken.as_slice() else {
-            panic!("Expected one read, got {taken:?}");
-        };
-        assert_eq!(store, "");
-        let mut live = calls(3);
-        let Err(WFMachinesError::Stream(message)) = live.read(nameless(), false) else {
-            panic!("A nameless read with no runtime under the empty name fails");
-        };
-        assert_eq!(
-            message,
-            "A Stream call with no Store name needs a Stream runtime under the empty name"
-        );
-        assert!(live.reads.is_empty());
-
-        let recorded = |store: &str| {
-            PeekedMarker::Read(StreamReadMarkerData {
-                reads: vec![StreamReadResult {
-                    seq: 1,
-                    stream_id: "s".to_string(),
-                    store: store.to_string(),
-                    result: Some(stream_read_result::Result::Failure(refused("down"))),
-                    ..Default::default()
-                }],
-            })
-        };
-        let mut replay = calls_with(&[], 9);
-        replay.read(read(1, "s", b""), true).unwrap();
-        replay.peeked(recorded("mem"), vec![]).unwrap();
-        assert_eq!(jobs(&mut replay, 0), ["read 1 failed at 0"]);
-        assert!(replay.take_calls(Duration::MAX).is_empty());
-        let mut replay = calls(9);
-        replay.read(nameless(), true).unwrap();
-        assert!(matches!(
-            replay.peeked(recorded("mem"), vec![]),
-            Err(WFMachinesError::Nondeterminism(_))
-        ));
-    }
-
     /// A read marker with a failed result for read `seq` of Stream `id` after `after_offset`, so
     /// replay reads no Records for it.
     fn recorded_read(seq: u32, id: &str, after_offset: &[u8]) -> PeekedMarker {
@@ -1542,31 +1481,6 @@ mod tests {
                 ..Default::default()
             }],
         })
-    }
-
-    // Replaying Workflow code that reads another Stream or offset than History has, in either
-    // order of command and lookahead, is a nondeterminism error.
-    #[test]
-    fn a_read_that_differs_from_history_is_a_nondeterminism_error() {
-        let nondeterministic = |result: Result<(), WFMachinesError>| {
-            matches!(result, Err(WFMachinesError::Nondeterminism(_)))
-        };
-        let peeked_first = |command: ReadStream| {
-            let mut replay = calls(9);
-            replay.peeked(recorded_read(1, "s", &[2]), vec![]).unwrap();
-            replay.read(command, true)
-        };
-        let issued_first = |command: ReadStream| {
-            let mut replay = calls(9);
-            replay.read(command, true).unwrap();
-            replay.peeked(recorded_read(1, "s", &[2]), vec![])
-        };
-        assert!(peeked_first(read(1, "s", &[2])).is_ok());
-        assert!(issued_first(read(1, "s", &[2])).is_ok());
-        for changed in [read(1, "s", &[3]), read(1, "t", &[2])] {
-            assert!(nondeterministic(peeked_first(changed.clone())));
-            assert!(nondeterministic(issued_first(changed)));
-        }
     }
 
     // A second result of one read can only come from another attempt or Worker, so it fails the

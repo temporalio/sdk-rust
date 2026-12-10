@@ -4,7 +4,7 @@
 mod reads;
 
 use crate::{
-    StreamRuntimes, StreamSettings, Worker, WorkerConfig, WorkflowErrorType, init_replay_worker,
+    StreamRuntimes, StreamSettings, Worker, WorkerConfig, init_replay_worker,
     internal_flags::CoreInternalFlags,
     replay::{HistoryForReplay, ReplayWorkerInput, TestHistoryBuilder, default_act_sched},
     test_help::{
@@ -26,7 +26,7 @@ use parking_lot::Mutex;
 use prost::Message;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     iter,
     sync::Arc,
     time::{Duration, Instant},
@@ -752,72 +752,6 @@ fn command_types(completion: &WorkflowTaskCompletion) -> Vec<CommandType> {
         .iter()
         .map(|command| command.command_type())
         .collect()
-}
-
-/// The type of each command of `completion`, with the message of its failure, if any.
-fn with_failures(completion: &WorkflowTaskCompletion) -> Vec<(CommandType, Option<String>)> {
-    completion
-        .commands
-        .iter()
-        .map(|command| {
-            let failure = match command.attributes.as_ref() {
-                Some(Attributes::FailWorkflowExecutionCommandAttributes(fail)) => {
-                    fail.failure.as_ref().map(|failure| failure.message.clone())
-                }
-                _ => None,
-            };
-            (command.command_type(), failure)
-        })
-        .collect()
-}
-
-// The error is found at the marker, so the Workflow fails with Core's error alone. Lang's command
-// that ends the Workflow came from the replayed task, which the server already has.
-#[tokio::test]
-async fn a_stream_marker_with_no_call_fails_the_workflow_with_one_command() {
-    let store = store(&["s"]).await;
-    let mut t = history(Duration::from_secs(60));
-    t.add_workflow_task_completed();
-    let completed = t.current_event_id();
-    let appends = vec![appended(1, "s", vec![7], 1)];
-    add_stream_marker(&mut t, completed, &StreamAppendMarkerData { appends });
-    t.add_we_signaled("go", vec![]);
-    t.add_workflow_task_scheduled_and_started();
-    let mut opts = StartOpts::new(&store);
-    opts.served = None;
-    opts.configure = Box::new(|wc| {
-        wc.workflow_failure_errors = HashSet::from([WorkflowErrorType::Nondeterminism]);
-    });
-    let run = start(t, opts);
-    assert_eq!(run.drive(|_| vec![complete()]).await.len(), 1);
-    run.worker.drain_pollers_and_shutdown_ref().await;
-    let sent: Vec<_> = run.sent().iter().map(with_failures).collect();
-    let [completion] = &sent[..] else {
-        panic!("One completion: {sent:?}");
-    };
-    let [(CommandType::FailWorkflowExecution, Some(message))] = &completion[..] else {
-        panic!("One fail command: {completion:?}");
-    };
-    assert!(message.contains("Nondeterminism"), "{message}");
-    assert_eq!(store.requests(), []);
-}
-
-/// Registers the test's Store under the empty name, next to a runtime on another Store.
-fn the_store_under_the_empty_name(wc: &mut WorkerConfig) {
-    let runtime = wc.stream_runtimes.get(STORE).unwrap().clone();
-    let other = StreamRuntime::new(Arc::new(MemoryStore::default()), StoreLimits::default());
-    let runtimes = StreamRuntimes::new([
-        (String::new(), runtime),
-        ("other".to_string(), Arc::new(other)),
-    ])
-    .unwrap();
-    let mut runtimes = runtimes
-        .with_settings(wc.stream_runtimes.settings(STORE))
-        .unwrap();
-    if let Some(time) = wc.stream_runtimes.read_time() {
-        runtimes = runtimes.with_read_time(time).unwrap();
-    }
-    wc.stream_runtimes = runtimes;
 }
 
 // A History can end in a Workflow Task that never completed. The machines treat that task as
