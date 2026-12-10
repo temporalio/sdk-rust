@@ -2,6 +2,8 @@
 //! the Workflow Task attempts, so these tests check Producer attempts and replay against what it
 //! actually records.
 
+mod reads;
+
 use crate::common::{CoreWfStarter, init_core_replay_preloaded};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -55,7 +57,7 @@ use temporalio_streams::{
     StreamError, StreamRuntime, StreamStore,
     attempt::{ATTEMPT_KEY_LEN, attempt_key, producer_key},
     proto::{
-        CreateStreamRequest, Producer, WorkflowProducer, WorkflowTaskAttempt,
+        AppendRecordsRequest, CreateStreamRequest, Producer, WorkflowProducer, WorkflowTaskAttempt,
         producer::Kind as ProducerKind, sdk::StreamRef,
     },
     record::StoreLimits,
@@ -253,7 +255,7 @@ async fn workflow_task_producers_survive_eviction_and_replace_only_failed_attemp
     // Each request id belongs to a single attempt, so the Store can't take the retry's append 3 for
     // a resend of the failed attempt's.
     let mut attempts = HashMap::new();
-    for StoreRequest::Append(request, request_id) in store.requests() {
+    for (request, request_id) in store.appends() {
         let attempt = attempt_key(request.producer.unwrap().kind.as_ref());
         assert_eq!(*attempts.entry(request_id).or_insert(attempt), attempt);
     }
@@ -632,13 +634,13 @@ async fn a_resend_after_its_task_completed_equals_the_first_request(#[case] issu
         .await
         .unwrap();
 
-    let requests = store.requests();
+    let requests = store.appends();
     assert_eq!(requests.len(), 2, "{requests:?}");
     assert_eq!(requests[0], requests[1]);
     assert_eq!(store.records("s").len(), 1);
     // The first request has the values of the poll, which must also be those of the task's events.
     // Two requests that are wrong in the same way would still be equal.
-    let StoreRequest::Append(request, _) = &requests[0];
+    let (request, _) = &requests[0];
     let Some(ProducerKind::Workflow(producer)) = request.producer.clone().unwrap().kind else {
         panic!("{request:?} has no Workflow Producer");
     };
@@ -1246,11 +1248,7 @@ async fn completions_while_appends_run_replay_as_the_first_run() {
         [vec![(3, 1)], vec![], vec![], vec![(1, 0)], vec![(2, 1)]]
     );
     // Each append reaches the Store once, with its own request id.
-    let ids: HashSet<String> = store
-        .requests()
-        .into_iter()
-        .map(|StoreRequest::Append(_, id)| id)
-        .collect();
+    let ids: HashSet<String> = store.appends().into_iter().map(|(_, id)| id).collect();
     assert_eq!((store.requests().len(), ids.len()), (3, 3));
     // History has no query, so the replay has no query activation.
     let replayed: Vec<_> = replayed.iter().map(summary).collect();
@@ -1446,7 +1444,7 @@ async fn a_store_outage_fails_the_task_at_its_heartbeat(#[case] outage: Outage) 
         .collect();
     assert_eq!(task_ends, [Err(failure), Ok(())]);
 
-    let requests = store.requests();
+    let requests = store.appends();
     assert_eq!(requests.len(), tries + 1, "{requests:?}");
     let failed = &requests[..tries];
     match outage {
@@ -1455,8 +1453,7 @@ async fn a_store_outage_fails_the_task_at_its_heartbeat(#[case] outage: Outage) 
         _ => assert!(tries > 1 && failed.iter().all(|request| *request == failed[0])),
     }
     // The retry of the task writes as the attempt that History gives it, with a new request id.
-    let attempt_of = |request: &StoreRequest| {
-        let StoreRequest::Append(append, request_id) = request;
+    let attempt_of = |(append, request_id): &(AppendRecordsRequest, String)| {
         let Some(ProducerKind::Workflow(producer)) = append.producer.clone().unwrap().kind else {
             panic!("{append:?} has no Workflow Producer");
         };
@@ -1655,10 +1652,10 @@ async fn stores_keep_their_own_queues_and_request_limits(#[case] first: FirstApp
     assert_eq!(written, [body(1), body(2), body(3), fourth]);
     if retrying {
         // The retry of append 1 comes after append 2 and resends the same request.
-        let requests = slow.requests();
+        let requests = slow.appends();
         let ids: Vec<_> = requests
             .iter()
-            .map(|StoreRequest::Append(append, _)| append.stream_id.as_str())
+            .map(|(append, _)| append.stream_id.as_str())
             .collect();
         assert_eq!(ids, ["s", "t", "s"]);
         assert_eq!(requests[0], requests[2]);
@@ -1799,9 +1796,9 @@ async fn the_last_command_drops_each_append_with_no_result() {
     // Each append reached the Store at most once, and none of those that the last command found
     // queued or sent with it did.
     let mut called: Vec<_> = store
-        .requests()
+        .appends()
         .into_iter()
-        .map(|StoreRequest::Append(append, _)| append.stream_id)
+        .map(|(append, _)| append.stream_id)
         .collect();
     called.sort();
     let expected = [

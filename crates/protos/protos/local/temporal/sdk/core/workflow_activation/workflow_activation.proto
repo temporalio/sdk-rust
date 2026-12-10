@@ -16,6 +16,7 @@ import "temporal/api/update/v1/message.proto";
 import "temporal/api/common/v1/message.proto";
 import "temporal/api/enums/v1/failed_cause.proto";
 import "temporal/api/enums/v1/workflow.proto";
+import "temporal/api/stream/v1/message.proto";
 import "temporal/sdk/core/activity_result/activity_result.proto";
 import "temporal/sdk/core/child_workflow/child_workflow.proto";
 import "temporal/sdk/core/common/common.proto";
@@ -153,6 +154,8 @@ message WorkflowActivationJob {
         ResolveNexusOperation resolve_nexus_operation = 16;
         // A Stream append resolved.
         ResolveStreamAppend resolve_stream_append = 17;
+        // A Stream read resolved.
+        ResolveStreamRead resolve_stream_read = 18;
         // Remove the workflow identified by the [WorkflowActivation] containing this job from the
         // cache after performing the activation. It is guaranteed that this will be the only job
         // in the activation if present.
@@ -456,4 +459,22 @@ message ResolveStreamAppend {
 message StreamAppended {
     bytes first_offset = 1;
     bytes last_offset = 2;
+}
+
+message ResolveStreamRead {
+    // The `seq` of the `ReadStream` command.
+    uint32 seq = 1;
+    oneof status {
+        StreamPage page = 2;
+        // The read failed. The failure has the same form as a `ResolveStreamAppend` failure.
+        temporal.api.failure.v1.Failure failed = 3;
+    }
+}
+
+message StreamPage {
+    // In Stream order. Empty if no Record arrived while the read waited.
+    repeated temporal.api.stream.v1.StreamRecord records = 1;
+    // Set if the page is empty because the read time of the Workflow Task cut the read's wait
+    // short. A reader that still wants a Record reads again from the same `after_offset`.
+    bool wait_cut = 2;
 }

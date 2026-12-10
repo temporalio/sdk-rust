@@ -1,17 +1,19 @@
-//! The `core_stream_append` marker, which records the append results one activation delivers to
-//! Workflow code. A marker lives as long as the run's History, so later Core versions must still
-//! decode the JSON this one writes.
+//! The Stream markers of an activation. A `core_stream_append` marker records the append results
+//! the activation delivers to Workflow code, and a `core_stream_read` marker records its read
+//! pages without their Records. A marker lives as long as the run's History, so later Core
+//! versions must still decode the JSON this one writes.
 
 use super::manager::failure_of;
 use crate::worker::workflow::WFMachinesError;
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::HashMap;
 use temporalio_common::protos::{
-    constants::STREAM_APPEND_MARKER_NAME,
+    constants::{STREAM_APPEND_MARKER_NAME, STREAM_READ_MARKER_NAME},
     coresdk::{
         AsJsonPayloadExt, FromJsonPayloadExt,
         external_data::{
-            StreamAppendMarkerData, StreamAppendResult, StreamFailure, stream_append_result,
+            StreamAppendMarkerData, StreamAppendResult, StreamFailure, StreamReadMarkerData,
+            stream_append_result, stream_read_result,
         },
         workflow_activation::{ResolveStreamAppend, StreamAppended, resolve_stream_append},
     },
@@ -29,6 +31,16 @@ const MARKER_DATA_KEY: &str = "data";
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum PeekedMarker {
     Append(StreamAppendMarkerData),
+    Read(StreamReadMarkerData),
+}
+
+impl PeekedMarker {
+    pub(crate) fn has_results(&self) -> bool {
+        match self {
+            PeekedMarker::Append(data) => !data.appends.is_empty(),
+            PeekedMarker::Read(data) => !data.reads.is_empty(),
+        }
+    }
 }
 
 /// Builds the job that delivers `entry` to Workflow code. Live runs and replays both build it from
@@ -63,16 +75,33 @@ pub(crate) fn is_stream_marker(event: &HistoryEvent) -> bool {
     marker_of(event).is_some()
 }
 
-/// Decodes a `core_stream_append` marker event. Returns `None` for any other event, and an error
-/// if the marker doesn't decode or holds a result this Worker can't deliver.
+pub(crate) fn is_read_marker(event: &HistoryEvent) -> bool {
+    marker_of(event).is_some_and(|marker| marker.marker_name == STREAM_READ_MARKER_NAME)
+}
+
+/// Decodes a Stream marker event. Returns `None` for any other event, and an error if the marker
+/// doesn't decode or holds a result this Worker can't deliver.
 pub(crate) fn peeked_marker(event: &HistoryEvent) -> Option<Result<PeekedMarker, WFMachinesError>> {
-    marker_of(event).map(|marker| decode_append(marker).map(PeekedMarker::Append))
+    let marker = marker_of(event)?;
+    Some(match marker.marker_name.as_str() {
+        STREAM_READ_MARKER_NAME => decode_read(marker).map(PeekedMarker::Read),
+        _ => decode_append(marker).map(PeekedMarker::Append),
+    })
+}
+
+pub(crate) fn peeked_read_marker(
+    event: &HistoryEvent,
+) -> Option<Result<StreamReadMarkerData, WFMachinesError>> {
+    marker_of(event)
+        .filter(|marker| marker.marker_name == STREAM_READ_MARKER_NAME)
+        .map(decode_read)
 }
 
 fn marker_of(event: &HistoryEvent) -> Option<&MarkerRecordedEventAttributes> {
     match event.attributes.as_ref()? {
         history_event::Attributes::MarkerRecordedEventAttributes(marker)
-            if marker.marker_name == STREAM_APPEND_MARKER_NAME =>
+            if marker.marker_name == STREAM_APPEND_MARKER_NAME
+                || marker.marker_name == STREAM_READ_MARKER_NAME =>
         {
             Some(marker)
         }
@@ -117,6 +146,22 @@ fn decode_append(
     Ok(data)
 }
 
+fn decode_read(
+    marker: &MarkerRecordedEventAttributes,
+) -> Result<StreamReadMarkerData, WFMachinesError> {
+    let data: StreamReadMarkerData = data(marker)?;
+    check(data.reads.iter().map(|read| Entry {
+        kind: "read",
+        seq: read.seq,
+        has_result: read.result.is_some(),
+        failure: match &read.result {
+            Some(stream_read_result::Result::Failure(failure)) => Some(failure),
+            _ => None,
+        },
+    }))?;
+    Ok(data)
+}
+
 fn check<'a>(entries: impl Iterator<Item = Entry<'a>> + Clone) -> Result<(), WFMachinesError> {
     if let Some(entry) = entries.clone().find(|entry| !entry.has_result) {
         return Err(bad(format!(
@@ -142,14 +187,20 @@ fn check<'a>(entries: impl Iterator<Item = Entry<'a>> + Clone) -> Result<(), WFM
 mod tests {
     use super::{super::manager::recorded, *};
     use serde_json::{Value, json};
-    use temporalio_common::protos::coresdk::external_data::StreamAppendOffsets;
+    use temporalio_common::protos::coresdk::external_data::{
+        StreamAppendOffsets, StreamReadPage, StreamReadResult,
+    };
     use temporalio_streams::{AppendError, AppendReason};
 
     fn event(details: HashMap<String, Payloads>) -> HistoryEvent {
+        event_of(STREAM_APPEND_MARKER_NAME, details)
+    }
+
+    fn event_of(name: &str, details: HashMap<String, Payloads>) -> HistoryEvent {
         HistoryEvent {
             attributes: Some(history_event::Attributes::MarkerRecordedEventAttributes(
                 MarkerRecordedEventAttributes {
-                    marker_name: STREAM_APPEND_MARKER_NAME.to_string(),
+                    marker_name: name.to_string(),
                     details,
                     ..Default::default()
                 },
@@ -204,6 +255,66 @@ mod tests {
         assert_eq!(std::str::from_utf8(&data.data).unwrap(), json.concat());
         let decoded = peeked_marker(&event(details)).unwrap().unwrap();
         assert_eq!(decoded, PeekedMarker::Append(marker));
+
+        let page = stream_read_result::Result::Page(StreamReadPage {
+            record_count: 2,
+            digest: [vec![1], vec![0xab; 16]].concat(),
+            record_bytes: 40,
+            wait_cut: false,
+        });
+        let cut = stream_read_result::Result::Page(StreamReadPage {
+            wait_cut: true,
+            ..Default::default()
+        });
+        let failed = stream_read_result::Result::Failure(StreamFailure {
+            reason: "STREAM_ERROR_REASON_EXPIRED".to_string(),
+            message: "Trimmed".to_string(),
+        });
+        let entry = |seq, after_offset, result| StreamReadResult {
+            seq,
+            stream_id: "orders".to_string(),
+            store: "redis".to_string(),
+            activation_index: 2,
+            after_offset,
+            activation_sub_index: 0,
+            result: Some(result),
+        };
+        let marker = StreamReadMarkerData {
+            reads: vec![
+                entry(5, offset(41), page),
+                StreamReadResult {
+                    activation_sub_index: 2,
+                    ..entry(6, vec![], failed)
+                },
+                // Workflow code read on after the page of read 5, and the read time cut that wait.
+                StreamReadResult {
+                    activation_index: 3,
+                    ..entry(7, offset(43), cut)
+                },
+            ],
+        };
+        let details = marker_details(&marker);
+        let json = [
+            r#"{"reads":[{"seq":5,"stream_id":"orders","store":"redis","activation_index":2,"#,
+            r#""after_offset":"AAAAAAAAACk=","activation_sub_index":0,"#,
+            r#""result":{"page":{"record_count":2,"digest":"Aaurq6urq6urq6urq6urq6s=","#,
+            r#""record_bytes":40,"wait_cut":false}}},"#,
+            r#"{"seq":6,"stream_id":"orders","store":"redis","activation_index":2,"#,
+            r#""after_offset":"","activation_sub_index":2,"#,
+            r#""result":{"failure":{"reason":"STREAM_ERROR_REASON_EXPIRED","message":"Trimmed"}}},"#,
+            r#"{"seq":7,"stream_id":"orders","store":"redis","activation_index":3,"#,
+            r#""after_offset":"AAAAAAAAACs=","activation_sub_index":0,"#,
+            r#""result":{"page":{"record_count":0,"digest":"","record_bytes":0,"wait_cut":true}}}]}"#,
+        ];
+        let [data] = &details["data"].payloads[..] else {
+            panic!("The data is one payload");
+        };
+        assert_eq!(std::str::from_utf8(&data.data).unwrap(), json.concat());
+        let event = event_of(STREAM_READ_MARKER_NAME, details);
+        let read = peeked_read_marker(&event).unwrap().unwrap();
+        assert_eq!(read, marker);
+        let decoded = peeked_marker(&event).unwrap().unwrap();
+        assert_eq!(decoded, PeekedMarker::Read(marker));
     }
 
     // A later Core version may record a result this one can't deliver. That must fail the
@@ -226,6 +337,17 @@ mod tests {
             fatal(Value::Null),
             "The Stream marker has no result of append 99"
         );
+        let read = json!({
+            "seq": 7, "stream_id": "s", "store": "mem", "activation_index": 0,
+            "after_offset": "", "activation_sub_index": 0,
+        });
+        let details = marker_details(&json!({"reads": [read]}));
+        match peeked_marker(&event_of(STREAM_READ_MARKER_NAME, details)) {
+            Some(Err(WFMachinesError::Fatal(message))) => {
+                assert_eq!(message, "The Stream marker has no result of read 7");
+            }
+            other => panic!("expected a fatal marker error, got {other:?}"),
+        }
         assert_eq!(
             fatal(json!({"failure": {"reason": "FUTURE", "message": "unknown"}})),
             "The Stream marker has a failure with the reason `FUTURE`, which this Worker \
