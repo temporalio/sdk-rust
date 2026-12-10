@@ -323,10 +323,10 @@ async fn a_read_with_a_memo_upsert_in_the_first_task_gets_its_page() {
 }
 
 // A read holds its Store slot while the Store holds its request, also during the read's wait, and
-// gives the slot back once the read limit stops its call. With one slot, append 1 reaches the Store
-// only then.
+// gives the slot back once its call ends with the read time. With one slot, append 1 reaches the
+// Store only then.
 #[tokio::test]
-async fn a_waiting_read_holds_its_store_slot_until_the_read_limit_stops_it() {
+async fn a_waiting_read_holds_its_store_slot_until_its_read_time_ends() {
     let (store, runtimes) = store().await;
     let create = CreateStreamRequest {
         stream_id: "w".to_string(),
@@ -334,7 +334,7 @@ async fn a_waiting_read_holds_its_store_slot_until_the_read_limit_stops_it() {
     };
     store.create_stream(&create, "w").await.unwrap();
     store.hold_stream("w");
-    // Only the read limit can end the held read's call, not its try deadline.
+    // Only the read time can end the held read's call, not its try deadline.
     let settings = StreamSettings::builder()
         .max_concurrent_requests(1)
         .try_deadline(Duration::from_secs(600))

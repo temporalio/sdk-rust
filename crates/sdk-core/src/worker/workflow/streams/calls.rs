@@ -45,18 +45,19 @@
 //!
 //! * Read time: The reads of a Workflow Task hold it open only for its read time
 //!   (`StreamRuntimes::with_read_time`), which ends before the task's heartbeat, so a read alone
-//!   never holds a task until its heartbeat.
-//! * Cut read: When the read time ends, a read that is waiting for a Record and has no answer yet
-//!   gets a page with no Records and `wait_cut` set, so Workflow code has an answer in this task
-//!   and can carry on. It reads again from the same offset if it still wants a Record. The Store
-//!   call of the read stops. If lang is working on an activation when the read time ends, the cut
-//!   waits behind the results that arrived before it, so an answer from that Store call that came
-//!   first still wins. A read with no wait isn't cut, because only the Store can say that the
-//!   Stream has no Record after the offset. It carries on, but no longer holds the task open.
-//! * Check: One Store call with no wait and a short deadline. A read with no answer gets a check
-//!   when its Workflow Task is about to complete, so the completion stops no read the Store has
-//!   Records for. Every read that starts after the read time is a check too. A check always holds
-//!   the task open, because it's short.
+//!   never holds a task until its heartbeat. The run needs no timer for it: each read's Store call
+//!   is given the read time that is left, and ends itself when that time is over (see
+//!   `manager::read_page`).
+//! * Cut read: A read that is still waiting for a Record when the read time ends receives a page
+//!   with no Records and `wait_cut` set, so Workflow code has an answer in this task and can carry
+//!   on. It reads again from the same offset if it still wants a Record. The page is the answer of
+//!   the read's Store call, so it takes its turn among the other local results. A read with no
+//!   wait is never cut, because only the Store can say that the Stream has no Record after the
+//!   offset. Its call asks the Store once more instead.
+//! * Check: One Store call with no wait and a short deadline. A read that is still running when
+//!   its Workflow Task is about to complete is replaced by a check, so the completion stops no
+//!   read the Store has Records for. A read that starts after the read time is a check too. A
+//!   check always holds the task open, because it's short.
 //! * Parked read: A read with a wait whose check finds no Record stops until the next Workflow
 //!   Task opens, and asks for none, so a Stream with no new Records costs no Workflow Tasks.
 //! * More Records: A completion asks for a new Workflow Task right away if a read is known to have
@@ -74,18 +75,19 @@
 //!   next task. Without that, Workflow code reading an empty Stream in a loop with no wait would
 //!   get result after result in one task. A read marker holds at most `MAX_READ_MARKER_BYTES`, and
 //!   results past that wait for the next task too.
-//! * Outage: A read that is waiting to retry after a failed try fails its Workflow Task when the
-//!   read time ends, at the completion and at the heartbeat. A Store outage isn't an answer, so
-//!   Workflow code never receives it as a result.
+//! * Outage: A Store outage isn't an answer, so Workflow code never receives it as a result. A
+//!   read retries while its Store is down. If the Store is still down when the read time ends, or
+//!   when the read's check runs, the Store call returns the outage, which fails the Workflow Task
+//!   that started the call.
 //!
 //! A live result's position among its activation's results is the order it arrived in, as for an
 //! append. A read result that waits past the end of its Workflow Task, such as a page over the
 //! budget, is renumbered when the next task opens, ahead of anything that arrives in that task.
 
 use super::{
-    DEFAULT_PAGE_BYTES, DEFAULT_PAGE_RECORDS, MAX_READ_MARKER_BYTES, MarkerReads, READ_WAIT_SHARE,
-    StreamRuntimes, TaskState, WorkflowTask,
-    manager::{Call, LastTry, Op, Outcome, ReadCall, StreamResolution},
+    DEFAULT_PAGE_BYTES, DEFAULT_PAGE_RECORDS, MAX_READ_MARKER_BYTES, MarkerReads, StreamRuntimes,
+    TaskState, WorkflowTask,
+    manager::{Call, Op, Outcome, ReadCall, StreamResolution},
     marker::PeekedMarker,
     read::{After, ReadDone, read_job},
     replay::{ReplayError, offset_text, unread_page},
@@ -184,27 +186,20 @@ struct Read {
     request: ReadRecordsRequest,
     /// How long the command asks the read to wait for a Record.
     wait: Duration,
-    /// How long the running Store call waits, which the read time can make shorter than `wait`.
-    sent_wait: Duration,
     /// Set once the read had a check in the current Workflow Task. A read whose check found no
     /// Record doesn't start again in the same task.
     checked: bool,
     state: ReadState,
 }
 
-/// A live read goes from `Waiting` to `Running` to `Done`, through `Cut` when the read time stops
-/// its Store call. It goes back to `Waiting` when a completion stops it, when its check finds no
-/// Record, and when the Workflow Task whose read time cut it is over.
+/// A live read goes from `Waiting` to `Running` to `Done`. It goes back to `Waiting` when a
+/// completion stops it, and when its check finds no Record.
 enum ReadState {
     /// Not yet known whether History has a result for the read.
     WaitingForHistory,
     /// A live read with no Store call, which starts when a Workflow Task opens.
     Waiting,
     Running(RunningCall),
-    /// The read time stopped the Store call with this id, and the read is waiting for its cut (see
-    /// [`WorkflowStreamState::cut_reads`]). An answer from that call that arrived before the read
-    /// time ended still counts.
-    Cut(u64),
     /// The Store answered, and the result is waiting for an activation.
     Done(ReadDone),
     /// History has the result, which is waiting for the activation its marker records.
@@ -214,12 +209,12 @@ enum ReadState {
 /// The running Store call of a live read.
 struct RunningCall {
     id: u64,
-    /// The failure of the call's last try while it's waiting to retry.
-    last_try: LastTry,
     /// Set for a check.
     check: bool,
-    /// Stops the call. A read stops its call alone when the read time ends, when it gets a check,
-    /// and when a completion parks it. A stopped run cancels all its calls instead.
+    /// The Workflow Task that was open when the call started. An outage fails only that task.
+    task: Option<WorkflowTask>,
+    /// Stops the call. A read stops its call alone when it is replaced by a check and when a
+    /// completion parks it. A stopped run cancels all its calls instead.
     stop: AbortHandle,
 }
 
@@ -317,9 +312,6 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     last_append: u32,
     /// The `seq` of the last read command. A new read's `seq` must be greater.
     last_read: u32,
-    /// Set once the read time of the current Workflow Task is over. From then on, a read holds the
-    /// task open only while it's a check.
-    read_limit_passed: bool,
     /// The Record bytes delivered to Workflow code in the current Workflow Task.
     task_record_bytes: usize,
     /// The read results delivered to Workflow code in the current Workflow Task.
@@ -370,7 +362,6 @@ impl WorkflowStreamState {
             queues: HashMap::new(),
             last_append: 0,
             last_read: 0,
-            read_limit_passed: false,
             task_record_bytes: 0,
             task_read_results: 0,
             hold_checks: false,
@@ -392,14 +383,7 @@ impl WorkflowStreamState {
             self.task_read_results = 0;
         }
         if !matches!(state, TaskState::Completing(_)) {
-            self.read_limit_passed = false;
             self.hold_checks = false;
-            // The read time that cut these reads is over, so they start again.
-            for read in self.reads.values_mut() {
-                if matches!(read.state, ReadState::Cut(_)) {
-                    read.state = ReadState::Waiting;
-                }
-            }
         }
         if state.is_open() {
             self.held_pages.clear();
@@ -553,7 +537,6 @@ impl WorkflowStreamState {
             stream,
             request,
             wait,
-            sent_wait: wait,
             checked: false,
             state: if held {
                 ReadState::WaitingForHistory
@@ -571,9 +554,9 @@ impl WorkflowStreamState {
     /// an append, starts the next append to the same Stream. Returns false if no call is waiting
     /// for the result.
     ///
-    /// A check has three special results. A check of the current Workflow Task that hits an
-    /// outage fails the task. A check of an earlier task that hits an outage starts again when a
-    /// task opens, and so does a check that finds no Record for a read with a wait.
+    /// A Store outage isn't an answer to a read. A call that returns one fails the Workflow Task
+    /// that started it, if that task is still open. Otherwise the read starts again when a task
+    /// opens. So does a read whose check finds no Record, if the read has a wait.
     pub(crate) fn resolve(
         &mut self,
         resolution: StreamResolution,
@@ -584,7 +567,7 @@ impl WorkflowStreamState {
             seq,
             outcome,
         } = resolution;
-        let mut result = match outcome {
+        let result = match outcome {
             Outcome::Append(result) => {
                 let Some(append) = self.appends.get_mut(&seq) else {
                     return Ok(false);
@@ -609,12 +592,11 @@ impl WorkflowStreamState {
         let Some(read) = self.reads.get_mut(&seq) else {
             return Ok(false);
         };
-        let (id, check) = match read.state {
-            ReadState::Running(ref call) => (call.id, call.check),
-            // Local inputs are applied in arrival order, so this answer arrived before the read
-            // time stopped the call, and it wins over the cut.
-            ReadState::Cut(id) => (id, false),
-            _ => return Ok(false),
+        let ReadState::Running(RunningCall {
+            id, check, task, ..
+        }) = read.state
+        else {
+            return Ok(false);
         };
         if id != call_id {
             return Ok(false);
@@ -622,16 +604,13 @@ impl WorkflowStreamState {
         let outage = result
             .failure()
             .filter(|failure| failure.reason == StreamErrorReason::StoreUnavailable.as_str_name());
-        if check && let Some(failure) = outage {
-            if read.checked && self.task.is_open() {
+        if let Some(failure) = outage {
+            if self.task.is_open() && self.task.task() == task {
                 return Err(read_outage(&read.stream, failure));
             }
             read.state = ReadState::Waiting;
             self.run_read(seq);
             return Ok(true);
-        }
-        if result.is_empty_page() && read.sent_wait < read.wait {
-            result.set_wait_cut();
         }
         if check && result.is_empty_page() && !read.wait.is_zero() {
             read.state = ReadState::Waiting;
@@ -826,7 +805,7 @@ impl WorkflowStreamState {
         match &read.state {
             ReadState::Done(_) => true,
             ReadState::Waiting if self.budget_holds(read) => true,
-            ReadState::Waiting | ReadState::Running(..) | ReadState::Cut(_) => self
+            ReadState::Waiting | ReadState::Running(..) => self
                 .more_after
                 .get(&key(&read.stream))
                 .is_some_and(|after| *after == read.request.after_offset),
@@ -876,14 +855,13 @@ impl WorkflowStreamState {
     }
 
     /// Readies the live reads for a completion of the current Workflow Task. A read with no answer
-    /// in this task gets a check first, so the completion stops no read the Store has Records for,
-    /// and asks for no new task while a Store is down. A read that is waiting to retry after a
-    /// failed try fails the task.
-    pub(crate) fn check_open_reads(&mut self) -> Result<(), WFMachinesError> {
+    /// in this task is replaced by a check, so the completion stops no read the Store has Records
+    /// for, and asks for no new task while a Store is down: a check that hits an outage fails the
+    /// task.
+    pub(crate) fn check_open_reads(&mut self) {
         if !self.task.is_open() {
-            return Ok(());
+            return;
         }
-        self.check_read_outage()?;
         let mut stopped: Vec<u32> = self
             .reads
             .iter()
@@ -900,27 +878,11 @@ impl WorkflowStreamState {
             read.state = ReadState::Waiting;
             self.start_read(seq, true);
         }
-        Ok(())
-    }
-
-    /// Fails the Workflow Task if a live read is waiting to retry after a failed try. A Store
-    /// outage isn't an answer to a read, so Workflow code never receives it as a page or a failure.
-    pub(crate) fn check_read_outage(&self) -> Result<(), WFMachinesError> {
-        let mut reads: Vec<(&u32, &Read)> = self.reads.iter().collect();
-        reads.sort_unstable_by_key(|(seq, _)| **seq);
-        for (_, read) in reads {
-            if let ReadState::Running(call) = &read.state
-                && let Some(failure) = call.last_try.lock().as_ref()
-            {
-                return Err(read_outage(&read.stream, failure));
-            }
-        }
-        Ok(())
     }
 
     /// The number of live calls holding the Workflow Task open, as a running Local Activity does.
-    /// A read holds it only until the read time is over, and only while the task has no command
-    /// or message for the server. A check always holds it, so a command waits for one check at
+    /// A read holds it only while the task has no command or message for the server, and its call
+    /// ends with the read time. A check always holds it, so a command waits for one check at
     /// most. A page waiting for the next task holds nothing.
     pub(crate) fn outstanding(&self, has_work_for_server: bool) -> usize {
         let appends = self
@@ -928,74 +890,15 @@ impl WorkflowStreamState {
             .values()
             .filter(|append| append.holds_task())
             .count();
-        let reads_hold = !has_work_for_server && !self.read_limit_passed;
         let reads = self
             .reads
             .values()
             .filter(|read| match read.state {
-                ReadState::Running(ref call) => call.check || reads_hold,
+                ReadState::Running(ref call) => call.check || !has_work_for_server,
                 _ => false,
             })
             .count();
         appends + reads
-    }
-
-    pub(crate) fn read_runs(&self) -> bool {
-        self.task.is_open()
-            && self
-                .reads
-                .values()
-                .any(|read| matches!(read.state, ReadState::Running(..)))
-    }
-
-    /// Ends the read time of the Workflow Task. A read that is waiting to retry after a failed
-    /// try fails the task. From then on, a read holds the task open only while it's a check, and
-    /// every new read of the task is a check. This also stops the Store call of each read that is
-    /// waiting for a Record, so none runs past the read time, and [`Self::cut_reads`] then ends
-    /// those reads. A read with no wait carries on.
-    pub(crate) fn read_limit(&mut self) -> Result<(), WFMachinesError> {
-        if !self.task.is_open() {
-            return Ok(());
-        }
-        self.check_read_outage()?;
-        self.read_limit_passed = true;
-        for read in self.reads.values_mut() {
-            // Only the Store can say that a Stream has no Record after the offset of a read with
-            // no wait, so such a read carries on.
-            if let ReadState::Running(call) = &read.state
-                && !call.check
-                && !read.sent_wait.is_zero()
-            {
-                stop_call(&mut self.calls, call);
-                read.state = ReadState::Cut(call.id);
-            }
-        }
-        Ok(())
-    }
-
-    /// Ends each read whose Store call the read time stopped with a page that has no Records, the
-    /// first at position `sub_index` and each later one at the next. The run calls this when the
-    /// end of the read time takes its turn among the local inputs, so a cut read keeps the order
-    /// in which the inputs arrived. The read time stays over while the task completes, so a
-    /// heartbeat that closes the task doesn't keep a read from its cut.
-    pub(crate) fn cut_reads(&mut self, mut sub_index: u32) {
-        if self.task.task().is_none() || !self.read_limit_passed {
-            return;
-        }
-        let mut cut: Vec<u32> = self
-            .reads
-            .iter()
-            .filter(|(_, read)| matches!(read.state, ReadState::Cut(_)))
-            .map(|(seq, _)| *seq)
-            .collect();
-        cut.sort_unstable();
-        for seq in cut {
-            let read = self.reads.get_mut(&seq).expect("The read was just listed");
-            let after_offset = read.request.after_offset.clone();
-            read.state = ReadState::Done(ReadDone::cut(&read.stream, seq, after_offset));
-            self.done.insert(CallKey::Read(seq), sub_index);
-            sub_index += 1;
-        }
     }
 
     /// The index of the first activation with a result from History to deliver.
@@ -1053,18 +956,20 @@ impl WorkflowStreamState {
         self.stopped
     }
 
-    /// Takes the calls to start. Each read waits for at most a share of `read_time_left`, the read
-    /// time the Workflow Task has left, so the Store answers before the read time ends.
+    /// Takes the calls to start. `read_time_left` is the read time the Workflow Task has left, and
+    /// a read's call ends after it. With no read time left, a read runs as a check.
     pub(crate) fn take_calls(&mut self, read_time_left: Duration) -> Vec<Call> {
-        let max_wait = read_time_left.mul_f32(READ_WAIT_SHARE);
         for call in &mut self.calls {
-            let Op::Read(read_call) = &mut call.op else {
+            let (Op::Read(read_call), Some(read)) = (&mut call.op, self.reads.get_mut(&call.seq))
+            else {
                 continue;
             };
-            read_call.wait = read_call.wait.min(max_wait);
-            if let Some(read) = self.reads.get_mut(&call.seq) {
-                read.sent_wait = read_call.wait;
+            if read_time_left.is_zero()
+                && let ReadState::Running(running) = &mut read.state
+            {
+                (read_call.check, running.check, read.checked) = (true, true, true);
             }
+            read_call.stop_after = read_time_left;
         }
         mem::take(&mut self.calls)
     }
@@ -1123,21 +1028,19 @@ impl WorkflowStreamState {
         if !matches!(read.state, ReadState::Waiting) || read.checked || self.budget_holds(read) {
             return;
         }
-        self.start_read(seq, self.read_limit_passed);
+        self.start_read(seq, false);
     }
 
     fn start_read(&mut self, seq: u32, check: bool) {
         let read = self.reads.get_mut(&seq).expect("The caller found the read");
         let call_id = Call::next_id();
-        let last_try = LastTry::default();
         let (stop, registration) = AbortHandle::new_pair();
         read.state = ReadState::Running(RunningCall {
             id: call_id,
-            last_try: last_try.clone(),
             check,
+            task: self.task.task(),
             stop,
         });
-        read.sent_wait = if check { Duration::ZERO } else { read.wait };
         read.checked |= check;
         let call = Call {
             call_id,
@@ -1146,9 +1049,10 @@ impl WorkflowStreamState {
             op: Op::Read(ReadCall {
                 stream: read.stream.clone(),
                 request: read.request.clone(),
-                wait: read.sent_wait,
+                wait: read.wait,
                 check,
-                last_try,
+                // Set when the run takes the call.
+                stop_after: Duration::MAX,
                 stop: Some(registration),
             }),
         };
@@ -1492,54 +1396,63 @@ mod tests {
         jobs.into_iter().map(|(_, job)| job).collect()
     }
 
-    // When the read time ends, the Store call of each read that is waiting for a Record stops.
-    // Local inputs are applied in arrival order, so an answer from that call that arrived first
-    // still wins over the cut, and one that arrives after the cut is too late.
+    // With no read time left, a read runs as a check: one Store call with no wait. If the check
+    // finds no Record, the read delivers nothing and starts again in the next Workflow Task.
     #[test]
-    fn the_read_limit_stops_the_call_and_an_earlier_answer_wins() {
+    fn a_read_dispatched_with_no_read_time_left_runs_as_a_check() {
         let mut live = calls(3);
         live.read(waiting_read(1, "s"), false).unwrap();
-        live.read(waiting_read(2, "t"), false).unwrap();
-        started(&mut live);
-        let (first, second) = (call_of(&live, 1), call_of(&live, 2));
-        live.read_limit().unwrap();
-        assert_eq!(started(&mut live), ["stop", "stop"]);
-        let answer = |seq, call_id, id| StreamResolution {
-            call_id,
-            seq,
-            outcome: Outcome::Read(page(seq, id, b"", records(b"", 1, 1), false)),
+        let taken = live.take_calls(Duration::ZERO);
+        let [
+            Call {
+                op: Op::Read(call), ..
+            },
+        ] = taken.as_slice()
+        else {
+            panic!("Expected one read, got {taken:?}");
         };
-        assert!(live.resolve(answer(1, first, "s"), 0).unwrap());
-        live.cut_reads(1);
-        assert!(!live.resolve(answer(2, second, "t"), 2).unwrap());
-        assert_eq!(jobs(&mut live, 0), ["read 1 of 1 at 0", "read 2 of 0 at 1"]);
+        assert!(call.check);
+        answer_read(&mut live, 1, page(1, "s", b"", vec![], false), 0);
+        assert_eq!(live.waiting_results(), 0);
+        next_task(&mut live, 7);
+        assert_eq!(started(&mut live), ["read 1 of s"]);
     }
 
-    // The read time stays over until the next Workflow Task. A heartbeat closes the task while lang
-    // is still working on an activation, and the cut waiting for that activation still ends the
-    // read. Once a new task opens, a late cut does nothing, and a read the last read time stopped
-    // starts again.
+    // A Store outage isn't an answer. A read call that returns one fails the Workflow Task that
+    // started it. If that task is over, the read starts again in the next one instead.
     #[test]
-    fn the_read_time_stays_over_until_the_next_task() {
+    fn a_read_call_that_returns_an_outage_fails_only_the_task_that_started_it() {
+        let down = || {
+            let failure = StreamFailure {
+                reason: StreamErrorReason::StoreUnavailable
+                    .as_str_name()
+                    .to_string(),
+                message: "Down".to_string(),
+            };
+            ReadDone::new(&stream("s"), 1, vec![], Err(failure))
+        };
         let mut live = calls(3);
         live.read(waiting_read(1, "s"), false).unwrap();
         started(&mut live);
-        live.read_limit().unwrap();
-        live.complete_task();
-        live.cut_reads(0);
-        assert_eq!(started(&mut live), ["stop"]);
-        assert_eq!(live.waiting_results(), 1);
+        let resolution = StreamResolution {
+            call_id: call_of(&live, 1),
+            seq: 1,
+            outcome: Outcome::Read(down()),
+        };
+        let error = live.resolve(resolution, 0).unwrap_err();
+        assert!(
+            matches!(&error, WFMachinesError::Stream(message)
+                if message.starts_with("StreamStoreUnavailable: read of Stream \"s\"")),
+            "{error:?}"
+        );
 
-        next_task(&mut live, 7);
-        assert_eq!(jobs(&mut live, 0), ["read 1 of 0 at 0"]);
-        live.read(waiting_read(2, "t"), false).unwrap();
+        let mut live = calls(3);
+        live.read(waiting_read(1, "s"), false).unwrap();
         started(&mut live);
-        live.read_limit().unwrap();
-        assert_eq!(started(&mut live), ["stop"]);
-        next_task(&mut live, 11);
-        live.cut_reads(0);
+        next_task(&mut live, 7);
+        answer_read(&mut live, 1, down(), 0);
         assert_eq!(live.waiting_results(), 0);
-        assert_eq!(started(&mut live), ["read 2 of t"]);
+        assert_eq!(started(&mut live), ["read 1 of s"]);
     }
 
     // A live result keeps the position it arrived at, whether a Store answer or the read time ends
@@ -1558,9 +1471,7 @@ mod tests {
             0,
         );
         finish(&mut live, 1, 1);
-        live.read_limit().unwrap();
-        live.cut_reads(2);
-        assert_eq!(started(&mut live), ["stop"]);
+        answer_read(&mut live, 2, ReadDone::cut(&stream("t"), 2, vec![]), 2);
         assert_eq!(
             jobs(&mut live, 0),
             ["read 1 of 1 at 0", "append 1 at 1", "read 2 of 0 at 2"]
@@ -1577,7 +1488,7 @@ mod tests {
 
         next_task(&mut live, 7);
         live.read(waiting_read(3, "u"), false).unwrap();
-        live.check_open_reads().unwrap();
+        live.check_open_reads();
         assert_eq!(started(&mut live), ["read 3 of u"]);
         answer_read(&mut live, 3, page(3, "u", b"", vec![], false), 0);
         assert_eq!(live.waiting_results(), 0);
@@ -1626,7 +1537,7 @@ mod tests {
     fn only_an_answer_that_ends_its_call_delivers_a_result() {
         let mut live = calls(3);
         live.read(read(1, "s", b""), false).unwrap();
-        live.check_open_reads().unwrap();
+        live.check_open_reads();
         assert_eq!(started(&mut live), ["read 1 of s"]);
         next_task(&mut live, 7);
         let down = StreamFailure {
@@ -1721,9 +1632,7 @@ mod tests {
         started(&mut live);
         // The read time cuts read 4 with an empty page. The Stream is still known to have Records
         // after that offset, so the next read from it needs the next Workflow Task.
-        live.read_limit().unwrap();
-        live.cut_reads(0);
-        // Read 3 has no wait, so the read time doesn't cut it.
+        answer_read(&mut live, 4, ReadDone::cut(&stream("s"), 4, vec![3]), 0);
         assert_eq!(jobs(&mut live, 0), ["read 4 of 0 at 0"]);
         live.read(read(5, "s", &[3]), false).unwrap();
         assert!(live.needs_next_task());

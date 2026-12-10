@@ -605,11 +605,11 @@ async fn a_read_with_no_answer_ends_at_its_limit_or_in_the_next_task(#[case] cas
 }
 
 // A Store outage fails a read's Workflow Task, as it does an append's. Here every try fails until
-// the read limit, so Workflow code never sees `StoreUnavailable`, History records no read failure,
-// and no completion is sent.
+// the read time ends, and the read's Store call returns the outage. So Workflow code never sees
+// `StoreUnavailable`, History records no read failure, and no completion is sent.
 // `a_read_outage_after_a_cut_page_fails_the_task_and_forces_no_task` covers an outage at a check.
 #[tokio::test]
-async fn a_read_outage_at_the_read_limit_fails_the_task() {
+async fn a_read_outage_at_the_end_of_the_read_time_fails_the_task() {
     let store = store(&["s"]).await;
     fill(&store, "s", 1).await;
     let down = StreamError::store_unavailable("The Store is down");
@@ -643,68 +643,17 @@ async fn a_read_outage_at_the_read_limit_fails_the_task() {
     run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
-// A read outage also fails the Workflow Task at its heartbeat, due at 80 % of the Workflow Task
-// timeout (800 ms here), while a Local Activity that never completes holds the task open. Read 1
-// has no wait, so the read limit doesn't end it, and the Store holds its first try past that limit
-// so the outage check there finds no failed try. Every later try fails. The read limit stops the
-// call of read 2, which waits, so the Store sees when the limit is past.
-#[tokio::test]
-async fn a_read_outage_at_the_heartbeat_fails_the_task() {
-    let store = store(&["s", "w"]).await;
-    store.hold(Op::Read);
-    let mut opts = StartOpts::new(&store);
-    opts.fails = 1;
-    let run = start(history(Duration::from_secs(1)), opts);
-    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
-        match &activation.jobs[0].variant {
-            Some(Job::InitializeWorkflow(_)) => vec![
-                local_activity(1),
-                read(1, "s", &[], Duration::ZERO).into(),
-                read(2, "w", &[], Duration::from_secs(60)).into(),
-            ],
-            _ => vec![],
-        }
-    };
-    let outage = async {
-        store.wait_until(|store| store.reads().len() == 2).await;
-        store.wait_until(|store| store.pending_calls() == 1).await;
-        let down = StreamError::store_unavailable("The Store is down");
-        store.fail(Op::Read, down, usize::MAX);
-        store.release();
-    };
-    let drive = tokio::time::timeout(Duration::from_secs(10), run.drive(workflow));
-    let (driven, ()) = tokio::join!(drive, outage);
-    driven.expect("The outage never failed the task");
-    let expected = format!(
-        "StreamStoreUnavailable: read of Stream \"s\" on Store \"{STORE}\": \
-         stream_store_unavailable: The Store is down"
-    );
-    let failed = run.failed.lock().clone();
-    assert_eq!(
-        failed,
-        [(
-            WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure,
-            expected
-        )]
-    );
-    // A heartbeat that let the task go on would send a completion, and the next task would fail at
-    // its read limit with the same message.
-    assert!(run.sent().is_empty(), "{:?}", run.sent());
-    run.worker.drain_pollers_and_shutdown_ref().await;
-}
-
-// The heartbeat comes while Workflow code holds an activation and read 1 waits out an outage on
-// Stream "s". So the completion of that activation fails the Workflow Task, and append 3 in that
-// completion must not reach the Store. The retry would write it again as a new attempt. The Store
-// holds the read's first try past the read limit, as in the test above.
+// Read 1 has no wait, and the Store holds its first try past the read time, so the read asks the
+// Store once more. That call returns an outage while Workflow code holds an activation. So the
+// completion of that activation fails the Workflow Task, and append 3 in that completion must not
+// reach the Store. The retry would write it again as a new attempt.
 #[tokio::test]
 async fn a_completion_that_fails_at_a_read_outage_starts_no_store_call() {
     let store = store(&["s", "w", "b", "c"]).await;
     store.hold(Op::Read);
     let mut opts = StartOpts::new(&store);
     opts.fails = 1;
-    opts.configure = Box::new(fast_tries);
-    let run = start(history(Duration::from_secs(1)), opts);
+    let run = start(history(Duration::from_secs(60)), opts);
     let init = run.worker.poll_workflow_activation().await.unwrap();
     let first: Workflow = |_| {
         let waits = read(2, "w", &[], Duration::from_secs(60));
@@ -717,17 +666,15 @@ async fn a_completion_that_fails_at_a_read_outage_starts_no_store_call() {
     respond(&run.worker, &init, first).await;
     let resolved = run.worker.poll_workflow_activation().await.unwrap();
     assert!(resolves_append(&resolved, 2), "{resolved:?}");
-    store.wait_until(|store| store.reads().len() == 2).await;
+    // The third request is read 1's call after the read time. By then the call of read 2 ended.
+    store.wait_until(|store| store.reads().len() == 3).await;
     store.wait_until(|store| store.pending_calls() == 1).await;
     let down = StreamError::store_unavailable("The Store is down");
     store.fail(Op::Read, down, usize::MAX);
     store.release();
-    // The heartbeat is due 800 ms into the Workflow Task. The read limit came at 250 ms, and read 1
-    // waits at least 8 ms before its second try and 16 ms before each later one, so its 51st try
-    // comes after the heartbeat.
-    store
-        .wait_until(|store| store.reads().len() >= 2 + 51)
-        .await;
+    // The call hands over its answer in the same poll in which its request leaves the Store, and
+    // the run applies local inputs in order. So the outage is ahead of the completion below.
+    store.wait_until(|store| store.pending_calls() == 0).await;
     respond(&run.worker, &resolved, |_| vec![append(3, "b")]).await;
     let driven = tokio::time::timeout(Duration::from_secs(10), run.drive(|_| vec![])).await;
     assert!(driven.expect("The run was never evicted").is_empty());
@@ -747,69 +694,10 @@ async fn a_completion_that_fails_at_a_read_outage_starts_no_store_call() {
     assert_eq!(calls_at(&store), ["c"]);
 }
 
-// The tokio task of read 1 dies, so the next completion fails the Workflow Task before it starts
-// append 4. Core evicts the run only after it reports the failure. Until then an answer to append 3
-// could start append 4 as the failed attempt, and the retry would write its Records again. So the
-// run cancels append 3 before the report.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_completion_that_fails_at_a_dead_read_starts_no_store_call() {
-    let store = store(&["s", "a", "b", "c"]).await;
-    store.panic_once(Op::Read);
-    store.hold_stream("a");
-    let mut opts = StartOpts::new(&store);
-    opts.fails = 1;
-    opts.configure = Box::new(long_try_deadline);
-    // The hook blocks the report. Stream "a" stays held, so the call of append 3 can only end by
-    // a cancel.
-    opts.on_fail = |store| {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while store.pending_calls() > 0 {
-            assert!(Instant::now() < deadline, "The run didn't cancel its call");
-            std::thread::yield_now();
-        }
-    };
-    let run = start(history(Duration::from_secs(60)), opts);
-    let init = run.worker.poll_workflow_activation().await.unwrap();
-    let first: Workflow = |_| {
-        let read = read(1, "s", &[], Duration::from_secs(60));
-        vec![read.into(), append(2, "c"), append(3, "a")]
-    };
-    respond(&run.worker, &init, first).await;
-    let resolved = run.worker.poll_workflow_activation().await.unwrap();
-    assert!(resolves_append(&resolved, 2), "{resolved:?}");
-    // The read's task panics as the Store records its request, and the Store drops the read's call
-    // as the task ends. Only append 3 is left, held on Stream "a".
-    let read_sent = |store: &MemoryStore| {
-        store
-            .requests()
-            .iter()
-            .any(|request| matches!(request, Request::Read(_)))
-    };
-    store
-        .wait_until(|store| {
-            read_sent(store) && calls_at(store) == ["a", "c"] && store.pending_calls() == 1
-        })
-        .await;
-    respond(&run.worker, &resolved, |_| vec![append(4, "b")]).await;
-    let driven = tokio::time::timeout(Duration::from_secs(10), run.drive(|_| vec![])).await;
-    assert!(driven.expect("The run was never evicted").is_empty());
-    let failed = run.failed.lock().clone();
-    assert_eq!(
-        failed,
-        [(
-            WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure,
-            "StreamStoreUnavailable: A Stream Store task ended without a result".to_string()
-        )]
-    );
-    run.worker.drain_pollers_and_shutdown_ref().await;
-    assert_eq!(calls_at(&store), ["a", "c"]);
-    assert_eq!(store.records("a"), []);
-}
-
 // Only the Store can say that a Stream has no Record past the offset of a read with no wait, so the
-// read limit doesn't end such a read while its try is waiting, though past the limit the read no
-// longer holds the task open. The read gets a check before the task completes, and the completion
-// records its answer. Here the Store answers after the read limit.
+// read time never cuts such a read. If the read time ends while the read's try is waiting, the
+// read asks the Store once more, and the completion records that answer. Here the Store answers
+// the second call.
 #[tokio::test]
 async fn a_read_with_no_wait_gets_the_answer_of_the_store() {
     let store = store(&["s"]).await;
@@ -825,7 +713,7 @@ async fn a_read_with_no_wait_gets_the_answer_of_the_store() {
             _ => vec![complete()],
         }
     };
-    // The check comes after the read limit, as the read's second request.
+    // The call after the read time is the read's second request.
     let release = async {
         store.wait_until(|store| store.reads().len() == 2).await;
         store.release();
@@ -834,7 +722,7 @@ async fn a_read_with_no_wait_gets_the_answer_of_the_store() {
     let (live, ()) = tokio::join!(drive, release);
     let live = live.expect("The read never ended");
     let sent = run.sent();
-    // The first task passed its read limit with no command, and the check before its completion
+    // The first task passed its read time with no command, and the read's second Store call
     // returned the page.
     let types = [
         CommandType::RecordMarker,
@@ -2727,7 +2615,7 @@ async fn a_read_of_an_update_handler_gets_its_page() {
 // after the limit, so the next read is a check. With no wait, the check's empty page ends the drain
 // in the same task. With a wait, an empty page would make Workflow code read again immediately, so
 // the read waits for the next task instead, and the completion doesn't force one. Read 1 waits on
-// a held Stream, so the read limit stops its call, which tells the test that the limit is past.
+// a held Stream, so its call ends at the read limit, which tells the test that the limit is past.
 #[rstest::rstest]
 #[case::with_no_wait(Duration::ZERO)]
 #[case::with_a_wait(Duration::from_secs(60))]
@@ -2856,8 +2744,8 @@ fn read_entries(completion: &WorkflowTaskCompletion) -> (usize, bool) {
 
 // Workflow code drains a Stream one Record at a time. The first page is trimmed while the Store has
 // more Records, and then the Store stops answering. The outage fails the Workflow Task, as in
-// `a_read_outage_at_the_read_limit_fails_the_task`, rather than completing a task with an empty
-// marker and forcing a new one each time the read time runs out while the read retries.
+// `a_read_outage_at_the_end_of_the_read_time_fails_the_task`. It doesn't complete a task with an
+// empty marker and force a new one each time the read time runs out while the read retries.
 #[tokio::test]
 async fn a_read_outage_after_a_cut_page_fails_the_task_and_forces_no_task() {
     let store = store(&["s"]).await;

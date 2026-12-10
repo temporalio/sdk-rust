@@ -911,9 +911,8 @@ impl ManagedRun {
             let mut new_local_acts = self.wfm.drain_queued_local_activities();
             self.stamp_dispatching_task(&mut new_local_acts);
             self.sink_la_requests(new_local_acts)?;
-            self.check_read_tasks()?;
             if !forces_next_task {
-                self.wfm.machines.prepare_stream_read_checks()?;
+                self.wfm.machines.prepare_stream_read_checks();
             }
             // Reads started by a Workflow Task that completes now are only dispatched if local work
             // holds the task open.
@@ -924,11 +923,8 @@ impl ManagedRun {
                 // `StreamSettings`). The check comes before the dispatch, so the calls that this
                 // completion queued don't start. Its new Local Activities may run again on the
                 // retry.
-                if heartbeat_timeout_pending {
-                    if let Some(outage) = self.stream_manager.outage() {
-                        return Err(WFMachinesError::Stream(outage));
-                    }
-                    self.wfm.machines.check_stream_read_outage()?;
+                if heartbeat_timeout_pending && let Some(outage) = self.stream_manager.outage() {
+                    return Err(WFMachinesError::Stream(outage));
                 }
                 self.dispatch_store_requests();
                 let wft_timeout: Duration = self
@@ -1056,35 +1052,6 @@ impl ManagedRun {
         } else {
             Ok(None)
         }
-    }
-
-    fn check_read_tasks(&self) -> Result<()> {
-        if self.wfm.machines.has_running_stream_read() {
-            self.stream_manager.check_read_tasks()?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn read_limit_reached(&mut self, generation: u64) -> RunUpdateAct {
-        if !self.read_limit.expires(generation) {
-            return None;
-        }
-        // The run stopped its Store calls when the eviction went out, so the read time has nothing
-        // left to end.
-        if self.activation_is_eviction() {
-            return None;
-        }
-        let store_tasks = self.check_read_tasks();
-        if let Err(error) = self.wfm.end_stream_read_wait(store_tasks) {
-            return self.update_to_acts(Err(error.into()));
-        }
-        self.dispatch_store_requests();
-        let res = if self.activation.is_none() {
-            self._check_more_activations()
-        } else {
-            Ok(None)
-        };
-        self.update_to_acts(res.map(Into::into))
     }
 
     fn set_read_limit(&mut self) {
@@ -1392,7 +1359,7 @@ impl ManagedRun {
                     f.fulfill();
                 }
 
-                let act = match r {
+                match r {
                     // After each run update, check if it's ready to handle any buffered task
                     None | Some(ActivationOrAuto::Autocomplete { .. })
                         if !self.has_any_pending_work(true) =>
@@ -1408,15 +1375,7 @@ impl ManagedRun {
                         Some(r)
                     }
                     None => None,
-                };
-                if self.wft.is_some()
-                    && !self.am_broken
-                    && self.wfm.machines.has_running_stream_read()
-                {
-                    self.set_read_limit();
-                    self.stream_manager.read_limit_at(&mut self.read_limit);
                 }
-                act
             }
             Err(fail) => {
                 self.am_broken = true;
@@ -1869,21 +1828,7 @@ struct WorkflowManager {
     /// is busy, or between WFTs, wait until then too. Otherwise their jobs would precede those
     /// produced by lang's response or the WFT's events, unlike during replay, and resolutions
     /// arriving between WFTs would be recorded with an index from the previous WFT.
-    ///
-    /// The end of the read time waits in the same queue, so the reads it cuts keep their arrival
-    /// order among the results.
-    deferred_local_resolutions: Vec<DeferredLocal>,
-}
-
-/// A local input waiting until the run can apply it.
-#[allow(clippy::large_enum_variant)] // Most deferred inputs are resolutions
-enum DeferredLocal {
-    Resolution(LocalResolution),
-    /// The Workflow Task's read time ended, so the reads whose Store call it stopped are cut.
-    ReadTimeOver,
-    /// The read time found a read that fails the Workflow Task while lang was working on an
-    /// activation. The task fails when lang completes that activation, which still belongs to it.
-    Failure(WFMachinesError),
+    deferred_local_resolutions: Vec<LocalResolution>,
 }
 
 impl WorkflowManager {
@@ -1918,9 +1863,6 @@ impl WorkflowManager {
         self.machines.new_work_from_server(update, messages, poll)?;
         if has_history_update && !is_legacy_query_task {
             self.awaiting_next_wft = false;
-            // A failure belongs to the Workflow Task whose read time found it, which is over now.
-            self.deferred_local_resolutions
-                .retain(|deferred| !matches!(deferred, DeferredLocal::Failure(_)));
             self.apply_deferred_local_resolutions()?;
         }
         self.get_next_activation()
@@ -1936,8 +1878,7 @@ impl WorkflowManager {
                 awaiting_next_wft = self.awaiting_next_wft,
                 "Deferring local resolution"
             );
-            self.deferred_local_resolutions
-                .push(DeferredLocal::Resolution(resolved));
+            self.deferred_local_resolutions.push(resolved);
         } else {
             debug!(resolution=?resolved, "Applying local resolution");
             self.machines.local_resolution(resolved)?;
@@ -1988,18 +1929,6 @@ impl WorkflowManager {
     fn push_commands_and_iterate(&mut self, cmds: Vec<WFCommand>) -> Result<()> {
         self.machines.iterate_machines(cmds)?;
         self.awaiting_activation_completion = false;
-        // An activation with queries holds the other inputs for the next Workflow Task, but a
-        // failure still fails the task of the activation lang just completed.
-        if self.awaiting_next_wft {
-            let queue = &mut self.deferred_local_resolutions;
-            let failure = queue
-                .iter()
-                .position(|deferred| matches!(deferred, DeferredLocal::Failure(_)));
-            return match failure.map(|at| queue.remove(at)) {
-                Some(DeferredLocal::Failure(error)) => Err(error),
-                _ => Ok(()),
-            };
-        }
         self.apply_deferred_local_resolutions()
     }
 
@@ -2007,40 +1936,13 @@ impl WorkflowManager {
         self.awaiting_next_wft = true;
     }
 
-    /// Ends the Workflow Task's read time and stops the Store calls of reads waiting for a Record.
-    /// `store_tasks` is the result of checking the reads' tokio tasks. While lang is working on an
-    /// activation, or the run is waiting for its next Workflow Task, the cut waits behind the local
-    /// results that arrived before it, or a cut read would go ahead of a Local Activity result that
-    /// arrived first. A failure waits in the same queue, and fails the completion of the activation
-    /// lang is working on.
-    fn end_stream_read_wait(&mut self, store_tasks: Result<()>) -> Result<()> {
-        let held = self.awaiting_activation_completion || self.awaiting_next_wft;
-        match store_tasks.and_then(|()| self.machines.end_stream_read_wait()) {
-            Ok(()) if held => self
-                .deferred_local_resolutions
-                .push(DeferredLocal::ReadTimeOver),
-            Ok(()) => self.machines.cut_stream_reads(),
-            Err(error) if held => self
-                .deferred_local_resolutions
-                .push(DeferredLocal::Failure(error)),
-            Err(error) => return Err(error),
-        }
-        Ok(())
-    }
-
     fn apply_deferred_local_resolutions(&mut self) -> Result<()> {
         if self.awaiting_activation_completion || self.awaiting_next_wft {
             return Ok(());
         }
-        for deferred in mem::take(&mut self.deferred_local_resolutions) {
-            match deferred {
-                DeferredLocal::Resolution(resolution) => {
-                    debug!(resolution=?resolution, "Applying deferred local resolution");
-                    self.machines.local_resolution(resolution)?;
-                }
-                DeferredLocal::ReadTimeOver => self.machines.cut_stream_reads(),
-                DeferredLocal::Failure(error) => return Err(error),
-            }
+        for resolution in mem::take(&mut self.deferred_local_resolutions) {
+            debug!(resolution=?resolution, "Applying deferred local resolution");
+            self.machines.local_resolution(resolution)?;
         }
         Ok(())
     }
@@ -2049,12 +1951,8 @@ impl WorkflowManager {
     fn deferred_local_activity_seqs(&self) -> Vec<u32> {
         self.deferred_local_resolutions
             .iter()
-            .filter_map(|deferred| match deferred {
-                DeferredLocal::Resolution(resolution @ LocalResolution::LocalActivity(_)) => {
-                    Some(resolution.seq())
-                }
-                _ => None,
-            })
+            .filter(|resolution| matches!(resolution, LocalResolution::LocalActivity(_)))
+            .map(LocalResolution::seq)
             .collect()
     }
 }
@@ -2467,31 +2365,26 @@ mod tests {
             replay::{DEFAULT_ACTIVITY_TYPE, DEFAULT_WORKFLOW_TYPE, TestHistoryBuilder},
             telemetry::metrics::MetricsContext,
             test_help::{
-                PollWFTRespExt, schedule_activity_cmd, schedule_local_activity_cmd,
-                stream_store::MemoryStore, test_worker_cfg,
+                PollWFTRespExt, schedule_activity_cmd, schedule_local_activity_cmd, test_worker_cfg,
             },
             worker::{
                 LocalActRequest, LocalActivityExecutionResult, LocalActivityResolution,
-                StreamRuntimes,
                 workflow::{
                     HistoryUpdate, LocalResolution, PollKind, RunBasics, WFCommand,
                     WFCommandVariant, WFMachinesError, WorkflowTaskInfo,
-                    streams::manager::{LastTry, Op},
                 },
             },
         };
         use itertools::Itertools;
         use prost::Message;
         use rstest::rstest;
-        use std::{collections::BTreeMap, sync::Arc, time::Duration};
+        use std::{collections::BTreeMap, time::Duration};
         use temporalio_common::protos::{
             TaskToken,
-            constants::STREAM_READ_MARKER_NAME,
             coresdk::{
                 AsJsonPayloadExt,
                 activity_result::{ActivityResolution, Success, activity_resolution},
                 common::extract_local_activity_marker_data,
-                external_data::{StreamFailure, StreamReadMarkerData},
                 workflow_activation::{
                     ResolveActivity, WorkflowActivation, workflow_activation_job::Variant,
                 },
@@ -2509,11 +2402,7 @@ mod tests {
                 workflowservice::v1::get_system_info_response::Capabilities,
             },
         };
-        use temporalio_streams::{
-            StreamRuntime,
-            proto::{StreamErrorReason, sdk::StreamRef},
-            record::StoreLimits,
-        };
+        use temporalio_streams::proto::sdk::StreamRef;
 
         #[derive(Clone, Copy, Debug)]
         enum Activity {
@@ -2641,236 +2530,6 @@ mod tests {
                 sdk_name: "test",
                 sdk_version: "test",
             })
-        }
-
-        /// The manager of a live run whose Worker has a Stream runtime for the Store `mem`, after
-        /// the first activation of the Workflow Task of `history`.
-        fn live_with_streams(history: &TestHistoryBuilder) -> WorkflowManager {
-            let store = Arc::new(MemoryStore::default());
-            let runtime = StreamRuntime::new(store, StoreLimits::default());
-            let mut config = test_worker_cfg().build().unwrap();
-            config.stream_runtimes =
-                StreamRuntimes::new([("mem".to_string(), Arc::new(runtime))]).unwrap();
-            let mut live = WorkflowManager::new(RunBasics {
-                worker_config: config.into(),
-                workflow_id: "reads".to_owned(),
-                workflow_type: DEFAULT_WORKFLOW_TYPE.to_owned(),
-                run_id: history.get_orig_run_id().to_owned(),
-                history: HistoryUpdate::dummy(),
-                metrics: MetricsContext::no_op(),
-                capabilities: &Default::default(),
-                sdk_name: "test",
-                sdk_version: "test",
-            });
-            let update: HistoryUpdate = history.get_full_history_info().unwrap().into();
-            let info = task_info_of(&update);
-            live.new_work_from_server(update, vec![], PollKind::Task(&info))
-                .unwrap();
-            live
-        }
-
-        // While lang works on an activation, Core holds the local inputs that come, and the end of
-        // the read time with them. When the activation completes, Core takes them in the order in
-        // which they came. So a read that the read time cuts goes right before a Local Activity
-        // result that came after the read time, and after one that came before it.
-        #[rstest]
-        fn a_read_that_the_read_time_cuts_keeps_the_order_of_the_inputs(
-            #[values(true, false)] read_time_first: bool,
-        ) {
-            let mut history = TestHistoryBuilder::default();
-            history.add_by_type(EventType::WorkflowExecutionStarted);
-            history.add_workflow_task_scheduled_and_started();
-            let mut live = live_with_streams(&history);
-            let read = ReadStream {
-                seq: 1,
-                stream: Some(StreamRef {
-                    id: "s".into(),
-                    store: "mem".into(),
-                }),
-                wait: Some(prost_types::Duration {
-                    seconds: 30,
-                    nanos: 0,
-                }),
-                ..Default::default()
-            };
-            let mut workflow = FanoutWorkflow::default();
-            live.push_commands_and_iterate(vec![
-                workflow.schedule(Activity::Work(1)),
-                workflow.schedule(Activity::Work(2)),
-                WFCommand::new(WFCommandVariant::ReadStream(read)),
-            ])
-            .unwrap();
-            live.drain_queued_local_activities();
-            // The result of Local Activity 2 gives an activation, which stays out while the other
-            // two inputs come.
-            live.notify_of_local_result(finished_local(2)).unwrap();
-            assert_eq!(live.get_next_activation().unwrap().jobs.len(), 1);
-            if read_time_first {
-                live.end_stream_read_wait(Ok(())).unwrap();
-                live.notify_of_local_result(finished_local(1)).unwrap();
-            } else {
-                live.notify_of_local_result(finished_local(1)).unwrap();
-                live.end_stream_read_wait(Ok(())).unwrap();
-            }
-            live.push_commands_and_iterate(vec![]).unwrap();
-            let jobs: Vec<String> = live
-                .get_next_activation()
-                .unwrap()
-                .jobs
-                .iter()
-                .map(|job| match job.variant.as_ref().unwrap() {
-                    Variant::ResolveStreamRead(read) => format!("read {}", read.seq),
-                    Variant::ResolveActivity(local) => format!("local {}", local.seq),
-                    other => panic!("unexpected job: {other:?}"),
-                })
-                .collect();
-            let expected = if read_time_first {
-                ["read 1", "local 1"]
-            } else {
-                ["local 1", "read 1"]
-            };
-            assert_eq!(jobs, expected);
-            live.push_commands_and_iterate(vec![]).unwrap();
-            let positions: Vec<u32> = live
-                .machines
-                .take_commands_for_report()
-                .into_iter()
-                .filter_map(|command| match command.attributes? {
-                    command::Attributes::RecordMarkerCommandAttributes(marker)
-                        if marker.marker_name == STREAM_READ_MARKER_NAME =>
-                    {
-                        let data = &marker.details["data"].payloads[0].data;
-                        let data: StreamReadMarkerData = serde_json::from_slice(data).unwrap();
-                        Some(data.reads[0].activation_sub_index)
-                    }
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(positions, [if read_time_first { 0 } else { 1 }]);
-        }
-
-        /// Returns the result of Local Activity `seq`, which finished.
-        fn finished_local(seq: u32) -> LocalResolution {
-            LocalResolution::LocalActivity(LocalActivityResolution {
-                seq,
-                result: LocalActivityExecutionResult::Completed(Success {
-                    result: Some(Activity::Work(seq).result()),
-                }),
-                runtime: Duration::ZERO,
-                attempt: 1,
-                backoff: None,
-                original_schedule_time: None,
-            })
-        }
-
-        /// How the read time finds a read that fails the Workflow Task.
-        #[derive(Clone, Copy, Debug)]
-        enum ReadFailure {
-            /// The Store task of the read ended with no result, as after a panic.
-            TaskEnded,
-            /// The read waits to try again after a try that met a Store outage.
-            Outage,
-        }
-
-        /// Returns a live run with a running Local Activity, and the handle of the last try of a
-        /// read that waits for a Record.
-        fn live_with_a_waiting_read() -> (WorkflowManager, LastTry) {
-            let mut history = TestHistoryBuilder::default();
-            history.add_by_type(EventType::WorkflowExecutionStarted);
-            history.add_workflow_task_scheduled_and_started();
-            let mut live = live_with_streams(&history);
-            let read = ReadStream {
-                seq: 1,
-                stream: Some(StreamRef {
-                    id: "s".into(),
-                    store: "mem".into(),
-                }),
-                wait: Some(prost_types::Duration {
-                    seconds: 30,
-                    nanos: 0,
-                }),
-                ..Default::default()
-            };
-            let mut workflow = FanoutWorkflow::default();
-            live.push_commands_and_iterate(vec![
-                workflow.schedule(Activity::Work(1)),
-                WFCommand::new(WFCommandVariant::ReadStream(read)),
-            ])
-            .unwrap();
-            live.drain_queued_local_activities();
-            let calls = live.machines.drain_store_calls(Duration::from_secs(10));
-            let last_try = calls
-                .into_iter()
-                .find_map(|call| match call.op {
-                    Op::Read(read) => Some(read.last_try),
-                    Op::Append(..) => None,
-                })
-                .expect("The read runs");
-            (live, last_try)
-        }
-
-        /// Makes the read whose last try is `last_try`, or its Store task, fail as `failure` says,
-        /// and returns the check of the Store tasks and the start of the message of the error.
-        fn fail_read(
-            failure: ReadFailure,
-            last_try: &LastTry,
-        ) -> (Result<(), WFMachinesError>, &'static str) {
-            const TASK_ENDED: &str =
-                "StreamStoreUnavailable: A Stream Store task ended without a result";
-            match failure {
-                ReadFailure::TaskEnded => (
-                    Err(WFMachinesError::Stream(TASK_ENDED.to_string())),
-                    TASK_ENDED,
-                ),
-                ReadFailure::Outage => {
-                    *last_try.lock() = Some(StreamFailure {
-                        reason: StreamErrorReason::StoreUnavailable
-                            .as_str_name()
-                            .to_string(),
-                        message: "Down".to_string(),
-                    });
-                    (Ok(()), "StreamStoreUnavailable: read of Stream \"s\"")
-                }
-            }
-        }
-
-        /// Checks that `result` is a Stream failure whose message starts with `expected`.
-        fn assert_stream_failure(result: &Result<(), WFMachinesError>, expected: &str) {
-            let Err(WFMachinesError::Stream(message)) = result else {
-                panic!("expected a Stream failure, got {result:?}");
-            };
-            assert!(message.starts_with(expected), "{message}");
-        }
-
-        // While lang works on an activation, the read time holds a failure that it finds in the
-        // queue with the other inputs. The completion of that activation then fails with it.
-        #[rstest]
-        fn a_read_failure_at_the_read_time_fails_the_completion_of_the_activation(
-            #[values(ReadFailure::TaskEnded, ReadFailure::Outage)] failure: ReadFailure,
-        ) {
-            let (mut live, last_try) = live_with_a_waiting_read();
-            live.notify_of_local_result(finished_local(1)).unwrap();
-            assert_eq!(live.get_next_activation().unwrap().jobs.len(), 1);
-            let (store_tasks, expected) = fail_read(failure, &last_try);
-            live.end_stream_read_wait(store_tasks).unwrap();
-            assert_stream_failure(&live.push_commands_and_iterate(vec![]), expected);
-        }
-
-        // An activation with queries holds the other inputs for the next Workflow Task, as
-        // `ManagedRun` does when it sends one. A failure that the read time finds while lang
-        // answers the queries still fails the completion of that activation, since the activation
-        // belongs to the task whose read time found it.
-        #[rstest]
-        fn a_read_failure_at_the_read_time_fails_the_completion_of_a_query_activation(
-            #[values(ReadFailure::TaskEnded, ReadFailure::Outage)] failure: ReadFailure,
-        ) {
-            let (mut live, last_try) = live_with_a_waiting_read();
-            live.notify_of_local_result(finished_local(1)).unwrap();
-            assert_eq!(live.get_next_activation().unwrap().jobs.len(), 1);
-            live.hold_local_resolutions_until_next_wft();
-            let (store_tasks, expected) = fail_read(failure, &last_try);
-            live.end_stream_read_wait(store_tasks).unwrap();
-            assert_stream_failure(&live.push_commands_and_iterate(vec![]), expected);
         }
 
         // A History can end in events that no Workflow Task completes, and the machines treat

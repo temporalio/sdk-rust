@@ -8,9 +8,9 @@
 //! it. If a call is still in an outage at the Workflow Task heartbeat, the run fails the task with
 //! `StreamStoreUnavailable` instead of completing it. [`StreamSettings`] says why. The server then
 //! retries the task, and the new attempt resends the append. A call whose tokio task ends without
-//! an answer, as after a panic, also counts as an outage at the heartbeat. A read keeps its last
-//! failure in its [`LastTry`] instead, which the run checks when the read time ends, at the
-//! completion and at the heartbeat.
+//! an answer, as after a panic, also counts as an outage at the heartbeat. A read doesn't wait for
+//! the heartbeat: its call ends when the read time of its Workflow Task does (see [`read_page`]),
+//! and a read that is still in an outage then returns the outage, which fails the task.
 //!
 //! Any other answer is final. It's delivered to Workflow code and recorded in a marker.
 //!
@@ -24,8 +24,7 @@
 //! Store holds its request, also during the read's wait, so a Store's limit must leave room for
 //! the reads that wait on it.
 
-use super::{ReadBounds, StreamRuntimes, StreamSettings, read::ReadDone};
-use crate::worker::workflow::WFMachinesError;
+use super::{READ_WAIT_SHARE, ReadBounds, StreamRuntimes, StreamSettings, read::ReadDone};
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
 use futures_util::future::{AbortRegistration, Abortable};
 use parking_lot::Mutex;
@@ -97,18 +96,15 @@ pub(crate) struct ReadCall {
     pub(crate) stream: StreamRef,
     /// Sent by each try.
     pub(crate) request: ReadRecordsRequest,
-    /// How long to wait for a Record.
+    /// How long the command asks the read to wait for a Record.
     pub(crate) wait: Duration,
     /// Set for a check, which is one try with no wait.
     pub(crate) check: bool,
-    pub(crate) last_try: LastTry,
+    /// The read time the Workflow Task has left when the call starts. The call ends after it.
+    pub(crate) stop_after: Duration,
     /// Lets the read stop this call alone. The manager takes it when it starts the call.
     pub(crate) stop: Option<AbortRegistration>,
 }
-
-/// The failure of a read's last try, while the read is waiting to retry. The run fails its Workflow
-/// Task if a read has one when the read time ends, at the completion or at the heartbeat.
-pub(crate) type LastTry = Arc<Mutex<Option<StreamFailure>>>;
 
 #[derive(Debug)]
 pub(crate) struct StreamResolution {
@@ -144,7 +140,6 @@ pub(crate) struct RunCalls {
 }
 
 struct Running {
-    is_read: bool,
     abort: AbortHandle,
     state: Arc<Mutex<CallState>>,
 }
@@ -191,7 +186,6 @@ impl StreamManager {
             store,
             mut op,
         } = call;
-        let is_read = matches!(op, Op::Read(_));
         let stop = match &mut op {
             Op::Append(..) => None,
             Op::Read(read) => read.stop.take(),
@@ -236,7 +230,6 @@ impl StreamManager {
             }
         });
         Running {
-            is_read,
             abort: task.abort_handle(),
             state,
         }
@@ -276,20 +269,6 @@ impl RunCalls {
             .min_by_key(|(call_id, _)| *call_id)
             .map(|(_, outage)| outage.unwrap_or_else(|| TASK_ENDED.to_string()))
     }
-
-    /// Fails if a read's tokio task ended without ending its call, as after a panic. Otherwise the
-    /// read time would cut that read, and Workflow code would receive an empty page instead of the
-    /// task failing.
-    pub(crate) fn check_read_tasks(&self) -> Result<(), WFMachinesError> {
-        let died = self
-            .calls
-            .values()
-            .any(|call| call.is_read && call.abort.is_finished() && !call.state.lock().ended);
-        if died {
-            return Err(WFMachinesError::Stream(TASK_ENDED.to_string()));
-        }
-        Ok(())
-    }
 }
 
 impl Drop for RunCalls {
@@ -319,29 +298,8 @@ async fn run(
                 Err(error) => stream_append_result::Result::Failure(recorded(&error)),
             })
         }
-        Op::Read(mut read) => {
-            let stream = std::mem::take(&mut read.stream);
-            let after_offset = read.request.after_offset.clone();
-            let page = read_page(runtime, read, settings, bounds, slots).await;
-            let page = page
-                .and_then(|page| {
-                    // The runtime returns one Record even if it's over the request's `max_bytes`,
-                    // but a Record over the Workflow Task limit would fit in no task.
-                    if super::read::record_bytes(&page.response.records)
-                        > super::MAX_TASK_RECORD_BYTES
-                    {
-                        return Err(ReadError::new(
-                            AnyReason::Unsupported,
-                            format!(
-                                "A Stream Record exceeds the {}-byte Workflow Task limit",
-                                super::MAX_TASK_RECORD_BYTES
-                            ),
-                        ));
-                    }
-                    Ok(page)
-                })
-                .map_err(|error| recorded(&error));
-            Outcome::Read(ReadDone::new(&stream, seq, after_offset, page))
+        Op::Read(read) => {
+            Outcome::Read(read_page(runtime, seq, read, settings, bounds, slots).await)
         }
     }
 }
@@ -349,71 +307,91 @@ async fn run(
 /// Reads one page for a live read. A check makes one Store call with no wait. Any other read asks
 /// the Store again, no sooner than [`MIN_ASK_AGAIN`] after the last call, until a Record arrives or
 /// the wait is over, since a Store may answer before the wait it was asked for. It also retries
-/// after an outage, keeping the failure in `last_try` for the run to check.
+/// after an outage.
+///
+/// The read time of the Workflow Task bounds the whole call, in two ways. The read waits for a
+/// Record for at most a share of the time left, so a Store that answers at the end of the wait
+/// still answers in time. And the call ends when the time does:
+///
+/// * A read that is in an outage returns the outage, because an outage isn't an answer.
+/// * A read that is waiting for a Record returns a page with no Records and `wait_cut` set.
+/// * A read with no wait makes one more Store call, as a check does, because only the Store can
+///   say that the Stream has no Record after the offset.
 async fn read_page(
     runtime: &StreamRuntime,
+    seq: u32,
     read: ReadCall,
     settings: StreamSettings,
     bounds: ReadBounds,
     slots: &Semaphore,
-) -> Result<ReadPage, ReadError> {
+) -> ReadDone {
     let ReadCall {
+        stream,
         mut request,
-        wait,
+        wait: asked,
         check,
-        last_try,
+        stop_after,
         ..
     } = read;
-    if check {
-        request.wait = None;
-        let deadline = bounds.read_check_deadline;
-        let _slot = slots
-            .acquire()
-            .await
-            .expect("The manager never closes its slots");
-        return match tokio::time::timeout(deadline, runtime.read_records_with_more(&request)).await
-        {
-            Ok(answer) => answer,
-            Err(_) => Err(StreamError::store_unavailable(format!(
-                "The Store gave no answer in {deadline:?}"
-            ))),
-        };
-    }
-    // A time past the end of the clock never ends the wait.
-    let wait_until = Instant::now().checked_add(wait);
-    let mut waits = retry_waits(&settings);
-    let longest = prost_types::Duration {
-        seconds: i64::MAX,
-        nanos: 0,
+    let after_offset = request.after_offset.clone();
+    let no_answer = |time: Duration| {
+        StreamError::store_unavailable(format!("The Store gave no answer in {time:?}"))
     };
-    loop {
-        // A read holds its slot while the Store holds its request, so also during its wait. The
-        // slot comes first, so the Store isn't asked to wait longer than the read has left.
-        let slot = slots
-            .acquire()
-            .await
-            .expect("The manager never closes its slots");
-        let asked = Instant::now();
-        let wait = wait_until.map_or(wait, |at| at.saturating_duration_since(asked));
-        request.wait = (!wait.is_zero()).then(|| wait.try_into().unwrap_or(longest));
-        // The Store can take the whole wait to answer, so the try's deadline includes it.
-        let deadline = settings.try_deadline.saturating_add(wait);
-        let read = runtime.read_records_with_more(&request);
-        let answer = tokio::time::timeout(deadline, read).await;
-        drop(slot);
-        let answer = match answer {
-            Ok(Err(error)) if !is_outage(&error) => {
-                *last_try.lock() = None;
-                return Err(error);
+    let done = |answer: Result<ReadPage, ReadError>| {
+        let page = answer.and_then(|page| {
+            // The runtime returns one Record even if it's over the request's `max_bytes`, but a
+            // Record over the Workflow Task limit would fit in no task.
+            if super::read::record_bytes(&page.response.records) > super::MAX_TASK_RECORD_BYTES {
+                return Err(ReadError::new(
+                    AnyReason::Unsupported,
+                    format!(
+                        "A Stream Record exceeds the {}-byte Workflow Task limit",
+                        super::MAX_TASK_RECORD_BYTES
+                    ),
+                ));
             }
-            Ok(answer) => answer,
-            Err(_) => Err(StreamError::store_unavailable(format!(
-                "The Store gave no answer in {deadline:?}"
-            ))),
+            Ok(page)
+        });
+        let page = page.map_err(|error| recorded(&error));
+        ReadDone::new(&stream, seq, after_offset.clone(), page)
+    };
+    if !check {
+        let wait = asked.min(stop_after.mul_f32(READ_WAIT_SHARE));
+        // A time past the end of the clock never ends the wait.
+        let wait_until = Instant::now().checked_add(wait);
+        let mut waits = retry_waits(&settings);
+        let longest = prost_types::Duration {
+            seconds: i64::MAX,
+            nanos: 0,
         };
-        match answer {
-            Ok(page) => {
-                *last_try.lock() = None;
+        let mut outage = None;
+        let tries = async {
+            loop {
+                // A read holds its slot while the Store holds its request, so also during its
+                // wait. The slot comes first, so the Store isn't asked to wait longer than the
+                // read has left.
+                let slot = slots
+                    .acquire()
+                    .await
+                    .expect("The manager never closes its slots");
+                let asked = Instant::now();
+                let wait = wait_until.map_or(wait, |at| at.saturating_duration_since(asked));
+                request.wait = (!wait.is_zero()).then(|| wait.try_into().unwrap_or(longest));
+                // The Store can take the whole wait to answer, so the try's deadline includes it.
+                let deadline = settings.try_deadline.saturating_add(wait);
+                let read = runtime.read_records_with_more(&request);
+                let answer = tokio::time::timeout(deadline, read).await;
+                drop(slot);
+                let page = match answer.unwrap_or_else(|_| Err(no_answer(deadline))) {
+                    Ok(page) => page,
+                    Err(error) if is_outage(&error) => {
+                        outage = Some(error);
+                        tokio::time::sleep(next_wait(&mut waits)).await;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                outage = None;
                 let left = wait_until.map(|at| at.saturating_duration_since(Instant::now()));
                 if !page.response.records.is_empty() || left.is_some_and(|left| left.is_zero()) {
                     return Ok(page);
@@ -428,12 +406,30 @@ async fn read_page(
                 }
                 waits = retry_waits(&settings);
             }
-            Err(error) => {
-                *last_try.lock() = Some(recorded(&error));
-                tokio::time::sleep(next_wait(&mut waits)).await;
+        };
+        let answer = tokio::time::timeout(stop_after, tries).await;
+        match (answer, outage) {
+            (Ok(answer), _) => {
+                let mut done = done(answer);
+                if wait < asked && done.is_empty_page() {
+                    done.set_wait_cut();
+                }
+                return done;
             }
+            (Err(_), Some(outage)) => return done(Err(outage)),
+            (Err(_), None) if !asked.is_zero() => return ReadDone::cut(&stream, seq, after_offset),
+            (Err(_), None) => {}
         }
     }
+    request.wait = None;
+    let deadline = bounds.read_check_deadline;
+    let _slot = slots
+        .acquire()
+        .await
+        .expect("The manager never closes its slots");
+    let read = runtime.read_records_with_more(&request);
+    let answer = tokio::time::timeout(deadline, read).await;
+    done(answer.unwrap_or_else(|_| Err(no_answer(deadline))))
 }
 
 /// Sends the request, resending while the Store reports an outage or doesn't answer. There's no
@@ -667,7 +663,7 @@ mod tests {
                 },
                 wait,
                 check,
-                last_try: LastTry::default(),
+                stop_after: Duration::MAX,
                 stop: None,
             }),
         }
@@ -714,6 +710,64 @@ mod tests {
         let reads = store.reads();
         let wait: Duration = reads[0].wait.unwrap().try_into().unwrap();
         assert!(wait <= Duration::from_secs(1), "{wait:?}");
+    }
+
+    // The read time of the Workflow Task ends the call of a read. A read in an outage returns the
+    // outage, and a read that is waiting for a Record returns a cut page. A read with no wait asks
+    // the Store once more, because Core can't say that the Stream has no Record.
+    #[rstest::rstest]
+    #[case::waiting_on_a_silent_store(Duration::from_secs(30), false, None, 2)]
+    #[case::waiting_out_an_outage(Duration::from_secs(30), true, Some("Down"), 2)]
+    #[case::no_wait_on_a_silent_store(
+        Duration::ZERO,
+        false,
+        Some("The Store gave no answer in 1s"),
+        3
+    )]
+    #[case::no_wait_in_an_outage(Duration::ZERO, true, Some("Down"), 2)]
+    #[tokio::test(start_paused = true)]
+    async fn the_read_time_ends_the_call_of_a_read(
+        #[case] wait: Duration,
+        #[case] down: bool,
+        #[case] outage: Option<&str>,
+        #[case] seconds: u64,
+    ) {
+        let (store, manager, mut results) = manager_with(StreamSettings::default()).await;
+        if down {
+            let error = StreamError::store_unavailable("Down");
+            store.fail(StoreOp::Read, error, usize::MAX);
+        } else {
+            store.hold(StoreOp::Read);
+        }
+        let mut call = read(1, wait, false);
+        if let Op::Read(read) = &mut call.op {
+            read.stop_after = Duration::from_secs(2);
+        }
+        let mut run = RunCalls::default();
+        let started = Instant::now();
+        run.dispatch(&manager, "r", vec![call]);
+        let (_, resolution) = results.recv().await.unwrap();
+        assert_eq!(started.elapsed(), Duration::from_secs(seconds));
+        let Outcome::Read(done) = resolution.outcome else {
+            panic!("A read gives the result of a read");
+        };
+        match (outage, &done.entry.result) {
+            (Some(message), Some(stream_read_result::Result::Failure(failure))) => {
+                let unavailable = StreamErrorReason::StoreUnavailable.as_str_name();
+                assert_eq!(
+                    (failure.reason.as_str(), failure.message.as_str()),
+                    (unavailable, message)
+                );
+            }
+            (None, Some(stream_read_result::Result::Page(page))) => {
+                assert!(page.record_count == 0 && page.wait_cut, "{page:?}");
+                assert_eq!(done.after, After::AsBefore);
+            }
+            (_, other) => panic!("{other:?}"),
+        }
+        if !down {
+            assert_eq!(store.reads().len(), if wait.is_zero() { 2 } else { 1 });
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -853,6 +907,8 @@ mod tests {
         wait_until: Option<Instant>,
         /// The tries of the read that the Store answered.
         answers: usize,
+        /// The tries of the read that hit an outage.
+        outages: usize,
         violations: Vec<String>,
     }
 
@@ -934,6 +990,11 @@ mod tests {
                     _ => None,
                 };
                 reading.answers += usize::from(fault.is_none());
+                reading.outages += usize::from(match &fault {
+                    Some(Fault::Fails(error)) => is_outage(error),
+                    Some(Fault::Silent) => true,
+                    None => false,
+                });
                 fault
             };
             let ignores_wait = rng.random_bool(0.3);
@@ -969,7 +1030,6 @@ mod tests {
                     max_bytes,
                     wait: None,
                 };
-                let last_try = LastTry::default();
                 let read = ReadCall {
                     stream: StreamRef {
                         id: "s".to_string(),
@@ -978,7 +1038,7 @@ mod tests {
                     request,
                     wait,
                     check: false,
-                    last_try: last_try.clone(),
+                    stop_after: Duration::MAX,
                     stop: None,
                 };
                 let call = Call {
@@ -993,11 +1053,10 @@ mod tests {
                     tokio::select! {
                         resolution = results.recv() => break resolution.unwrap(),
                         () = tokio::time::sleep(look) => {
-                            // While a read waits for its next try, it keeps the failure of its
-                            // last try. It reports no outage through its run's calls, which is how
-                            // an append fails its Workflow Task at the heartbeat.
+                            // A read that waits for its next try reports no outage through its
+                            // run's calls, which is how an append fails its Workflow Task at the
+                            // heartbeat.
                             assert_eq!(run.outage(), None, "seed {seed}");
-                            outages += usize::from(last_try.lock().is_some());
                         }
                     }
                 };
@@ -1061,6 +1120,7 @@ mod tests {
             ];
             assert_eq!(violations.concat(), Vec::<String>::new(), "seed {seed}");
             early += store.model.lock().answered_early;
+            outages += reading.lock().outages;
         }
         // The scripts cover each way that a read ends. They also cover an outage, a Store that
         // answers before the wait is over, a Stream that needs several reads, a page with more

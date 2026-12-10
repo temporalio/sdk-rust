@@ -1049,17 +1049,15 @@ async fn a_failed_task_stops_its_store_calls_before_core_reports_it() {
     assert_eq!(run.failed.lock().len(), 1);
 }
 
+// A read whose Store task ended with no result has no answer, so its call never ends and the read
+// holds its Workflow Task open. The heartbeat then fails the task, as for an append.
 #[tokio::test]
-async fn a_panicked_waiting_read_fails_its_task_at_the_read_limit() {
+async fn a_panicked_read_fails_its_task_at_the_heartbeat() {
     let store = store(&["s"]).await;
     store.panic_once(Op::Read);
     let mut opts = StartOpts::new(&store);
     opts.fails = 1;
-    opts.configure = Box::new(|wc| {
-        set_read_time(wc, Some(Duration::from_millis(200)));
-    });
-    // The task heartbeat is due long after the read limit.
-    let run = start(history(Duration::from_secs(60)), opts);
+    let run = start(history(Duration::from_secs(1)), opts);
     let drive = run.drive(|activation| {
         assert!(matches!(
             activation.jobs[0].variant,
@@ -1077,68 +1075,7 @@ async fn a_panicked_waiting_read_fails_its_task_at_the_read_limit() {
     });
     tokio::time::timeout(Duration::from_secs(10), drive)
         .await
-        .expect("The read limit did not fail the task");
-    assert_eq!(
-        run.failed.lock()[0],
-        (
-            WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure,
-            "StreamStoreUnavailable: A Stream Store task ended without a result".to_string(),
-        )
-    );
-    assert!(run.sent().is_empty());
-    run.worker.drain_pollers_and_shutdown_ref().await;
-}
-
-// A read whose Store task ended with no result fails its Workflow Task at the read limit, also
-// while lang works on an activation. The cut of the reads then waits for that activation, and a
-// read with no result must not turn into a page with no Record. Append 1 is in an outage the whole
-// time, and its tries tell the test when the read limit is past.
-#[tokio::test]
-async fn a_panicked_waiting_read_fails_its_task_at_the_read_limit_while_lang_holds_an_activation() {
-    let store = store(&["s"]).await;
-    store.panic_once(Op::Read);
-    let down = StreamError::store_unavailable("The Store is down");
-    store.fail(Op::Append, down, usize::MAX);
-    let mut opts = StartOpts::new(&store);
-    opts.fails = 1;
-    opts.configure = Box::new(|wc| {
-        fast_tries(wc);
-        set_read_time(wc, Some(Duration::from_millis(200)));
-    });
-    let run = start(history(Duration::from_secs(60)), opts);
-    let worker = &run.worker;
-    let init = worker.poll_workflow_activation().await.unwrap();
-    let read = ReadStream {
-        seq: 1,
-        stream: Some(stream("s")),
-        wait: Some(Duration::from_secs(30).try_into().unwrap()),
-        ..Default::default()
-    };
-    respond(worker, &init, |_| {
-        vec![read.into(), local_activity(1), append(1, "s")]
-    })
-    .await;
-    let local = worker.poll_activity_task().await.unwrap();
-    let finished = ActivityTaskCompletion {
-        task_token: local.task_token,
-        result: Some(ActivityExecutionResult::ok(vec![1].into())),
-    };
-    worker.complete_activity_task(finished).await.unwrap();
-    // Lang holds the activation of the Local Activity's result past the read limit, which comes
-    // 200 ms after the calls start. Append 1 waits at least 8 ms before its second try and 16 ms
-    // before each later one, so its 15th try comes after the limit.
-    let out = worker.poll_workflow_activation().await.unwrap();
-    assert!(
-        matches!(out.jobs[0].variant, Some(Job::ResolveActivity(_))),
-        "{out:?}"
-    );
-    store.wait_until(|store| store.appends().len() >= 15).await;
-    let completion = WorkflowActivationCompletion::from_cmds(out.run_id.clone(), vec![]);
-    let _ = worker.complete_workflow_activation(completion).await;
-    let drive = run.drive(|_| vec![]);
-    tokio::time::timeout(Duration::from_secs(10), drive)
-        .await
-        .expect("The read limit did not fail the task");
+        .expect("The heartbeat did not fail the task");
     assert_eq!(
         run.failed.lock()[0],
         (

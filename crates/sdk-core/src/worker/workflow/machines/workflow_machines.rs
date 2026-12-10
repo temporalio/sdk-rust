@@ -593,37 +593,12 @@ impl WorkflowMachines {
 
     /// Prepares the live reads for a completion, unless local work holds the Workflow Task open
     /// (see [`WorkflowStreamState::check_open_reads`]).
-    pub(in crate::worker::workflow) fn prepare_stream_read_checks(&mut self) -> Result<()> {
+    pub(in crate::worker::workflow) fn prepare_stream_read_checks(&mut self) {
         let hold = self.has_work_for_server();
         self.streams.hold_check_pages(hold);
         if self.outstanding_local_work() == 0 {
-            self.streams.check_open_reads()?;
+            self.streams.check_open_reads();
         }
-        Ok(())
-    }
-
-    pub(in crate::worker::workflow) fn has_running_stream_read(&self) -> bool {
-        self.streams.read_runs()
-    }
-
-    /// Ends the read time of the Workflow Task. [`Self::cut_stream_reads`] then ends the reads
-    /// whose wait it stopped.
-    pub(in crate::worker::workflow) fn end_stream_read_wait(&mut self) -> Result<()> {
-        if self.can_execute_local_work() {
-            self.streams.read_limit()?;
-        }
-        Ok(())
-    }
-
-    pub(in crate::worker::workflow) fn cut_stream_reads(&mut self) {
-        if self.can_execute_local_work() {
-            let sub_index = self.next_result_position();
-            self.streams.cut_reads(sub_index);
-        }
-    }
-
-    pub(in crate::worker::workflow) fn check_stream_read_outage(&self) -> Result<()> {
-        self.streams.check_read_outage()
     }
 
     /// Whether the Workflow Task has a command or a message for the server. A marker command

@@ -32,13 +32,10 @@ use crate::{
         workflow_stream::{LocalInput, LocalInputs},
     },
 };
-use futures_util::future::{AbortHandle, AbortRegistration, Abortable};
+use futures_util::future::{AbortRegistration, Abortable};
 use std::{
     collections::HashMap,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
 use temporalio_common::protos::temporal::api::stream::v1::WorkflowTaskAttempt;
@@ -82,10 +79,6 @@ const REPLAY_READ_RUNS: usize = 4;
 /// The share of the time left before a deadline that a read waits for, leaving room for the answer
 /// of a Store that answers at the end of the wait.
 const READ_WAIT_SHARE: f32 = 0.9;
-
-// A read limit still in the input queue when its run is replaced must not end the read time of the
-// replacement, so each limit has an id.
-static READ_LIMIT_IDS: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum Store name length in bytes. Markers in History include the Store name, so this keeps
 /// them small. A call with a longer name fails its Workflow Task, and [`StreamRuntimes::new`]
@@ -491,30 +484,6 @@ impl RunStreams {
         self.calls.outage()
     }
 
-    pub(super) fn check_read_tasks(&self) -> Result<(), WFMachinesError> {
-        self.calls.check_read_tasks()
-    }
-
-    /// Starts the timer that tells the run the read time of its current Workflow Task is over, once
-    /// per task. Must be called on the thread that drives the runs.
-    pub(super) fn read_limit_at(&self, limit: &mut ReadLimit) {
-        let Some(at) = limit.at.filter(|_| limit.timer.is_none() && !limit.passed) else {
-            return;
-        };
-        let (abort, registration) = AbortHandle::new_pair();
-        limit.timer = Some(abort);
-        limit.generation = READ_LIMIT_IDS.fetch_add(1, Ordering::Relaxed);
-        let (run_id, generation) = (self.run_id.clone(), limit.generation);
-        let local_tx = self.streams.local_tx.clone();
-        let span = Span::current();
-        let timer = async move {
-            tokio::time::sleep_until(at.into()).await;
-            let input = LocalInputs::ReadLimit(run_id, generation);
-            let _ = local_tx.send(LocalInput { input, span });
-        };
-        tokio::spawn(Abortable::new(timer, registration));
-    }
-
     /// Sends the run a heartbeat timeout at `deadline`. Used for the timer when the Worker has no
     /// Local Activity manager. Must be called on the thread that drives the runs.
     pub(super) fn heartbeat_at(&self, deadline: Instant, abort: AbortRegistration) {
@@ -531,16 +500,12 @@ impl RunStreams {
     }
 }
 
-/// The end of the current Workflow Task's read time. After it, every new read of the task is a
-/// check, and a read holds the task open only while it's a check.
+/// The end of the current Workflow Task's read time. A read's Store call ends at it, and a read
+/// that starts after it is a check.
 #[derive(Debug, Default)]
 pub(super) struct ReadLimit {
     /// `None` until the run knows the Workflow Task timeout.
     at: Option<Instant>,
-    generation: u64,
-    timer: Option<AbortHandle>,
-    /// Set once the limit is reached, so a read that carries on doesn't start the timer again.
-    passed: bool,
 }
 
 impl ReadLimit {
@@ -562,25 +527,7 @@ impl ReadLimit {
     }
 
     pub(super) fn reset(&mut self) {
-        if let Some(timer) = self.timer.take() {
-            timer.abort();
-        }
         self.at = None;
-        self.passed = false;
-    }
-
-    pub(super) fn expires(&mut self, generation: u64) -> bool {
-        if generation != self.generation || self.timer.take().is_none() {
-            return false;
-        }
-        self.passed = true;
-        true
-    }
-}
-
-impl Drop for ReadLimit {
-    fn drop(&mut self) {
-        self.reset();
     }
 }
 
@@ -651,26 +598,7 @@ mod tests {
         temporal::api::history::v1::MarkerRecordedEventAttributes,
     };
     use temporalio_streams::record::StoreLimits;
-    use tokio::sync::{
-        Notify,
-        mpsc::{UnboundedReceiver, unbounded_channel},
-    };
-
-    fn timer_run() -> (RunStreams, UnboundedReceiver<LocalInput>) {
-        let (local_tx, local_rx) = unbounded_channel();
-        let streams = Arc::new(Streams {
-            manager: StreamManager::new(StreamRuntimes::default(), Handle::current(), |_, _| {}),
-            local_tx,
-        });
-        (
-            RunStreams {
-                streams,
-                run_id: "run".to_string(),
-                calls: RunCalls::default(),
-            },
-            local_rx,
-        )
-    }
+    use tokio::sync::Notify;
 
     // The read time counts from when the run sets the limit, once its replay is over, and not from
     // when the Workflow Task came.
@@ -688,47 +616,6 @@ mod tests {
             !left.is_zero() && left <= Duration::from_millis(250),
             "{left:?}"
         );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn dropping_read_limit_cancels_its_timer() {
-        let (run, mut inputs) = timer_run();
-        let mut limit = ReadLimit::default();
-        limit.at = Some((tokio::time::Instant::now() + Duration::from_secs(1)).into_std());
-        run.read_limit_at(&mut limit);
-        tokio::task::yield_now().await;
-        drop(limit);
-        tokio::time::advance(Duration::from_secs(2)).await;
-        tokio::task::yield_now().await;
-        assert!(inputs.try_recv().is_err());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn queued_read_limit_does_not_expire_a_replacement_run() {
-        let (old_run, mut inputs) = timer_run();
-        let mut old_limit = ReadLimit::default();
-        old_limit.at = Some(tokio::time::Instant::now().into_std());
-        old_run.read_limit_at(&mut old_limit);
-        let queued = inputs.recv().await.unwrap();
-        let replacement = RunStreams {
-            streams: old_run.streams.clone(),
-            run_id: old_run.run_id.clone(),
-            calls: RunCalls::default(),
-        };
-        drop(old_limit);
-        drop(old_run);
-        let mut limit = ReadLimit::default();
-        limit.at = Some((tokio::time::Instant::now() + Duration::from_secs(1)).into_std());
-        replacement.read_limit_at(&mut limit);
-        let LocalInputs::ReadLimit(run_id, generation) = queued.input else {
-            panic!("Expected a read limit");
-        };
-        assert_eq!(run_id, replacement.run_id);
-        assert!(!limit.expires(generation));
-        let LocalInputs::ReadLimit(_, generation) = inputs.recv().await.unwrap().input else {
-            panic!("Expected the replacement read limit");
-        };
-        assert!(limit.expires(generation));
     }
 
     #[rstest::rstest]
