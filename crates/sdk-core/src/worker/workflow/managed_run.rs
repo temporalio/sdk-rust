@@ -2136,6 +2136,7 @@ mod tests {
     mod local_activity_replay_tests {
         use super::super::WorkflowManager;
         use crate::{
+            WorkerConfig,
             internal_flags::CoreInternalFlags,
             replay::{DEFAULT_ACTIVITY_TYPE, DEFAULT_WORKFLOW_TYPE, TestHistoryBuilder},
             telemetry::metrics::MetricsContext,
@@ -2157,6 +2158,7 @@ mod tests {
             coresdk::{
                 AsJsonPayloadExt,
                 activity_result::{ActivityResolution, Success, activity_resolution},
+                common::extract_local_activity_marker_data,
                 workflow_activation::{
                     ResolveActivity, WorkflowActivation, workflow_activation_job::Variant,
                 },
@@ -2274,8 +2276,12 @@ mod tests {
         }
 
         fn manager(history: &TestHistoryBuilder) -> WorkflowManager {
+            manager_of(history, test_worker_cfg().build().unwrap())
+        }
+
+        fn manager_of(history: &TestHistoryBuilder, config: WorkerConfig) -> WorkflowManager {
             WorkflowManager::new(RunBasics {
-                worker_config: test_worker_cfg().build().unwrap().into(),
+                worker_config: config.into(),
                 workflow_id: "fanout".to_owned(),
                 workflow_type: DEFAULT_WORKFLOW_TYPE.to_owned(),
                 run_id: history.get_orig_run_id().to_owned(),
@@ -2285,6 +2291,24 @@ mod tests {
                 sdk_name: "test",
                 sdk_version: "test",
             })
+        }
+
+        // A History can end in events that no Workflow Task completes, and the machines treat
+        // them as live. A replay Worker must not queue any Local Activity for them. The test
+        // checks the run's requests, because a replay Worker drops them anyway.
+        #[test]
+        fn a_replay_worker_starts_no_local_activity_after_the_last_completed_task() {
+            let mut history = TestHistoryBuilder::default();
+            history.add_by_type(EventType::WorkflowExecutionStarted);
+            history.add_workflow_task_scheduled();
+            history.add_we_signaled("go", vec![]);
+            let mut config = test_worker_cfg().build().unwrap();
+            config.replay_only = true;
+            let mut replay = manager_of(&history, config);
+            replay.get_next_activation().unwrap();
+            let local = FanoutWorkflow::default().schedule(Activity::Work(1));
+            replay.push_commands_and_iterate(vec![local]).unwrap();
+            assert!(replay.drain_queued_local_activities().is_empty());
         }
 
         #[test]
@@ -2538,7 +2562,9 @@ mod tests {
                                     &mut marker.details.get_mut("data").unwrap().payloads[0].data;
                                 let mut json: serde_json::Value =
                                     serde_json::from_slice(data).unwrap();
-                                json.as_object_mut().unwrap().remove("activation_index");
+                                let fields = json.as_object_mut().unwrap();
+                                fields.remove("activation_index");
+                                fields.remove("activation_sub_index");
                                 *data = serde_json::to_vec(&json).unwrap();
                             }
                             history.add(MarkerRecordedEventAttributes {
@@ -2618,6 +2644,7 @@ mod tests {
                 !already_completed_task
                     && sdk_metadata
                     && cfg!(feature = "disable_workflow_task_chunking")
+                    && CoreInternalFlags::DisableWorkflowTaskChunking.allows_new_adoption()
             );
         }
 
@@ -3220,6 +3247,97 @@ mod tests {
                 replay.push_commands_and_iterate(respond(&activation))?;
                 activations.push(job_names(&activation));
             }
+        }
+
+        // Core records the position of each Local Activity resolution in its activation, at each
+        // site that resolves one: a result, the cancel of a running Local Activity, and the cancel
+        // of a queued one. A task with no Stream marker ignores the positions, so a replay gives
+        // the same activations as the first run.
+        #[test]
+        fn each_local_activity_marker_records_its_position() {
+            let schedule = |seq: u32, cancellation_type: ActivityCancellationType| {
+                let workflow_command::Variant::ScheduleLocalActivity(command) =
+                    schedule_local_activity_cmd(
+                        seq,
+                        &format!("local-{seq}"),
+                        cancellation_type,
+                        Duration::from_secs(10),
+                    )
+                else {
+                    unreachable!()
+                };
+                WFCommand::new(WFCommandVariant::AddLocalActivity(command))
+            };
+            let cancel = |seq: u32| {
+                WFCommand::new(WFCommandVariant::RequestCancelLocalActivity(
+                    RequestCancelLocalActivity { seq },
+                ))
+            };
+            // Local Activities 2 and 3 complete. Then Workflow code cancels Local Activity 1,
+            // which is running, and Local Activity 4, which was scheduled in the same activation
+            // and so is still queued.
+            let respond = |jobs: &[String]| match jobs {
+                [init] if init == "init" => (1..=3)
+                    .map(|seq| schedule(seq, ActivityCancellationType::TryCancel))
+                    .collect(),
+                [first, second] if first == "la-2" && second == "la-3" => vec![
+                    cancel(1),
+                    schedule(4, ActivityCancellationType::WaitCancellationCompleted),
+                    cancel(4),
+                ],
+                _ => vec![WFCommand::new(WFCommandVariant::CompleteWorkflow(
+                    Default::default(),
+                ))],
+            };
+            let mut history = TestHistoryBuilder::default();
+            history.add_by_type(EventType::WorkflowExecutionStarted);
+            history.add_workflow_task_scheduled_and_started();
+            let mut live = manager(&history);
+            let mut live_activations = vec![];
+            let init = job_names(&live.get_next_activation().unwrap());
+            live.push_commands_and_iterate(respond(&init)).unwrap();
+            live_activations.push(init);
+            resolve(&mut live, 2);
+            resolve(&mut live, 3);
+            loop {
+                let activation = live.get_next_activation().unwrap();
+                if activation.jobs.is_empty() {
+                    break;
+                }
+                let jobs = job_names(&activation);
+                live.push_commands_and_iterate(respond(&jobs)).unwrap();
+                live_activations.push(jobs);
+            }
+            assert_eq!(
+                live_activations,
+                [vec!["init"], vec!["la-2", "la-3"], vec!["la-1", "la-4"]]
+            );
+            let positions = live
+                .machines
+                .get_commands()
+                .filter_map(|command| match command.attributes? {
+                    command::Attributes::RecordMarkerCommandAttributes(marker) => {
+                        extract_local_activity_marker_data(&marker.details)
+                    }
+                    _ => None,
+                })
+                .map(|data| (data.seq, data.activation_index, data.activation_sub_index))
+                .sorted()
+                .collect::<Vec<_>>();
+            assert_eq!(
+                positions,
+                [
+                    (1, Some(2), Some(0)),
+                    (2, Some(1), Some(0)),
+                    (3, Some(1), Some(1)),
+                    (4, Some(2), Some(1)),
+                ]
+            );
+
+            record_wft_completion(&mut history, &live);
+            let replay_activations =
+                replay(&history, |activation| respond(&job_names(activation))).unwrap();
+            assert_eq!(replay_activations, live_activations);
         }
     }
 }

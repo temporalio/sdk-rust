@@ -72,6 +72,10 @@ use uuid::Uuid;
 /// Default namespace for testing
 pub const NAMESPACE: &str = "default";
 
+pub fn core_flag_allows_new_adoption(flag: CoreInternalFlags) -> bool {
+    flag.allows_new_adoption()
+}
+
 #[allow(clippy::type_complexity)]
 pub fn test_worker_cfg() -> WorkerConfigBuilder<
     worker_config_builder::SetWorkflowTaskPollerBehavior<

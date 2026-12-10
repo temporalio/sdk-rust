@@ -1,9 +1,10 @@
 //! Shared changelog operations for SDK release scripts.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use changelog_release_notes::{
     ReleaseOptions, check_changelog, check_fragments, core_notes, prepare_release,
     published_changelog_release_notes, published_release_notes, update_core,
+    workspace_changelog::{changed_paths, check_independent, select_checks},
 };
 use chrono::NaiveDate;
 use clap::{Parser, Subcommand};
@@ -20,6 +21,22 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(about = "Select the Rust workspace's SDK and Core changelog checks")]
+    SelectChecks {
+        #[arg(long)]
+        base: String,
+        #[arg(long, default_value = "HEAD")]
+        head: String,
+    },
+    #[command(
+        about = "Validate independently versioned crate changelogs and require new fragments for changed crates"
+    )]
+    CheckIndependent {
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(long, default_value = "HEAD")]
+        head: String,
+    },
     #[command(about = "Update Core and import its changelog entries as SDK fragments")]
     UpdateCore {
         #[arg(long)]
@@ -48,7 +65,7 @@ enum Command {
         #[arg(long)]
         output: Option<PathBuf>,
     },
-    #[command(about = "Validate changelog and optionally require a new PR fragment")]
+    #[command(about = "Validate the changelog and its fragments")]
     Check {
         #[arg(long, default_value = "changelog")]
         fragments: PathBuf,
@@ -60,6 +77,12 @@ enum Command {
         head: String,
         #[arg(long)]
         require_new: bool,
+        #[arg(
+            long,
+            conflicts_with = "require_new",
+            help = "Reject pending fragments before publishing a release"
+        )]
+        require_no_fragments: bool,
     },
     #[command(about = "Write a dated release section and consume its fragments")]
     Prepare {
@@ -92,6 +115,13 @@ fn main() -> Result<()> {
         .canonicalize()
         .with_context(|| format!("invalid repository: {}", cli.repo.display()))?;
     match cli.command {
+        Command::SelectChecks { base, head } => {
+            let checks = select_checks(&changed_paths(&repo, &base, &head)?);
+            println!("sdk={}\ncore={}", checks.sdk, checks.core);
+        }
+        Command::CheckIndependent { base, head } => {
+            check_independent(&repo, base.as_deref(), &head)?;
+        }
         Command::UpdateCore {
             submodule,
             revision,
@@ -139,12 +169,20 @@ fn main() -> Result<()> {
             base,
             head,
             require_new,
+            require_no_fragments,
         } => {
             if let Some(changelog) = changelog {
                 let text = fs::read_to_string(repo.join(changelog))?;
                 check_changelog(&text)?;
             }
-            check_fragments(&repo, &fragments, base.as_deref(), &head, require_new)?;
+            let pending = check_fragments(&repo, &fragments, base.as_deref(), &head, require_new)?;
+            if require_no_fragments && !pending.is_empty() {
+                let paths: Vec<_> = pending.into_iter().map(|fragment| fragment.path).collect();
+                bail!(
+                    "I found fragments that weren't merged into the changelog:\n{}",
+                    paths.join("\n")
+                );
+            }
         }
         Command::Prepare {
             fragments,

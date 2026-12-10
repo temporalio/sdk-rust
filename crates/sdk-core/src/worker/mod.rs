@@ -41,6 +41,7 @@ pub(crate) use activities::{
 
 #[allow(unreachable_pub)] // re-exported in test_help::integ_helpers
 pub use workflow::LEGACY_QUERY_ID;
+pub(crate) use workflow::streams::{self, StreamRuntimes};
 
 use crate::{
     ActivityHeartbeat,
@@ -281,6 +282,23 @@ pub struct WorkerConfig {
     /// List of storage drivers used by lang.
     #[builder(default)]
     pub storage_drivers: HashSet<StorageDriverInfo>,
+
+    /// Stream runtimes keyed by Store name, plus retry settings for Stream calls. A live call with
+    /// no Store name uses the runtime registered under `""`. If no runtime matches, the Workflow
+    /// Task fails.
+    ///
+    /// Register each Store under a single name. Appends to a Stream are ordered per Store name, so
+    /// a Store registered twice could receive appends to one Stream out of order.
+    ///
+    /// Experimental.
+    #[builder(default)]
+    pub stream_runtimes: StreamRuntimes,
+
+    /// True for a replay Worker, which doesn't start any Local Activity. The History that it
+    /// replays can end in a Workflow Task that never completes, and a replay must not run the local
+    /// work of that task.
+    #[builder(skip)]
+    pub(crate) replay_only: bool,
 
     /// If set, the worker won't enforce server payload/memo error limits on outbound completions —
     /// oversized payloads are still warned about, and the server still rejects them. When unset, an

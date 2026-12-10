@@ -18,7 +18,7 @@ jobs:
     steps:
       - name: Mint a Sentinel-only dispatch token from the Relay App
         id: dispatch-token
-        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ vars.SDK_SENTINEL_RELAY_APP_ID }}
           private-key: ${{ secrets.SDK_SENTINEL_RELAY_PRIVATE_KEY }}

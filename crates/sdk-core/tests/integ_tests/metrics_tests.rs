@@ -108,7 +108,6 @@ use tonic::IntoRequest;
 use url::Url;
 
 pub(crate) async fn get_text(endpoint: String) -> String {
-    temporalio_common::telemetry::ensure_default_crypto_provider();
     reqwest::get(endpoint).await.unwrap().text().await.unwrap()
 }
 
@@ -1396,7 +1395,6 @@ async fn docker_metrics_with_prometheus(
     eventually(
         || async {
             // Query Prometheus API for metrics
-            temporalio_common::telemetry::ensure_default_crypto_provider();
             let client = reqwest::Client::new();
             // Match the test's queue here because the shared-namespace worker can also export
             // poller metrics when opted in, and Prometheus can return its series first.
@@ -1989,7 +1987,6 @@ async fn test_prometheus_endpoint_integration() {
     up_down_counter.adds(-2);
 
     let url = format!("http://{addr}/metrics");
-    temporalio_common::telemetry::ensure_default_crypto_provider();
     let response = tokio::time::timeout(Duration::from_secs(10), reqwest::get(&url))
         .await
         .expect("Request timed out")
@@ -2040,7 +2037,6 @@ async fn test_prometheus_metric_format_consistency() {
     activity_histogram.record(Duration::from_millis(150), &attrs);
 
     let url = format!("http://{addr}/metrics");
-    temporalio_common::telemetry::ensure_default_crypto_provider();
     let response = tokio::time::timeout(Duration::from_secs(10), reqwest::get(&url))
         .await
         .expect("Request timed out")
