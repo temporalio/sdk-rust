@@ -90,7 +90,7 @@ async fn store() -> (Arc<MemoryStore>, StreamRuntimes) {
         stream_id: "s".to_string(),
         ..Default::default()
     };
-    store.create_stream(create, "s".to_string()).await.unwrap();
+    store.create_stream(&create, "s").await.unwrap();
     let runtime = Arc::new(StreamRuntime::new(store.clone(), StoreLimits::default()));
     let runtimes = StreamRuntimes::new([(STORE.to_string(), runtime)]).unwrap();
     (store, runtimes)
@@ -326,7 +326,7 @@ async fn appends_keep_their_order_and_replay_with_no_store() {
             stream_id: id.to_string(),
             ..Default::default()
         };
-        store.create_stream(create, id.to_string()).await.unwrap();
+        store.create_stream(&create, id).await.unwrap();
     }
     let runtime = Arc::new(StreamRuntime::new(store.clone(), StoreLimits::default()));
     let runtimes = StreamRuntimes::new([(String::new(), runtime)]).unwrap();
