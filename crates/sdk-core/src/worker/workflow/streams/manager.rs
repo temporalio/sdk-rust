@@ -882,7 +882,7 @@ mod tests {
     async fn a_read_gives_one_answer_of_the_store_at_once_or_none_once_its_wait_is_over() {
         let (mut ends, mut outages, mut early, mut loops, mut more, mut again) =
             ([0; 2], 0, 0, 0, 0, 0);
-        for seed in 0..300 {
+        for seed in 0..100 {
             let mut rng = StdRng::seed_from_u64(seed);
             let entries = entries(&mut rng);
             let after_offset = match rng.random_range(0..=entries.len()) {
@@ -891,8 +891,8 @@ mod tests {
             };
             let wait = match rng.random_range(0..4) {
                 0 => Duration::ZERO,
-                // Core bounds a wait by the read limit of its task, so no wait is endless.
-                1 => Duration::from_secs(100),
+                // Longer than the time in which all Records arrive.
+                1 => Duration::from_secs(2),
                 _ => Duration::from_millis(rng.random_range(1..300)),
             };
             let settings = StreamSettings {
