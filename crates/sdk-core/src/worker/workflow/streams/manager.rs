@@ -93,25 +93,37 @@ pub(crate) enum Outcome {
 
 type Sink = Arc<dyn Fn(String, StreamResolution) + Send + Sync>;
 
-/// Maps run id to the run's running calls, which are keyed by call id.
-type Tasks = Arc<Mutex<HashMap<String, HashMap<u64, Task>>>>;
-
-struct Task {
-    abort: AbortHandle,
-    /// The failure of the last failed try. It stays set until the call ends, so a retry still in
-    /// flight at the heartbeat fails the Workflow Task too.
-    outage: Option<String>,
-}
-
 /// Runs a Worker's Store calls on the Worker's tokio runtime, so a slow Store never blocks the
-/// thread that drives the runs. Dropping it stops every call.
+/// thread that drives the runs. Each run tracks its own calls in a [`RunCalls`].
 pub(crate) struct StreamManager {
     runtimes: StreamRuntimes,
     handle: Handle,
     sink: Sink,
-    tasks: Tasks,
     /// The free request slots of each Store, keyed by Store name.
     slots: HashMap<String, Arc<Semaphore>>,
+}
+
+/// The running Store calls of one run, keyed by call id. Dropping it stops them.
+#[derive(Default)]
+pub(crate) struct RunCalls {
+    calls: HashMap<u64, Running>,
+}
+
+struct Running {
+    abort: AbortHandle,
+    state: Arc<Mutex<CallState>>,
+}
+
+/// What a call shares with its run. Each call has its own lock, which only the call and its run
+/// take.
+#[derive(Default)]
+struct CallState {
+    /// The failure of the last failed try. It stays set until the call ends, so a retry still in
+    /// flight at the heartbeat fails the Workflow Task too.
+    outage: Option<String>,
+    /// Set when the call hands over its result or the run cancels it, whichever is first. So a
+    /// cancelled call delivers no result.
+    ended: bool,
 }
 
 impl StreamManager {
@@ -133,56 +145,11 @@ impl StreamManager {
             runtimes,
             handle,
             sink: Arc::new(sink),
-            tasks: Default::default(),
             slots,
         }
     }
 
-    /// Starts calls of the run `run_id`.
-    pub(crate) fn dispatch(&self, run_id: &str, calls: Vec<Call>) {
-        // Hold the lock across each spawn. A call that finishes immediately removes its entry, so
-        // the entry must exist first.
-        let mut tasks = self.tasks.lock();
-        for call in calls {
-            let call_id = call.call_id;
-            let abort = self.spawn(run_id, call);
-            let run = tasks.entry(run_id.to_string()).or_default();
-            run.insert(
-                call_id,
-                Task {
-                    abort,
-                    outage: None,
-                },
-            );
-        }
-    }
-
-    /// Stops every call of the run. The run ignores any result a call already sent.
-    pub(crate) fn cancel_run(&self, run_id: &str) {
-        if let Some(run) = self.tasks.lock().remove(run_id) {
-            for task in run.into_values() {
-                task.abort.abort();
-            }
-        }
-    }
-
-    /// The failure of the run's call that is waiting to retry after an outage, if any. If several
-    /// are, it's the one with the lowest call id, so the message doesn't depend on map order.
-    pub(crate) fn outage(&self, run_id: &str) -> Option<String> {
-        let tasks = self.tasks.lock();
-        let run = tasks.get(run_id)?;
-        // A tokio task that finished but is still in the map produced no result, as after a panic.
-        run.iter()
-            .filter(|(_, task)| task.outage.is_some() || task.abort.is_finished())
-            .min_by_key(|(call_id, _)| *call_id)
-            .map(|(_, task)| {
-                task.outage.clone().unwrap_or_else(|| {
-                    "StreamStoreUnavailable: A Stream Store task ended without a result".to_string()
-                })
-            })
-    }
-
-    fn spawn(&self, run_id: &str, call: Call) -> AbortHandle {
+    fn spawn(&self, run_id: &str, call: Call) -> Running {
         let Call {
             call_id,
             seq,
@@ -198,18 +165,18 @@ impl StreamManager {
             .expect("The run starts no call on a Store with no runtime");
         let settings = self.runtimes.settings(&store);
         let slots = self.slots[&store].clone();
+        let state = Arc::new(Mutex::new(CallState::default()));
         let note = Note {
-            tasks: self.tasks.clone(),
-            run_id: run_id.to_string(),
-            call_id,
+            state: state.clone(),
             what: format!("append of Stream \"{stream_id}\" on Store \"{store}\""),
         };
         let sink = self.sink.clone();
+        let run_id = run_id.to_string();
         let task = self.handle.spawn(async move {
             let outcome = run(&runtime, op, settings, &slots, &note).await;
             if note.end() {
                 sink(
-                    note.run_id,
+                    run_id,
                     StreamResolution {
                         call_id,
                         seq,
@@ -218,17 +185,55 @@ impl StreamManager {
                 );
             }
         });
-        task.abort_handle()
+        Running {
+            abort: task.abort_handle(),
+            state,
+        }
     }
 }
 
-impl Drop for StreamManager {
-    fn drop(&mut self) {
-        for run in self.tasks.lock().drain() {
-            for task in run.1.into_values() {
-                task.abort.abort();
-            }
+impl RunCalls {
+    /// Starts calls of the run `run_id`.
+    pub(crate) fn dispatch(&mut self, manager: &StreamManager, run_id: &str, calls: Vec<Call>) {
+        self.calls.retain(|_, call| !call.state.lock().ended);
+        for call in calls {
+            let call_id = call.call_id;
+            self.calls.insert(call_id, manager.spawn(run_id, call));
         }
+    }
+
+    /// Stops every call. The run ignores any result a call already sent.
+    pub(crate) fn cancel(&mut self) {
+        for (_, call) in self.calls.drain() {
+            call.state.lock().ended = true;
+            call.abort.abort();
+        }
+    }
+
+    /// The failure of the call that is waiting to retry after an outage, if any. If several are,
+    /// it's the one with the lowest call id, so the message doesn't depend on map order.
+    pub(crate) fn outage(&self) -> Option<String> {
+        self.calls
+            .iter()
+            .filter_map(|(call_id, call)| {
+                let state = call.state.lock();
+                // A tokio task that finished without ending the call produced no result, as after
+                // a panic.
+                let failed = state.outage.is_some() || call.abort.is_finished();
+                (!state.ended && failed).then(|| (*call_id, state.outage.clone()))
+            })
+            .min_by_key(|(call_id, _)| *call_id)
+            .map(|(_, outage)| {
+                outage.unwrap_or_else(|| {
+                    "StreamStoreUnavailable: A Stream Store task ended without a result".to_string()
+                })
+            })
+    }
+}
+
+impl Drop for RunCalls {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 
@@ -296,42 +301,25 @@ where
     }
 }
 
-/// A call's handle to its own entry in the manager.
+/// A call's handle to the state it shares with its run.
 struct Note {
-    tasks: Tasks,
-    run_id: String,
-    call_id: u64,
+    state: Arc<Mutex<CallState>>,
     what: String,
 }
 
 impl Note {
     /// Records a try's failure while the call is waiting to retry.
     fn set(&self, error: &dyn fmt::Display) {
-        let mut tasks = self.tasks.lock();
-        let task = tasks
-            .get_mut(&self.run_id)
-            .and_then(|run| run.get_mut(&self.call_id));
-        if let Some(task) = task {
-            task.outage = Some(format!(
-                "StreamStoreUnavailable: {}: {}",
-                self.what,
-                cut(error.to_string())
-            ));
-        }
+        self.state.lock().outage = Some(format!(
+            "StreamStoreUnavailable: {}: {}",
+            self.what,
+            cut(error.to_string())
+        ));
     }
 
-    /// Removes the call's entry from the manager. Returns false if the run's calls were cancelled,
-    /// so the call delivers no result.
+    /// Ends the call. Returns false if the run cancelled it, so the call delivers no result.
     fn end(&self) -> bool {
-        let mut tasks = self.tasks.lock();
-        let Some(run) = tasks.get_mut(&self.run_id) else {
-            return false;
-        };
-        let ended = run.remove(&self.call_id).is_some();
-        if run.is_empty() {
-            tasks.remove(&self.run_id);
-        }
-        ended
+        !std::mem::replace(&mut self.state.lock().ended, true)
     }
 }
 
@@ -477,12 +465,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_try_with_no_answer_is_an_outage() {
         let (store, manager, mut results) = manager().await;
+        let mut run_r = RunCalls::default();
         store.hold(StoreOp::Append);
-        manager.dispatch("r", vec![append(1)]);
+        run_r.dispatch(&manager, "r", vec![append(1)]);
         tokio::time::sleep(Duration::from_millis(5010)).await;
         let outage = "StreamStoreUnavailable: append of Stream \"s\" on Store \"mem\": \
                       stream_store_unavailable: The Store gave no answer in 5s";
-        assert_eq!(manager.outage("r").as_deref(), Some(outage));
+        assert_eq!(run_r.outage().as_deref(), Some(outage));
         store.release();
         let (run_id, resolution) = results.recv().await.unwrap();
         assert_eq!(run_id, "r");
@@ -490,7 +479,7 @@ mod tests {
             resolution.outcome,
             Outcome::Append(stream_append_result::Result::Appended(_))
         ));
-        assert_eq!(manager.outage("r"), None);
+        assert_eq!(run_r.outage(), None);
         let tries = store.requests();
         assert!(tries.len() >= 2, "{tries:?}");
         assert!(tries.windows(2).all(|pair| pair[0] == pair[1]));
@@ -503,11 +492,12 @@ mod tests {
             ..Default::default()
         };
         let (store, manager, mut results) = manager_with(settings).await;
+        let mut run_r = RunCalls::default();
         store.hold(StoreOp::Append);
-        manager.dispatch("r", vec![append(1), append(2)]);
+        run_r.dispatch(&manager, "r", vec![append(1), append(2)]);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(store.requests().len(), 1);
-        assert_eq!(manager.outage("r"), None);
+        assert_eq!(run_r.outage(), None);
         store.release();
         let mut ended = vec![];
         for _ in 0..2 {
@@ -555,13 +545,18 @@ mod tests {
         let (tx, mut results) = mpsc::unbounded_channel();
         let sink = move |run_id, resolution| tx.send((run_id, resolution)).unwrap();
         let manager = StreamManager::new(runtimes, Handle::current(), sink);
+        let mut run_r = RunCalls::default();
         stores[0].hold(StoreOp::Append);
         let on = |call_id, store: &str| {
             let mut call = append(call_id);
             call.store = store.to_string();
             call
         };
-        manager.dispatch("r", vec![on(1, "slow"), on(2, "slow"), on(3, "fast")]);
+        run_r.dispatch(
+            &manager,
+            "r",
+            vec![on(1, "slow"), on(2, "slow"), on(3, "fast")],
+        );
         let (_, resolution) = results.recv().await.unwrap();
         assert_eq!(resolution.call_id, 3);
         assert_eq!(stores[0].requests().len(), 1);
@@ -581,10 +576,11 @@ mod tests {
             ..Default::default()
         };
         let (store, manager, mut results) = manager_with(settings).await;
+        let mut run_r = RunCalls::default();
         let down = AnyError::store_unavailable("The Store is down");
         store.fail(StoreOp::Append, down, 1);
         let dispatched = tokio::time::Instant::now();
-        manager.dispatch("r", vec![append(1), append(2)]);
+        run_r.dispatch(&manager, "r", vec![append(1), append(2)]);
         let (_, first) = results.recv().await.unwrap();
         assert_eq!(first.call_id, 2);
         // Call 2 doesn't wait for the retry wait of call 1, so no paused time has passed.
@@ -600,12 +596,14 @@ mod tests {
             ..Default::default()
         };
         let (store, manager, mut results) = manager_with(settings).await;
+        let mut run_a = RunCalls::default();
+        let mut run_b = RunCalls::default();
         store.hold(StoreOp::Append);
-        manager.dispatch("a", vec![append(1)]);
-        manager.dispatch("b", vec![append(2)]);
+        run_a.dispatch(&manager, "a", vec![append(1)]);
+        run_b.dispatch(&manager, "b", vec![append(2)]);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(store.requests().len(), 1);
-        manager.cancel_run("a");
+        run_a.cancel();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(store.requests().len(), 2);
         store.release();
@@ -618,13 +616,15 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_cancel_stops_the_calls_of_a_run_and_their_outage() {
         let (store, manager, mut results) = manager().await;
+        let mut run_a = RunCalls::default();
+        let mut run_b = RunCalls::default();
         let down = || AnyError::store_unavailable("The Store is down");
         store.fail(StoreOp::Append, down(), usize::MAX);
-        manager.dispatch("a", vec![append(1), append(2), append(3)]);
-        manager.dispatch("b", vec![append(4)]);
+        run_a.dispatch(&manager, "a", vec![append(1), append(2), append(3)]);
+        run_b.dispatch(&manager, "b", vec![append(4)]);
         tokio::time::sleep(Duration::from_millis(10)).await;
-        assert!(manager.outage("a").is_some());
-        manager.cancel_run("a");
+        assert!(run_a.outage().is_some());
+        run_a.cancel();
         let tries_of_a = || {
             let requests = store.requests().into_iter();
             requests
@@ -634,8 +634,8 @@ mod tests {
         let tries = tries_of_a();
         tokio::time::sleep(Duration::from_secs(10)).await;
         assert_eq!(tries_of_a(), tries);
-        assert_eq!(manager.outage("a"), None);
-        assert!(manager.outage("b").is_some());
+        assert_eq!(run_a.outage(), None);
+        assert!(run_b.outage().is_some());
         store.fail(StoreOp::Append, down(), 0);
         let (run_id, resolution) = results.recv().await.unwrap();
         assert_eq!((run_id.as_str(), resolution.call_id), ("b", 4));

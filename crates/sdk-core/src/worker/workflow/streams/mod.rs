@@ -10,7 +10,7 @@ pub(super) mod marker;
 
 pub(in crate::worker::workflow) use calls::{StreamJob, WorkflowStreamState};
 pub(in crate::worker::workflow) use manager::Call as StreamCall;
-pub(crate) use manager::{StreamManager, StreamResolution};
+pub(crate) use manager::{RunCalls, StreamManager, StreamResolution};
 pub(crate) use marker::{PeekedMarker, is_stream_marker, marker_details, peeked_marker};
 
 use crate::{
@@ -326,10 +326,11 @@ impl Streams {
     }
 }
 
-/// A Worker's Stream manager, scoped to one run.
+/// A Worker's Stream manager, scoped to one run, and the run's Store calls.
 pub(super) struct RunStreams {
     streams: Arc<Streams>,
     run_id: String,
+    calls: RunCalls,
 }
 
 impl RunStreams {
@@ -337,23 +338,25 @@ impl RunStreams {
         Self {
             streams,
             run_id: basics.run_id.clone(),
+            calls: RunCalls::default(),
         }
     }
 
-    pub(super) fn dispatch(&self, calls: Vec<StreamCall>) {
+    pub(super) fn dispatch(&mut self, calls: Vec<StreamCall>) {
         if !calls.is_empty() {
-            self.streams.manager.dispatch(&self.run_id, calls);
+            self.calls
+                .dispatch(&self.streams.manager, &self.run_id, calls);
         }
     }
 
     /// Stops the run's Store calls. The run's machines keep their state.
-    pub(super) fn cancel(&self) {
-        self.streams.manager.cancel_run(&self.run_id);
+    pub(super) fn cancel(&mut self) {
+        self.calls.cancel();
     }
 
     /// The failure of the run's call that is waiting to retry after an outage, if any.
     pub(super) fn outage(&self) -> Option<String> {
-        self.streams.manager.outage(&self.run_id)
+        self.calls.outage()
     }
 
     /// Sends the run a heartbeat timeout at `deadline`. Used for the timer when the Worker has no
