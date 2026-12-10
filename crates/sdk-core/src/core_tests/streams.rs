@@ -985,15 +985,15 @@ async fn a_completion_that_fails_at_the_heartbeat_starts_no_store_call() {
         };
         wc.stream_runtimes = wc.stream_runtimes.clone().with_settings(settings).unwrap();
     });
-    let run = start(history(Duration::from_secs(1)), opts);
+    let run = start(history(Duration::from_millis(200)), opts);
     let init = run.worker.poll_workflow_activation().await.unwrap();
     respond(&run.worker, &init, |_| vec![append(1, "c"), append(2, "a")]).await;
     let resolved = run.worker.poll_workflow_activation().await.unwrap();
     assert!(resolves_append(&resolved, 1), "{resolved:?}");
-    // After this wait the Store has 1 request of append 1 and 18 of append 2. Each try of append 2
-    // takes its full 50 ms deadline, so more than 800 ms have passed, and the heartbeat of the 1 s
-    // Workflow Task is due.
-    store.wait_until(|store| store.requests().len() >= 19).await;
+    // After this wait the Store has 1 request of append 1 and 4 of append 2. Three tries of append
+    // 2 took their full 50 ms deadline, with waits of at least 8, 16 and 16 ms after them, so more
+    // than 160 ms have passed, and the heartbeat of the 200 ms Workflow Task is due.
+    store.wait_until(|store| store.requests().len() >= 5).await;
     respond(&run.worker, &resolved, |_| vec![append(3, "b")]).await;
     let driven = tokio::time::timeout(Duration::from_secs(30), run.drive(|_| vec![])).await;
     assert!(driven.expect("The run was never evicted").is_empty());
@@ -1126,13 +1126,13 @@ async fn a_panicked_waiting_read_fails_its_task_at_the_read_limit_while_lang_hol
     worker.complete_activity_task(finished).await.unwrap();
     // Lang holds the activation of the Local Activity's result past the read limit, which comes
     // 200 ms after the calls start. Append 1 waits at least 8 ms before its second try and 16 ms
-    // before each later one, so its 30th try comes after the limit.
+    // before each later one, so its 15th try comes after the limit.
     let out = worker.poll_workflow_activation().await.unwrap();
     assert!(
         matches!(out.jobs[0].variant, Some(Job::ResolveActivity(_))),
         "{out:?}"
     );
-    store.wait_until(|store| store.appends().len() >= 30).await;
+    store.wait_until(|store| store.appends().len() >= 15).await;
     let completion = WorkflowActivationCompletion::from_cmds(out.run_id.clone(), vec![]);
     let _ = worker.complete_workflow_activation(completion).await;
     let drive = run.drive(|_| vec![]);

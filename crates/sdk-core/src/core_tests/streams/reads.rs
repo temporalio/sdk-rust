@@ -295,8 +295,9 @@ async fn a_read_that_the_read_time_cuts_keeps_the_order_of_the_inputs(
     let store = store(&["a", "s"]).await;
     // The Store holds the read, so only the read time ends it.
     store.hold(Op::Read);
-    // Wide enough that the Local Activity reliably finishes first in the second case.
-    let read_time = Duration::from_secs(2);
+    // Wide enough that the Local Activity reliably finishes first in the second case, and that
+    // the first activation is outstanding when it ends in the first case.
+    let read_time = Duration::from_millis(500);
     let mut opts = StartOpts::new(&store);
     opts.configure = Box::new(move |wc| {
         set_read_time(wc, Some(read_time));
@@ -640,7 +641,7 @@ async fn a_read_outage_at_the_read_limit_fails_the_task() {
 }
 
 // A read outage also fails the Workflow Task at its heartbeat, due at 80 % of the Workflow Task
-// timeout (1.6 s here), while a Local Activity that never completes holds the task open. Read 1
+// timeout (800 ms here), while a Local Activity that never completes holds the task open. Read 1
 // has no wait, so the read limit doesn't end it, and the Store holds its first try past that limit
 // so the outage check there finds no failed try. Every later try fails. The read limit stops the
 // call of read 2, which waits, so the Store sees when the limit is past.
@@ -650,7 +651,7 @@ async fn a_read_outage_at_the_heartbeat_fails_the_task() {
     store.hold(Op::Read);
     let mut opts = StartOpts::new(&store);
     opts.fails = 1;
-    let run = start(history(Duration::from_secs(2)), opts);
+    let run = start(history(Duration::from_secs(1)), opts);
     let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
         match &activation.jobs[0].variant {
             Some(Job::InitializeWorkflow(_)) => vec![
@@ -700,7 +701,7 @@ async fn a_completion_that_fails_at_a_read_outage_starts_no_store_call() {
     let mut opts = StartOpts::new(&store);
     opts.fails = 1;
     opts.configure = Box::new(fast_tries);
-    let run = start(history(Duration::from_secs(2)), opts);
+    let run = start(history(Duration::from_secs(1)), opts);
     let init = run.worker.poll_workflow_activation().await.unwrap();
     let first: Workflow = |_| {
         let waits = read(2, "w", &[], Duration::from_secs(60));
@@ -718,11 +719,11 @@ async fn a_completion_that_fails_at_a_read_outage_starts_no_store_call() {
     let down = StreamError::store_unavailable("The Store is down");
     store.fail(Op::Read, down, usize::MAX);
     store.release();
-    // The heartbeat is due 1.6 s into the Workflow Task. The read limit came at 250 ms, and read 1
-    // waits at least 8 ms before its second try and 16 ms before each later one, so its 120th try
+    // The heartbeat is due 800 ms into the Workflow Task. The read limit came at 250 ms, and read 1
+    // waits at least 8 ms before its second try and 16 ms before each later one, so its 51st try
     // comes after the heartbeat.
     store
-        .wait_until(|store| store.reads().len() >= 2 + 120)
+        .wait_until(|store| store.reads().len() >= 2 + 51)
         .await;
     respond(&run.worker, &resolved, |_| vec![append(3, "b")]).await;
     let driven = tokio::time::timeout(Duration::from_secs(10), run.drive(|_| vec![])).await;
@@ -1954,7 +1955,7 @@ async fn a_replay_goes_on_after_a_task_with_no_job_before_the_next_part(#[case] 
         }
         Some(next_task(t))
     }));
-    let run = start(history(Duration::from_secs(1)), opts);
+    let run = start(history(Duration::from_millis(200)), opts);
     let mut workflow = reads_and_upserts();
     loop {
         let activation = run.worker.poll_workflow_activation().await.unwrap();
@@ -2858,8 +2859,10 @@ async fn a_read_outage_after_a_cut_page_fails_the_task_and_forces_no_task() {
     store.pass(Op::Read, 1);
     let mut opts = StartOpts::new(&store);
     opts.fails = 1;
-    opts.configure =
-        Box::new(|wc| change_settings(wc, |s| s.try_deadline = Duration::from_secs(1)));
+    opts.configure = Box::new(|wc| {
+        change_settings(wc, |s| s.try_deadline = Duration::from_secs(1));
+        wc.stream_runtimes.read_bounds.read_check_deadline = Duration::from_millis(200);
+    });
     let run = start(history(Duration::from_secs(60)), opts);
     let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
         if let Some(Job::InitializeWorkflow(_)) = &activation.jobs[0].variant {
@@ -2901,7 +2904,7 @@ async fn a_read_outage_after_a_cut_page_fails_the_task_and_forces_no_task() {
     // (`read_check_deadline`).
     let expected = format!(
         "StreamStoreUnavailable: read of Stream \"s\" on Store \"{STORE}\": \
-         stream_store_unavailable: The Store gave no answer in 1s"
+         stream_store_unavailable: The Store gave no answer in 200ms"
     );
     assert_eq!(*message, expected, "{outcome}");
     run.worker.drain_pollers_and_shutdown_ref().await;
@@ -3350,22 +3353,22 @@ async fn workflow_reads_respect_the_hard_record_byte_limit(#[values(0, 1)] over:
 // Workflow code issues in reply can't start then, so the completion must ask for the next Workflow
 // Task, which delivers the read's page.
 //
-// Nothing outside the run sees the heartbeat fire. Local Activity 2 times out 1 s into the
-// Workflow Task, after the heartbeat at 800 ms, and Core then sends lang a cancel for it. So lang
+// Nothing outside the run sees the heartbeat fire. Local Activity 2 times out 500 ms into the
+// Workflow Task, after the heartbeat at 400 ms, and Core then sends lang a cancel for it. So lang
 // holds the activation until that cancel comes.
 #[tokio::test]
 async fn a_read_issued_after_a_heartbeat_gets_its_page_in_the_next_task() {
     let store = store(&["s"]).await;
     fill(&store, "s", 1).await;
     let started = Instant::now();
-    let run = start(history(Duration::from_secs(1)), StartOpts::new(&store));
+    let run = start(history(Duration::from_millis(500)), StartOpts::new(&store));
     let worker = &run.worker;
     let init = worker.poll_workflow_activation().await.unwrap();
     respond(worker, &init, |_| {
         let Command::ScheduleLocalActivity(mut timing_out) = local_activity(2) else {
             unreachable!("The helper schedules a Local Activity");
         };
-        timing_out.start_to_close_timeout = Some(Duration::from_secs(1).try_into().unwrap());
+        timing_out.start_to_close_timeout = Some(Duration::from_millis(500).try_into().unwrap());
         timing_out.retry_policy = Some(RetryPolicy {
             maximum_attempts: 1,
             ..Default::default()
@@ -3387,8 +3390,8 @@ async fn a_read_issued_after_a_heartbeat_gets_its_page_in_the_next_task() {
     };
     worker.complete_activity_task(finished).await.unwrap();
     let resolved = worker.poll_workflow_activation().await.unwrap();
-    // The heartbeat is due 800 ms into the Workflow Task.
-    let heartbeat = started + Duration::from_millis(800);
+    // The heartbeat is due 400 ms into the Workflow Task.
+    let heartbeat = started + Duration::from_millis(400);
     assert!(
         Instant::now() < heartbeat,
         "The heartbeat came before the activation"
