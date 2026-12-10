@@ -81,7 +81,7 @@ const REPLAY_READ_RUNS: usize = 4;
 
 /// The share of the time left before a deadline that a read waits for, leaving room for the answer
 /// of a Store that answers at the end of the wait.
-pub(in crate::worker::workflow) const READ_WAIT_SHARE: f32 = 0.9;
+const READ_WAIT_SHARE: f32 = 0.9;
 
 // A read limit still in the input queue when its run is replaced must not end the read time of the
 // replacement, so each limit has an id.

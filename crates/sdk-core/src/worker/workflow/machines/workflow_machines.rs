@@ -45,8 +45,8 @@ use crate::{
             },
             nondeterminism,
             streams::{
-                PeekedMarker, READ_WAIT_SHARE, ReplayReads, StreamCall, StreamJob, TaskState,
-                WorkflowStreamState, WorkflowTask, peeked_marker,
+                PeekedMarker, ReplayReads, StreamCall, StreamJob, TaskState, WorkflowStreamState,
+                WorkflowTask, peeked_marker,
             },
         },
     },
@@ -562,11 +562,9 @@ impl WorkflowMachines {
         self.streams.outstanding(false)
     }
 
-    /// `time_left` is the read time left, which caps the wait of each read about to start.
-    pub(crate) fn drain_store_calls(&mut self, time_left: Duration) -> Vec<StreamCall> {
-        self.streams
-            .limit_read_waits(time_left.mul_f32(READ_WAIT_SHARE));
-        self.streams.take_calls()
+    /// `read_time_left` is the read time the Workflow Task has left.
+    pub(crate) fn drain_store_calls(&mut self, read_time_left: Duration) -> Vec<StreamCall> {
+        self.streams.take_calls(read_time_left)
     }
 
     /// Whether a command ended the Workflow or the run abandoned its Stream work, so the run's
@@ -765,9 +763,7 @@ impl WorkflowMachines {
         // Like a Local Activity marker, the Stream marker commands go before the commands
         // Workflow code issues in this activation, because a command that ends the Workflow must
         // be the last one.
-        let appends = self.streams.take_marker().map(PeekedMarker::Append);
-        let reads = self.streams.take_read_marker().map(PeekedMarker::Read);
-        for data in appends.into_iter().chain(reads) {
+        for data in self.streams.take_markers() {
             self.add_cmd_to_wf_task(
                 stream_marker(data),
                 Default::default(),

@@ -83,8 +83,8 @@
 //! budget, is renumbered when the next task opens, ahead of anything that arrives in that task.
 
 use super::{
-    DEFAULT_PAGE_BYTES, DEFAULT_PAGE_RECORDS, MAX_READ_MARKER_BYTES, MarkerReads, StreamRuntimes,
-    TaskState, WorkflowTask,
+    DEFAULT_PAGE_BYTES, DEFAULT_PAGE_RECORDS, MAX_READ_MARKER_BYTES, MarkerReads, READ_WAIT_SHARE,
+    StreamRuntimes, TaskState, WorkflowTask,
     manager::{Call, LastTry, Op, Outcome, ReadCall, StreamResolution},
     marker::PeekedMarker,
     read::{After, ReadDone, read_job},
@@ -1003,16 +1003,14 @@ impl WorkflowStreamState {
         self.replay.ready.keys().next().map(|(at, _)| *at)
     }
 
-    /// Takes the append marker for the live results delivered by the last [`Self::take_jobs`], if
-    /// any.
-    pub(crate) fn take_marker(&mut self) -> Option<StreamAppendMarkerData> {
-        (!self.marker.appends.is_empty()).then(|| mem::take(&mut self.marker))
-    }
-
-    /// Takes the read marker for the live results delivered by the last [`Self::take_jobs`], if
-    /// any.
-    pub(crate) fn take_read_marker(&mut self) -> Option<StreamReadMarkerData> {
-        (!self.read_marker.reads.is_empty()).then(|| mem::take(&mut self.read_marker))
+    /// Takes the markers for the results the last [`Self::take_jobs`] delivered: one for its append
+    /// results, then one for its read results, each only if it delivered any.
+    pub(crate) fn take_markers(&mut self) -> impl Iterator<Item = PeekedMarker> + use<> {
+        let appends = (!self.marker.appends.is_empty())
+            .then(|| PeekedMarker::Append(mem::take(&mut self.marker)));
+        let reads = (!self.read_marker.reads.is_empty())
+            .then(|| PeekedMarker::Read(mem::take(&mut self.read_marker)));
+        appends.into_iter().chain(reads)
     }
 
     /// Returns the marker with no results that a Workflow Task completion needs when the task has
@@ -1051,9 +1049,14 @@ impl WorkflowStreamState {
         Some(marker)
     }
 
-    /// Caps the wait of each read about to start at `max_wait`, a share of the read time left, so
-    /// the Store answers before the read time ends.
-    pub(crate) fn limit_read_waits(&mut self, max_wait: Duration) {
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// Takes the calls to start. Each read waits for at most a share of `read_time_left`, the read
+    /// time the Workflow Task has left, so the Store answers before the read time ends.
+    pub(crate) fn take_calls(&mut self, read_time_left: Duration) -> Vec<Call> {
+        let max_wait = read_time_left.mul_f32(READ_WAIT_SHARE);
         for call in &mut self.calls {
             let Op::Read(read_call) = &mut call.op else {
                 continue;
@@ -1063,13 +1066,6 @@ impl WorkflowStreamState {
                 read.sent_wait = read_call.wait;
             }
         }
-    }
-
-    pub(crate) fn is_stopped(&self) -> bool {
-        self.stopped
-    }
-
-    pub(crate) fn take_calls(&mut self) -> Vec<Call> {
         mem::take(&mut self.calls)
     }
 
@@ -1422,7 +1418,7 @@ mod tests {
     fn started(calls: &mut WorkflowStreamState) -> Vec<String> {
         let mut running = RUNNING.take();
         let mut started: Vec<String> = calls
-            .take_calls()
+            .take_calls(Duration::MAX)
             .into_iter()
             .map(|call| match call.op {
                 Op::Append(append, _) => format!("append {} of {}", call.seq, append.stream_id),
@@ -1569,9 +1565,10 @@ mod tests {
             jobs(&mut live, 0),
             ["read 1 of 1 at 0", "append 1 at 1", "read 2 of 0 at 2"]
         );
-        let entries: Vec<(u32, u32)> = live
-            .take_read_marker()
-            .unwrap()
+        let Some(PeekedMarker::Read(marker)) = live.take_markers().last() else {
+            panic!("The activation has a read marker");
+        };
+        let entries: Vec<(u32, u32)> = marker
             .reads
             .iter()
             .map(|entry| (entry.seq, entry.activation_sub_index))
@@ -1750,7 +1747,7 @@ mod tests {
         };
         let mut live = calls_with(&["", "mem"], 3);
         live.read(nameless(), false).unwrap();
-        let taken = live.take_calls();
+        let taken = live.take_calls(Duration::MAX);
         let [Call { store, .. }] = taken.as_slice() else {
             panic!("Expected one read, got {taken:?}");
         };
@@ -1780,7 +1777,7 @@ mod tests {
         replay.read(read(1, "s", b""), true).unwrap();
         replay.peeked(recorded("mem"), vec![]).unwrap();
         assert_eq!(jobs(&mut replay, 0), ["read 1 failed at 0"]);
-        assert!(replay.take_calls().is_empty());
+        assert!(replay.take_calls(Duration::MAX).is_empty());
         let mut replay = calls(9);
         replay.read(nameless(), true).unwrap();
         assert!(matches!(
@@ -1858,7 +1855,9 @@ mod tests {
             answer_read(&mut live, seq, failed, seq - 1);
         }
         let delivered = live.take_jobs(0).len();
-        let marker = live.take_read_marker().unwrap();
+        let Some(PeekedMarker::Read(marker)) = live.take_markers().last() else {
+            panic!("The activation has a read marker");
+        };
         let json = &marker_details(&marker)["data"].payloads[0].data;
         assert!(json.len() <= MAX_READ_MARKER_BYTES, "{}", json.len());
         assert!(delivered < 300, "{delivered}");
