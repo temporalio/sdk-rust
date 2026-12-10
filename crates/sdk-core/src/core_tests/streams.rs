@@ -380,8 +380,6 @@ fn add_stream_marker(t: &mut TestHistoryBuilder, completed: i64, data: &StreamAp
     });
 }
 
-/// Adds the marker written when the first Workflow Task completes at event `completed` with an
-/// append still in flight.
 /// Adds the marker with no results written when a Workflow Task completes at event `completed`
 /// while an append is still in flight.
 fn add_completion_marker(t: &mut TestHistoryBuilder, completed: i64) {
@@ -546,16 +544,12 @@ impl Run {
     }
 }
 
+/// Returns the command for append `seq` to Stream `id` in [`STORE`], with a single Record whose
+/// body is the seq.
 fn append(seq: u32, id: &str) -> Command {
-    append_to(seq, id, STORE)
-}
-
-/// Returns the command for append `seq` to Stream `id` in Store `store`, with a single Record
-/// whose body is the seq.
-fn append_to(seq: u32, id: &str, store: &str) -> Command {
     let stream = StreamRef {
         id: id.to_string(),
-        store: store.to_string(),
+        store: STORE.to_string(),
     };
     AppendToStream {
         seq,

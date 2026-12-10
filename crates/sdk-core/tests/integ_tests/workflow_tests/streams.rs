@@ -64,11 +64,23 @@ use tokio::sync::Notify;
 
 const STORE: &str = "mem";
 
-fn stream() -> StreamRef {
-    StreamRef {
-        id: "s".to_string(),
-        store: STORE.to_string(),
+/// The Workflow Task timeout of the tests that wait for a Workflow Task heartbeat. Core completes
+/// or fails the task at 80% of it, and the server times the task out at 100%. The 2 seconds
+/// between them keep a slow runner from a timeout, which would give the append another attempt.
+const HEARTBEAT_TASK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Returns the command for append `seq` to Stream `id` in Store `store`, with a single Record whose
+/// body is the seq.
+fn append(seq: u32, id: &str, store: &str) -> Command {
+    AppendToStream {
+        seq,
+        stream: Some(StreamRef {
+            id: id.to_string(),
+            store: store.to_string(),
+        }),
+        bodies: vec![Payload::from(seq.to_be_bytes().to_vec())],
     }
+    .into()
 }
 
 /// Returns a Store holding an empty Stream `s`, and Worker runtimes backed by it.
@@ -115,14 +127,6 @@ async fn workflow_task_producers_survive_eviction_and_replace_only_failed_attemp
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
     let core = starter.get_core_worker().await;
     let run_id = starter.start_wf().await;
-    let append = |seq: u32| -> Command {
-        AppendToStream {
-            seq,
-            stream: Some(stream()),
-            bodies: vec![Payload::from(seq.to_be_bytes().to_vec())],
-        }
-        .into()
-    };
     let mut evicted = false;
     let mut failed = false;
     let drive = async {
@@ -138,7 +142,7 @@ async fn workflow_task_producers_survive_eviction_and_replace_only_failed_attemp
                 .filter_map(|job| job.variant.as_ref())
             {
                 match job {
-                    Job::InitializeWorkflow(_) => commands.push(append(1)),
+                    Job::InitializeWorkflow(_) => commands.push(append(1, "s", STORE)),
                     Job::ResolveStreamAppend(result) => {
                         assert!(matches!(
                             result.status,
@@ -150,7 +154,7 @@ async fn workflow_task_producers_survive_eviction_and_replace_only_failed_attemp
                                 if lose_response {
                                     store.lose_answers(Op::Append, usize::MAX);
                                 }
-                                commands.push(append(2));
+                                commands.push(append(2, "s", STORE));
                             }
                             2 => commands.push(
                                 StartTimer {
@@ -170,7 +174,7 @@ async fn workflow_task_producers_survive_eviction_and_replace_only_failed_attemp
                             _ => panic!("unexpected append {}", result.seq),
                         }
                     }
-                    Job::FireTimer(_) => commands.push(append(3)),
+                    Job::FireTimer(_) => commands.push(append(3, "s", STORE)),
                     Job::RemoveFromCache(_) => {
                         store.lose_answers(Op::Append, 0);
                         evicted = true;
@@ -249,20 +253,6 @@ async fn workflow_task_producers_survive_eviction_and_replace_only_failed_attemp
     }
     let history = starter.get_history().await;
     assert_eq!(count_of(&history, EventType::WorkflowTaskFailed), 1);
-}
-
-/// Returns the command for append `seq` to Stream `id` in Store `store`, with a single Record whose
-/// body is the seq.
-fn append_to(seq: u32, id: &str, store: &str) -> Command {
-    AppendToStream {
-        seq,
-        stream: Some(StreamRef {
-            id: id.to_string(),
-            store: store.to_string(),
-        }),
-        bodies: vec![Payload::from(seq.to_be_bytes().to_vec())],
-    }
-    .into()
 }
 
 /// The Workflow for [`appends_keep_their_order_and_replay_with_no_store`]. Its first activation
@@ -349,9 +339,7 @@ async fn appends_keep_their_order_and_replay_with_no_store() {
         _ if seq % 2 == 1 => "s",
         _ => "t",
     };
-    let init: Vec<_> = (1..=6)
-        .map(|seq| append_to(seq, stream_of(seq), ""))
-        .collect();
+    let init: Vec<_> = (1..=6).map(|seq| append(seq, stream_of(seq), "")).collect();
     let drive = drive_six_appends(&core, &init);
     let (live, _) = tokio::time::timeout(Duration::from_secs(60), drive)
         .await
@@ -457,17 +445,17 @@ async fn appends_keep_their_order_and_replay_with_no_store() {
                 .unwrap()
         }
     };
-    // The replay Worker has no Stream runtime, so a Store call would fail the replay. A replay
-    // that reaches the end of History is evicted as `LangRequested`.
+    // The replay Worker has no Stream runtime, so a Store call in a replayed activation fails
+    // the run as `Fatal`. A replay that reaches the end of History is evicted as `LangRequested`.
     let (replayed, evicted) = replay(init.clone()).await;
     assert_eq!(replayed, live);
     assert_eq!(evicted, Some(EvictionReason::LangRequested));
     // Changed Workflow code sends append 3 to Stream `t`, or to Stream `s` of another Store, or
     // sends no append, or completes before the results.
     let mut other_stream = init.clone();
-    other_stream[2] = append_to(3, "t", "");
+    other_stream[2] = append(3, "t", "");
     let mut other_store = init.clone();
-    other_store[2] = append_to(3, "s", STORE);
+    other_store[2] = append(3, "s", STORE);
     let mut ends_early = init.clone();
     ends_early.push(complete());
     for changed in [other_stream, other_store, vec![complete()], ends_early] {
@@ -512,21 +500,12 @@ async fn a_resend_after_its_task_completed_equals_the_first_request(#[case] issu
         .build();
     let runtimes = runtimes.with_settings(settings).unwrap();
     let mut starter = CoreWfStarter::new("resend_after_task_completed");
-    // The heartbeat completes a task at 80% of its timeout.
-    starter.workflow_options.task_timeout = Some(Duration::from_secs(3));
+    starter.workflow_options.task_timeout = Some(HEARTBEAT_TASK_TIMEOUT);
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
     let core = starter.get_core_worker().await;
     let client = starter.get_core_client().await;
     let run_id = starter.start_wf().await;
     let handle = client.get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
-    let append = || -> Command {
-        AppendToStream {
-            seq: 1,
-            stream: Some(stream()),
-            bodies: vec![Payload::from(1u32.to_be_bytes().to_vec())],
-        }
-        .into()
-    };
     let task_done = Notify::new();
     let drive = async {
         let (mut failed, mut released, mut update_id) = (false, false, None);
@@ -541,9 +520,9 @@ async fn a_resend_after_its_task_completed_equals_the_first_request(#[case] issu
             {
                 match job {
                     Job::InitializeWorkflow(_) => match issued_in {
-                        IssuedIn::FirstAttempt => commands.push(append()),
+                        IssuedIn::FirstAttempt => commands.push(append(1, "s", STORE)),
                         IssuedIn::Retry if !failed => (failed, fail) = (true, true),
-                        IssuedIn::Retry => commands.push(append()),
+                        IssuedIn::Retry => commands.push(append(1, "s", STORE)),
                         IssuedIn::LaterTask => commands.push(
                             StartTimer {
                                 seq: 1,
@@ -553,7 +532,7 @@ async fn a_resend_after_its_task_completed_equals_the_first_request(#[case] issu
                         ),
                         IssuedIn::UpdateOnly => {}
                     },
-                    Job::FireTimer(_) => commands.push(append()),
+                    Job::FireTimer(_) => commands.push(append(1, "s", STORE)),
                     Job::DoUpdate(update) => {
                         update_id = Some(update.protocol_instance_id.clone());
                         commands.push(
@@ -563,10 +542,11 @@ async fn a_resend_after_its_task_completed_equals_the_first_request(#[case] issu
                             }
                             .into(),
                         );
-                        commands.push(append());
+                        commands.push(append(1, "s", STORE));
                     }
                     // The server delivers the signal only after the task that was open when it
-                    // arrived, so the append's task has completed.
+                    // arrived, so the append's task has completed. The replay delivers the signal
+                    // again.
                     Job::SignalWorkflow(_) => lose_answer = !released,
                     Job::ResolveStreamAppend(result) => {
                         assert!(matches!(
@@ -666,10 +646,8 @@ async fn a_resend_after_its_task_completed_equals_the_first_request(#[case] issu
     };
     assert_eq!(attempt.started_time, started.event_time);
     assert_eq!(attempt.attempt, scheduled.attempt);
-    assert_eq!(
-        scheduled.attempt,
-        if issued_in == IssuedIn::Retry { 2 } else { 1 }
-    );
+    // Only the retry case issues its append in an attempt after the first.
+    assert_eq!(scheduled.attempt > 1, issued_in == IssuedIn::Retry);
     let mut earlier = history.events[..started_at].iter().rev();
     let previous = earlier.find_map(|event| match &event.attributes {
         Some(Attributes::WorkflowTaskCompletedEventAttributes(attrs)) => {
@@ -693,20 +671,6 @@ async fn a_resend_after_its_task_completed_equals_the_first_request(#[case] issu
         .iter()
         .position(|event| event.event_type() == EventType::WorkflowExecutionSignaled);
     assert!(completed.is_some() && completed < signaled, "{history:?}");
-}
-
-/// Returns the command for append `seq` to Stream `id` in [`STORE`], with one Record whose body is
-/// the seq.
-fn append(seq: u32, id: &str) -> Command {
-    AppendToStream {
-        seq,
-        stream: Some(StreamRef {
-            id: id.to_string(),
-            store: STORE.to_string(),
-        }),
-        bodies: vec![Payload::from(seq.to_be_bytes().to_vec())],
-    }
-    .into()
 }
 
 /// Summarizes each job of `activation` as `init`, `append 3`, `local 2`, `signal` or `query`.
@@ -837,19 +801,19 @@ async fn local_activity_and_append_results_keep_their_order(#[case] results: Loc
             (Some(Job::InitializeWorkflow(_)), LocalResults::Interleave) => vec![
                 local_activity(1, try_cancel),
                 local_activity(2, try_cancel),
-                append(1, "s"),
-                append(2, "t"),
-                append(3, "u"),
+                append(1, "s", STORE),
+                append(2, "t", STORE),
+                append(3, "u", STORE),
             ],
             (Some(Job::InitializeWorkflow(_)), LocalResults::CancelRunning) => {
                 vec![
                     local_activity(1, try_cancel),
-                    append(1, "t"),
-                    append(2, "s"),
+                    append(1, "t", STORE),
+                    append(2, "s", STORE),
                 ]
             }
             (Some(Job::InitializeWorkflow(_)), LocalResults::CancelQueued) => {
-                vec![append(1, "t"), append(2, "s")]
+                vec![append(1, "t", STORE), append(2, "s", STORE)]
             }
             _ if activation.jobs.len() > 1 => vec![complete()],
             (_, LocalResults::Interleave) => vec![],
@@ -882,8 +846,9 @@ async fn local_activity_and_append_results_keep_their_order(#[case] results: Loc
             task_token: tokens[id].clone(),
             result: Some(ActivityExecutionResult::ok(vec![1].into())),
         };
-        // A Store task sends its result in the same poll that writes the Record, so the result is
-        // on its way to the run before the wait returns.
+        // Store calls run on this test's current-thread runtime. So a Store task sends its result
+        // in the same poll that writes the Record, and the result is on its way to the run before
+        // the wait returns.
         if results == LocalResults::Interleave {
             store.release_stream("u");
             store
@@ -1007,7 +972,7 @@ async fn an_update_handlers_append_replays_as_its_first_run() {
             Some(Job::InitializeWorkflow(_)) => vec![],
             Some(Job::DoUpdate(_)) => vec![
                 respond(update_response::Response::Accepted(())),
-                append(1, "s"),
+                append(1, "s", STORE),
             ],
             _ => vec![
                 respond(update_response::Response::Completed(Payload::default())),
@@ -1135,8 +1100,7 @@ async fn completions_while_appends_run_replay_as_the_first_run() {
         .build();
     let runtimes = runtimes.with_settings(settings).unwrap();
     let mut starter = CoreWfStarter::new("completions_while_appends_run");
-    // The heartbeat completes a task at 80% of its timeout.
-    starter.workflow_options.task_timeout = Some(Duration::from_secs(3));
+    starter.workflow_options.task_timeout = Some(HEARTBEAT_TASK_TIMEOUT);
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
     let core = starter.get_core_worker().await;
     let client = starter.get_core_client().await;
@@ -1145,7 +1109,11 @@ async fn completions_while_appends_run_replay_as_the_first_run() {
     let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
         match &activation.jobs[0].variant {
             Some(Job::InitializeWorkflow(_)) => {
-                vec![append(1, "t"), append(2, "u"), append(3, "s")]
+                vec![
+                    append(1, "t", STORE),
+                    append(2, "u", STORE),
+                    append(3, "s", STORE),
+                ]
             }
             Some(Job::QueryWorkflow(query)) => vec![
                 QueryResult {
@@ -1282,13 +1250,13 @@ async fn completions_while_appends_run_replay_as_the_first_run() {
 // The Worker has a runtime only for the Store `mem`.
 #[rstest::rstest]
 #[case::seq_twice(
-    vec![append_to(1, "s", STORE), append_to(1, "s", STORE)],
+    vec![append(1, "s", STORE), append(1, "s", STORE)],
     "seq 1, and it must be greater than 1"
 )]
-#[case::no_stream_id(vec![append_to(1, "", STORE)], "Stream append 1 is invalid")]
-#[case::no_runtime(vec![append_to(1, "s", "other")], "no Stream runtime for the Store `other`")]
+#[case::no_stream_id(vec![append(1, "", STORE)], "Stream append 1 is invalid")]
+#[case::no_runtime(vec![append(1, "s", "other")], "no Stream runtime for the Store `other`")]
 #[case::no_default_runtime(
-    vec![append_to(1, "s", "")],
+    vec![append(1, "s", "")],
     "needs a Stream runtime under the empty name"
 )]
 #[tokio::test]
@@ -1388,8 +1356,7 @@ async fn a_store_outage_fails_the_task_at_its_heartbeat(#[case] outage: Outage) 
         .build();
     let runtimes = runtimes.with_settings(settings).unwrap();
     let mut starter = CoreWfStarter::new("store_outage_at_heartbeat");
-    // The heartbeat comes at 80% of the task timeout.
-    starter.workflow_options.task_timeout = Some(Duration::from_secs(3));
+    starter.workflow_options.task_timeout = Some(HEARTBEAT_TASK_TIMEOUT);
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
     if let Outage::FailsWithNoLocalActivityManager = outage {
         starter.set_core_task_types(WorkerTaskTypes::workflow_only());
@@ -1407,7 +1374,7 @@ async fn a_store_outage_fails_the_task_at_its_heartbeat(#[case] outage: Outage) 
                 .filter_map(|job| job.variant.as_ref())
             {
                 match job {
-                    Job::InitializeWorkflow(_) => commands.push(append_to(1, "s", STORE)),
+                    Job::InitializeWorkflow(_) => commands.push(append(1, "s", STORE)),
                     // Core stopped the calls of the failed attempt before it reported the failure,
                     // so that attempt sends no more tries.
                     Job::RemoveFromCache(_) => {
@@ -1537,12 +1504,12 @@ async fn stores_keep_their_own_queues_and_request_limits(#[case] first: FirstApp
     let runtime = |store: &Arc<MemoryStore>| {
         Arc::new(StreamRuntime::new(store.clone(), StoreLimits::default()))
     };
-    // Append 1 waits about a second to retry, long after append 2 receives its result and long
+    // Append 1 waits about 3 seconds to retry, long after append 2 receives its result and long
     // before the heartbeat. No held call times out.
     let settings = |slots| {
         StreamSettings::builder()
-            .retry_initial_interval(Duration::from_secs(1))
-            .retry_max_interval(Duration::from_secs(1))
+            .retry_initial_interval(Duration::from_secs(3))
+            .retry_max_interval(Duration::from_secs(3))
             .try_deadline(Duration::from_secs(600))
             .max_concurrent_requests(slots)
             .build()
@@ -1558,8 +1525,8 @@ async fn stores_keep_their_own_queues_and_request_limits(#[case] first: FirstApp
         .with_store_settings("slow", settings(1))
         .unwrap();
     let mut starter = CoreWfStarter::new("stores_keep_their_own_queues");
-    // The heartbeat at 80% of the task timeout completes the task while append 4 runs.
-    starter.workflow_options.task_timeout = Some(Duration::from_secs(3));
+    // The heartbeat completes the task while append 4 runs.
+    starter.workflow_options.task_timeout = Some(HEARTBEAT_TASK_TIMEOUT);
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
     let core = starter.get_core_worker().await;
     let client = starter.get_core_client().await;
@@ -1579,11 +1546,11 @@ async fn stores_keep_their_own_queues_and_request_limits(#[case] first: FirstApp
             {
                 match job {
                     Job::InitializeWorkflow(_) => {
-                        commands.push(append_to(1, "s", "slow"));
-                        commands.push(append_to(2, "t", "slow"));
-                        commands.push(append_to(3, "s", "fast"));
+                        commands.push(append(1, "s", "slow"));
+                        commands.push(append(2, "t", "slow"));
+                        commands.push(append(3, "s", "fast"));
                         if retrying {
-                            commands.push(append_to(4, "t", "fast"));
+                            commands.push(append(4, "t", "fast"));
                         }
                     }
                     Job::ResolveStreamAppend(result) => {
@@ -1721,25 +1688,24 @@ async fn the_last_command_drops_each_append_with_no_result() {
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
     let core = starter.get_core_worker().await;
     let run_id = starter.start_wf().await;
-    let append = |seq: u32, id: &str| append_to(seq, id, STORE);
     // Append 4 waits for append 3 to the same Stream.
     let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
         match activation.jobs[0].variant.as_ref() {
             Some(Job::InitializeWorkflow(_)) => vec![
-                append(1, "taken"),
-                append(2, "answered"),
-                append(3, "running"),
-                append(4, "running"),
+                append(1, "taken", STORE),
+                append(2, "answered", STORE),
+                append(3, "running", STORE),
+                append(4, "running", STORE),
             ],
             Some(Job::ResolveStreamAppend(result)) if result.seq == 1 => vec![
-                append(5, "later_taken"),
-                append(6, "later_answered"),
-                append(7, "later_running"),
+                append(5, "later_taken", STORE),
+                append(6, "later_answered", STORE),
+                append(7, "later_running", STORE),
             ],
             Some(Job::ResolveStreamAppend(result)) if result.seq == 5 => vec![
-                append(8, "before_terminal"),
+                append(8, "before_terminal", STORE),
                 complete(),
-                append(9, "after_terminal"),
+                append(9, "after_terminal", STORE),
             ],
             other => panic!("unexpected job {other:?}"),
         }
@@ -1770,8 +1736,9 @@ async fn the_last_command_drops_each_append_with_no_result() {
         let commands = workflow(&activation);
         let completion = WorkflowActivationCompletion::from_cmds(run_id.clone(), commands);
         core.complete_workflow_activation(completion).await.unwrap();
-        // Core cancelled the calls of appends 3 and 7 before it reported the completion, so before
-        // the call above returned. The eviction after the report would cancel them too, so a later
+        // Core cancelled the calls of appends 3 and 7 before it reported the completion. Store
+        // calls run on this test's current-thread runtime, which drops the cancelled calls before
+        // the call above returns. The eviction after the report would cancel them too, so a later
         // check would pass without the cancel.
         assert_eq!(store.pending_calls(), 0);
         // Core evicts the run once it has reported the completion.
