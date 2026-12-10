@@ -810,7 +810,7 @@ async fn a_failed_task_stops_its_store_calls_before_core_reports_it() {
 async fn a_legacy_query_starts_no_append_and_delivers_no_result() {
     let store = store(&["s"]).await;
     store.hold(Op::Append);
-    let t = history(Duration::from_secs(1));
+    let t = history(Duration::from_millis(200));
     let (tasks, receiver) = tokio::sync::mpsc::unbounded_channel();
     tasks.send(task_of(&t)).unwrap();
     let mut opts = StartOpts::new(&store);
@@ -999,7 +999,7 @@ async fn a_new_worker_resends_an_append_with_no_result_as_its_first_request(
         kept.notify_one();
         None
     }));
-    let run = start(history(Duration::from_secs(1)), opts);
+    let run = start(history(Duration::from_millis(200)), opts);
     let run_id = run.history.lock().get_orig_run_id().to_string();
     let workflow = |activation: &WorkflowActivation| match &activation.jobs[0].variant {
         Some(Job::InitializeWorkflow(_)) => vec![append(1, "s")],
@@ -1910,7 +1910,7 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
             opts
         };
         // The short task timeout keeps the wait for each heartbeat short.
-        let mut run = start(history(Duration::from_millis(100)), opts(!chunking));
+        let mut run = start(history(Duration::from_millis(40)), opts(!chunking));
         let mut locals_rng = StdRng::seed_from_u64(seed + 1);
         let (mut earlier, mut progress, mut made) = (None, Progress::default(), HashMap::new());
         let live = loop {
