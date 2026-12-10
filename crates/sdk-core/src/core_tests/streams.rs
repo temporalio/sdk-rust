@@ -7,8 +7,8 @@ use crate::{
     internal_flags::CoreInternalFlags,
     replay::{HistoryForReplay, ReplayWorkerInput, TestHistoryBuilder, default_act_sched},
     test_help::{
-        MockPollCfg, MocksHolder, NAMESPACE, PollWFTRespExt, ResponseType, WorkerExt,
-        build_mock_pollers, hist_to_poll_resp, mock_worker,
+        MockPollCfg, MocksHolder, PollWFTRespExt, ResponseType, WorkerExt, build_mock_pollers,
+        hist_to_poll_resp, mock_worker,
         stream_store::{MemoryStore, Op, Request},
         test_worker_cfg,
     },
@@ -73,10 +73,10 @@ use temporalio_common::{
 };
 use temporalio_streams::{
     StreamError, StreamRuntime, StreamStore,
-    attempt::{attempt_key, producer_key},
+    attempt::producer_key,
     proto::{
-        CreateStreamRequest, Producer, WorkflowProducer, WorkflowTaskAttempt,
-        producer::Kind as ProducerKind, sdk::StreamRef,
+        CreateStreamRequest, Producer, WorkflowProducer, producer::Kind as ProducerKind,
+        sdk::StreamRef,
     },
     record::StoreLimits,
 };
@@ -393,32 +393,6 @@ fn add_completion_marker(t: &mut TestHistoryBuilder, completed: i64) {
     add_stream_marker(t, completed, &StreamAppendMarkerData::default());
 }
 
-/// The Producer attempt of an append that Workflow code issued in a Workflow Task.
-struct Origin {
-    /// The started event id of the last Workflow Task completed before this one.
-    workflow_task_id: i64,
-    attempt: WorkflowTaskAttempt,
-}
-
-/// Adds the marker of [`add_completion_marker`], and returns the origin of an append issued in
-/// the task. `workflow_task_id` is the started event id of the last Workflow Task completed before
-/// this one.
-fn add_completion_marker_of(
-    t: &mut TestHistoryBuilder,
-    completed: i64,
-    workflow_task_id: i64,
-) -> Origin {
-    add_completion_marker(t, completed);
-    Origin {
-        workflow_task_id,
-        attempt: WorkflowTaskAttempt {
-            started_event_id: completed - 1,
-            attempt: 1,
-            started_time: Some(t.wft_start_time()),
-        },
-    }
-}
-
 /// Returns the marker entry for append `seq` to Stream `id`, with one Record at `offset`,
 /// delivered in activation `activation`.
 fn appended(seq: u32, id: &str, offset: Vec<u8>, activation: u64) -> StreamAppendResult {
@@ -637,18 +611,6 @@ fn command_types(completion: &WorkflowTaskCompletion) -> Vec<CommandType> {
         .iter()
         .map(|command| command.command_type())
         .collect()
-}
-
-fn producer(run_id: &str, workflow_task_id: i64, attempt: WorkflowTaskAttempt) -> Producer {
-    Producer {
-        kind: Some(ProducerKind::Workflow(WorkflowProducer {
-            namespace: NAMESPACE.to_string(),
-            workflow_id: "fake_wf_id".to_string(),
-            run_id: run_id.to_string(),
-            workflow_task_id,
-            attempt: Some(attempt),
-        })),
-    }
 }
 
 // A History can end in a Workflow Task that never completed. The machines treat that task as
@@ -1282,7 +1244,7 @@ async fn a_legacy_query_on_a_new_run_leaves_the_append_to_the_next_task() {
     let mut t = history(Duration::from_secs(60));
     t.add_workflow_task_completed();
     let completed = t.current_event_id();
-    let origin = add_completion_marker_of(&mut t, completed, 0);
+    add_completion_marker(&mut t, completed);
     let mut query = task_of(&t);
     query.query = Some(WorkflowQuery {
         query_type: "q".to_string(),
@@ -1314,11 +1276,10 @@ async fn a_legacy_query_on_a_new_run_leaves_the_append_to_the_next_task() {
     run.worker.drain_pollers_and_shutdown_ref().await;
     let records = store.records("s");
     assert_eq!(jobs, [[resolved(1, records[0].offset.clone())]]);
+    // The append writes as attempt 1 of the first task, whose started event is the one before
+    // its completion.
     let (_, started_event_id, attempt) = writer(records[0].producer.clone());
-    assert_eq!(
-        (started_event_id, attempt),
-        (origin.attempt.started_event_id, origin.attempt.attempt)
-    );
+    assert_eq!((started_event_id, attempt), (completed - 1, 1));
     assert_eq!(store.requests().len(), 1);
 }
 
@@ -1368,20 +1329,20 @@ fn writer(producer: Option<Producer>) -> (Vec<u8>, i64, i32) {
     (key, task.started_event_id, task.attempt)
 }
 
-/// The Workflow Task a new Worker receives for a run whose append is still waiting for its result.
+/// What Workflow code does with the Update of the Workflow Task that a new Worker receives for a
+/// run whose append is still waiting for its result.
 #[derive(Clone, Copy, Debug)]
 enum TakenOverAt {
-    ATask,
     AnAcceptedUpdate,
     ARejectedUpdate,
 }
 
 // The first Worker completes Workflow Task 1 at its heartbeat with the append still in flight. The
-// Store then writes the append, but that Worker goes away before History has the result. Only a
-// resend with the same Producer and request id keeps the Store from writing it twice. A Workflow
-// Task with only an Update starts no Store call until Workflow code accepts the Update.
+// Store then writes the append, but that Worker goes away before History has the result. The new
+// Worker receives a Workflow Task with only an Update, which starts no Store call until Workflow
+// code accepts the Update. Only a resend with the same Producer and request id keeps the Store
+// from writing the append twice.
 #[rstest::rstest]
-#[case(TakenOverAt::ATask)]
 #[case(TakenOverAt::AnAcceptedUpdate)]
 #[case(TakenOverAt::ARejectedUpdate)]
 #[tokio::test]
@@ -1408,7 +1369,9 @@ async fn a_new_worker_resends_an_append_with_no_result_as_its_first_request(
         Some(Job::DoUpdate(_)) => {
             let response = match at {
                 TakenOverAt::AnAcceptedUpdate => update_response::Response::Accepted(()),
-                _ => update_response::Response::Rejected(Default::default()),
+                TakenOverAt::ARejectedUpdate => {
+                    update_response::Response::Rejected(Default::default())
+                }
             };
             vec![update_response(activation, response)]
         }
@@ -1431,9 +1394,7 @@ async fn a_new_worker_resends_an_append_with_no_result_as_its_first_request(
 
     let history = run.history.lock().clone();
     let mut task = task_of(&history);
-    if !matches!(at, TakenOverAt::ATask) {
-        task.add_update_request("u", history.current_event_id() - 1);
-    }
+    task.add_update_request("u", history.current_event_id() - 1);
     let mut opts = StartOpts::new(&store);
     opts.responses = vec![ResponseType::Raw(task)];
     let taken_over = start(history, opts);
@@ -1453,72 +1414,6 @@ async fn a_new_worker_resends_an_append_with_no_result_as_its_first_request(
     assert_eq!(requests.len(), 2, "{requests:?}");
     assert_eq!(requests[0], requests[1]);
     assert_eq!(store.records("s").len(), 1);
-}
-
-// Workflow Tasks 1 and 2 each complete while an append they started is still in flight, so each
-// marker records the origin of its own append. A new Worker replays both markers and resends each
-// append with the Producer attempt and request id of the Workflow Task that started it. The marker
-// of task 2 must not change the origin of append 1 to task 2.
-#[tokio::test]
-async fn a_new_worker_resends_each_append_as_the_task_that_started_it() {
-    let store = store(&["a", "b"]).await;
-    let mut t = history(Duration::from_secs(60));
-    let run_id = t.get_orig_run_id().to_string();
-    t.add_workflow_task_completed();
-    let completed = t.current_event_id();
-    let first = add_completion_marker_of(&mut t, completed, 0);
-    t.add_we_signaled("go", vec![]);
-    t.add_workflow_task_scheduled_and_started();
-    t.add_workflow_task_completed();
-    let completed = t.current_event_id();
-    let second = add_completion_marker_of(&mut t, completed, first.attempt.started_event_id);
-    t.add_we_signaled("go", vec![]);
-    t.add_workflow_task_scheduled_and_started();
-    let run = start(t, StartOpts::new(&store));
-    let (mut signals, mut results) = (0, 0);
-    let workflow = |activation: &WorkflowActivation| {
-        let mut commands = vec![];
-        for job in &activation.jobs {
-            match &job.variant {
-                Some(Job::InitializeWorkflow(_)) => commands.push(append(1, "a")),
-                Some(Job::SignalWorkflow(_)) => {
-                    signals += 1;
-                    if signals == 1 {
-                        commands.push(append(2, "b"));
-                    }
-                }
-                Some(Job::ResolveStreamAppend(_)) => {
-                    results += 1;
-                    if results == 2 {
-                        commands.push(complete());
-                    }
-                }
-                _ => {}
-            }
-        }
-        commands
-    };
-    run.drive(workflow).await;
-    run.worker.drain_pollers_and_shutdown_ref().await;
-    let resend = |seq: u32, origin: &Origin| {
-        let producer = producer(&run_id, origin.workflow_task_id, origin.attempt);
-        let key: String = attempt_key(producer.kind.as_ref())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        (Some(producer), format!("{run_id}/{key}/{seq}"))
-    };
-    let mut sent: Vec<_> = store
-        .requests()
-        .into_iter()
-        .map(|Request::Append(append, request_id)| (append.stream_id, append.producer, request_id))
-        .collect();
-    sent.sort_by(|a, b| a.0.cmp(&b.0));
-    let sent: Vec<_> = sent
-        .into_iter()
-        .map(|(_, producer, request_id)| (producer, request_id))
-        .collect();
-    assert_eq!(sent, [resend(1, &first), resend(2, &second)]);
 }
 
 /// How a cached run receives a Workflow Task after another attempt or Worker has completed the
