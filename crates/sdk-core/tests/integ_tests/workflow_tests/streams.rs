@@ -37,8 +37,8 @@ use temporalio_common::{
             },
             workflow_commands::{
                 ActivityCancellationType, AppendToStream, CompleteWorkflowExecution, QueryResult,
-                QuerySuccess, ReadStream, RequestCancelLocalActivity, ScheduleLocalActivity,
-                UpdateResponse, update_response, workflow_command::Variant as Command,
+                QuerySuccess, RequestCancelLocalActivity, ScheduleLocalActivity, UpdateResponse,
+                update_response, workflow_command::Variant as Command,
             },
             workflow_completion::WorkflowActivationCompletion,
         },
@@ -853,7 +853,7 @@ async fn local_activity_and_append_results_keep_their_order(#[case] results: Loc
             | LocalResults::ReadAndAppendWithOneSeq
             | LocalResults::PageAppendAndCut
     ) {
-        reads::fill(&store, 1).await;
+        reads::fill(&store, "s", 1).await;
     }
     let held: &[&str] = match results {
         LocalResults::Interleave | LocalResults::CancelRunning | LocalResults::CancelQueued => {
@@ -893,18 +893,7 @@ async fn local_activity_and_append_results_keep_their_order(#[case] results: Loc
         }
         .into()
     };
-    let read = |seq: u32, id: &str, wait: u64| -> Command {
-        ReadStream {
-            seq,
-            stream: Some(StreamRef {
-                id: id.to_string(),
-                store: STORE.to_string(),
-            }),
-            wait: Some(prost_dur!(from_secs(wait))),
-            ..Default::default()
-        }
-        .into()
-    };
+    let read = |seq: u32, id: &str, wait: u64| reads::read_of(seq, id, Duration::from_secs(wait));
     let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
         let (try_cancel, wait) = (
             ActivityCancellationType::TryCancel,

@@ -1087,37 +1087,6 @@ async fn a_panicked_read_fails_its_task_at_the_heartbeat() {
     run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
-#[tokio::test]
-async fn a_terminal_command_drops_a_panicked_read() {
-    let store = store(&["s"]).await;
-    store.panic_once(Op::Read);
-    store.hold(Op::Append);
-    let run = start(history(Duration::from_secs(60)), StartOpts::new(&store));
-    let drive = run.drive(|activation| match activation.jobs[0].variant {
-        Some(Job::InitializeWorkflow(_)) => vec![
-            ReadStream {
-                seq: 1,
-                stream: Some(stream("s")),
-                wait: Some(Duration::from_secs(30).try_into().unwrap()),
-                ..Default::default()
-            }
-            .into(),
-            append(1, "s"),
-        ],
-        Some(Job::ResolveStreamAppend(_)) => vec![complete()],
-        ref job => panic!("Unexpected activation {job:?}"),
-    });
-    let release = async {
-        store.wait_until(|store| !store.reads().is_empty()).await;
-        store.release();
-    };
-    let (jobs, ()) = tokio::join!(drive, release);
-    assert_eq!(jobs.len(), 2);
-    assert!(run.failed.lock().is_empty());
-    assert!(command_types(&run.sent()[0]).contains(&CommandType::CompleteWorkflowExecution));
-    run.worker.drain_pollers_and_shutdown_ref().await;
-}
-
 // Workflow Task 1 completes at its heartbeat with append 1 in flight and append 2 waiting behind
 // it, and append 1 writes before a legacy query arrives with the run's History. A legacy query
 // task has no new History and must cause no side effects. So it must neither start append 2 nor

@@ -33,7 +33,7 @@ use temporalio_common::{
 };
 use temporalio_sdk_core::{
     StreamRuntimes, StreamSettings, prost_dur,
-    test_help::stream_store::{MemoryStore, Request as StoreRequest},
+    test_help::stream_store::{MemoryStore, Op, Request as StoreRequest},
 };
 use temporalio_streams::{
     StreamStore,
@@ -43,8 +43,8 @@ use temporalio_streams::{
     },
 };
 
-/// Appends `count` Records to Stream `s` as a client, each with its index as its body.
-pub(super) async fn fill(store: &MemoryStore, count: usize) {
+/// Appends `count` Records to Stream `id` as a client, each with its index as its body.
+pub(super) async fn fill(store: &MemoryStore, id: &str, count: usize) {
     let producer = Producer {
         kind: Some(Kind::Client(ClientProducer {
             namespace: "default".to_string(),
@@ -57,7 +57,7 @@ pub(super) async fn fill(store: &MemoryStore, count: usize) {
         })
         .collect();
     let fill = AppendRecordsRequest {
-        stream_id: "s".to_string(),
+        stream_id: id.to_string(),
         producer: Some(producer),
         records,
     };
@@ -74,6 +74,20 @@ fn read(seq: u32, after_offset: &[u8]) -> Command {
         }),
         after_offset: after_offset.to_vec(),
         max_records: 1,
+        ..Default::default()
+    }
+    .into()
+}
+
+/// Returns the read of Stream `id` from its start that waits up to `wait` for a Record.
+pub(super) fn read_of(seq: u32, id: &str, wait: Duration) -> Command {
+    ReadStream {
+        seq,
+        stream: Some(StreamRef {
+            id: id.to_string(),
+            store: STORE.to_string(),
+        }),
+        wait: Some(wait.try_into().unwrap()),
         ..Default::default()
     }
     .into()
@@ -167,7 +181,7 @@ pub(super) fn read_markers(history: &History) -> Vec<(i64, StreamReadMarkerData)
 #[tokio::test]
 async fn a_replay_of_a_paged_history_gives_each_page_of_the_first_run() {
     let (store, runtimes) = store().await;
-    fill(&store, PAGED_RECORDS).await;
+    fill(&store, "s", PAGED_RECORDS).await;
     let mut starter = CoreWfStarter::new("a_replay_of_a_paged_history");
     starter.workflow_options.task_timeout = Some(Duration::from_secs(30));
     let of_worker = runtimes.clone();
@@ -264,7 +278,7 @@ async fn a_replay_of_a_paged_history_gives_each_page_of_the_first_run() {
 #[tokio::test]
 async fn a_read_with_a_memo_upsert_in_the_first_task_gets_its_page() {
     let (store, runtimes) = store().await;
-    fill(&store, 3).await;
+    fill(&store, "s", 3).await;
     let mut starter = CoreWfStarter::new("a_read_with_a_memo_upsert");
     let of_worker = runtimes.clone();
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = of_worker.clone());
@@ -417,7 +431,7 @@ async fn replay_jobs(
 #[tokio::test]
 async fn a_recorded_read_that_workflow_code_never_issues_is_nondeterministic() {
     let (store, runtimes) = store().await;
-    fill(&store, 2).await;
+    fill(&store, "s", 2).await;
     let mut starter = CoreWfStarter::new("a_recorded_read_never_issued");
     let of_worker = runtimes.clone();
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = of_worker.clone());
@@ -478,4 +492,116 @@ async fn a_recorded_read_that_workflow_code_never_issues_is_nondeterministic() {
             "{label}: {replayed:?} {message}"
         );
     }
+}
+
+// When Workflow code sends its last command, the run drops every read with no result, as it does
+// the appends. The Store task of read 1 panicked, read 2 is waiting in the Store, the answer of
+// read 3 arrives while the last activation is outstanding, and read 4 is sent with the last
+// command. None of them fails the Workflow Task or reaches History, the run cancels the call of
+// read 2, and read 4 never reaches the Store.
+#[tokio::test]
+async fn the_last_command_drops_each_read_with_no_result() {
+    let (store, runtimes) = store().await;
+    for id in ["dead", "running", "answered", "a"] {
+        let create = CreateStreamRequest {
+            stream_id: id.to_string(),
+            ..Default::default()
+        };
+        store.create_stream(&create, id).await.unwrap();
+    }
+    fill(&store, "answered", 1).await;
+    for id in ["running", "answered", "a"] {
+        store.hold_stream(id);
+    }
+    // Store calls start in command order, so the panic hits read 1.
+    store.panic_once(Op::Read);
+    // A held call doesn't time out.
+    let settings = StreamSettings::builder()
+        .try_deadline(Duration::from_secs(600))
+        .build();
+    let runtimes = runtimes.with_settings(settings).unwrap();
+    let mut starter = CoreWfStarter::new("last_command_drops_reads");
+    let of_worker = runtimes.clone();
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = of_worker.clone());
+    let core = starter.get_core_worker().await;
+    starter.start_wf().await;
+    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
+        match activation.jobs[0].variant.as_ref() {
+            Some(Job::InitializeWorkflow(_)) => vec![
+                read_of(1, "dead", Duration::from_secs(60)),
+                read_of(2, "running", Duration::from_secs(30)),
+                read_of(3, "answered", Duration::ZERO),
+                append(1, "a", STORE),
+            ],
+            Some(Job::ResolveStreamAppend(_)) => {
+                vec![read_of(4, "with_the_command", Duration::ZERO), complete()]
+            }
+            other => panic!("unexpected job {other:?}"),
+        }
+    };
+    let drive = async {
+        let mut live = vec![];
+        let init = core.poll_workflow_activation().await.unwrap();
+        live.push(jobs_of(&init));
+        let completion =
+            WorkflowActivationCompletion::from_cmds(init.run_id.clone(), workflow(&init));
+        core.complete_workflow_activation(completion).await.unwrap();
+        // The panicked call left the Store, and the Store holds the other three.
+        store
+            .wait_until(|store| store.reads().len() == 3 && store.pending_calls() == 3)
+            .await;
+        store.release_stream("a");
+        let last = core.poll_workflow_activation().await.unwrap();
+        live.push(jobs_of(&last));
+        store.release_stream("answered");
+        store.wait_until(|store| store.pending_calls() == 1).await;
+        let completion =
+            WorkflowActivationCompletion::from_cmds(last.run_id.clone(), workflow(&last));
+        core.complete_workflow_activation(completion).await.unwrap();
+        // Core cancelled the call of read 2 before it reported the completion. Store calls run on
+        // this test's current-thread runtime, which drops the cancelled call before the call above
+        // returns. The eviction after the report would cancel it too, so a later check would pass
+        // without the cancel.
+        assert_eq!(store.pending_calls(), 0);
+        // Core reports a Workflow Task completion before the call above returns, unless local
+        // work holds the task open. So History already ends with this completion.
+        let history = starter.get_history().await;
+        let evicted = core.poll_workflow_activation().await.unwrap();
+        let eviction = matches!(evicted.jobs[0].variant, Some(Job::RemoveFromCache(_)));
+        assert!(eviction, "{evicted:?}");
+        let completion = WorkflowActivationCompletion::empty(evicted.run_id);
+        core.complete_workflow_activation(completion).await.unwrap();
+        (live, history)
+    };
+    let (live, history) = tokio::time::timeout(Duration::from_secs(30), drive)
+        .await
+        .expect("The run never completed");
+
+    let types: Vec<EventType> = history.events.iter().map(|e| e.event_type()).collect();
+    let expected = [
+        EventType::WorkflowExecutionStarted,
+        EventType::WorkflowTaskScheduled,
+        EventType::WorkflowTaskStarted,
+        EventType::WorkflowTaskCompleted,
+        EventType::MarkerRecorded,
+        EventType::WorkflowExecutionCompleted,
+    ];
+    assert_eq!(types, expected);
+    assert_eq!(read_markers(&history), []);
+    let mut reached: Vec<String> = store
+        .reads()
+        .into_iter()
+        .map(|read| read.stream_id)
+        .collect();
+    reached.sort();
+    assert_eq!(reached, ["answered", "dead", "running"]);
+    // A replay delivers the same activations and asks the Store for nothing.
+    let requests = store.requests().len();
+    let (replayed, reason, message) = replay_jobs(&history, &runtimes, workflow).await;
+    assert_eq!(
+        (replayed, reason),
+        (live, EvictionReason::LangRequested),
+        "{message}"
+    );
+    assert_eq!(store.requests().len(), requests);
 }
