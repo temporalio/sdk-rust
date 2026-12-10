@@ -11,13 +11,20 @@ use temporalio_client::{
 use temporalio_common::{
     data_converters::RawValue,
     protos::{
+        constants::{LOCAL_ACTIVITY_MARKER_NAME, STREAM_APPEND_MARKER_NAME},
         coresdk::{
+            ActivityTaskCompletion, FromJsonPayloadExt,
+            activity_result::ActivityExecutionResult,
+            activity_task::activity_task,
+            common::extract_local_activity_marker_data,
+            external_data::{StreamAppendMarkerData, StreamAppendResult},
             workflow_activation::{
                 ResolveStreamAppend, WorkflowActivation, remove_from_cache::EvictionReason,
                 resolve_stream_append, workflow_activation_job::Variant as Job,
             },
             workflow_commands::{
-                AppendToStream, CompleteWorkflowExecution, StartTimer, UpdateResponse,
+                ActivityCancellationType, AppendToStream, CompleteWorkflowExecution,
+                RequestCancelLocalActivity, ScheduleLocalActivity, StartTimer, UpdateResponse,
                 update_response, workflow_command::Variant as Command,
             },
             workflow_completion::WorkflowActivationCompletion,
@@ -568,4 +575,274 @@ async fn a_resend_after_its_task_completed_equals_the_first_request(#[case] issu
         .iter()
         .position(|event| event.event_type() == EventType::WorkflowExecutionSignaled);
     assert!(completed.is_some() && completed < signaled, "{history:?}");
+}
+
+/// Returns the data of each Stream marker in `history`, in event order.
+fn stream_markers(history: &History) -> Vec<StreamAppendMarkerData> {
+    let markers = history
+        .events
+        .iter()
+        .filter_map(|event| match &event.attributes {
+            Some(Attributes::MarkerRecordedEventAttributes(marker))
+                if marker.marker_name == STREAM_APPEND_MARKER_NAME =>
+            {
+                Some(&marker.details["data"].payloads[0])
+            }
+            _ => None,
+        });
+    markers
+        .map(|data| StreamAppendMarkerData::from_json_payload(data).unwrap())
+        .collect()
+}
+
+/// How the results in [`local_activity_and_append_results_keep_their_order`] reach the run while
+/// the activation of the first append result is outstanding.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LocalResults {
+    /// Append 3, Local Activity 2, append 2 and Local Activity 1 resolve in that order.
+    Interleave,
+    /// Append 1 resolves, and the activation cancels a running `TryCancel` Local Activity, which
+    /// resolves at once.
+    CancelRunning,
+    /// Append 1 resolves, and the activation schedules and cancels a `WaitCancellationCompleted`
+    /// Local Activity, which is still queued, so it resolves at once.
+    CancelQueued,
+}
+
+// Local Activity and Stream results that arrive while an activation is outstanding go to the next
+// activation in arrival order. The commands of the outstanding activation are applied first, so a
+// cancelled Local Activity resolves before them. Each marker records the position of its result,
+// so a replay with no Store delivers the same activations.
+#[rstest::rstest]
+#[case::interleave(LocalResults::Interleave)]
+#[case::cancel_running(LocalResults::CancelRunning)]
+#[case::cancel_queued(LocalResults::CancelQueued)]
+#[tokio::test]
+async fn local_activity_and_append_results_keep_their_order(#[case] results: LocalResults) {
+    let (store, runtimes) = store().await;
+    for id in ["t", "u"] {
+        let create = CreateStreamRequest {
+            stream_id: id.to_string(),
+            ..Default::default()
+        };
+        store.create_stream(&create, id).await.unwrap();
+    }
+    store.hold_stream("t");
+    store.hold_stream("u");
+    let mut starter = CoreWfStarter::new("local_activity_and_append_order");
+    // A heartbeat would split the run's single Workflow Task.
+    starter.workflow_options.task_timeout = Some(Duration::from_secs(60));
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    let core = starter.get_core_worker().await;
+    starter.start_wf().await;
+    let append = |seq: u32, id: &str| -> Command {
+        AppendToStream {
+            seq,
+            stream: Some(StreamRef {
+                id: id.to_string(),
+                store: STORE.to_string(),
+            }),
+            bodies: vec![Payload::from(seq.to_be_bytes().to_vec())],
+        }
+        .into()
+    };
+    let local_activity = |seq: u32, cancellation_type: ActivityCancellationType| -> Command {
+        ScheduleLocalActivity {
+            seq,
+            activity_id: seq.to_string(),
+            activity_type: "la".to_string(),
+            start_to_close_timeout: Some(prost_dur!(from_secs(60))),
+            cancellation_type: cancellation_type as i32,
+            ..Default::default()
+        }
+        .into()
+    };
+    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
+        let (try_cancel, wait) = (
+            ActivityCancellationType::TryCancel,
+            ActivityCancellationType::WaitCancellationCompleted,
+        );
+        let cancel = || RequestCancelLocalActivity { seq: 1 }.into();
+        match (&activation.jobs[0].variant, results) {
+            (Some(Job::InitializeWorkflow(_)), LocalResults::Interleave) => vec![
+                local_activity(1, try_cancel),
+                local_activity(2, try_cancel),
+                append(1, "s"),
+                append(2, "t"),
+                append(3, "u"),
+            ],
+            (Some(Job::InitializeWorkflow(_)), LocalResults::CancelRunning) => {
+                vec![
+                    local_activity(1, try_cancel),
+                    append(1, "t"),
+                    append(2, "s"),
+                ]
+            }
+            (Some(Job::InitializeWorkflow(_)), LocalResults::CancelQueued) => {
+                vec![append(1, "t"), append(2, "s")]
+            }
+            _ if activation.jobs.len() > 1 => vec![complete()],
+            (_, LocalResults::Interleave) => vec![],
+            (_, LocalResults::CancelRunning) => vec![cancel()],
+            (_, LocalResults::CancelQueued) => vec![local_activity(1, wait), cancel()],
+        }
+    };
+    let summary = |activation: &WorkflowActivation| -> Vec<String> {
+        let jobs = activation
+            .jobs
+            .iter()
+            .filter_map(|job| job.variant.as_ref());
+        jobs.map(|job| match job {
+            Job::InitializeWorkflow(_) => "init".to_string(),
+            Job::ResolveStreamAppend(append) => format!("append {}", append.seq),
+            Job::ResolveActivity(local) => format!("local {}", local.seq),
+            other => panic!("unexpected job {other:?}"),
+        })
+        .collect()
+    };
+    let run = async {
+        let init = core.poll_workflow_activation().await.unwrap();
+        let mut live = vec![summary(&init)];
+        let completion =
+            WorkflowActivationCompletion::from_cmds(init.run_id.clone(), workflow(&init));
+        core.complete_workflow_activation(completion).await.unwrap();
+        let mut tokens = HashMap::new();
+        let started = match results {
+            LocalResults::Interleave => 2,
+            LocalResults::CancelRunning => 1,
+            LocalResults::CancelQueued => 0,
+        };
+        for _ in 0..started {
+            let task = core.poll_activity_task().await.unwrap();
+            let Some(activity_task::Variant::Start(start)) = &task.variant else {
+                panic!("expected a Local Activity start, received {task:?}");
+            };
+            tokens.insert(start.activity_id.clone(), task.task_token.clone());
+        }
+        let first = core.poll_workflow_activation().await.unwrap();
+        live.push(summary(&first));
+        let done = |id: &str| ActivityTaskCompletion {
+            task_token: tokens[id].clone(),
+            result: Some(ActivityExecutionResult::ok(vec![1].into())),
+        };
+        // A Store task sends its result in the same poll that writes the Record, so the result is
+        // on its way to the run before the wait returns.
+        if results == LocalResults::Interleave {
+            store.release_stream("u");
+            store
+                .wait_until(|store| !store.records("u").is_empty())
+                .await;
+            core.complete_activity_task(done("2")).await.unwrap();
+            store.release_stream("t");
+            store
+                .wait_until(|store| !store.records("t").is_empty())
+                .await;
+            core.complete_activity_task(done("1")).await.unwrap();
+        } else {
+            store.release_stream("t");
+            store
+                .wait_until(|store| !store.records("t").is_empty())
+                .await;
+        }
+        let completion =
+            WorkflowActivationCompletion::from_cmds(first.run_id.clone(), workflow(&first));
+        core.complete_workflow_activation(completion).await.unwrap();
+        if results == LocalResults::CancelRunning {
+            // The running Local Activity receives its cancel as an activity task.
+            let task = core.poll_activity_task().await.unwrap();
+            assert_eq!(task.task_token, tokens["1"]);
+            assert!(matches!(
+                task.variant,
+                Some(activity_task::Variant::Cancel(_))
+            ));
+            let cancelled = ActivityTaskCompletion {
+                task_token: task.task_token,
+                result: Some(ActivityExecutionResult::cancel_from_details(None)),
+            };
+            core.complete_activity_task(cancelled).await.unwrap();
+        }
+        let last = core.poll_workflow_activation().await.unwrap();
+        live.push(summary(&last));
+        let completion =
+            WorkflowActivationCompletion::from_cmds(last.run_id.clone(), workflow(&last));
+        core.complete_workflow_activation(completion).await.unwrap();
+
+        let history = starter.get_history().await;
+        let replay = HistoryForReplay::new(history.clone(), "fake".to_owned());
+        let worker = init_core_replay_preloaded("local_activity_and_append_order_replay", [replay]);
+        let mut replayed = vec![];
+        let evicted = loop {
+            let activation = worker.poll_workflow_activation().await.unwrap();
+            if let [job] = &activation.jobs[..]
+                && let Some(Job::RemoveFromCache(eviction)) = &job.variant
+            {
+                let completion = WorkflowActivationCompletion::empty(activation.run_id);
+                worker
+                    .complete_workflow_activation(completion)
+                    .await
+                    .unwrap();
+                break eviction.reason();
+            }
+            replayed.push(summary(&activation));
+            let commands = workflow(&activation);
+            let completion = WorkflowActivationCompletion::from_cmds(activation.run_id, commands);
+            worker
+                .complete_workflow_activation(completion)
+                .await
+                .unwrap();
+        };
+        (live, history, replayed, evicted)
+    };
+    let (live, history, replayed, evicted) = tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .unwrap();
+
+    let (activations, appends, locals) = match results {
+        LocalResults::Interleave => (
+            vec![
+                vec!["init"],
+                vec!["append 1"],
+                vec!["append 3", "local 2", "append 2", "local 1"],
+            ],
+            vec![vec![(1, 1, 0)], vec![(2, 2, 2), (3, 2, 0)]],
+            vec![(2, Some(2), Some(1)), (1, Some(2), Some(3))],
+        ),
+        LocalResults::CancelRunning | LocalResults::CancelQueued => (
+            vec![vec!["init"], vec!["append 2"], vec!["local 1", "append 1"]],
+            vec![vec![(2, 1, 0)], vec![(1, 2, 1)]],
+            vec![(1, Some(2), Some(0))],
+        ),
+    };
+    assert_eq!(live, activations);
+    // A Stream marker lists its results by seq, each with its activation and position.
+    let place = |entry: &StreamAppendResult| {
+        (
+            entry.seq,
+            entry.activation_index,
+            entry.activation_sub_index,
+        )
+    };
+    let markers = stream_markers(&history);
+    let recorded: Vec<Vec<_>> = markers
+        .iter()
+        .map(|marker| marker.appends.iter().map(place).collect())
+        .collect();
+    assert_eq!(recorded, appends);
+    // Local Activity markers come in the order that their results arrive.
+    let recorded: Vec<_> = history
+        .events
+        .iter()
+        .filter_map(|event| match &event.attributes {
+            Some(Attributes::MarkerRecordedEventAttributes(marker))
+                if marker.marker_name == LOCAL_ACTIVITY_MARKER_NAME =>
+            {
+                extract_local_activity_marker_data(&marker.details)
+            }
+            _ => None,
+        })
+        .map(|data| (data.seq, data.activation_index, data.activation_sub_index))
+        .collect();
+    assert_eq!(recorded, locals);
+    assert_eq!(replayed, live);
+    assert_eq!(evicted, EvictionReason::LangRequested);
 }
