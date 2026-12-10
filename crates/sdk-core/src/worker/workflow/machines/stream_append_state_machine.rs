@@ -53,10 +53,13 @@
 //! machine writes as the same Producer attempt and sends the same request id as the first Worker.
 
 use super::{OnEventWrapper, StateMachine, TransitionResult, WFMachinesError, fsm};
-use crate::worker::workflow::streams::{
-    StreamRuntimes, WorkflowTask,
-    manager::{Call, Op},
-    marker::append_job,
+use crate::worker::workflow::{
+    activation_order::LocalResultSlot,
+    streams::{
+        StreamRuntimes, WorkflowTask,
+        manager::{Call, Op},
+        marker::append_job,
+    },
 };
 use temporalio_common::protos::{
     coresdk::{
@@ -85,13 +88,13 @@ fsm! {
 
     // Live path: the Store call runs, and a marker records its result.
     Queued --(QueueHead(WorkflowProducer), shared start) --> Writing;
-    Writing --(StoreResult(StoreAnswer), shared resolve) --> StoreResultReady;
-    StoreResultReady --(Deliver(u64), deliver) --> Delivered;
+    Writing --(StoreResult(stream_append_result::Result), shared resolve) --> StoreResultReady;
+    StoreResultReady --(Deliver(LocalResultSlot), deliver) --> Delivered;
 
     // Replay path: History has the result, so no Store call runs.
     WaitingResolveFromMarkerLookAhead --(HandleKnownResult(StreamAppendResult), on_known_result)
       --> RecordedResult;
-    RecordedResult --(Deliver(u64), deliver) --> Delivered;
+    RecordedResult --(Deliver(LocalResultSlot), deliver) --> Delivered;
 
     // Replay ends, or an Update-only task's Update is accepted, with no result in History for the
     // append, so it goes live.
@@ -106,13 +109,6 @@ pub(crate) struct AppendData {
     /// Workflow Task the append started in. The append writes as this task's Producer attempt,
     /// even when another Worker resends it.
     origin: WorkflowTask,
-}
-
-/// The Store's answer to an append, and the result's position among its activation's Local
-/// Activity resolutions and Stream results.
-pub(crate) struct StoreAnswer {
-    result: stream_append_result::Result,
-    sub_index: u32,
 }
 
 pub(crate) enum AppendCommand {
@@ -243,23 +239,24 @@ impl Writing {
     fn resolve(
         self,
         data: &mut AppendData,
-        answer: StoreAnswer,
+        result: stream_append_result::Result,
     ) -> StreamAppendMachineTransition<StoreResultReady> {
         let entry = StreamAppendResult {
             seq: data.seq,
             stream_id: data.stream.id.clone(),
             store: data.stream.store.clone(),
             activation_index: 0,
-            result: Some(answer.result),
-            activation_sub_index: answer.sub_index,
+            result: Some(result),
+            activation_sub_index: 0,
         };
         TransitionResult::ok([], StoreResultReady(entry))
     }
 }
 
 impl StoreResultReady {
-    fn deliver(mut self, index: u64) -> StreamAppendMachineTransition<Delivered> {
-        self.0.activation_index = index;
+    fn deliver(mut self, slot: LocalResultSlot) -> StreamAppendMachineTransition<Delivered> {
+        self.0.activation_index = slot.activation_index;
+        self.0.activation_sub_index = slot.sub_index;
         TransitionResult::commands([
             AppendCommand::Notify(append_job(&self.0), self.0.activation_sub_index),
             AppendCommand::RecordResult(self.0),
@@ -270,7 +267,7 @@ impl StoreResultReady {
 impl RecordedResult {
     /// Replay sends the recorded entry unchanged, so the marker command equals the marker in
     /// History.
-    fn deliver(self, _: u64) -> StreamAppendMachineTransition<Delivered> {
+    fn deliver(self, _: LocalResultSlot) -> StreamAppendMachineTransition<Delivered> {
         TransitionResult::commands([
             AppendCommand::Notify(append_job(&self.0), self.0.activation_sub_index),
             AppendCommand::RecordResult(self.0),
@@ -400,29 +397,26 @@ impl StreamAppendMachine {
         }
     }
 
-    /// Takes the Store's answer to `call_id`, with the result's position `sub_index` in its
-    /// activation. Returns false if the append isn't running that call, which happens when the
-    /// answer is for a run that was evicted and replaced.
-    pub(crate) fn resolve(
-        &mut self,
-        call_id: u64,
-        result: stream_append_result::Result,
-        sub_index: u32,
-    ) -> bool {
+    /// Takes the Store's answer to `call_id`. Returns false if the append isn't running that call,
+    /// which happens when the answer is for a run that was evicted and replaced.
+    pub(crate) fn resolve(&mut self, call_id: u64, result: stream_append_result::Result) -> bool {
         if self.call_id() != Some(call_id) {
             return false;
         }
-        let answer = StoreAnswer { result, sub_index };
-        self.on_event_mut(StreamAppendMachineEvents::StoreResult(answer))
+        self.on_event_mut(StreamAppendMachineEvents::StoreResult(result))
             .expect("A running append takes its Store result");
         true
     }
 
-    /// Delivers the result in activation `index`. Returns the job, the result's position in the
-    /// activation, and its entry for the activation's marker.
-    pub(crate) fn deliver(mut self, index: u64) -> (ResolveStreamAppend, u32, StreamAppendResult) {
+    /// Delivers a live result at `slot`. A result from History keeps its recorded index and
+    /// position. Returns the job, the result's position in the activation, and its entry for the
+    /// activation's marker.
+    pub(crate) fn deliver(
+        mut self,
+        slot: LocalResultSlot,
+    ) -> (ResolveStreamAppend, u32, StreamAppendResult) {
         let mut effects = self
-            .on_event_mut(StreamAppendMachineEvents::Deliver(index))
+            .on_event_mut(StreamAppendMachineEvents::Deliver(slot))
             .expect("A ready append can deliver its result")
             .into_iter();
         let (Some(AppendCommand::Notify(job, sub_index)), Some(AppendCommand::RecordResult(entry))) =
@@ -492,9 +486,9 @@ mod tests {
         let mut append = live_append();
         let call = append.start(&WorkflowProducer::default()).unwrap();
         let appended = || stream_append_result::Result::Appended(StreamAppendOffsets::default());
-        assert!(!append.resolve(call.call_id + 1, appended(), 0));
+        assert!(!append.resolve(call.call_id + 1, appended()));
         assert_eq!(append.call_id(), Some(call.call_id));
-        assert!(append.resolve(call.call_id, appended(), 0));
+        assert!(append.resolve(call.call_id, appended()));
         assert_eq!(append.call_id(), None);
     }
 
