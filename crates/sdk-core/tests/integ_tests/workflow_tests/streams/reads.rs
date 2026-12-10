@@ -3,25 +3,31 @@
 use super::{STORE, append, complete, store};
 use crate::common::CoreWfStarter;
 use std::{collections::HashMap, time::Duration};
-use temporalio_client::{NamespacedClient, grpc::WorkflowService};
-use temporalio_common::protos::{
-    constants::STREAM_READ_MARKER_NAME,
-    coresdk::{
-        FromJsonPayloadExt,
-        external_data::StreamReadMarkerData,
-        workflow_activation::{
-            WorkflowActivation, resolve_stream_read, workflow_activation_job::Variant as Job,
+use temporalio_client::{
+    NamespacedClient, UntypedSignal, UntypedWorkflow, WorkflowSignalOptions, grpc::WorkflowService,
+};
+use temporalio_common::{
+    data_converters::RawValue,
+    protos::{
+        constants::STREAM_READ_MARKER_NAME,
+        coresdk::{
+            FromJsonPayloadExt,
+            external_data::StreamReadMarkerData,
+            workflow_activation::{
+                WorkflowActivation, resolve_stream_read, workflow_activation_job::Variant as Job,
+            },
+            workflow_commands::{
+                ModifyWorkflowProperties, ReadStream, StartTimer,
+                workflow_command::Variant as Command,
+            },
+            workflow_completion::WorkflowActivationCompletion,
         },
-        workflow_commands::{
-            ModifyWorkflowProperties, ReadStream, StartTimer, workflow_command::Variant as Command,
+        temporal::api::{
+            common::v1::{Memo, Payload, WorkflowExecution},
+            enums::v1::EventType,
+            history::v1::{History, history_event::Attributes},
+            workflowservice::v1::GetWorkflowExecutionHistoryRequest,
         },
-        workflow_completion::WorkflowActivationCompletion,
-    },
-    temporal::api::{
-        common::v1::{Memo, Payload, WorkflowExecution},
-        enums::v1::EventType,
-        history::v1::{History, history_event::Attributes},
-        workflowservice::v1::GetWorkflowExecutionHistoryRequest,
     },
 };
 use temporalio_sdk_core::{
@@ -100,7 +106,7 @@ const PAGED_RECORDS: usize = 400;
 /// Returns the next commands of a Workflow that reads `s` one Record at a time, starting a timer
 /// on each page that never fires in the test. The timer is a command, so each page gets its own
 /// Workflow Task and History batch. On the Stream's last Record, recognized by its body, it starts
-/// timer 1, and it completes when timer 1 fires.
+/// timer 1, and it completes on a Signal.
 fn drain_a_page_in_each_task(activation: &WorkflowActivation) -> Vec<Command> {
     let last = (PAGED_RECORDS - 1).to_be_bytes().to_vec();
     let mut commands = vec![];
@@ -119,20 +125,16 @@ fn drain_a_page_in_each_task(activation: &WorkflowActivation) -> Vec<Command> {
                     .records
                     .iter()
                     .any(|record| record.body.as_ref().is_some_and(|body| body.data == last));
-                let (seq, wait) = match ends {
-                    true => (1, 1),
-                    false => (1000 + result.seq, 3600),
-                };
                 let timer = StartTimer {
-                    seq,
-                    start_to_fire_timeout: Some(prost_dur!(from_secs(wait))),
+                    seq: if ends { 1 } else { 1000 + result.seq },
+                    start_to_fire_timeout: Some(prost_dur!(from_secs(3600))),
                 };
                 commands.push(timer.into());
                 if !ends && let Some(last) = page.records.last() {
                     commands.push(read(result.seq + 1, &last.offset));
                 }
             }
-            Job::FireTimer(fired) if fired.seq == 1 => commands.push(complete()),
+            Job::SignalWorkflow(_) => commands.push(complete()),
             _ => {}
         }
     }
@@ -171,7 +173,12 @@ async fn a_replay_of_a_paged_history_gives_each_page_of_the_first_run() {
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = of_worker.clone());
     let core = starter.get_core_worker().await;
     let run_id = starter.start_wf().await;
-    // The first run drains the Stream, and the run is evicted once it starts timer 1.
+    let handle = starter
+        .get_core_client()
+        .await
+        .get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
+    // The first run drains the Stream, and the run is evicted once it starts timer 1. Then a
+    // Signal gives the Workflow a new Workflow Task, which replays the History.
     let (mut lives, mut evictions) = (vec![vec![]], vec![]);
     let drive = async {
         loop {
@@ -201,6 +208,11 @@ async fn a_replay_of_a_paged_history_gives_each_page_of_the_first_run() {
             }
             if starts_timer && evictions.is_empty() {
                 core.request_workflow_eviction(&run_id);
+                let options = WorkflowSignalOptions::default();
+                handle
+                    .signal(UntypedSignal::new("go"), RawValue::empty(), options)
+                    .await
+                    .unwrap();
             }
         }
     };
@@ -232,7 +244,7 @@ async fn a_replay_of_a_paged_history_gives_each_page_of_the_first_run() {
     let markers = read_markers(&history).len();
     let first = lives[0].clone();
     let replayed = lives.get(1).cloned().unwrap_or_default();
-    let fired = vec!["FireTimer".to_string()];
+    let signaled = vec!["SignalWorkflow".to_string()];
     let label = format!(
         "History has {} events in pages of {first_page_events}, and {markers} read markers. \
          Evictions {evictions:?}. The first run had {} activations, and the replay {}. The Store \
@@ -243,7 +255,7 @@ async fn a_replay_of_a_paged_history_gives_each_page_of_the_first_run() {
         store.reads().len()
     );
     assert!(finished, "The Workflow didn't complete. {label}");
-    assert_eq!(replayed, [first, vec![fired]].concat(), "{label}");
+    assert_eq!(replayed, [first, vec![signaled]].concat(), "{label}");
 }
 
 // A read sent alongside a command doesn't hold its Workflow Task open. With no later event for the
@@ -329,7 +341,7 @@ async fn a_waiting_read_holds_its_store_slot_until_the_read_limit_stops_it() {
     let runtimes = runtimes
         .with_settings(settings)
         .unwrap()
-        .with_read_time(Duration::from_secs(1))
+        .with_read_time(Duration::from_millis(200))
         .unwrap();
     let mut starter = CoreWfStarter::new("a_waiting_read_holds_its_store_slot");
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
@@ -370,11 +382,12 @@ async fn a_waiting_read_holds_its_store_slot_until_the_read_limit_stops_it() {
     tokio::time::timeout(Duration::from_secs(30), drive)
         .await
         .expect("The append never ran");
+    // The read reached the Store before its read limit, so it asked the Store to wait.
     let requests = store.requests();
     assert!(
         matches!(
             &requests[..],
-            [StoreRequest::Read(_), StoreRequest::Append(..)]
+            [StoreRequest::Read(read), StoreRequest::Append(..)] if read.wait.is_some()
         ),
         "{requests:?}"
     );
