@@ -1510,7 +1510,8 @@ impl ManagedRun {
                 && preview.only_rejects_updates();
             let committed = preview.commit(force_new_wft);
             self.wfm.hold_local_resolutions_until_next_wft();
-            // The Workflow Task is over, so a read that starts now must not wait.
+            // The Workflow Task is over, so a read that starts now has no read time left and runs
+            // as a check.
             self.dispatch_store_calls(Duration::ZERO);
             let mut commands = committed.commands;
             // The server already has the replayed task that lang's queued commands came from,

@@ -72,8 +72,8 @@
 //!   size, so a part has room for a whole task's Records (see `replay`). One Workflow Task also
 //!   delivers at most `MAX_TASK_READ_RESULTS` read results, and a new read past that waits for the
 //!   next task. Without that, Workflow code reading an empty Stream in a loop with no wait would
-//!   get result after result in one task. A read marker holds at most `MAX_READ_MARKER_BYTES`, and
-//!   results past that wait for the next task too.
+//!   receive result after result in one task. A read marker holds at most `MAX_READ_MARKER_BYTES`,
+//!   and results past that wait for the next task too.
 //! * Outage: A Store outage isn't an answer, so Workflow code never receives it as a result. A
 //!   read retries while its Store is down. If the Store is still down when the read time ends, or
 //!   when the read's check runs, the Store call returns the outage, which fails the Workflow Task
@@ -730,7 +730,7 @@ impl WorkflowStreamState {
 
     /// Whether a read needs another Workflow Task right away. That's when a read is known to have a
     /// result for it (see [`Self::knows_more`]), and when the task is completing with a live read:
-    /// after a heartbeat no read starts or delivers its result, and none gets its check, so only
+    /// after a heartbeat no read starts, delivers its result or is replaced by a check, so only
     /// the next task can finish it.
     pub(crate) fn reads_need_next_task(&self) -> bool {
         let completing = matches!(self.task, TaskState::Completing(_));

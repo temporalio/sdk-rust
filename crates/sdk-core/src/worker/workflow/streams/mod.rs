@@ -58,7 +58,7 @@ const READ_CHECK_DEADLINE: Duration = Duration::from_secs(1);
 
 /// The most read results one Workflow Task delivers. Later results, and reads started after them,
 /// wait for the next task. Without it, Workflow code that reads an empty Stream in a loop with no
-/// wait would get result after result in one task.
+/// wait would receive result after result in one task.
 const MAX_TASK_READ_RESULTS: usize = 256;
 
 /// The most JSON bytes of read entries in one marker, half of the 2 MB a History event may hold.
@@ -252,10 +252,10 @@ impl StreamRuntimes {
 
     /// Sets how long the reads of a Workflow Task can hold it open, counted from the start of the
     /// task or the end of its replay. It's half the Workflow Task timeout by default, and it always
-    /// ends before the task's heartbeat. When it ends, a read that is waiting for a Record gets a
-    /// page with no Records and `wait_cut` set. A read with no wait carries on, but no longer holds
-    /// the task open. It's a Worker setting, not a Store setting, because it bounds all the reads
-    /// of a task, whatever their Store.
+    /// ends before the task's heartbeat. When it ends, a read that is waiting for a Record receives
+    /// a page with no Records and `wait_cut` set. A read with no wait asks its Store once more,
+    /// with a short deadline. It's a Worker setting, not a Store setting, because it bounds all
+    /// the reads of a task, whatever their Store.
     ///
     /// # Errors
     ///
@@ -299,9 +299,9 @@ impl StreamRuntimes {
 /// [`AnyReason::StoreUnavailable`](temporalio_streams::AnyReason::StoreUnavailable) or doesn't
 /// respond within `try_deadline`. If a call is still retrying when its Workflow Task heartbeats,
 /// Core fails the task rather than completing it, since a forced new task would only add events
-/// to History while the Store is down. The server retries the failed task later. A read that is
-/// still retrying when the read time ends, at the completion or at the heartbeat fails its task
-/// the same way.
+/// to History while the Store is down. The server retries the failed task later. A read doesn't
+/// wait for the heartbeat: if it is still retrying when the read time ends, it fails its task
+/// then.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, bon::Builder)]
 #[non_exhaustive]
 pub struct StreamSettings {
