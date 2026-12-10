@@ -1,8 +1,9 @@
 # Standalone Nexus Operations
 
 This sample calls Nexus Operations directly from a Temporal Client, without a caller Workflow or
-Worker. It reuses the typed service and handler from [Hello Nexus](../hello_nexus/), so the same
-synchronous and Workflow-backed operations can serve either kind of caller.
+Worker. [`service.rs`](service.rs) defines the same wire contract as [Hello Nexus](../hello_nexus/),
+so its existing handler Worker can serve the same synchronous and Workflow-backed operations to
+either kind of caller.
 
 [`starter.rs`](starter.rs) uses `execute` to wait for the synchronous result, then retrieves it
 again using the operation ID. For the Workflow-backed operation, it uses `start` to get a handle

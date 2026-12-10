@@ -1,4 +1,3 @@
-#[path = "../hello_nexus/service.rs"]
 mod service;
 
 use futures::TryStreamExt;
