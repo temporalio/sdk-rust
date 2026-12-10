@@ -44,7 +44,7 @@ use temporalio_streams::{
 };
 
 /// Appends `count` Records to Stream `s` as a client, each with its index as its body.
-async fn fill(store: &MemoryStore, count: usize) {
+pub(crate) async fn fill(store: &MemoryStore, count: usize) {
     let producer = Producer {
         kind: Some(Kind::Client(ClientProducer {
             namespace: "default".to_string(),
