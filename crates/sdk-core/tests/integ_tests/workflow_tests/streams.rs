@@ -17,10 +17,14 @@ use temporalio_common::{
             activity_result::ActivityExecutionResult,
             activity_task::activity_task,
             common::extract_local_activity_marker_data,
-            external_data::{StreamAppendMarkerData, StreamAppendResult},
+            external_data::{
+                StreamAppendMarkerData, StreamAppendOffsets, StreamAppendResult,
+                stream_append_result,
+            },
             workflow_activation::{
-                ResolveStreamAppend, WorkflowActivation, remove_from_cache::EvictionReason,
-                resolve_stream_append, workflow_activation_job::Variant as Job,
+                ResolveStreamAppend, StreamAppended, WorkflowActivation,
+                remove_from_cache::EvictionReason, resolve_stream_append,
+                workflow_activation_job::Variant as Job,
             },
             workflow_commands::{
                 ActivityCancellationType, AppendToStream, CompleteWorkflowExecution,
@@ -595,6 +599,38 @@ fn stream_markers(history: &History) -> Vec<StreamAppendMarkerData> {
         .collect()
 }
 
+/// Replays `history` on a Worker with no Stream runtime, and completes each activation with the
+/// commands of `workflow`. Returns the activations before the eviction, and its reason.
+async fn replay_with_no_store(
+    history: &History,
+    workflow: impl Fn(&WorkflowActivation) -> Vec<Command>,
+) -> (Vec<WorkflowActivation>, EvictionReason) {
+    let history = HistoryForReplay::new(history.clone(), "fake".to_owned());
+    let worker = init_core_replay_preloaded("stream_replay", [history]);
+    let mut activations = vec![];
+    loop {
+        let activation = worker.poll_workflow_activation().await.unwrap();
+        if let [job] = &activation.jobs[..]
+            && let Some(Job::RemoveFromCache(eviction)) = &job.variant
+        {
+            let completion = WorkflowActivationCompletion::empty(activation.run_id.clone());
+            worker
+                .complete_workflow_activation(completion)
+                .await
+                .unwrap();
+            return (activations, eviction.reason());
+        }
+        let commands = workflow(&activation);
+        let completion =
+            WorkflowActivationCompletion::from_cmds(activation.run_id.clone(), commands);
+        worker
+            .complete_workflow_activation(completion)
+            .await
+            .unwrap();
+        activations.push(activation);
+    }
+}
+
 /// How the results in [`local_activity_and_append_results_keep_their_order`] reach the run while
 /// the activation of the first append result is outstanding.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -768,29 +804,7 @@ async fn local_activity_and_append_results_keep_their_order(#[case] results: Loc
         core.complete_workflow_activation(completion).await.unwrap();
 
         let history = starter.get_history().await;
-        let replay = HistoryForReplay::new(history.clone(), "fake".to_owned());
-        let worker = init_core_replay_preloaded("local_activity_and_append_order_replay", [replay]);
-        let mut replayed = vec![];
-        let evicted = loop {
-            let activation = worker.poll_workflow_activation().await.unwrap();
-            if let [job] = &activation.jobs[..]
-                && let Some(Job::RemoveFromCache(eviction)) = &job.variant
-            {
-                let completion = WorkflowActivationCompletion::empty(activation.run_id);
-                worker
-                    .complete_workflow_activation(completion)
-                    .await
-                    .unwrap();
-                break eviction.reason();
-            }
-            replayed.push(summary(&activation));
-            let commands = workflow(&activation);
-            let completion = WorkflowActivationCompletion::from_cmds(activation.run_id, commands);
-            worker
-                .complete_workflow_activation(completion)
-                .await
-                .unwrap();
-        };
+        let (replayed, evicted) = replay_with_no_store(&history, &workflow).await;
         (live, history, replayed, evicted)
     };
     let (live, history, replayed, evicted) = tokio::time::timeout(Duration::from_secs(60), run)
@@ -843,6 +857,143 @@ async fn local_activity_and_append_results_keep_their_order(#[case] results: Loc
         .map(|data| (data.seq, data.activation_index, data.activation_sub_index))
         .collect();
     assert_eq!(recorded, locals);
+    let replayed: Vec<_> = replayed.iter().map(summary).collect();
     assert_eq!(replayed, live);
+    assert_eq!(evicted, EvictionReason::LangRequested);
+}
+
+// An Update that arrives while no Workflow Task is open gets a task of its own. Its handler's
+// append resolves in that task, so the result's marker goes between the Update's acceptance and
+// its result. A replay with no Store delivers the same activations.
+#[tokio::test]
+async fn an_update_handlers_append_replays_as_its_first_run() {
+    let (store, runtimes) = store().await;
+    let mut starter = CoreWfStarter::new("update_handlers_append");
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    let core = starter.get_core_worker().await;
+    let client = starter.get_core_client().await;
+    starter.start_wf().await;
+    let handle = client.get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
+    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
+        let respond = |response| -> Command {
+            UpdateResponse {
+                protocol_instance_id: "u".to_string(),
+                response: Some(response),
+            }
+            .into()
+        };
+        match &activation.jobs[0].variant {
+            Some(Job::InitializeWorkflow(_)) => vec![],
+            Some(Job::DoUpdate(_)) => vec![
+                respond(update_response::Response::Accepted(())),
+                AppendToStream {
+                    seq: 1,
+                    stream: Some(stream()),
+                    bodies: vec![Payload::from(1u32.to_be_bytes().to_vec())],
+                }
+                .into(),
+            ],
+            _ => vec![
+                respond(update_response::Response::Completed(Payload::default())),
+                complete(),
+            ],
+        }
+    };
+    let jobs = |activation: &WorkflowActivation| -> Vec<Job> {
+        let jobs = activation.jobs.iter();
+        jobs.filter_map(|job| job.variant.clone()).collect()
+    };
+    let run = async {
+        let init = core.poll_workflow_activation().await.unwrap();
+        let mut live = vec![jobs(&init)];
+        let completion =
+            WorkflowActivationCompletion::from_cmds(init.run_id.clone(), workflow(&init));
+        core.complete_workflow_activation(completion).await.unwrap();
+        // Core has reported the first task, so no task is open when the Update arrives.
+        let mut options = WorkflowExecuteUpdateOptions::default();
+        options.update_id = Some("u".to_string());
+        let update = UntypedUpdate::<UntypedWorkflow>::new("u");
+        let update = handle.execute_update(update, RawValue::empty(), options);
+        let drive = async {
+            for _ in 0..2 {
+                let activation = core.poll_workflow_activation().await.unwrap();
+                live.push(jobs(&activation));
+                let commands = workflow(&activation);
+                let completion =
+                    WorkflowActivationCompletion::from_cmds(activation.run_id.clone(), commands);
+                core.complete_workflow_activation(completion).await.unwrap();
+            }
+        };
+        let (updated, ()) = tokio::join!(update, drive);
+        updated.unwrap();
+
+        let history = starter.get_history().await;
+        let (replayed, evicted) = replay_with_no_store(&history, &workflow).await;
+        (live, history, replayed, evicted)
+    };
+    let (live, history, replayed, evicted) = tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .unwrap();
+
+    let offset = store.records("s")[0].offset.clone();
+    let offsets = StreamAppendOffsets {
+        first_offset: offset.clone(),
+        last_offset: offset.clone(),
+    };
+    assert!(matches!(live[1][..], [Job::DoUpdate(_)]), "{live:?}");
+    let result = ResolveStreamAppend {
+        seq: 1,
+        status: Some(resolve_stream_append::Status::Appended(StreamAppended {
+            first_offset: offset.clone(),
+            last_offset: offset,
+        })),
+    };
+    assert_eq!(live[2], [Job::ResolveStreamAppend(result)]);
+    // The Update's task accepts it, records the result of its append, and completes it.
+    let types: Vec<EventType> = history
+        .events
+        .iter()
+        .map(|event| event.event_type())
+        .collect();
+    let expected = [
+        EventType::WorkflowExecutionStarted,
+        EventType::WorkflowTaskScheduled,
+        EventType::WorkflowTaskStarted,
+        EventType::WorkflowTaskCompleted,
+        EventType::WorkflowTaskScheduled,
+        EventType::WorkflowTaskStarted,
+        EventType::WorkflowTaskCompleted,
+        EventType::WorkflowExecutionUpdateAccepted,
+        EventType::MarkerRecorded,
+        EventType::WorkflowExecutionUpdateCompleted,
+        EventType::WorkflowExecutionCompleted,
+    ];
+    assert_eq!(types, expected);
+    let entry = StreamAppendResult {
+        seq: 1,
+        stream_id: "s".to_string(),
+        store: STORE.to_string(),
+        activation_index: 1,
+        activation_sub_index: 0,
+        result: Some(stream_append_result::Result::Appended(offsets)),
+    };
+    let marker = StreamAppendMarkerData {
+        appends: vec![entry],
+    };
+    assert_eq!(stream_markers(&history), [marker]);
+    let mut replayed: Vec<_> = replayed.iter().map(jobs).collect();
+    // Only a live run asks lang to validate an Update.
+    for job in replayed.iter_mut().flatten() {
+        if let Job::DoUpdate(update) = job {
+            assert!(!update.run_validator);
+            update.run_validator = true;
+        }
+    }
+    // The replay runs under another Workflow id, so only its later activations equal the live ones.
+    assert!(
+        matches!(replayed[0][..], [Job::InitializeWorkflow(_)]),
+        "{replayed:?}"
+    );
+    assert_eq!(replayed[1..], live[1..]);
     assert_eq!(evicted, EvictionReason::LangRequested);
 }
