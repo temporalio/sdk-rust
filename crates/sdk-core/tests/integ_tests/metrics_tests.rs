@@ -20,8 +20,9 @@ use std::{
 };
 use temporalio_client::{
     Connection, MESSAGE_TOO_LARGE_KEY, NamespacedClient, REQUEST_LATENCY_HISTOGRAM_NAME,
-    UntypedQuery, UntypedWorkflow, WorkflowExecutionInfo, WorkflowIdConflictPolicy,
-    WorkflowIdReusePolicy, WorkflowQueryOptions, WorkflowStartOptions, grpc::WorkflowService,
+    UntypedQuery, UntypedSignal, UntypedWorkflow, WorkflowExecutionInfo, WorkflowIdConflictPolicy,
+    WorkflowIdReusePolicy, WorkflowQueryOptions, WorkflowSignalOptions, WorkflowStartOptions,
+    grpc::WorkflowService,
 };
 use temporalio_common::{
     data_converters::RawValue,
@@ -40,7 +41,7 @@ use temporalio_common::{
             workflow_commands::{
                 AppendToStream, CancelWorkflowExecution, CompleteWorkflowExecution,
                 ContinueAsNewWorkflowExecution, FailWorkflowExecution, QueryResult, QuerySuccess,
-                ReadStream, ScheduleActivity, ScheduleLocalActivity, StartTimer, workflow_command,
+                ReadStream, ScheduleActivity, ScheduleLocalActivity, workflow_command,
             },
             workflow_completion::WorkflowActivationCompletion,
         },
@@ -1222,15 +1223,19 @@ async fn stream_metrics() {
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
     let core = starter.get_core_worker().await;
     starter.start_wf().await;
+    let handle = starter
+        .get_core_client()
+        .await
+        .get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
 
-    // The Workflow appends to and reads `s` and a Stream that nobody created, and then starts a
-    // timer. The Workflow Task that fires the timer fails once, so its retry replays the reads.
+    // The Workflow appends to and reads `s` and a Stream that nobody created. Then a Signal starts
+    // a Workflow Task that fails once, so its retry replays the reads.
     let stream = |id: &str| temporalio_streams::proto::sdk::StreamRef {
         id: id.to_string(),
         store: streams::STORE.to_string(),
     };
     let missing = stream("missing");
-    let (mut failed, mut fired, mut results) = (false, false, 0);
+    let (mut failed, mut fired, mut results, mut signaled) = (false, false, 0, false);
     loop {
         let activation = core.poll_workflow_activation().await.unwrap();
         let run_id = activation.run_id.clone();
@@ -1240,6 +1245,7 @@ async fn stream_metrics() {
             continue;
         }
         let mut commands: Vec<workflow_command::Variant> = vec![];
+        let mut signal = false;
         for job in activation
             .jobs
             .iter()
@@ -1266,15 +1272,10 @@ async fn stream_metrics() {
                 }
                 Job::ResolveStreamAppend(_) | Job::ResolveStreamRead(_) => {
                     results += 1;
-                    if results == 4 {
-                        let timer = StartTimer {
-                            seq: 1,
-                            start_to_fire_timeout: Some(prost_dur!(from_millis(10))),
-                        };
-                        commands.push(timer.into());
-                    }
+                    // The retry replays the results and sends no Signal.
+                    signal = results == 4 && !signaled;
                 }
-                Job::FireTimer(_) => fired = true,
+                Job::SignalWorkflow(_) => fired = true,
                 _ => {}
             }
         }
@@ -1291,6 +1292,14 @@ async fn stream_metrics() {
         }
         let completion = WorkflowActivationCompletion::from_cmds(run_id, commands);
         core.complete_workflow_activation(completion).await.unwrap();
+        if signal {
+            signaled = true;
+            let options = WorkflowSignalOptions::default();
+            handle
+                .signal(UntypedSignal::new("go"), RawValue::empty(), options)
+                .await
+                .unwrap();
+        }
         if fired {
             break;
         }
