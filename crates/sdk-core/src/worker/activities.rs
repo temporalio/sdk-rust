@@ -1,5 +1,8 @@
+mod activity_bindings;
 mod activity_heartbeat_manager;
 mod local_activities;
+
+pub(crate) use activity_bindings::ActivityBindings;
 
 pub(crate) use local_activities::{
     ExecutingLAId, LACompleteAction, LocalActRequest, LocalActivityExecutionResult,
@@ -204,6 +207,9 @@ pub(crate) struct WorkerActivityTasks {
     poll_returned_shutdown_token: CancellationToken,
     /// Used to inject external cancellations (e.g. from nexus worker commands)
     cancels_tx: UnboundedSender<PendingActivityCancel>,
+    /// Records which activity tasks this worker holds for automatic activity rescheduling.
+    /// `None` when worker heartbeating is disabled.
+    activity_bindings: Option<Arc<ActivityBindings>>,
 }
 
 #[derive(derive_more::From)]
@@ -223,6 +229,7 @@ impl WorkerActivityTasks {
         default_heartbeat_throttle_interval: Duration,
         graceful_shutdown: Option<Duration>,
         local_timeout_buffer: Duration,
+        activity_bindings: Option<Arc<ActivityBindings>>,
     ) -> Self {
         let shutdown_initiated_token = CancellationToken::new();
         let outstanding_activity_tasks = Arc::new(parking_lot::Mutex::new(HashMap::new()));
@@ -275,6 +282,7 @@ impl WorkerActivityTasks {
             outstanding_activity_tasks,
             completers_lock: Default::default(),
             cancels_tx: external_cancels_tx,
+            activity_bindings,
         }
     }
 
@@ -395,6 +403,9 @@ impl WorkerActivityTasks {
                 .evict(task_token.clone(), should_flush)
                 .await;
 
+            // Release only once the server has the outcome or reports the attempt gone. Released
+            // earlier, the attempt is not rescheduled if this worker dies before reporting it.
+            let mut release_binding = true;
             // No need to report activities which we already know the server doesn't care about
             if !known_not_found {
                 let _flushing_guard = self.completers_lock.read().await;
@@ -571,10 +582,14 @@ impl WorkerActivityTasks {
                         completion. This may happen if the activity has already been cancelled but \
                         completed anyway.");
                     } else {
+                        release_binding = false;
                         warn!(error=?e, "Network error while completing activity");
                     };
                 };
             };
+            if release_binding && let Some(bindings) = &self.activity_bindings {
+                bindings.released(&task_token);
+            }
         } else {
             warn!(
                 "Attempted to complete activity task {} but we were not tracking it",
@@ -629,6 +644,7 @@ impl WorkerActivityTasks {
         ActivitiesFromWFTsHandle {
             sem: self.eager_activities_semaphore.clone(),
             tx: self.eager_activities_tx.clone(),
+            activity_bindings: self.activity_bindings.clone(),
         }
     }
 
@@ -875,6 +891,7 @@ where
 pub(crate) struct ActivitiesFromWFTsHandle {
     sem: Arc<ClosableMeteredPermitDealer<ActivitySlotKind>>,
     tx: UnboundedSender<TrackedPermittedTqResp<PollActivityTaskQueueResponse>>,
+    activity_bindings: Option<Arc<ActivityBindings>>,
 }
 
 impl ActivitiesFromWFTsHandle {
@@ -894,6 +911,9 @@ impl ActivitiesFromWFTsHandle {
         for t in tasks.into_iter() {
             // Technically we should be reporting `activity_task_received` here, but for simplicity
             // and time insensitivity, that metric is tracked in `about_to_issue_task`.
+            if let Some(bindings) = &self.activity_bindings {
+                bindings.received(&t.resp.task_token);
+            }
             self.tx.send(t).expect("Receive half cannot be dropped");
         }
     }
@@ -1056,11 +1076,19 @@ mod tests {
             client::{MockWorkerClient, mocks::mock_worker_client},
         },
     };
-    use temporalio_common::protos::coresdk::activity_result::ActivityExecutionResult;
+    use temporalio_client::worker::WorkerHeartbeatGroup;
+    use temporalio_common::protos::{
+        coresdk::activity_result::ActivityExecutionResult,
+        temporal::api::worker::v1::{
+            WorkerHeartbeat, task_binding::Operation, worker_activity_info::Report,
+        },
+    };
+    use uuid::Uuid;
 
-    fn build_local_timeout_test_atm(
+    fn build_test_atm(
         mock_client: Arc<MockWorkerClient>,
         local_timeout_buffer: Duration,
+        activity_bindings: Option<Arc<ActivityBindings>>,
     ) -> WorkerActivityTasks {
         let sem = fixed_size_permit_dealer(1);
         let shutdown_token = CancellationToken::new();
@@ -1077,6 +1105,7 @@ mod tests {
             },
             PollerHeartbeatState::default(),
             Arc::new(NamespaceCapabilities::default()),
+            activity_bindings.clone(),
         );
         WorkerActivityTasks::new(
             sem,
@@ -1087,7 +1116,77 @@ mod tests {
             Duration::from_secs(1),
             None,
             local_timeout_buffer,
+            activity_bindings,
         )
+    }
+
+    #[tokio::test]
+    async fn binding_released_only_once_server_confirms_outcome() {
+        let cases = [
+            ("result accepted", None, true),
+            ("attempt not found", Some(tonic::Code::NotFound), true),
+            ("outcome unknown", Some(tonic::Code::Unavailable), false),
+        ];
+        for (name, completion_error, released) in cases {
+            let mut mock_client = mock_worker_client();
+            mock_client
+                .expect_poll_activity_task()
+                .times(1)
+                .returning(|_, _| {
+                    Ok(PollActivityTaskQueueResponse {
+                        task_token: vec![1],
+                        activity_id: "act1".to_string(),
+                        ..Default::default()
+                    })
+                });
+            mock_client.expect_complete_activity_task().returning(
+                move |_, _| match completion_error {
+                    None => Ok(Default::default()),
+                    Some(code) => Err(tonic::Status::new(code, "")),
+                },
+            );
+            let mock_client = Arc::new(mock_client);
+            let group = Arc::new(WorkerHeartbeatGroup::default());
+            group.set_bindings_enabled(true);
+            let worker = Uuid::new_v4();
+            let atm = build_test_atm(
+                mock_client.clone(),
+                Duration::from_secs(5),
+                Some(Arc::new(ActivityBindings::new(worker, group.clone()))),
+            );
+
+            let task = atm.poll().await.unwrap();
+            atm.complete(
+                task.task_token.into(),
+                ActivityExecutionResult::ok(vec![1].into()).status.unwrap(),
+                mock_client.as_ref(),
+            )
+            .await;
+
+            let mut heartbeats = vec![WorkerHeartbeat {
+                worker_instance_key: worker.to_string(),
+                ..Default::default()
+            }];
+            group.prepare_report().unwrap().attach(&mut heartbeats);
+            let Some(Report::Delta(delta)) = heartbeats[0]
+                .activity_info
+                .as_ref()
+                .and_then(|i| i.report.as_ref())
+            else {
+                panic!("{name}: no bindings reported");
+            };
+            let ops: Vec<_> = delta.bindings.iter().map(|b| b.operation()).collect();
+            let expected = if released {
+                vec![Operation::Add, Operation::Remove]
+            } else {
+                vec![Operation::Add]
+            };
+            assert_eq!(ops, expected, "{name}");
+
+            atm.initiate_shutdown();
+            assert_matches!(atm.poll().await.unwrap_err(), PollError::ShutDown);
+            atm.shutdown().await;
+        }
     }
 
     // Confirms that a repeatedly-resetting heartbeat timer does not
@@ -1164,6 +1263,7 @@ mod tests {
             },
             PollerHeartbeatState::default(),
             Arc::new(NamespaceCapabilities::default()),
+            None,
         );
         let atm = WorkerActivityTasks::new(
             sem.clone(),
@@ -1174,6 +1274,7 @@ mod tests {
             Duration::from_secs(1),
             None,
             Duration::from_secs(5),
+            None,
         );
         let start = Instant::now();
         let t1 = atm.poll().await.unwrap();
@@ -1242,7 +1343,7 @@ mod tests {
                 })
             });
         let mock_client = Arc::new(mock_client);
-        let atm = build_local_timeout_test_atm(mock_client.clone(), Duration::from_millis(100));
+        let atm = build_test_atm(mock_client.clone(), Duration::from_millis(100), None);
 
         for _ in 1..=3 {
             let start = Instant::now();
@@ -1292,7 +1393,7 @@ mod tests {
             .times(2)
             .returning(|_, _| Ok(Default::default()));
         let mock_client = Arc::new(mock_client);
-        let atm = build_local_timeout_test_atm(mock_client.clone(), Duration::from_millis(0));
+        let atm = build_test_atm(mock_client.clone(), Duration::from_millis(0), None);
 
         let t = atm.poll().await.unwrap();
 
@@ -1355,7 +1456,7 @@ mod tests {
             .expect_record_activity_heartbeat()
             .returning(|_, _| Ok(Default::default()));
         let mock_client = Arc::new(mock_client);
-        let atm = build_local_timeout_test_atm(mock_client.clone(), Duration::from_millis(0));
+        let atm = build_test_atm(mock_client.clone(), Duration::from_millis(0), None);
 
         let t = atm.poll().await.unwrap();
         let tt = t.task_token.clone();

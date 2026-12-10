@@ -2,8 +2,8 @@ use crate::{
     abstractions::{ActiveCounter, MeteredPermitDealer, OwnedMeteredSemPermit, dbg_panic},
     pollers::{self, Poller, StickyPollerShared},
     worker::{
-        ActivitySlotKind, NamespaceCapabilities, NexusSlotKind, PollerBehavior, SlotKind,
-        WorkflowSlotKind,
+        ActivityBindings, ActivitySlotKind, NamespaceCapabilities, NexusSlotKind, PollerBehavior,
+        SlotKind, WorkflowSlotKind,
         client::{
             PollActivityOptions, PollNexusOptions, PollOptions, PollWorkflowOptions, WorkerClient,
         },
@@ -222,6 +222,7 @@ impl LongPollBuffer<PollActivityTaskQueueResponse, ActivitySlotKind> {
         options: ActivityTaskOptions,
         heartbeat_state: PollerHeartbeatState,
         capabilities: Arc<NamespaceCapabilities>,
+        activity_bindings: Option<Arc<ActivityBindings>>,
     ) -> Self {
         let pre_permit_delay = options
             .max_worker_acts_per_second
@@ -272,7 +273,12 @@ impl LongPollBuffer<PollActivityTaskQueueResponse, ActivitySlotKind> {
             shutdown,
             poll_scaler,
             pre_permit_delay,
-            None::<fn(&PollActivityTaskQueueResponse)>,
+            // Bind each task as soon as the poll returns it, not when lang polls for it. A task
+            // waiting in this buffer is already this worker's responsibility, so the server must
+            // know about it if the worker dies before lang picks it up.
+            activity_bindings.map(|bindings| {
+                move |resp: &PollActivityTaskQueueResponse| bindings.received(&resp.task_token)
+            }),
             capabilities,
         )
     }

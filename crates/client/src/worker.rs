@@ -3,8 +3,13 @@
 //! This module is public for use by `temporalio-sdk-core` and is not intended to be used directly
 //! by SDK users.
 
+mod heartbeat_group;
+
+#[doc(hidden)]
+pub use heartbeat_group::{BindingReport, WorkerHeartbeatGroup};
+
 use anyhow::bail;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rand::seq::SliceRandom;
 use std::{
     collections::{
@@ -398,6 +403,9 @@ pub trait SharedNamespaceWorkerTrait {
 pub struct ClientWorkerSet {
     worker_grouping_key: Uuid,
     worker_manager: RwLock<ClientWorkerSetImpl>,
+    /// Kept apart from `worker_manager` because the shared namespace worker looks its group up
+    /// while registration holds that lock.
+    heartbeat_groups: Mutex<HashMap<String, Arc<WorkerHeartbeatGroup>>>,
 }
 
 impl Default for ClientWorkerSet {
@@ -412,7 +420,18 @@ impl ClientWorkerSet {
         Self {
             worker_grouping_key: Uuid::new_v4(),
             worker_manager: RwLock::new(ClientWorkerSetImpl::new()),
+            heartbeat_groups: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Return the heartbeat group for this connection and namespace.
+    #[doc(hidden)]
+    pub fn heartbeat_group(&self, namespace: &str) -> Arc<WorkerHeartbeatGroup> {
+        self.heartbeat_groups
+            .lock()
+            .entry(namespace.to_owned())
+            .or_default()
+            .clone()
     }
 
     /// Return the shared namespace description source for this connection and namespace.

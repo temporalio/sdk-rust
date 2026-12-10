@@ -2,7 +2,7 @@ use crate::{
     WorkerClient, WorkerConfig,
     worker::{
         PollError, PollerBehavior, TaskPollers, Worker, WorkerTelemetry, WorkerVersioningStrategy,
-        worker_control_task_queue,
+        activity_bindings_supported, worker_control_task_queue,
     },
 };
 use parking_lot::RwLock;
@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 use temporalio_client::worker::{
-    NamespaceDescriptionSource, SharedNamespaceWorkerTrait, WorkerCallbacks,
+    NamespaceDescriptionSource, SharedNamespaceWorkerTrait, WorkerCallbacks, WorkerHeartbeatGroup,
 };
 use temporalio_common::{
     protos::{
@@ -24,6 +24,7 @@ use temporalio_common::{
         coresdk::nexus::{NexusTask, NexusTaskCompletion, nexus_task, nexus_task_completion},
         temporal::api::{
             common::v1::Payload,
+            enums::v1::WorkerHeartbeatStatus,
             nexus,
             nexusservices::workerservice::v1::{ExecuteCommandsRequest, ExecuteCommandsResponse},
             worker::v1::{
@@ -46,6 +47,7 @@ pub(crate) struct SharedNamespaceWorker {
     namespace: String,
     cancel: CancellationToken,
     worker_control_task_queue_enabled: Arc<AtomicBool>,
+    heartbeat_group: Arc<WorkerHeartbeatGroup>,
 }
 
 impl SharedNamespaceWorker {
@@ -60,8 +62,10 @@ impl SharedNamespaceWorker {
         let cancel = CancellationToken::new();
         let callbacks_map = Arc::new(RwLock::new(HashMap::<Uuid, WorkerCallbacks>::new()));
         let worker_control_task_queue_enabled = Arc::new(AtomicBool::new(false));
+        let heartbeat_group = client.workers().heartbeat_group(&namespace);
 
         tokio::spawn({
+            let heartbeat_group = heartbeat_group.clone();
             let client = client.clone();
             let namespace = namespace.clone();
             let callbacks_map = callbacks_map.clone();
@@ -77,6 +81,8 @@ impl SharedNamespaceWorker {
                             .namespace_info
                             .as_ref()
                             .and_then(|info| info.capabilities.as_ref());
+                        heartbeat_group
+                            .set_bindings_enabled(caps.is_some_and(activity_bindings_supported));
                         if caps.map(|c| c.worker_heartbeats) != Some(true) {
                             debug!(
                                 "Worker heartbeating configured for runtime, but server version does not support it."
@@ -96,6 +102,7 @@ impl SharedNamespaceWorker {
                     client: &Arc<dyn WorkerClient>,
                     namespace: &str,
                     callbacks_map: &Arc<RwLock<HashMap<Uuid, WorkerCallbacks>>>,
+                    heartbeat_group: &Arc<WorkerHeartbeatGroup>,
                 ) -> bool {
                     let hb_callbacks: Vec<_> = callbacks_map
                         .read()
@@ -108,31 +115,48 @@ impl SharedNamespaceWorker {
                     if hb_callbacks.is_empty() {
                         return false;
                     }
-                    let mut hb_to_send = Vec::with_capacity(hb_callbacks.len());
-                    for (heartbeat, _) in &hb_callbacks {
-                        let mut heartbeat = heartbeat.clone();
+                    let mut hb_to_send: Vec<_> = hb_callbacks
+                        .iter()
+                        .map(|(heartbeat, _)| heartbeat.clone())
+                        .collect();
+                    let mut binding_report = heartbeat_group.prepare_report();
+                    if let Some(report) = binding_report.as_mut() {
+                        report.attach(&mut hb_to_send);
+                    }
+                    for heartbeat in &mut hb_to_send {
                         // All of these heartbeat details rely on a client. To avoid circular
                         // dependencies, this must be populated from within SharedNamespaceWorker
                         // to get info from the current client
-                        client.set_heartbeat_client_fields(&mut heartbeat);
-                        hb_to_send.push(heartbeat);
+                        client.set_heartbeat_client_fields(heartbeat);
                     }
-                    if let Err(e) = client
-                        .record_worker_heartbeat(namespace.to_owned(), hb_to_send)
+                    let version = binding_report.as_ref().map(|r| r.version());
+                    match client
+                        .record_worker_heartbeat(namespace.to_owned(), hb_to_send, version)
                         .await
                     {
-                        if matches!(e.code(), tonic::Code::Unimplemented) {
-                            return true;
-                        }
-                        warn!(error=?e, "Network error while sending worker heartbeat");
-                    } else {
-                        for (_, heartbeat_success) in hb_callbacks {
-                            if let Some(heartbeat_success) = heartbeat_success {
-                                heartbeat_success();
+                        Err(e) => {
+                            if matches!(e.code(), tonic::Code::Unimplemented) {
+                                return true;
                             }
+                            // Unacknowledged binding changes stay in the group and are resent,
+                            // with a new version, on the next tick.
+                            warn!(error=?e, "Network error while sending worker heartbeat");
+                            false
+                        }
+                        Ok(resp) => {
+                            if let Some(report) = binding_report
+                                && resp.status() == WorkerHeartbeatStatus::Accepted
+                            {
+                                report.accept(resp.ack_token);
+                            }
+                            for (_, heartbeat_success) in hb_callbacks {
+                                if let Some(heartbeat_success) = heartbeat_success {
+                                    heartbeat_success();
+                                }
+                            }
+                            false
                         }
                     }
-                    false
                 }
 
                 // Returns true if the polling loop should stop.
@@ -214,7 +238,7 @@ impl SharedNamespaceWorker {
                 loop {
                     tokio::select! {
                         _ = ticker.tick() => {
-                            if tick_heartbeat(&client, &namespace, &callbacks_map).await {
+                            if tick_heartbeat(&client, &namespace, &callbacks_map, &heartbeat_group).await {
                                 break;
                             }
                         }
@@ -230,6 +254,7 @@ impl SharedNamespaceWorker {
             namespace,
             cancel,
             worker_control_task_queue_enabled,
+            heartbeat_group,
         })
     }
 }
@@ -246,6 +271,7 @@ impl SharedNamespaceWorkerTrait for SharedNamespaceWorker {
     }
 
     fn unregister_callback(&self, worker_instance_key: Uuid) -> (Option<WorkerCallbacks>, bool) {
+        self.heartbeat_group.worker_departed(worker_instance_key);
         let mut callbacks_map = self.callbacks_map.write();
         let callbacks = callbacks_map.remove(&worker_instance_key);
         if callbacks_map.is_empty() {
@@ -382,6 +408,7 @@ mod tests {
     use temporalio_common::{
         protos::temporal::api::{
             common::v1::Payload,
+            enums::v1::WorkerHeartbeatStatus,
             namespace::v1::{NamespaceInfo, namespace_info::Capabilities},
             nexus::v1::{
                 Request, StartOperationRequest, request, response, start_operation_response,
@@ -389,7 +416,8 @@ mod tests {
             nexusservices::workerservice::v1::{ExecuteCommandsRequest, ExecuteCommandsResponse},
             worker::v1::{
                 CancelActivityCommand, EnvironmentInfo, WorkerCommand, WorkerHeartbeat,
-                worker_command, worker_command_result,
+                task_binding::Operation, worker_activity_info::Report, worker_command,
+                worker_command_result,
             },
             workflowservice::v1::{
                 DescribeNamespaceResponse, PollNexusTaskQueueResponse,
@@ -408,11 +436,15 @@ mod tests {
         let recorded_tx = Mutex::new(Some(recorded_tx));
         mock.expect_record_worker_heartbeat()
             .times(1)
-            .returning(move |_, heartbeats| {
+            .returning(move |_, heartbeats, version| {
                 assert_eq!(heartbeats.len(), 1);
                 assert_eq!(
                     heartbeats[0].worker_instance_key,
                     started_worker_key.to_string()
+                );
+                assert!(
+                    version.is_none(),
+                    "requests stay unversioned without automatic activity rescheduling"
                 );
                 if let Some(tx) = recorded_tx.lock().unwrap().take() {
                     let _ = tx.send(());
@@ -466,6 +498,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn binding_changes_are_versioned_and_dropped_once_accepted() {
+        let mut mock = mock_worker_client();
+        let worker_key = Uuid::new_v4();
+        let (requests_tx, mut requests_rx) = tokio::sync::mpsc::unbounded_channel();
+        let accepted = AtomicUsize::new(0);
+        mock.expect_record_worker_heartbeat()
+            .returning(move |_, heartbeats, version| {
+                let n = accepted.fetch_add(1, Ordering::Relaxed) + 1;
+                let _ = requests_tx.send((heartbeats, version));
+                Ok(RecordWorkerHeartbeatResponse {
+                    status: WorkerHeartbeatStatus::Accepted as i32,
+                    ack_token: format!("ack-{n}").into_bytes(),
+                })
+            });
+        mock.expect_describe_namespace().returning(|| {
+            Ok(DescribeNamespaceResponse {
+                namespace_info: Some(NamespaceInfo {
+                    capabilities: Some(Capabilities {
+                        worker_heartbeats: true,
+                        automatic_activity_rescheduling: true,
+                        ..Capabilities::default()
+                    }),
+                    ..NamespaceInfo::default()
+                }),
+                ..DescribeNamespaceResponse::default()
+            })
+        });
+        let group = mock.workers().heartbeat_group("test-namespace");
+        let client: Arc<dyn WorkerClient> = Arc::new(mock);
+        let shared_worker = super::SharedNamespaceWorker::new(
+            client,
+            "test-namespace".to_string(),
+            Duration::from_millis(100),
+            None,
+            Arc::new(temporalio_client::worker::NamespaceDescriptionSource::unresolved()),
+        )
+        .unwrap();
+        shared_worker.register_callback(
+            worker_key,
+            WorkerCallbacks::new(
+                Arc::new(move || {
+                    Some(WorkerHeartbeat {
+                        worker_instance_key: worker_key.to_string(),
+                        ..Default::default()
+                    })
+                }),
+                None,
+                None,
+            ),
+        );
+        let mut next_request = async || {
+            tokio::time::timeout(Duration::from_secs(5), requests_rx.recv())
+                .await
+                .expect("worker heartbeat was not recorded in time")
+                .expect("request sender was dropped")
+        };
+        let bindings = |heartbeats: &[WorkerHeartbeat]| -> Vec<(Operation, Vec<u8>)> {
+            match heartbeats[0]
+                .activity_info
+                .as_ref()
+                .and_then(|i| i.report.as_ref())
+            {
+                Some(Report::Delta(delta)) => delta
+                    .bindings
+                    .iter()
+                    .map(|b| (b.operation(), b.task_token.clone()))
+                    .collect(),
+                None => vec![],
+            }
+        };
+
+        // Bindings are only recorded once the capability is known, which the first request proves.
+        let (_, version) = next_request().await;
+        let first = version.expect("versioned once the namespace supports bindings");
+        assert_eq!(first.current_version, 1);
+        assert!(first.last_ack_token.is_empty());
+
+        group.record(worker_key, Operation::Add, b"task".to_vec());
+        let reported = loop {
+            let (heartbeats, version) = next_request().await;
+            let version = version.unwrap();
+            assert_eq!(
+                version.last_ack_token,
+                format!("ack-{}", version.current_version - 1).into_bytes()
+            );
+            if !bindings(&heartbeats).is_empty() {
+                assert_eq!(bindings(&heartbeats), [(Operation::Add, b"task".to_vec())]);
+                break version.current_version;
+            }
+        };
+
+        let (heartbeats, version) = next_request().await;
+        let next = version.unwrap();
+        assert_eq!(next.current_version, reported + 1);
+        assert_eq!(next.last_ack_token, format!("ack-{reported}").into_bytes());
+        assert!(
+            bindings(&heartbeats).is_empty(),
+            "accepted changes are not resent"
+        );
+        shared_worker.cancel.cancel();
+    }
+
+    #[tokio::test]
     async fn worker_heartbeat_basic() {
         let mut mock = mock_worker_client();
         let heartbeat_count = Arc::new(AtomicUsize::new(0));
@@ -477,7 +612,7 @@ mod tests {
         mock.expect_poll_nexus_task()
             .returning(move |_poll_options, _nexus_options| Ok(Default::default()));
         mock.expect_record_worker_heartbeat().times(3).returning(
-            move |_namespace, worker_heartbeat| {
+            move |_namespace, worker_heartbeat, _version| {
                 assert_eq!(1, worker_heartbeat.len());
                 let heartbeat = worker_heartbeat[0].clone();
                 let heartbeat_index = heartbeat_count_clone.fetch_add(1, Ordering::Relaxed);
@@ -562,7 +697,7 @@ mod tests {
         let (reported_tx, reported_rx) = tokio::sync::oneshot::channel();
         let reported_tx = Mutex::new(Some(reported_tx));
         mock.expect_record_worker_heartbeat()
-            .returning(move |_, heartbeats| {
+            .returning(move |_, heartbeats, _| {
                 if let Some(tx) = reported_tx.lock().unwrap().take() {
                     let is_autoscaling = heartbeats[0]
                         .activity_poller_info
@@ -628,7 +763,7 @@ mod tests {
         let heartbeat_count = Arc::new(AtomicUsize::new(0));
         let heartbeat_count_clone = heartbeat_count.clone();
         mock.expect_record_worker_heartbeat()
-            .returning(move |_, _| {
+            .returning(move |_, _, _| {
                 heartbeat_count_clone.fetch_add(1, Ordering::Relaxed);
                 Ok(RecordWorkerHeartbeatResponse::default())
             });
@@ -765,10 +900,11 @@ mod tests {
                 Ok(RespondNexusTaskCompletedResponse {})
             });
 
-        mock.expect_record_worker_heartbeat()
-            .returning(move |_namespace, _worker_heartbeat| {
+        mock.expect_record_worker_heartbeat().returning(
+            move |_namespace, _worker_heartbeat, _version| {
                 Ok(RecordWorkerHeartbeatResponse::default())
-            });
+            },
+        );
         mock.expect_describe_namespace().returning(move || {
             Ok(DescribeNamespaceResponse {
                 namespace_info: Some(NamespaceInfo {
@@ -840,5 +976,119 @@ mod tests {
             ),
             "Result should be CancelActivity"
         );
+    }
+
+    #[tokio::test]
+    async fn activity_received_before_first_heartbeat_is_bound() {
+        let mut mock = mock_worker_client();
+        mock.expect_poll_activity_task()
+            .returning(|_, _| Ok(Default::default()));
+        mock.expect_record_worker_heartbeat()
+            .returning(|_, _, _| Ok(RecordWorkerHeartbeatResponse::default()));
+        mock.expect_describe_namespace().returning(|| {
+            Ok(DescribeNamespaceResponse {
+                namespace_info: Some(NamespaceInfo {
+                    capabilities: Some(Capabilities {
+                        worker_heartbeats: true,
+                        automatic_activity_rescheduling: true,
+                        ..Capabilities::default()
+                    }),
+                    ..NamespaceInfo::default()
+                }),
+                ..DescribeNamespaceResponse::default()
+            })
+        });
+        let mut config = test_worker_cfg()
+            .activity_task_poller_behavior(PollerBehavior::SimpleMaximum(1_usize))
+            .build()
+            .unwrap();
+        config.task_types = WorkerTaskTypes::activity_only();
+        let namespace = config.namespace.clone();
+        let client = Arc::new(mock);
+        let worker = worker::Worker::new(
+            config,
+            None,
+            client.clone(),
+            None,
+            Some(Duration::from_secs(60)),
+            None,
+        )
+        .unwrap();
+
+        worker.validate().await.unwrap();
+        // This single-threaded runtime has not yielded since the worker was built, so the shared
+        // namespace worker's task has not run. Pollers can already return tasks at this point.
+        worker.activity_bindings.as_ref().unwrap().received(b"task");
+
+        let mut heartbeats = vec![WorkerHeartbeat {
+            worker_instance_key: worker.worker_instance_key.to_string(),
+            ..Default::default()
+        }];
+        client
+            .workers()
+            .heartbeat_group(&namespace)
+            .prepare_report()
+            .expect("bindings are enabled once validation resolves the capability")
+            .attach(&mut heartbeats);
+        let Some(Report::Delta(delta)) = heartbeats[0]
+            .activity_info
+            .as_ref()
+            .and_then(|info| info.report.as_ref())
+        else {
+            panic!("heartbeat carries no binding changes");
+        };
+        assert_eq!(delta.bindings.len(), 1);
+        assert_eq!(delta.bindings[0].operation(), Operation::Add);
+        assert_eq!(delta.bindings[0].task_token, b"task");
+        worker.drain_pollers_and_shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn worker_disables_bindings_when_a_fresh_description_lacks_the_capability() {
+        let mut mock = mock_worker_client();
+        mock.expect_poll_activity_task()
+            .returning(|_, _| Ok(Default::default()));
+        mock.expect_record_worker_heartbeat()
+            .returning(|_, _, _| Ok(RecordWorkerHeartbeatResponse::default()));
+        mock.expect_describe_namespace().returning(|| {
+            Ok(DescribeNamespaceResponse {
+                namespace_info: Some(NamespaceInfo {
+                    capabilities: Some(Capabilities {
+                        worker_heartbeats: true,
+                        ..Capabilities::default()
+                    }),
+                    ..NamespaceInfo::default()
+                }),
+                ..DescribeNamespaceResponse::default()
+            })
+        });
+        let mut config = test_worker_cfg()
+            .activity_task_poller_behavior(PollerBehavior::SimpleMaximum(1_usize))
+            .build()
+            .unwrap();
+        config.task_types = WorkerTaskTypes::activity_only();
+        let namespace = config.namespace.clone();
+        let client = Arc::new(mock);
+        // An earlier worker on this client saw the capability and left a change unacknowledged.
+        let group = client.workers().heartbeat_group(&namespace);
+        group.set_bindings_enabled(true);
+        group.record(Uuid::new_v4(), Operation::Add, b"task".to_vec());
+
+        let worker = worker::Worker::new(
+            config,
+            None,
+            client.clone(),
+            None,
+            Some(Duration::from_secs(60)),
+            None,
+        )
+        .unwrap();
+        worker.validate().await.unwrap();
+
+        assert!(
+            group.prepare_report().is_none(),
+            "bindings stay enabled after the namespace stopped advertising the capability"
+        );
+        worker.drain_pollers_and_shutdown().await;
     }
 }
