@@ -44,7 +44,7 @@ use temporalio_streams::{
 };
 
 /// Appends `count` Records to Stream `s` as a client, each with its index as its body.
-async fn fill(store: &MemoryStore, count: usize) {
+pub(super) async fn fill(store: &MemoryStore, count: usize) {
     let producer = Producer {
         kind: Some(Kind::Client(ClientProducer {
             namespace: "default".to_string(),
@@ -143,7 +143,7 @@ fn drain_a_page_in_each_task(activation: &WorkflowActivation) -> Vec<Command> {
 }
 
 /// Returns the data of each read marker in `history`, with the marker's event id.
-fn read_markers(history: &History) -> Vec<(i64, StreamReadMarkerData)> {
+pub(super) fn read_markers(history: &History) -> Vec<(i64, StreamReadMarkerData)> {
     history
         .events
         .iter()
