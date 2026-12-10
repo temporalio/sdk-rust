@@ -292,11 +292,6 @@ pub(super) enum MachineResponse {
     /// Set the workflow time to the provided time
     #[display("UpdateWFTime({_0:?})")]
     UpdateWFTime(Option<SystemTime>),
-
-    /// A Stream marker machine matched its marker event, which completes every append the marker
-    /// holds a result for.
-    #[display("StreamMarkerRecorded")]
-    StreamMarkerRecorded(PeekedMarker),
 }
 
 impl<T> From<T> for MachineResponse
@@ -1083,7 +1078,7 @@ impl WorkflowMachines {
         enum DelayedAction {
             LocalActivityMarker(Box<CompleteLocalActivityData>),
             ProtocolMessage(IncomingProtocolMessage),
-            StreamMarker(i64, PeekedMarker),
+            StreamMarker(PeekedMarker),
         }
         let mut delayed_actions = vec![];
         // Scan through to the next WFT, searching for any patch / la markers, so that we can
@@ -1121,7 +1116,7 @@ impl WorkflowMachines {
                 }
             } else if let Some(data) = peeked_marker(e) {
                 self.activation_order.observe_stream_marker();
-                delayed_actions.push(DelayedAction::StreamMarker(e.event_id, data?));
+                delayed_actions.push(DelayedAction::StreamMarker(data?));
             } else if let Some(
                 history_event::Attributes::WorkflowExecutionUpdateAcceptedEventAttributes(ref atts),
             ) = e.attributes
@@ -1158,8 +1153,8 @@ impl WorkflowMachines {
                 DelayedAction::ProtocolMessage(pm) => {
                     self.handle_protocol_message(pm)?;
                 }
-                DelayedAction::StreamMarker(event_id, data) => {
-                    self.streams.peeked(event_id, data)?;
+                DelayedAction::StreamMarker(data) => {
+                    self.streams.peeked(data)?;
                 }
             }
         }
@@ -1310,11 +1305,18 @@ impl WorkflowMachines {
             }
         }
 
-        let event_id = event.event_id;
-        if self.streams.replayed_marker_event(event_id)? {
-            return Ok(EventHandlingOutcome::Normal);
+        // Replay sends no command for a Stream marker with no results, because no append is
+        // unfinished then. A live run sent one, and it is at the front of the queue.
+        if let Some(data) = peeked_marker(event) {
+            let PeekedMarker::Append(data) = data?;
+            let front = self.commands.front().map(|c| self.machine(c.machine));
+            if data.appends.is_empty() && !matches!(front, Some(Machines::StreamMarkerMachine(_))) {
+                self.streams.replayed_completion_marker(&data);
+                return Ok(EventHandlingOutcome::Normal);
+            }
         }
 
+        let event_id = event.event_id;
         let consumed_machine = loop {
             let maybe_machine = self.commands.front().map(|c| self.machine(c.machine));
             match patch_marker_handling(event, maybe_machine, next_event)? {
@@ -1641,9 +1643,6 @@ impl WorkflowMachines {
                     if let Some(t) = t {
                         self.set_current_time(t);
                     }
-                }
-                MachineResponse::StreamMarkerRecorded(data) => {
-                    self.streams.marker_recorded(&data)?
                 }
             }
         }

@@ -80,10 +80,6 @@ struct ReplayResults {
     /// Results whose command Workflow code has issued, as (index of the activation that delivers
     /// the result, call), so the earliest activation comes first.
     ready: BTreeSet<(u64, CallKey)>,
-    /// Maps a marker's event id to the marker. When replay reaches one of these events, the event
-    /// goes to the marker's appends instead of matching a command in the queue, because replay
-    /// sends no marker command.
-    markers: HashMap<i64, PeekedMarker>,
 }
 
 impl ReplayResults {
@@ -102,9 +98,7 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     /// Set by [`Self::stop`]. After that, no call starts and no result is delivered.
     stopped: bool,
     task: TaskState,
-    /// Maps `seq` to its append, until History has the marker event with the append's result. A
-    /// delivered append stays after a command ends the Workflow, because its marker event can
-    /// still arrive.
+    /// Maps `seq` to its append, until Workflow code receives its result.
     appends: BTreeMap<u32, StreamAppendMachine>,
     /// Maps (Store name, Stream id) to the live appends to that Stream, in command order. Only the
     /// head of a queue runs.
@@ -114,7 +108,7 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     /// Live calls whose result is waiting for an activation.
     done: BTreeSet<CallKey>,
     replay: ReplayResults,
-    /// Live results of the current activation, for its marker.
+    /// Results of the current activation, for its marker.
     marker: StreamAppendMarkerData,
     /// True once the current Workflow Task has a Stream marker.
     marked: bool,
@@ -282,68 +276,35 @@ impl WorkflowStreamState {
         jobs
     }
 
-    /// Takes a marker found at event `event_id` during History lookahead. Each result goes to its
-    /// append, or waits for the command if Workflow code hasn't issued it yet.
-    pub(crate) fn peeked(
-        &mut self,
-        event_id: i64,
-        marker: PeekedMarker,
-    ) -> Result<(), WFMachinesError> {
-        let PeekedMarker::Append(data) = &marker;
-        for append in &data.appends {
+    /// Takes a marker found during History lookahead. Each result goes to its append, or waits
+    /// for the command if Workflow code hasn't issued it yet.
+    pub(crate) fn peeked(&mut self, marker: PeekedMarker) -> Result<(), WFMachinesError> {
+        let PeekedMarker::Append(data) = marker;
+        for append in data.appends {
             let seq = append.seq;
             if let Some(machine) = self.appends.get_mut(&seq) {
-                let index = machine.peek(append.clone())?;
+                let index = machine.peek(append)?;
                 self.replay.ready.insert((index, CallKey::Append(seq)));
-            } else if self
-                .replay
-                .unmatched_appends
-                .insert(seq, append.clone())
-                .is_some()
-            {
+            } else if self.replay.unmatched_appends.insert(seq, append).is_some() {
                 return Err(WFMachinesError::Fatal(format!(
                     "History has two results of Stream append {seq}"
                 )));
             }
         }
-        self.replay.markers.insert(event_id, marker);
         Ok(())
     }
 
-    /// Consumes event `event_id` and returns true if lookahead found a Stream marker there. Replay
-    /// sends no command for that marker, so the event must not be matched against the command
-    /// queue.
-    pub(crate) fn replayed_marker_event(&mut self, event_id: i64) -> Result<bool, WFMachinesError> {
-        let Some(marker) = self.replay.markers.remove(&event_id) else {
-            return Ok(false);
+    /// Applies a replayed marker with no results, which replay sends no command for. Its
+    /// `pending_origin`, if any, is the origin of every append that is still waiting.
+    pub(crate) fn replayed_completion_marker(&mut self, data: &StreamAppendMarkerData) {
+        let Some(origin) = data.pending_origin else {
+            return;
         };
-        self.marker_recorded(&marker)?;
-        Ok(true)
-    }
-
-    /// Applies a marker event from History. Fails if Workflow code didn't receive every result in
-    /// the marker, which means the Workflow code changed.
-    pub(crate) fn marker_recorded(&mut self, data: &PeekedMarker) -> Result<(), WFMachinesError> {
-        let PeekedMarker::Append(data) = data;
-        if let Some(origin) = data.pending_origin {
-            let task = WorkflowTask::from(origin);
-            // An append from an earlier Workflow Task already has an origin, and keeps it.
-            for append in self.appends.values_mut() {
-                append.restore_origin(task);
-            }
+        let task = WorkflowTask::from(origin);
+        // An append from an earlier Workflow Task already has an origin, and keeps it.
+        for append in self.appends.values_mut() {
+            append.restore_origin(task);
         }
-        for entry in &data.appends {
-            // The append is missing if Workflow code never issued it, or ended the Workflow
-            // before receiving its result.
-            let mut append = self.appends.remove(&entry.seq).ok_or_else(|| {
-                WFMachinesError::Nondeterminism(format!(
-                    "History has a result of Stream append {} that Workflow code never received",
-                    entry.seq
-                ))
-            })?;
-            append.marker_recorded()?;
-        }
-        Ok(())
     }
 
     /// Once replay is over, makes every append whose result isn't in History live. An append that
@@ -364,16 +325,17 @@ impl WorkflowStreamState {
     }
 
     /// Drops every append whose result Workflow code hasn't received, and stops its Store call, if
-    /// any. A delivered append stays until History has its marker event.
+    /// any.
     pub(crate) fn stop(&mut self) {
         // A call not yet handed to the manager must not start.
         self.requests
             .retain(|request| matches!(request, Request::Stop(_)));
-        let requests = &mut self.requests;
-        self.appends.retain(|_, append| {
-            requests.extend(append.call_id().map(Request::Stop));
-            append.is_delivered()
-        });
+        let appends = std::mem::take(&mut self.appends);
+        self.requests.extend(
+            appends
+                .values()
+                .filter_map(|append| append.call_id().map(Request::Stop)),
+        );
         self.stopped = true;
         self.queues.clear();
         self.done.clear();
@@ -382,7 +344,7 @@ impl WorkflowStreamState {
     /// Whether Workflow code is still waiting for an append result, so the run needs another
     /// Workflow Task.
     pub(crate) fn needs_next_task(&self) -> bool {
-        self.appends.values().any(|append| !append.is_delivered())
+        !self.appends.is_empty()
     }
 
     /// The number of live calls holding the Workflow Task open, as a running Local Activity does.
@@ -417,7 +379,7 @@ impl WorkflowStreamState {
         }
         let started_here = |task: &WorkflowTask| {
             let mut appends = self.appends.values();
-            appends.any(|append| !append.is_delivered() && append.origin() == Some(*task))
+            appends.any(|append| append.origin() == Some(*task))
         };
         let pending_origin = self.task.task().filter(started_here).map(Into::into);
         if self.marked && pending_origin.is_none() {
@@ -436,13 +398,11 @@ impl WorkflowStreamState {
     fn deliver_append(&mut self, seq: u32, index: u64) -> StreamJob {
         let append = self
             .appends
-            .get_mut(&seq)
+            .remove(&seq)
             .expect("A ready append has a machine");
         let (job, sub_index, entry) = append.deliver(index);
-        if let Some(entry) = entry {
-            self.marker.appends.push(entry);
-            self.marked = true;
-        }
+        self.marker.appends.push(entry);
+        self.marked = true;
         StreamJob {
             sub_index,
             job: job.into(),

@@ -15,14 +15,14 @@
 //!
 //! Each command sent to the server has one machine, which receives the History event that answers
 //! it. An append sends no command, and one marker holds the results of several appends, or none,
-//! so no append machine can own the marker command. This machine owns it. It checks that History
-//! has the marker it sent and passes the marker event to each append the marker holds.
+//! so no append machine can own the marker command. This machine owns it, and checks that History
+//! has the marker it sent. A Local Activity needs no second machine, because each one has its own
+//! marker.
 //!
-//! A Local Activity needs no second machine, because each one has its own marker.
-//!
-//! A replay doesn't send any marker command, so it doesn't create any marker machine. Lookahead
-//! finds the marker and gives its results to the appends, and Core matches the marker event by its
-//! event id. So a replay doesn't check where a marker sits among the command events.
+//! Replay sends the same marker commands as the first run, built from the results that lookahead
+//! found, so its marker events match commands in the queue as any other command event does. The
+//! exception is a marker with no results: replay has no unfinished append to send one for, so
+//! `WorkflowMachines` applies that event without a command.
 
 use super::{
     EventInfo, HistEventData, NewMachineWithCommand, StateMachine, TransitionResult,
@@ -44,7 +44,7 @@ fsm! {
     shared_state PeekedMarker;
 
     Created --(CommandRecordMarker) --> CommandIssued;
-    CommandIssued --(MarkerRecorded(PeekedMarker), shared on_marker_recorded)
+    CommandIssued --(MarkerRecorded(RecordedMarker), shared on_marker_recorded)
       --> MarkerCommandRecorded;
 }
 
@@ -65,10 +65,13 @@ pub(super) fn stream_marker(data: PeekedMarker) -> NewMachineWithCommand {
 }
 
 #[derive(Debug, derive_more::Display)]
-pub(super) enum StreamMarkerCommand {
-    /// History has the marker, so its appends are done.
-    #[display("Recorded")]
-    Recorded(PeekedMarker),
+pub(super) enum StreamMarkerCommand {}
+
+/// A marker event from History, and whether its Workflow Task is being replayed.
+#[derive(Debug, Clone)]
+pub(super) struct RecordedMarker {
+    data: PeekedMarker,
+    replaying: bool,
 }
 
 #[derive(Debug, Default, Clone, derive_more::Display)]
@@ -90,30 +93,33 @@ impl CommandIssued {
     fn on_marker_recorded(
         self,
         sent: &mut PeekedMarker,
-        recorded: PeekedMarker,
+        recorded: RecordedMarker,
     ) -> StreamMarkerMachineTransition<MarkerCommandRecorded> {
-        // Only a cached run that another attempt or Worker overtook can see a different marker
-        // here, so fail the Workflow Task and let the run replay.
-        if recorded != *sent {
-            return TransitionResult::Err(WFMachinesError::Fatal(
-                "History has another Stream marker than the one that this run sent".to_string(),
-            ));
+        if recorded.data == *sent {
+            return TransitionResult::default();
         }
-        TransitionResult::ok(
-            [StreamMarkerCommand::Recorded(recorded)],
-            MarkerCommandRecorded,
-        )
+        let message = format!(
+            "History has the Stream marker {:?}, and this run sent {sent:?}",
+            recorded.data
+        );
+        // A live run sends the results of its own Store calls, so only a cached run that another
+        // attempt or Worker overtook can differ from History. Fail the Workflow Task and let the
+        // run replay.
+        TransitionResult::Err(if recorded.replaying {
+            WFMachinesError::Nondeterminism(message)
+        } else {
+            WFMachinesError::Fatal(message)
+        })
     }
 }
 
 impl WFMachinesAdapter for StreamMarkerMachine {
     fn adapt_response(
         &self,
-        my_command: Self::Command,
+        _my_command: Self::Command,
         _event_info: Option<EventInfo>,
     ) -> Result<Vec<MachineResponse>, Self::Error> {
-        let StreamMarkerCommand::Recorded(data) = my_command;
-        Ok(vec![MachineResponse::StreamMarkerRecorded(data)])
+        Ok(vec![])
     }
 }
 
@@ -122,7 +128,10 @@ impl TryFrom<HistEventData> for StreamMarkerMachineEvents {
 
     fn try_from(e: HistEventData) -> Result<Self, Self::Error> {
         match peeked_marker(&e.event) {
-            Some(data) => Ok(Self::MarkerRecorded(data?)),
+            Some(data) => Ok(Self::MarkerRecorded(RecordedMarker {
+                data: data?,
+                replaying: e.replaying,
+            })),
             None => Err(WFMachinesError::Nondeterminism(format!(
                 "StreamMarkerMachine does not handle {}",
                 e.event

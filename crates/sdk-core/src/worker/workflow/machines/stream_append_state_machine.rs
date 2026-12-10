@@ -27,8 +27,9 @@
 //! # Markers
 //!
 //! One marker holds all the append results of one activation. Appends don't send any command to
-//! the server. A `StreamMarkerMachine` owns the marker command instead. It passes the marker event
-//! to each append that has a result in the marker.
+//! the server. A `StreamMarkerMachine` owns the marker command instead, and checks that History
+//! has the marker. An append is done once Workflow code has its result, since the marker command
+//! then holds it.
 //!
 //! `WorkflowStreamState` decides when an append starts. This machine builds the Store request.
 //!
@@ -86,14 +87,12 @@ fsm! {
     // Live path: the Store call runs, and a marker records its result.
     Queued --(QueueHead(WorkflowProducer), shared start) --> Writing;
     Writing --(StoreResult(StoreAnswer), shared resolve) --> StoreResultReady;
-    StoreResultReady --(Deliver(u64), deliver) --> ResultNotified;
-    ResultNotified --(MarkerRecorded) --> MarkerRecorded;
+    StoreResultReady --(Deliver(u64), deliver) --> Delivered;
 
     // Replay path: History has the result, so no Store call runs.
     WaitingResolveFromMarkerLookAhead --(HandleKnownResult(StreamAppendResult), on_known_result)
       --> RecordedResult;
-    RecordedResult --(Deliver(u64), deliver) --> ResolvedFromMarkerLookAheadWaitingMarkerEvent;
-    ResolvedFromMarkerLookAheadWaitingMarkerEvent --(MarkerRecorded) --> MarkerRecorded;
+    RecordedResult --(Deliver(u64), deliver) --> Delivered;
 
     // Replay ends, or an Update-only task's Update is accepted, with no result in History for the
     // append, so it goes live. It writes as the attempt in its marker's `pending_origin`, if any,
@@ -129,7 +128,7 @@ pub(crate) enum AppendCommand {
     Run(Call),
     /// Deliver the result to Workflow code at this position in the activation.
     Notify(ResolveStreamAppend, u32),
-    /// Add the live result to the activation's marker.
+    /// Add the result to the activation's marker.
     RecordResult(StreamAppendResult),
 }
 
@@ -172,30 +171,9 @@ pub(crate) struct StoreResultReady(StreamAppendResult);
 #[derive(Clone)]
 pub(crate) struct RecordedResult(StreamAppendResult);
 
-/// Workflow code and the marker of the delivering activation both have the live result. The
-/// machine is waiting for the marker's event.
+/// Workflow code and the marker command of the delivering activation both have the result.
 #[derive(Default, Clone)]
-pub(crate) struct ResultNotified;
-
-/// Workflow code has the recorded result, and replay hasn't reached the marker event yet.
-#[derive(Default, Clone)]
-pub(crate) struct ResolvedFromMarkerLookAheadWaitingMarkerEvent;
-
-/// History has the result's marker event, so the append is done.
-#[derive(Default, Clone)]
-pub(crate) struct MarkerRecorded;
-
-impl From<ResultNotified> for MarkerRecorded {
-    fn from(_: ResultNotified) -> Self {
-        Self
-    }
-}
-
-impl From<ResolvedFromMarkerLookAheadWaitingMarkerEvent> for MarkerRecorded {
-    fn from(_: ResolvedFromMarkerLookAheadWaitingMarkerEvent) -> Self {
-        Self
-    }
-}
+pub(crate) struct Delivered;
 
 impl From<Replaying> for WaitingResolveFromMarkerLookAhead {
     fn from(replaying: Replaying) -> Self {
@@ -296,7 +274,7 @@ impl Writing {
 }
 
 impl StoreResultReady {
-    fn deliver(mut self, index: u64) -> StreamAppendMachineTransition<ResultNotified> {
+    fn deliver(mut self, index: u64) -> StreamAppendMachineTransition<Delivered> {
         self.0.activation_index = index;
         TransitionResult::commands([
             AppendCommand::Notify(append_job(&self.0), self.0.activation_sub_index),
@@ -306,14 +284,13 @@ impl StoreResultReady {
 }
 
 impl RecordedResult {
-    fn deliver(
-        self,
-        _: u64,
-    ) -> StreamAppendMachineTransition<ResolvedFromMarkerLookAheadWaitingMarkerEvent> {
-        TransitionResult::commands([AppendCommand::Notify(
-            append_job(&self.0),
-            self.0.activation_sub_index,
-        )])
+    /// Replay sends the recorded entry unchanged, so the marker command equals the marker in
+    /// History.
+    fn deliver(self, _: u64) -> StreamAppendMachineTransition<Delivered> {
+        TransitionResult::commands([
+            AppendCommand::Notify(append_job(&self.0), self.0.activation_sub_index),
+            AppendCommand::RecordResult(self.0),
+        ])
     }
 }
 
@@ -461,45 +438,18 @@ impl StreamAppendMachine {
     }
 
     /// Delivers the result in activation `index`. Returns the job, the result's position in the
-    /// activation and, for a live result, its entry for the activation's marker.
-    pub(crate) fn deliver(
-        &mut self,
-        index: u64,
-    ) -> (ResolveStreamAppend, u32, Option<StreamAppendResult>) {
+    /// activation, and its entry for the activation's marker.
+    pub(crate) fn deliver(mut self, index: u64) -> (ResolveStreamAppend, u32, StreamAppendResult) {
         let mut effects = self
             .on_event_mut(StreamAppendMachineEvents::Deliver(index))
             .expect("A ready append can deliver its result")
             .into_iter();
-        let Some(AppendCommand::Notify(job, sub_index)) = effects.next() else {
-            unreachable!("A delivered append produces one result");
+        let (Some(AppendCommand::Notify(job, sub_index)), Some(AppendCommand::RecordResult(entry))) =
+            (effects.next(), effects.next())
+        else {
+            unreachable!("A delivered append produces its job and its marker entry");
         };
-        let marker = effects.next().map(|effect| match effect {
-            AppendCommand::RecordResult(entry) => entry,
-            _ => unreachable!("Only the live result issues a marker entry"),
-        });
-        (job, sub_index, marker)
-    }
-
-    pub(crate) fn is_delivered(&self) -> bool {
-        matches!(
-            self.state(),
-            StreamAppendMachineState::ResultNotified(_)
-                | StreamAppendMachineState::ResolvedFromMarkerLookAheadWaitingMarkerEvent(_)
-                | StreamAppendMachineState::MarkerRecorded(_)
-        )
-    }
-
-    /// Applies the marker event holding the append's result. Fails as nondeterministic if the
-    /// append isn't waiting for that event, since Workflow code must have changed.
-    pub(crate) fn marker_recorded(&mut self) -> Result<(), WFMachinesError> {
-        self.on_event_mut(StreamAppendMachineEvents::MarkerRecorded)
-            .map(|_| ())
-            .map_err(|_| {
-                WFMachinesError::Nondeterminism(format!(
-                    "History has the marker event of Stream append {}, which isn't waiting for it",
-                    self.shared_state.seq
-                ))
-            })
+        (job, sub_index, entry)
     }
 
     /// Whether a live append is still waiting for its result, which keeps the Workflow Task open
