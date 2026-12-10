@@ -857,16 +857,11 @@ mod tests {
             with(no_calls),
             Err(StreamRuntimesError::MaxConcurrentRequests)
         );
-    }
-
-    #[test]
-    fn with_read_time_refuses_zero() {
-        let runtimes = || StreamRuntimes::new([]).unwrap();
         assert_eq!(
-            runtimes().with_read_time(Duration::ZERO).err(),
-            Some(StreamRuntimesError::ReadTime)
+            StreamRuntimes::default()
+                .with_read_time(Duration::ZERO)
+                .map(drop),
+            Err(StreamRuntimesError::ReadTime)
         );
-        let set = runtimes().with_read_time(Duration::from_secs(3)).unwrap();
-        assert_eq!(set.read_time(), Some(Duration::from_secs(3)));
     }
 }

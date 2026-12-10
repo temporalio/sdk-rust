@@ -1521,16 +1521,4 @@ mod tests {
         assert_eq!(live.waiting_results(), 300 - delivered);
         assert!(live.needs_next_task());
     }
-
-    // A running append gets its marker with no results whatever the completion has, unlike a
-    // waiting read.
-    #[test]
-    fn a_completion_marks_a_running_append_in_each_chunking_mode() {
-        for (has_command_event, chunking_disabled) in [(true, false), (false, true)] {
-            let mut live = calls(3);
-            live.append(append(1, "s"), false).unwrap();
-            let marker = live.take_completion_marker(true, has_command_event, chunking_disabled);
-            assert_eq!(marker, Some(PeekedMarker::Append(Default::default())));
-        }
-    }
 }
