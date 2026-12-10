@@ -29,47 +29,43 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use temporalio_common::{
-    protos::{
-        constants::STREAM_APPEND_MARKER_NAME,
-        coresdk::{
-            ActivityTaskCompletion, FromJsonPayloadExt,
-            activity_result::ActivityExecutionResult,
-            activity_task::activity_task,
-            external_data::{
-                StreamAppendMarkerData, StreamAppendOffsets, StreamAppendResult,
-                stream_append_result,
-            },
-            workflow_activation::{
-                ResolveStreamAppend, StreamAppended, WorkflowActivation,
-                remove_from_cache::EvictionReason, resolve_stream_append,
-                workflow_activation_job::Variant as Job,
-            },
-            workflow_commands::{
-                ActivityCancellationType, AppendToStream, CompleteWorkflowExecution, QueryResult,
-                QuerySuccess, RequestCancelActivity, ScheduleActivity, ScheduleLocalActivity,
-                StartTimer, UpdateResponse, query_result, update_response,
-                workflow_command::Variant as Command,
-            },
-            workflow_completion::WorkflowActivationCompletion,
+use temporalio_common::protos::{
+    constants::STREAM_APPEND_MARKER_NAME,
+    coresdk::{
+        ActivityTaskCompletion, FromJsonPayloadExt,
+        activity_result::ActivityExecutionResult,
+        activity_task::activity_task,
+        external_data::{
+            StreamAppendMarkerData, StreamAppendOffsets, StreamAppendResult, stream_append_result,
         },
-        temporal::api::{
-            command::v1::command::Attributes,
-            common::v1::Payload,
-            enums::v1::{CommandType, WorkflowTaskFailedCause},
-            failure::v1::Failure,
-            history::v1::{
-                MarkerRecordedEventAttributes, WorkflowExecutionUpdateAcceptedEventAttributes,
-                WorkflowExecutionUpdateCompletedEventAttributes,
-            },
-            query::v1::WorkflowQuery,
-            update::v1::{Acceptance, Response as UpdateOutcome},
-            workflowservice::v1::{
-                PollWorkflowTaskQueueResponse, RespondWorkflowTaskCompletedResponse,
-            },
+        workflow_activation::{
+            ResolveStreamAppend, StreamAppended, WorkflowActivation,
+            remove_from_cache::EvictionReason, resolve_stream_append,
+            workflow_activation_job::Variant as Job,
+        },
+        workflow_commands::{
+            ActivityCancellationType, AppendToStream, CompleteWorkflowExecution, QueryResult,
+            QuerySuccess, RequestCancelActivity, ScheduleActivity, ScheduleLocalActivity,
+            StartTimer, UpdateResponse, query_result, update_response,
+            workflow_command::Variant as Command,
+        },
+        workflow_completion::WorkflowActivationCompletion,
+    },
+    temporal::api::{
+        command::v1::command::Attributes,
+        common::v1::Payload,
+        enums::v1::{CommandType, WorkflowTaskFailedCause},
+        failure::v1::Failure,
+        history::v1::{
+            MarkerRecordedEventAttributes, WorkflowExecutionUpdateAcceptedEventAttributes,
+            WorkflowExecutionUpdateCompletedEventAttributes,
+        },
+        query::v1::WorkflowQuery,
+        update::v1::{Acceptance, Response as UpdateOutcome},
+        workflowservice::v1::{
+            PollWorkflowTaskQueueResponse, RespondWorkflowTaskCompletedResponse,
         },
     },
-    worker::WorkerTaskTypes,
 };
 use temporalio_streams::{
     StreamError, StreamRuntime, StreamStore,
@@ -979,66 +975,6 @@ fn fast_tries(wc: &mut WorkerConfig) {
         ..Default::default()
     };
     wc.stream_runtimes = wc.stream_runtimes.clone().with_settings(settings).unwrap();
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Outage {
-    Fails,
-    Panics,
-    FailsWithNoLocalActivityManager,
-}
-
-// A Store outage that lasts until the Workflow Task heartbeat fails the task, so the server
-// retries it later.
-#[rstest::rstest]
-#[case(Outage::Fails)]
-#[case(Outage::Panics)]
-#[case(Outage::FailsWithNoLocalActivityManager)]
-#[tokio::test]
-async fn a_call_in_an_outage_fails_its_task_at_the_heartbeat(#[case] outage: Outage) {
-    let store = store(&["s"]).await;
-    let down = StreamError::store_unavailable("The Store is down");
-    match outage {
-        Outage::Panics => store.panic_once(Op::Append),
-        _ => store.fail(Op::Append, down, usize::MAX),
-    }
-    let mut opts = StartOpts::new(&store);
-    opts.fails = 1;
-    opts.configure = match outage {
-        Outage::FailsWithNoLocalActivityManager => |wc| {
-            fast_tries(wc);
-            wc.task_types = WorkerTaskTypes::workflow_only();
-        },
-        _ => fast_tries,
-    };
-    let run = start(history(Duration::from_secs(1)), opts);
-    let workflow: Workflow = |_| vec![append(1, "s")];
-    let driven = tokio::time::timeout(Duration::from_secs(30), run.drive(workflow)).await;
-    assert_eq!(driven.expect("The call never failed its task").len(), 1);
-    let message = match outage {
-        Outage::Panics => {
-            "StreamStoreUnavailable: A Stream Store task ended without a result".to_string()
-        }
-        _ => format!(
-            "StreamStoreUnavailable: append of Stream \"s\" on Store \"{STORE}\": \
-             stream_store_unavailable: The Store is down"
-        ),
-    };
-    let failed = run.failed.lock().clone();
-    assert_eq!(
-        failed,
-        [(
-            WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure,
-            message
-        )]
-    );
-    // The failed Workflow Task sends no completion, so it doesn't ask for a new task.
-    assert!(run.sent().is_empty());
-    match outage {
-        Outage::Panics => assert_eq!(store.requests().len(), 1),
-        _ => assert!(store.requests().len() > 1, "{:?}", store.requests()),
-    }
-    run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
 // A Store outage fails the Workflow Task only at the heartbeat. Workflow code completes an

@@ -44,6 +44,7 @@ use temporalio_common::{
             history::v1::{History, history_event::Attributes},
         },
     },
+    worker::WorkerTaskTypes,
 };
 use temporalio_sdk_core::{
     StreamRuntimes, StreamSettings, Worker, prost_dur,
@@ -51,7 +52,7 @@ use temporalio_sdk_core::{
     test_help::stream_store::{MemoryStore, Op, Request as StoreRequest},
 };
 use temporalio_streams::{
-    StreamRuntime, StreamStore,
+    StreamError, StreamRuntime, StreamStore,
     attempt::{ATTEMPT_KEY_LEN, attempt_key, producer_key},
     proto::{
         CreateStreamRequest, Producer, WorkflowProducer, WorkflowTaskAttempt,
@@ -1345,4 +1346,150 @@ async fn an_append_that_is_not_valid_fails_its_workflow_task(
     let failure = failed.failure.as_ref().unwrap();
     assert!(failure.message.contains(message), "{failure:?}");
     assert_eq!(store.requests(), []);
+}
+
+/// How the Store fails while the first Workflow Task is open.
+#[derive(Clone, Copy, Debug)]
+enum Outage {
+    /// Every try returns `StoreUnavailable`.
+    Fails,
+    /// The Store's tokio task panics, so the call ends with no result.
+    Panics,
+    /// No try receives an answer before its deadline.
+    NeverAnswers,
+    /// As `Fails`, on a Worker with no Local Activity manager, which then runs the heartbeat timer
+    /// itself.
+    FailsWithNoLocalActivityManager,
+}
+
+// A Store outage that lasts until the Workflow Task heartbeat fails the task instead of completing
+// it, since a forced new task would only add events to History while the Store is down. The server
+// retries the task, and the retry writes the append as its own attempt.
+#[rstest::rstest]
+#[case::fails(Outage::Fails)]
+#[case::panics(Outage::Panics)]
+#[case::never_answers(Outage::NeverAnswers)]
+#[case::fails_with_no_local_activity_manager(Outage::FailsWithNoLocalActivityManager)]
+#[tokio::test]
+async fn a_store_outage_fails_the_task_at_its_heartbeat(#[case] outage: Outage) {
+    let (store, runtimes) = store().await;
+    let down = || StreamError::store_unavailable("The Store is down");
+    match outage {
+        Outage::Fails | Outage::FailsWithNoLocalActivityManager => {
+            store.fail(Op::Append, down(), usize::MAX)
+        }
+        Outage::Panics => store.panic_once(Op::Append),
+        Outage::NeverAnswers => store.hold(Op::Append),
+    }
+    let settings = StreamSettings::builder()
+        .retry_initial_interval(Duration::from_millis(10))
+        .retry_max_interval(Duration::from_millis(20))
+        .try_deadline(Duration::from_millis(50))
+        .build();
+    let runtimes = runtimes.with_settings(settings).unwrap();
+    let mut starter = CoreWfStarter::new("store_outage_at_heartbeat");
+    // The heartbeat comes at 80% of the task timeout.
+    starter.workflow_options.task_timeout = Some(Duration::from_secs(3));
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    if let Outage::FailsWithNoLocalActivityManager = outage {
+        starter.set_core_task_types(WorkerTaskTypes::workflow_only());
+    }
+    let core = starter.get_core_worker().await;
+    let run_id = starter.start_wf().await;
+    let drive = async {
+        let (mut tries, mut done) = (None, false);
+        while !done {
+            let activation = core.poll_workflow_activation().await.unwrap();
+            let mut commands = vec![];
+            for job in activation
+                .jobs
+                .iter()
+                .filter_map(|job| job.variant.as_ref())
+            {
+                match job {
+                    Job::InitializeWorkflow(_) => commands.push(append_to(1, "s", STORE)),
+                    // Core stopped the calls of the failed attempt before it reported the failure,
+                    // so that attempt sends no more tries.
+                    Job::RemoveFromCache(_) => {
+                        tries = Some(store.requests().len());
+                        store.fail(Op::Append, down(), 0);
+                        store.release();
+                    }
+                    Job::ResolveStreamAppend(result) if tries.is_some() => {
+                        assert!(matches!(
+                            result.status,
+                            Some(resolve_stream_append::Status::Appended(_))
+                        ));
+                        commands.push(complete());
+                        done = true;
+                    }
+                    _ => panic!("unexpected job {job:?}"),
+                }
+            }
+            let completion = WorkflowActivationCompletion::from_cmds(run_id.clone(), commands);
+            core.complete_workflow_activation(completion).await.unwrap();
+        }
+        tries.unwrap()
+    };
+    let tries = tokio::time::timeout(Duration::from_secs(60), drive)
+        .await
+        .unwrap();
+
+    let history = starter.get_history().await;
+    let call = format!("append of Stream \"s\" on Store \"{STORE}\": stream_store_unavailable");
+    let message = match outage {
+        Outage::Fails | Outage::FailsWithNoLocalActivityManager => {
+            format!("{call}: The Store is down")
+        }
+        Outage::Panics => "A Stream Store task ended without a result".to_string(),
+        Outage::NeverAnswers => format!("{call}: The Store gave no answer in 50ms"),
+    };
+    let failure = (
+        WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure,
+        format!("StreamStoreUnavailable: {message}"),
+    );
+    // The first Workflow Task fails with no completion before it, and its retry completes the
+    // Workflow.
+    let task_ends: Vec<_> = history
+        .events
+        .iter()
+        .filter_map(|event| match &event.attributes {
+            Some(Attributes::WorkflowTaskFailedEventAttributes(failed)) => {
+                let message = failed.failure.as_ref().unwrap().message.clone();
+                Some(Err((failed.cause(), message)))
+            }
+            Some(Attributes::WorkflowTaskCompletedEventAttributes(_)) => Some(Ok(())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(task_ends, [Err(failure), Ok(())]);
+
+    let requests = store.requests();
+    assert_eq!(requests.len(), tries + 1, "{requests:?}");
+    let failed = &requests[..tries];
+    match outage {
+        Outage::Panics => assert_eq!(tries, 1),
+        // Each try of the failed attempt resends the same request.
+        _ => assert!(tries > 1 && failed.iter().all(|request| *request == failed[0])),
+    }
+    // The retry of the task writes as the attempt that History gives it, with a new request id.
+    let attempt_of = |request: &StoreRequest| {
+        let StoreRequest::Append(append, request_id) = request;
+        let Some(ProducerKind::Workflow(producer)) = append.producer.clone().unwrap().kind else {
+            panic!("{append:?} has no Workflow Producer");
+        };
+        (producer.attempt.unwrap().attempt, request_id.clone())
+    };
+    let (first_attempt, first_id) = attempt_of(&requests[0]);
+    let (retry_attempt, retry_id) = attempt_of(&requests[tries]);
+    assert_ne!(first_id, retry_id);
+    let attempts: Vec<_> = history
+        .events
+        .iter()
+        .filter_map(|event| match &event.attributes {
+            Some(Attributes::WorkflowTaskScheduledEventAttributes(task)) => Some(task.attempt),
+            _ => None,
+        })
+        .collect();
+    assert_eq!([first_attempt, retry_attempt], attempts[..]);
 }
