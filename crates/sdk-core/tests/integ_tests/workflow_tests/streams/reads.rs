@@ -1,6 +1,6 @@
 //! Workflow Stream reads against a dev server, so the server writes and pages the History.
 
-use super::{STORE, append, complete, store};
+use super::{STORE, append, complete, replay, store};
 use crate::common::CoreWfStarter;
 use std::{collections::HashMap, time::Duration};
 use temporalio_client::{
@@ -14,7 +14,8 @@ use temporalio_common::{
             FromJsonPayloadExt,
             external_data::StreamReadMarkerData,
             workflow_activation::{
-                WorkflowActivation, resolve_stream_read, workflow_activation_job::Variant as Job,
+                WorkflowActivation, remove_from_cache::EvictionReason, resolve_stream_read,
+                workflow_activation_job::Variant as Job,
             },
             workflow_commands::{
                 ModifyWorkflowProperties, ReadStream, StartTimer,
@@ -31,7 +32,7 @@ use temporalio_common::{
     },
 };
 use temporalio_sdk_core::{
-    StreamSettings, prost_dur,
+    StreamRuntimes, StreamSettings, prost_dur,
     test_help::stream_store::{MemoryStore, Request as StoreRequest},
 };
 use temporalio_streams::{
@@ -392,4 +393,89 @@ async fn a_waiting_read_holds_its_store_slot_until_the_read_limit_stops_it() {
         "{requests:?}"
     );
     assert_eq!(store.most_pending_calls(), 1);
+}
+
+/// Replays `history` on a replay Worker with the Stores of `runtimes`, and returns the jobs of
+/// each activation, with the reason and message of the eviction that ends the replay.
+async fn replay_jobs(
+    history: &History,
+    runtimes: &StreamRuntimes,
+    workflow: impl Fn(&WorkflowActivation) -> Vec<Command>,
+) -> (Vec<Vec<String>>, EvictionReason, String) {
+    let replay = replay(history, Some(runtimes.clone()), workflow);
+    let (activations, eviction) = tokio::time::timeout(Duration::from_secs(20), replay)
+        .await
+        .expect("The replay never ended");
+    let jobs = activations.iter().map(jobs_of).collect();
+    (jobs, eviction.reason(), eviction.message)
+}
+
+// History has a read marker for read 1, and the replayed Workflow code never issues read 1. As
+// for an append that changed Workflow code no longer makes, the replay fails the run as
+// nondeterministic. The replay Worker has the Store, so it can read the marker's Records again,
+// and the unchanged Workflow code replays to the end of History.
+#[tokio::test]
+async fn a_recorded_read_that_workflow_code_never_issues_is_nondeterministic() {
+    let (store, runtimes) = store().await;
+    fill(&store, 2).await;
+    let mut starter = CoreWfStarter::new("a_recorded_read_never_issued");
+    let of_worker = runtimes.clone();
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = of_worker.clone());
+    let core = starter.get_core_worker().await;
+    starter.start_wf().await;
+    // Workflow code reads one Record of `s`, and completes on the page.
+    let reads = |activation: &WorkflowActivation| -> Vec<Command> {
+        match activation.jobs[0].variant.as_ref() {
+            Some(Job::InitializeWorkflow(_)) => vec![read(1, &[])],
+            Some(Job::ResolveStreamRead(_)) => vec![complete()],
+            _ => vec![],
+        }
+    };
+    let drive = async {
+        loop {
+            let activation = core.poll_workflow_activation().await.unwrap();
+            let commands = reads(&activation);
+            let ends = matches!(commands[..], [Command::CompleteWorkflowExecution(_)]);
+            let completion = WorkflowActivationCompletion::from_cmds(activation.run_id, commands);
+            core.complete_workflow_activation(completion).await.unwrap();
+            if ends {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), drive)
+        .await
+        .expect("The Workflow didn't complete");
+    let history = starter.get_history().await;
+    assert_eq!(read_markers(&history).len(), 1, "{history:?}");
+
+    let (replayed, reason, message) = replay_jobs(&history, &runtimes, reads).await;
+    assert_eq!(
+        (replayed, reason),
+        (
+            vec![
+                vec!["InitializeWorkflow".to_string()],
+                vec!["read 1 of 1".to_string()]
+            ],
+            EvictionReason::LangRequested
+        ),
+        "{message}"
+    );
+    // Changed Workflow code completes at once, or issues nothing.
+    let completes = |_: &WorkflowActivation| vec![complete()];
+    let issues_nothing = |_: &WorkflowActivation| vec![];
+    for (label, changed) in [
+        (
+            "completes",
+            &completes as &dyn Fn(&WorkflowActivation) -> Vec<Command>,
+        ),
+        ("issues nothing", &issues_nothing),
+    ] {
+        let (replayed, reason, message) = replay_jobs(&history, &runtimes, changed).await;
+        assert_eq!(
+            reason,
+            EvictionReason::Nondeterminism,
+            "{label}: {replayed:?} {message}"
+        );
+    }
 }

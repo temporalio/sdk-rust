@@ -4,7 +4,10 @@
 
 mod reads;
 
-use crate::common::{CoreWfStarter, init_core_replay_preloaded};
+use crate::common::{
+    CoreWfStarter, init_core_replay_preloaded, init_integ_telem, integ_worker_config,
+};
+use futures_util::stream;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     sync::Arc,
@@ -28,7 +31,7 @@ use temporalio_common::{
                 stream_append_result,
             },
             workflow_activation::{
-                ResolveStreamAppend, StreamAppended, WorkflowActivation,
+                RemoveFromCache, ResolveStreamAppend, StreamAppended, WorkflowActivation,
                 remove_from_cache::EvictionReason, resolve_stream_append,
                 workflow_activation_job::Variant as Job,
             },
@@ -49,8 +52,8 @@ use temporalio_common::{
     worker::WorkerTaskTypes,
 };
 use temporalio_sdk_core::{
-    StreamRuntimes, StreamSettings, Worker, prost_dur,
-    replay::HistoryForReplay,
+    StreamRuntimes, StreamSettings, Worker, init_replay_worker, prost_dur,
+    replay::{HistoryForReplay, ReplayWorkerInput},
     test_help::stream_store::{MemoryStore, Op, Request as StoreRequest},
 };
 use temporalio_streams::{
@@ -731,8 +734,25 @@ async fn replay_with_no_store(
     history: &History,
     workflow: impl Fn(&WorkflowActivation) -> Vec<Command>,
 ) -> (Vec<WorkflowActivation>, EvictionReason) {
+    let (activations, eviction) = replay(history, None, workflow).await;
+    (activations, eviction.reason())
+}
+
+/// Replays `history` on a replay Worker with the Stream runtimes `runtimes`, if any, and returns
+/// each activation and the eviction that ends the replay.
+async fn replay(
+    history: &History,
+    runtimes: Option<StreamRuntimes>,
+    workflow: impl Fn(&WorkflowActivation) -> Vec<Command>,
+) -> (Vec<WorkflowActivation>, RemoveFromCache) {
+    init_integ_telem();
+    let mut config = integ_worker_config("stream_replay");
+    if let Some(runtimes) = runtimes {
+        config.stream_runtimes = runtimes;
+    }
     let history = HistoryForReplay::new(history.clone(), "fake".to_owned());
-    let worker = init_core_replay_preloaded("stream_replay", [history]);
+    let input = ReplayWorkerInput::new(config, stream::iter([history]));
+    let worker = init_replay_worker(input).expect("Replay worker must init properly");
     let mut activations = vec![];
     loop {
         let activation = worker.poll_workflow_activation().await.unwrap();
@@ -744,7 +764,7 @@ async fn replay_with_no_store(
                 .complete_workflow_activation(completion)
                 .await
                 .unwrap();
-            return (activations, eviction.reason());
+            return (activations, eviction.clone());
         }
         let commands = workflow(&activation);
         let completion =
