@@ -8,7 +8,7 @@ use crate::{
     Client, Connection, LONG_POLL_TIMEOUT, PayloadErrorLimits, RequestExt, SharedReplaceableClient,
     TEMPORAL_NAMESPACE_HEADER_KEY, TemporalServiceClient,
     metrics::namespace_kv,
-    request_extensions::WorkerCommandRpc,
+    request_extensions::WORKER_COMMAND_REPLY,
     retry::make_future_retry,
     worker::{ClientWorkerSet, Slot},
 };
@@ -164,16 +164,12 @@ impl RawGrpcCaller for Connection {
             req.set_default_timeout(LONG_POLL_TIMEOUT);
         }
 
-        let worker_command_queue = req
-            .extensions()
-            .get::<WorkerCommandRpc>()
-            .map(|rpc| rpc.0.clone());
         let fact = || {
             let req_clone = req_cloner(&req);
             callfn(req_clone)
         };
 
-        let res = make_future_retry(info, worker_command_queue, fact);
+        let res = make_future_retry(info, fact);
         res.map_err(|(e, _attempt)| e).map_ok(|x| x.0).await
     }
 }
@@ -520,6 +516,17 @@ impl AttachMetricLabels {
     pub(super) fn task_q_str(&mut self, tq: impl Into<String>) -> &mut Self {
         self.normal_task_queue = Some(tq.into());
         self
+    }
+
+    fn add_worker_command_label(&mut self) {
+        self.labels
+            .push(MetricKeyValue::new("worker_commands", true));
+    }
+
+    fn add_worker_command_reply_label(&mut self) {
+        if WORKER_COMMAND_REPLY.try_with(|_| ()).is_ok() {
+            self.add_worker_command_label();
+        }
     }
 }
 
@@ -1411,12 +1418,11 @@ proxier! {
         |r| {
             let mut labels = namespaced_request!(r);
             let task_queue = &r.get_ref().task_queue;
-            if let Some(queue) = task_queue
+            if task_queue
                 .as_ref()
-                .filter(|queue| queue.kind() == TaskQueueKind::WorkerCommands)
+                .is_some_and(|queue| queue.kind() == TaskQueueKind::WorkerCommands)
             {
-                let command = WorkerCommandRpc(Arc::from(queue.name.as_str()));
-                r.extensions_mut().insert(command);
+                labels.add_worker_command_label();
             } else {
                 labels.task_q(task_queue.clone());
             }
@@ -1428,7 +1434,8 @@ proxier! {
         RespondNexusTaskCompletedRequest,
         RespondNexusTaskCompletedResponse,
         |r| {
-            let labels = namespaced_request!(r);
+            let mut labels = namespaced_request!(r);
+            labels.add_worker_command_reply_label();
             r.extensions_mut().insert(labels);
         }
     );
@@ -1437,7 +1444,8 @@ proxier! {
         RespondNexusTaskFailedRequest,
         RespondNexusTaskFailedResponse,
         |r| {
-            let labels = namespaced_request!(r);
+            let mut labels = namespaced_request!(r);
+            labels.add_worker_command_reply_label();
             r.extensions_mut().insert(labels);
         }
     );
