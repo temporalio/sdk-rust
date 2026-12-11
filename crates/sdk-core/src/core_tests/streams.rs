@@ -9,7 +9,7 @@ use crate::{
     test_help::{
         MockPollCfg, MocksHolder, PollWFTRespExt, ResponseType, WorkerExt, build_mock_pollers,
         hist_to_poll_resp, mock_worker,
-        stream_store::{BatchingStore, MemoryStore, WINDOW},
+        stream_store::{BatchingStore, MemoryStore},
         test_worker_cfg,
     },
     worker::{
@@ -1475,14 +1475,14 @@ async fn a_new_worker_pushes_only_the_appends_that_history_does_not_settle(
     assert_eq!((task.started_event_id, task.attempt), (3, 1));
 }
 
-// One activation issues more appends to Stream "s" than the Store remembers batches for each
-// Producer, and a Local Activity that keeps Workflow Task 1 open. The Store writes all but the last
-// append and holds that one. An eviction completes the Workflow Task, and its marker with `seq` 0
-// records the last answered append. A new Worker takes the run over and sends only the held
-// append, with the request id of its first try, so the Store has each Record once.
+// One activation issues six appends to Stream "s" and a Local Activity that keeps Workflow Task 1
+// open. The Store writes all but the last append and holds that one. An eviction completes the
+// Workflow Task, and its marker with `seq` 0 records the last answered append. A new Worker takes
+// the run over and sends only the held append, with the request id of its first try, so the Store
+// has each Record once.
 #[tokio::test]
 async fn a_new_worker_sends_only_the_appends_after_the_last_answer() {
-    let appends = WINDOW + 2;
+    let appends = 6;
     let store = store(&["s"]).await;
     store.hold_from(appends);
     let batching = Arc::new(BatchingStore::reading(store.clone(), 1));
@@ -1544,6 +1544,62 @@ async fn a_new_worker_sends_only_the_appends_after_the_last_answer() {
     };
     assert_eq!(requests.len(), appends + 1);
     assert_eq!(held, sent_again);
+}
+
+// The Store wrote all eight appends of Workflow Task 1, but the marker with `seq` 0 in History
+// settles only append 1, as if the Workflow Task completed before the other answers arrived. So a
+// new Worker sends appends 2 to 8 of the same attempt again, with their request ids. The Store
+// remembers the request ids of that attempt, so it writes none of them twice.
+#[tokio::test]
+async fn a_store_writes_each_append_once_when_a_new_worker_sends_it_again() {
+    let appends: u8 = 8;
+    let store = store(&["s"]).await;
+    let batching = Arc::new(BatchingStore::reading(store.clone(), 1));
+    let t = history(Duration::from_secs(60));
+    let started = t.clone();
+    let mut opts = StartOpts::new(&store);
+    opts.runtimes = runtimes(batching.clone());
+    opts.served = None;
+    let run = start(t, opts);
+    let workflow = move |activation: &WorkflowActivation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => (1..=appends)
+            .map(|seq| append(seq.into(), "s"))
+            .chain([local_activity(1)])
+            .collect(),
+        Some(Job::ResolveActivity(_)) => vec![complete()],
+        _ => vec![],
+    };
+    // Nobody runs the Local Activity on the first Worker.
+    let init = run.worker.poll_workflow_activation().await.unwrap();
+    let completion = WorkflowActivationCompletion::from_cmds(init.run_id.clone(), workflow(&init));
+    run.worker
+        .complete_workflow_activation(completion)
+        .await
+        .unwrap();
+    batching.wait_for_answers(appends.into()).await;
+    run.worker.request_workflow_eviction(&init.run_id);
+    run.drive(workflow).await;
+    run.worker.drain_pollers_and_shutdown_ref().await;
+
+    let mut t = started;
+    t.add_workflow_task_completed();
+    let completed = t.current_event_id();
+    let first = store.records("s")[0].offset.clone();
+    add_marker(&mut t, completed, &flush_marker(0, "s", first, 0, 1));
+    t.add_workflow_task_scheduled_and_started();
+    let mut opts = StartOpts::new(&store);
+    opts.responses = vec![ResponseType::Raw(task_of(&t))];
+    let taken_over = start(t, opts);
+    let mut rng = StdRng::seed_from_u64(0);
+    tokio::select! {
+        _ = taken_over.drive(workflow) => {}
+        () = complete_local_activities(&taken_over.worker, &mut rng) => unreachable!(),
+    }
+    taken_over.worker.drain_pollers_and_shutdown_ref().await;
+    assert_eq!(bodies(&store, "s"), (1..=appends).collect::<Vec<_>>());
+    let requests = store.requests();
+    let (first_worker, new_worker) = requests.split_at(appends.into());
+    assert_eq!(new_worker, &first_worker[1..]);
 }
 
 // The Store refuses an append, and Workflow Task 1 completes at its heartbeat while a Local

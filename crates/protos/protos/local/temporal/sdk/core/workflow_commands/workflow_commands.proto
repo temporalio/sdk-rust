@@ -448,10 +448,8 @@ message RequestCancelNexusOperation {
 //   so readers can tell which attempt wrote a Record. A fencing Store refuses an earlier attempt
 //   once a later one has written.
 // * Resends: A try that the Store doesn't answer is resent with the same request id, so the Store
-//   can answer the resend without a second copy. A Store remembers a limited number of batches
-//   for each Producer, so a Worker that stops between two completions can leave more written
-//   appends above the recorded mark than the Store remembers, and the next Worker then writes
-//   those again.
+//   can answer the resend without a second copy. A Store remembers the request ids of an attempt,
+//   so an append that a later Worker sends again is written once.
 // * Replay: Core never calls the Store. History records, per Stream, the `seq` up to which every
 //   append is settled, and a replayed append up to that `seq` is dropped. A replayed append above
 //   it is pushed once replay ends, as the attempt of the Workflow Task that issued it and with

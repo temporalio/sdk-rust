@@ -80,14 +80,16 @@ pub trait StreamStore: Send + Sync + 'static {
     ///
     /// 1. Return [`AppendReason::NotFound`](crate::AppendReason::NotFound) or
     ///    [`AppendReason::Expired`](crate::AppendReason::Expired) for a missing or expired Stream.
-    /// 2. If the Producer, attempt and nonempty `request_id` match a remembered batch, return its
-    ///    original offsets. Do not compare the Records or extend Retention.
+    /// 2. If the Producer, attempt and nonempty `request_id` match a batch that the Store
+    ///    remembers, return its original offsets. Do not compare the Records or extend Retention.
     /// 3. A Store that fences must reject an older attempt after a newer one wrote. Return
     ///    [`AppendReason::Fenced`](crate::AppendReason::Fenced).
     /// 4. Otherwise write the batch and restart Retention.
     ///
-    /// Keep a configurable window of recent batches per Stream and Producer. It should hold more
-    /// than one batch. A retry outside that window can write again. An empty request id always
+    /// Remember the request ids of the latest attempt of each Producer on each Stream, with their
+    /// offsets, until a later attempt of that Producer writes or the Store's retention of an idle
+    /// Producer ends. After one Worker replaced another, Core sends the appends of an attempt
+    /// again with their request ids, and it can be any of them. An empty request id always
     /// bypasses resend detection.
     fn append_records<'a>(
         &'a self,

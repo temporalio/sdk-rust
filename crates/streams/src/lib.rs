@@ -11,8 +11,8 @@
 //! of the same Producer. Attempt numbers can restart. Workflow Task attempts also use their
 //! started event id and time. Activity attempts use the time the server scheduled the attempt.
 //!
-//! A **batch** contains the Records of one append. A Store remembers recent batches by
-//! Producer, attempt and request id. **Retention** starts at create and restarts when an
+//! A **batch** contains the Records of one append. A Store remembers the batches of the latest
+//! attempt of each Producer by request id. **Retention** starts at create and restarts when an
 //! append writes a batch.
 //!
 //! An SDK pushes the appends to a Stream into a [`StreamAppender`], with flushes between them,

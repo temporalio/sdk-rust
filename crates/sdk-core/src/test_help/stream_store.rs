@@ -4,7 +4,7 @@
 use futures_util::{StreamExt, future::BoxFuture};
 use parking_lot::Mutex;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     mem,
     sync::{
         Arc,
@@ -24,12 +24,12 @@ use temporalio_streams::{
 };
 use tokio::sync::watch;
 
-/// A written batch. A resend with the same attempt key and request id receives these offsets
-/// instead of writing the batch again.
-struct Written {
+/// The batches that the latest attempt of a Producer wrote to a Stream. A resend with the same
+/// attempt key and request id receives the offsets of its batch instead of writing it again.
+struct Latest {
     key: [u8; ATTEMPT_KEY_LEN],
-    request_id: String,
-    offsets: (Vec<u8>, Vec<u8>),
+    /// Maps each request id to the first and last offset of its batch.
+    batches: HashMap<String, (Vec<u8>, Vec<u8>)>,
 }
 
 struct Stream {
@@ -37,8 +37,8 @@ struct Stream {
     /// a test catches an offset from the wrong Stream.
     base: u64,
     records: Vec<StreamRecord>,
-    /// The last `WINDOW` batches of each Producer, keyed by Producer key, oldest first.
-    producers: HashMap<Vec<u8>, VecDeque<Written>>,
+    /// The latest attempt of each Producer, keyed by Producer key.
+    producers: HashMap<Vec<u8>, Latest>,
 }
 
 impl Stream {
@@ -59,13 +59,9 @@ struct State {
     lost_answers: usize,
 }
 
-/// How many recent batches per Producer and Stream are kept for resend detection. A resend of an
-/// older batch is written again.
-pub const WINDOW: usize = 4;
-
-/// In-memory Store that detects resends and fences. On each Stream, a resend of one of a
-/// Producer's last `WINDOW` batches receives that batch's offsets, even from an earlier attempt.
-/// Any other write from an earlier attempt, after a later attempt has written, is FENCED.
+/// In-memory Store that detects resends and fences. On each Stream, it remembers every batch of the
+/// latest attempt of each Producer, so a resend of one receives the offsets of that batch, until a
+/// later attempt of the Producer writes. Any write from an earlier attempt after that is FENCED.
 #[derive(Default)]
 pub struct MemoryStore {
     state: Mutex<State>,
@@ -240,18 +236,15 @@ impl State {
             .expect("The runtime checks the Producer");
         let id = producer_key(producer).expect("The runtime checks the kind");
         let key = attempt_key(producer.kind.as_ref());
-        if let Some(batches) = stream.producers.get(&id) {
-            let resent = batches.iter().find(|batch| {
-                key == batch.key && !request_id.is_empty() && request_id == batch.request_id
-            });
-            if let Some(batch) = resent {
-                let (first_offset, last_offset) = batch.offsets.clone();
+        if let Some(latest) = stream.producers.get(&id) {
+            let resent = latest.batches.get(request_id);
+            if let Some((first_offset, last_offset)) = resent.filter(|_| key == latest.key) {
                 return Ok(AppendRecordsResponse {
-                    first_offset,
-                    last_offset,
+                    first_offset: first_offset.clone(),
+                    last_offset: last_offset.clone(),
                 });
             }
-            if batches.back().is_some_and(|last| key < last.key) {
+            if key < latest.key {
                 return Err(AppendError::operation(AppendReason::Fenced, FENCED));
             }
         }
@@ -268,15 +261,20 @@ impl State {
             stream.offset(first),
             stream.offset(stream.records.len() - 1),
         );
-        let written = Written {
+        let latest = stream.producers.entry(id).or_insert_with(|| Latest {
             key,
-            request_id: request_id.to_string(),
-            offsets: offsets.clone(),
-        };
-        let batches = stream.producers.entry(id).or_default();
-        batches.push_back(written);
-        if batches.len() > WINDOW {
-            batches.pop_front();
+            batches: HashMap::new(),
+        });
+        if latest.key < key {
+            *latest = Latest {
+                key,
+                batches: HashMap::new(),
+            };
+        }
+        if !request_id.is_empty() {
+            latest
+                .batches
+                .insert(request_id.to_string(), offsets.clone());
         }
         Ok(AppendRecordsResponse {
             first_offset: offsets.0,

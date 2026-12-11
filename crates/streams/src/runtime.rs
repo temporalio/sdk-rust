@@ -60,9 +60,10 @@ impl StreamRuntime {
     }
 
     /// Appends one batch of at least one Record from one Producer. Every try of one append passes
-    /// the same `request_id`, so the Store writes the batch once while it remembers the id. If this
-    /// fails with [`AnyReason::StoreCorrupt`], the batch may still be in the Stream, because the
-    /// runtime can only check the response after the write.
+    /// the same `request_id`, and the Store remembers the request ids of the latest attempt of
+    /// each Producer, so it writes the batch once. If this fails with
+    /// [`AnyReason::StoreCorrupt`], the batch may still be in the Stream, because the runtime can
+    /// only check the response after the write.
     pub async fn append_records(
         &self,
         request: &AppendRecordsRequest,
