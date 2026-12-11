@@ -90,31 +90,51 @@ fn decode_flush(
     marker: &MarkerRecordedEventAttributes,
 ) -> Result<StreamFlushMarkerData, WFMachinesError> {
     let data: StreamFlushMarkerData = data(marker)?;
-    match &data.result {
-        None => Err(bad(format!("has no result of flush {}", data.seq))),
-        // A refusal holds the mark back, so the marker of the flushes that Core made has none.
-        Some(stream_flush_marker_data::Result::Failure(_)) if data.seq == 0 => Err(bad(
-            "of the flushes that Core made has a failure".to_string(),
-        )),
-        // A failure is built from its reason, and a later Core version may record a reason this
-        // one doesn't know.
-        Some(stream_flush_marker_data::Result::Failure(failure))
-            if StreamErrorReason::from_str_name(&failure.reason).is_none() =>
-        {
-            Err(bad(format!(
-                "has a failure with the reason `{}`, which this Worker doesn't know",
-                failure.reason
-            )))
+    let seq = data.seq;
+    let failures = match &data.result {
+        None => return Err(bad(format!("has no result of flush {seq}"))),
+        // The marker of the flushes that Core made keeps its refusals in `refusals`.
+        Some(stream_flush_marker_data::Result::Failure(_)) if seq == 0 => {
+            return Err(bad(
+                "of the flushes that Core made has a failure".to_string()
+            ));
         }
-        Some(_) => Ok(data),
+        Some(stream_flush_marker_data::Result::Failure(failure)) => vec![failure],
+        Some(stream_flush_marker_data::Result::Flushed(_)) => vec![],
+    };
+    if seq != 0 && !data.refusals.is_empty() {
+        return Err(bad(format!("of flush {seq} has refusals")));
     }
+    let mut refused = vec![];
+    for refusal in &data.refusals {
+        let failure = refusal.failure.as_ref().ok_or_else(|| {
+            bad(format!(
+                "has a refusal of append {} with no failure",
+                refusal.seq
+            ))
+        })?;
+        refused.push(failure);
+    }
+    // A failure is built from its reason, and a later Core version may record a reason this one
+    // doesn't know.
+    let unknown = failures
+        .into_iter()
+        .chain(refused)
+        .find(|failure| StreamErrorReason::from_str_name(&failure.reason).is_none());
+    if let Some(failure) = unknown {
+        return Err(bad(format!(
+            "has a failure with the reason `{}`, which this Worker doesn't know",
+            failure.reason
+        )));
+    }
+    Ok(data)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{super::recorded, *};
     use serde_json::{Value, json};
-    use temporalio_common::protos::coresdk::external_data::StreamFlushOffset;
+    use temporalio_common::protos::coresdk::external_data::{StreamFlushOffset, StreamRefusal};
     use temporalio_streams::{AppendError, AppendReason};
 
     fn event(name: &str, details: HashMap<String, Payloads>) -> HistoryEvent {
@@ -162,10 +182,15 @@ mod tests {
             activation_sub_index: 2,
             result: Some(result),
             appended_through: 7,
+            refusals: vec![],
         };
         let made_by_core = StreamFlushMarkerData {
             activation_index: 0,
             activation_sub_index: 0,
+            refusals: vec![StreamRefusal {
+                seq: 5,
+                failure: Some(recorded(&fenced)),
+            }],
             ..flush(0, "orders", flushed.clone())
         };
         let cases = [
@@ -189,7 +214,9 @@ mod tests {
                 made_by_core,
                 concat!(
                     r#"{"seq":0,"stream_id":"orders","store":"redis","activation_index":0,"#,
-                    r#""activation_sub_index":0,"appended_through":7,"result":{"flushed":{"#,
+                    r#""activation_sub_index":0,"appended_through":7,"refusals":[{"seq":5,"#,
+                    r#""failure":{"reason":"STREAM_ERROR_REASON_FENCED","#,
+                    r#""message":"A later attempt wrote"}}],"result":{"flushed":{"#,
                     r#""last_offset":"AAAAAAAAACs="}}}"#,
                 ),
             ),
@@ -203,10 +230,11 @@ mod tests {
     // Workflow Task rather than panic the Worker or count as nondeterminism.
     #[test]
     fn a_marker_that_this_core_cannot_deliver_fails_the_task() {
-        let fatal = |seq: u32, result: Value| {
+        let fatal_with = |seq: u32, result: Value, refusals: Value| {
             let data = json!({
                 "seq": seq, "stream_id": "s", "store": "mem", "activation_index": 0,
                 "activation_sub_index": 0, "result": result, "appended_through": 0,
+                "refusals": refusals,
             });
             let details = marker_details(&data);
             match peeked_marker(&event(STREAM_FLUSH_MARKER_NAME, details)) {
@@ -214,6 +242,7 @@ mod tests {
                 other => panic!("expected a fatal marker error, received {other:?}"),
             }
         };
+        let fatal = |seq, result| fatal_with(seq, result, json!([]));
         assert!(fatal(99, json!({"later": {}})).starts_with("The Stream marker doesn't decode:"));
         assert_eq!(
             fatal(99, Value::Null),
@@ -232,6 +261,17 @@ mod tests {
             ),
             "The Stream marker has a failure with the reason `FUTURE`, which this Worker \
              doesn't know"
+        );
+        let flushed = json!({"flushed": {"last_offset": ""}});
+        let refused = |reason| json!([{"seq": 1, "failure": {"reason": reason, "message": "x"}}]);
+        assert_eq!(
+            fatal_with(0, flushed.clone(), refused("FUTURE")),
+            "The Stream marker has a failure with the reason `FUTURE`, which this Worker \
+             doesn't know"
+        );
+        assert_eq!(
+            fatal_with(99, flushed, refused("STREAM_ERROR_REASON_FENCED")),
+            "The Stream marker of flush 99 has refusals"
         );
     }
 }

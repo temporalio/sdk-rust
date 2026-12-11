@@ -455,11 +455,10 @@ message RequestCancelNexusOperation {
 // * Replay: Core never calls the Store. History records, per Stream, the `seq` up to which every
 //   append is settled, and a replayed append up to that `seq` is dropped. A replayed append above
 //   it is pushed once replay ends, as the attempt of the Workflow Task that issued it and with
-//   the same request id, so the Store can drop what an earlier Worker wrote. After a refusal that
-//   no `FlushStream` result delivered, a later Worker sends that append again, and if the Store
-//   then accepts it, its Records come after the Records of later appends. An added or removed
-//   append is detected at the next `FlushStream` of its Stream. A live append with a `seq` that
-//   History already settles is a nondeterminism error.
+//   the same request id, so the Store can drop what an earlier Worker wrote. History also records
+//   each refusal that no `FlushStream` result has delivered, so no Worker sends a refused append
+//   again. An added or removed append is detected at the next `FlushStream` of its Stream. A live
+//   append with a `seq` that History already settles is a nondeterminism error.
 // * End of Workflow: The command that ends the Workflow waits for the appends before it, as the
 //   completion of any other Workflow Task does. If the heartbeat comes first, the Workflow Task
 //   fails, and the retry runs it again.
@@ -478,9 +477,10 @@ message AppendToStream {
 // `core_stream_flush` marker records it, so replay delivers it with no Store call. After a
 // completion at the Workflow Task heartbeat, the result comes in a later Workflow Task.
 //
-// * Result: It fails with the first refusal among the appends of the Stream that no earlier
-//   `FlushStream` result reported. Otherwise it succeeds, also when it covers no append, with the
-//   offset of the last Record that the run wrote to the Stream, empty if it wrote none.
+// * Result: It fails with the first refusal among the appends to the Stream between the previous
+//   `FlushStream` of that Stream and this one. Otherwise it succeeds, also when it covers no
+//   append, with the offset of the last Record that the run wrote to the Stream, empty if it wrote
+//   none.
 // * Replay: The result is delivered in the same activation, at the same position, as in the
 //   original run. A `FlushStream` for another Stream or Store than History records, or with
 //   another last append to its Stream before it, is a nondeterminism error.

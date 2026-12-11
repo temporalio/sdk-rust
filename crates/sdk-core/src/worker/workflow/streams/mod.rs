@@ -3,7 +3,7 @@
 //! flush returns to the run as a local input.
 //!
 //! [`WorkflowStreamState`] turns `AppendToStream` and `FlushStream` commands into the items that
-//! [`RunStreams`] pushes into the queues, in command order. It holds the state machine of each
+//! [`RunStreams`] pushes into the queues, in command order. It holds the state of each
 //! `FlushStream`, takes the answers of the flushes, and decides which activation delivers each
 //! `FlushStream` result. It does no I/O. `manager` runs the consumers of the queues, `marker`
 //! encodes the History markers, and `runtimes` holds the Worker's Stream runtimes and settings.
@@ -18,18 +18,18 @@
 //! # Marks
 //!
 //! Each Stream has a mark, and every append to the Stream with a `seq` up to the mark is settled.
-//! An append is settled once the Store wrote it, or refused it and a `FlushStream` result
-//! delivered the refusal. So a refusal holds the mark back until a `FlushStream` result delivers
-//! it. A completion records the mark of each Stream with an append above the mark that History
-//! has, in a `core_stream_flush` marker with `seq` 0. The marks are per Stream because the answer
-//! of one Stream's flush says nothing about the appends to another.
+//! An append is settled once the Store answered it, written or refused. A completion records the
+//! mark of each Stream with an append above the mark that History has, in a `core_stream_flush`
+//! marker with `seq` 0, with the refusals that no `FlushStream` result has delivered. The marks are
+//! per Stream because the answer of one Stream's flush says nothing about the appends to another.
 //!
 //! # `FlushStream` results
 //!
-//! The answers of one queue arrive in queue order. A `FlushStream` fails with the first refusal
-//! of its Stream that no earlier `FlushStream` took. Otherwise it returns the offset of the last
-//! Record that the run wrote to the Stream, which replay restores from the markers. A refusal
-//! that no delivered `FlushStream` result reports fails a normal completion.
+//! The answers of one queue arrive in queue order. A `FlushStream` covers the appends to its
+//! Stream after the previous `FlushStream` of that Stream. It fails with the first refusal among
+//! them, and otherwise returns the offset of the last Record that the run wrote to the Stream.
+//! Replay restores the refusals and that offset from the markers. A refusal that no delivered
+//! `FlushStream` result reports fails a normal completion.
 //!
 //! # Activation index
 //!
@@ -60,14 +60,14 @@ use crate::{
     WorkerConfig,
     worker::workflow::{
         LocalResolution, LocalResolutionMsg, RunBasics, WFMachinesError, WorkflowTaskInfo,
-        machines::stream_flush_state_machine::StreamFlushMachine,
         workflow_stream::{LocalInput, LocalInputs},
     },
 };
 use futures_util::future::{AbortRegistration, Abortable};
 use manager::RunAppender;
+use marker::flush_job;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     mem,
     sync::{
         Arc,
@@ -78,7 +78,8 @@ use std::{
 use temporalio_common::protos::{
     coresdk::{
         external_data::{
-            StreamFailure, StreamFlushMarkerData, StreamFlushOffset, stream_flush_marker_data,
+            StreamFailure, StreamFlushMarkerData, StreamFlushOffset, StreamRefusal,
+            stream_flush_marker_data,
         },
         workflow_activation::workflow_activation_job,
         workflow_commands::{AppendToStream, FlushStream},
@@ -140,7 +141,7 @@ enum Held {
         /// The Workflow Task that issued the append, which it writes as.
         task: WorkflowTask,
     },
-    /// A `FlushStream`, whose machine waits in `flushes`.
+    /// A `FlushStream`, which waits in `flushes`.
     Flush(u32),
 }
 
@@ -151,13 +152,6 @@ struct Unanswered {
     covers: u32,
     /// The `seq` of a `FlushStream`, or none for the flush after an append.
     command: Option<u32>,
-}
-
-/// A refusal that no `FlushStream` answer has taken.
-struct Refusal {
-    failure: StreamFailure,
-    /// What the answered flushes covered before the answer that reported the refusal.
-    after: u32,
 }
 
 /// What the run knows about the appends to one Stream.
@@ -172,10 +166,11 @@ struct StreamProgress {
     /// The mark that History has, from the flush markers. It includes the markers that the run
     /// sent and the server hasn't recorded yet.
     recorded: u32,
-    refusal: Option<Refusal>,
-    /// Maps each `FlushStream` whose answer took a refusal that Workflow code hasn't received to
-    /// what the answered flushes covered before that refusal.
-    taken: BTreeMap<u32, u32>,
+    /// The `appended_through` of the last `FlushStream` of the Stream.
+    flushed_through: u32,
+    /// The refusals that no delivered `FlushStream` result covers, as (`seq` of the append,
+    /// failure), in append order.
+    refusals: Vec<(u32, StreamFailure)>,
     /// The offset of the last Record that the run wrote to the Stream.
     last_offset: Option<Vec<u8>>,
 }
@@ -183,30 +178,65 @@ struct StreamProgress {
 impl StreamProgress {
     /// Every append to the Stream with a `seq` up to this one is settled.
     fn mark(&self) -> u32 {
-        let refused = self.refusal.iter().map(|refusal| refusal.after);
-        refused
-            .chain(self.taken.values().copied())
-            .min()
-            .unwrap_or(self.answered)
-            .max(self.recorded)
+        self.answered.max(self.recorded)
     }
 }
 
-/// Results from the Stream markers in History that replay hasn't delivered yet.
-#[derive(Default)]
-struct ReplayResults {
-    /// Maps `seq` to the recorded result of a flush that Workflow code hasn't issued yet.
-    unmatched: HashMap<u32, StreamFlushMarkerData>,
-    /// Results whose command Workflow code has issued, as (index of the activation that delivers
-    /// the result, `seq`), so the earliest activation comes first.
-    ready: BTreeSet<(u64, u32)>,
+/// A `FlushStream` until Workflow code receives its result. It covers the appends to its Stream
+/// with a `seq` above `after` and up to `appended_through`.
+struct Flush {
+    stream: StreamRef,
+    /// The `appended_through` of the previous `FlushStream` of the Stream.
+    after: u32,
+    /// The `seq` of the last append to the Stream before the flush.
+    appended_through: u32,
+    state: FlushState,
 }
 
-impl ReplayResults {
-    fn has_due_result(&self, activation: u64) -> bool {
-        self.ready
-            .first()
-            .is_some_and(|(index, _)| *index <= activation)
+enum FlushState {
+    /// Replay waits for the result in History, or for replay to end.
+    WaitsForHistory,
+    /// Pushed into the queue of its Stream, with no answer yet.
+    Queued,
+    /// Answered, with the data of its marker, for the next activation.
+    Answered(StreamFlushMarkerData),
+    /// History has the result, for the activation that its marker records.
+    Recorded(StreamFlushMarkerData),
+}
+
+impl Flush {
+    fn covers(&self, seq: u32) -> bool {
+        self.after < seq && seq <= self.appended_through
+    }
+
+    /// Takes the result of flush `seq` from History. Fails as nondeterministic if History records
+    /// another Stream or Store for it, or another last append to its Stream before it.
+    fn record(&mut self, seq: u32, data: StreamFlushMarkerData) -> Result<(), WFMachinesError> {
+        // Changed Workflow code can't cause this. Only a cached run that another attempt or Worker
+        // overtook has pushed the flush, so fail the Workflow Task and let the run replay.
+        if !matches!(self.state, FlushState::WaitsForHistory) {
+            return Err(WFMachinesError::Fatal(format!(
+                "History has a result of Stream flush {seq}, which isn't waiting for one"
+            )));
+        }
+        let stream = &self.stream;
+        if stream.id != data.stream_id || stream.store != data.store {
+            return Err(WFMachinesError::Nondeterminism(format!(
+                "Stream flush {seq} is for Stream `{}` in Store `{}`, and History has it for \
+                 Stream `{}` in Store `{}`",
+                stream.id, stream.store, data.stream_id, data.store
+            )));
+        }
+        // Catches an append added or removed before the flush.
+        if self.appended_through != data.appended_through {
+            return Err(WFMachinesError::Nondeterminism(format!(
+                "Stream flush {seq} comes after append {} to Stream `{}`, and History has it \
+                 after append {}",
+                self.appended_through, stream.id, data.appended_through
+            )));
+        }
+        self.state = FlushState::Recorded(data);
+        Ok(())
     }
 }
 
@@ -238,15 +268,14 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     /// Commands that wait for replay to end, in command order.
     held: Vec<Held>,
     /// Maps `seq` to its `FlushStream`, until Workflow code receives its result.
-    flushes: BTreeMap<u32, StreamFlushMachine>,
+    flushes: BTreeMap<u32, Flush>,
     streams: BTreeMap<StreamKey, StreamProgress>,
     /// Maps the id of each pushed flush to its Stream, until the answer arrives.
     unanswered: BTreeMap<u64, Unanswered>,
     /// Items to push, in command order, until the run takes them.
     items: Vec<StreamItem>,
-    /// Live `FlushStream` results waiting for the next activation.
-    done: BTreeSet<u32>,
-    replay: ReplayResults,
+    /// Maps `seq` to the result in History of a `FlushStream` that Workflow code hasn't issued yet.
+    unmatched: HashMap<u32, StreamFlushMarkerData>,
     /// The marker data of the results that the last [`Self::take_jobs`] delivered.
     markers: Vec<StreamFlushMarkerData>,
 }
@@ -277,8 +306,7 @@ impl WorkflowStreamState {
             streams: BTreeMap::new(),
             unanswered: BTreeMap::new(),
             items: vec![],
-            done: BTreeSet::new(),
-            replay: ReplayResults::default(),
+            unmatched: HashMap::new(),
             markers: vec![],
         }
     }
@@ -368,33 +396,37 @@ impl WorkflowStreamState {
         }
         self.last_flush = seq;
         let stream = checked(stream, || format!("Stream flush {seq}"))?;
-        let appended_through = self
-            .streams
-            .get(&key(&stream))
-            .map_or(0, |progress| progress.issued);
-        if let Some(data) = self.replay.unmatched.remove(&seq) {
+        let progress = self.streams.entry(key(&stream)).or_default();
+        let appended_through = progress.issued;
+        let after = mem::replace(&mut progress.flushed_through, appended_through);
+        let mut flush = Flush {
+            stream,
+            after,
+            appended_through,
+            state: FlushState::WaitsForHistory,
+        };
+        if let Some(data) = self.unmatched.remove(&seq) {
             // Lookahead found the result before Workflow code issued the command.
-            let mut flush = StreamFlushMachine::replaying(seq, stream, appended_through);
-            let index = flush.peek(data)?;
-            self.replay.ready.insert((index, seq));
-            self.flushes.insert(seq, flush);
+            flush.record(seq, data)?;
         } else if held {
-            let flush = StreamFlushMachine::replaying(seq, stream, appended_through);
-            self.flushes.insert(seq, flush);
             self.held.push(Held::Flush(seq));
         } else {
-            self.live_task(&stream, || format!("Stream flush {seq}"))?;
-            self.push_flush(&stream, seq);
-            let flush = StreamFlushMachine::executing(seq, stream, appended_through);
-            self.flushes.insert(seq, flush);
+            self.live_task(&flush.stream, || format!("Stream flush {seq}"))?;
+            self.push_flush(&flush.stream, seq);
+            flush.state = FlushState::Queued;
         }
+        self.flushes.insert(seq, flush);
         Ok(())
     }
 
     /// Takes the answer to a pushed flush. A `FlushStream` takes its result, at position
     /// `sub_index` among its activation's results. An answer to a flush that the run didn't push,
     /// as for a run that was evicted and replaced, does nothing.
-    pub(crate) fn answered(&mut self, resolution: StreamResolution, sub_index: u32) {
+    pub(crate) fn answered(
+        &mut self,
+        resolution: StreamResolution,
+        sub_index: u32,
+    ) -> Result<(), WFMachinesError> {
         let StreamResolution { flush_id, flushed } = resolution;
         let Some(Unanswered {
             stream,
@@ -402,71 +434,97 @@ impl WorkflowStreamState {
             command,
         }) = self.unanswered.remove(&flush_id)
         else {
-            return;
+            return Ok(());
         };
         let progress = self.streams.entry(stream).or_default();
-        if let Some(refused) = &flushed.refusal
-            && progress.refusal.is_none()
-        {
-            progress.refusal = Some(Refusal {
-                failure: recorded(refused),
-                after: progress.answered.max(progress.recorded),
-            });
+        if let Some(refused) = &flushed.refusal {
+            progress.refusals.push((covers, recorded(refused)));
         }
         progress.answered = covers;
         progress.last_offset = flushed.last_offset.or(progress.last_offset.take());
-        // The flush of a dropped result leaves its refusal unreported.
+        // The flush of a dropped result leaves its refusals unreported.
         let Some((seq, flush)) =
             command.and_then(|seq| self.flushes.get_mut(&seq).map(|flush| (seq, flush)))
         else {
-            return;
+            return Ok(());
         };
-        let result = match &progress.refusal {
-            Some(refusal) => Err(refusal.failure.clone()),
-            None => Ok(progress.last_offset.clone().unwrap_or_default()),
-        };
-        flush.resolve(result, sub_index);
-        if let Some(refusal) = progress.refusal.take() {
-            progress.taken.insert(seq, refusal.after);
+        if !matches!(flush.state, FlushState::Queued) {
+            return Err(WFMachinesError::Fatal(format!(
+                "Stream flush {seq} received an answer that it doesn't wait for"
+            )));
         }
-        self.done.insert(seq);
+        let refusal = progress
+            .refusals
+            .iter()
+            .find(|(appended, _)| flush.covers(*appended));
+        let result = match refusal {
+            Some((_, failure)) => stream_flush_marker_data::Result::Failure(failure.clone()),
+            None => stream_flush_marker_data::Result::Flushed(StreamFlushOffset {
+                last_offset: progress.last_offset.clone().unwrap_or_default(),
+            }),
+        };
+        flush.state = FlushState::Answered(StreamFlushMarkerData {
+            seq,
+            stream_id: flush.stream.id.clone(),
+            store: flush.stream.store.clone(),
+            activation_index: 0,
+            activation_sub_index: sub_index,
+            result: Some(result),
+            appended_through: flush.appended_through,
+            refusals: vec![],
+        });
+        Ok(())
     }
 
     /// The number of live results waiting for the next activation.
     pub(in crate::worker::workflow) fn waiting_results(&self) -> usize {
-        self.done.len()
+        let answered = self.flushes.values();
+        answered
+            .filter(|flush| matches!(flush.state, FlushState::Answered(_)))
+            .count()
     }
 
     /// Whether the activation with index `activation` has a `FlushStream` result to deliver.
     pub(in crate::worker::workflow) fn has_jobs(&self, activation: u64) -> bool {
         // A run that stopped its deliveries delivers no result, not even one from History.
         self.work == Work::Running
-            && (self.replay.has_due_result(activation) || !self.done.is_empty())
+            && self.flushes.values().any(|flush| match &flush.state {
+                FlushState::Answered(_) => true,
+                FlushState::Recorded(data) => data.activation_index <= activation,
+                FlushState::WaitsForHistory | FlushState::Queued => false,
+            })
     }
 
-    /// Takes the `FlushStream` results for the activation with index `activation`. The caller
-    /// queues each one at its `sub_index`.
+    /// Takes the `FlushStream` results for the activation with index `activation`, in `seq`
+    /// order. The caller queues each one at its `sub_index`.
     pub(in crate::worker::workflow) fn take_jobs(&mut self, activation: u64) -> Vec<StreamJob> {
         // Other jobs can still cause activations after a command ends the Workflow.
         if self.work != Work::Running {
             return vec![];
         }
         let mut jobs = vec![];
-        while self.replay.has_due_result(activation)
-            && let Some((index, seq)) = self.replay.ready.pop_first()
-        {
-            jobs.push(self.deliver(seq, index));
-        }
-        while let Some(seq) = self.done.pop_first() {
-            jobs.push(self.deliver(seq, activation));
+        for (seq, flush) in mem::take(&mut self.flushes) {
+            match flush.state {
+                FlushState::Answered(mut data) => {
+                    data.activation_index = activation;
+                    jobs.push(self.deliver(data));
+                }
+                FlushState::Recorded(data) if data.activation_index <= activation => {
+                    jobs.push(self.deliver(data));
+                }
+                state => {
+                    self.flushes.insert(seq, Flush { state, ..flush });
+                }
+            }
         }
         jobs
     }
 
     /// Takes a marker found during History lookahead, raises the mark that History records for its
-    /// Stream, and restores the last offset that it records. The result of a `FlushStream` goes to
-    /// its flush, which can wait from an earlier Workflow Task, or waits for the command if
-    /// Workflow code hasn't issued it yet.
+    /// Stream, and restores the last offset that it records. A marker with `seq` 0 also restores
+    /// the refusals of the Stream. The result of a `FlushStream` goes to its flush, which can wait
+    /// from an earlier Workflow Task, or waits for the command if Workflow code hasn't issued it
+    /// yet.
     pub(crate) fn peeked(&mut self, data: StreamFlushMarkerData) -> Result<(), WFMachinesError> {
         let progress = self
             .streams
@@ -481,16 +539,19 @@ impl WorkflowStreamState {
         let seq = data.seq;
         // No `FlushStream` waits for the marker of the flushes that Core made.
         if seq == 0 {
+            let refusals = data.refusals.into_iter();
+            progress.refusals = refusals
+                .filter_map(|refusal| Some((refusal.seq, refusal.failure?)))
+                .collect();
             return Ok(());
         }
         if let Some(flush) = self.flushes.get_mut(&seq) {
-            let index = flush.peek(data)?;
-            self.replay.ready.insert((index, seq));
+            flush.record(seq, data)?;
         } else if seq <= self.last_flush {
             return Err(WFMachinesError::Fatal(format!(
                 "History has a result of Stream flush {seq}, which isn't waiting for one"
             )));
-        } else if self.replay.unmatched.insert(seq, data).is_some() {
+        } else if self.unmatched.insert(seq, data).is_some() {
             return Err(WFMachinesError::Fatal(format!(
                 "History has two results of Stream flush {seq}"
             )));
@@ -519,13 +580,14 @@ impl WorkflowStreamState {
                     }
                 }
                 Held::Flush(seq) => {
-                    let Some(flush) = self.flushes.get_mut(&seq) else {
+                    let waiting = self.flushes.get_mut(&seq);
+                    let Some(flush) =
+                        waiting.filter(|flush| matches!(flush.state, FlushState::WaitsForHistory))
+                    else {
                         continue;
                     };
-                    if !flush.go_live() {
-                        continue;
-                    }
-                    let stream = flush.stream().clone();
+                    flush.state = FlushState::Queued;
+                    let stream = flush.stream.clone();
                     self.live_task(&stream, || format!("Stream flush {seq}"))?;
                     self.push_flush(&stream, seq);
                 }
@@ -534,31 +596,15 @@ impl WorkflowStreamState {
         Ok(())
     }
 
-    /// Stops the deliveries when a command ends the Workflow. A refusal that Workflow code hasn't
-    /// received returns to its Stream, so the completion fails for it.
+    /// Stops the deliveries when a command ends the Workflow. A `FlushStream` result that Workflow
+    /// code hasn't received is dropped, so the refusals that it covers fail the completion.
     pub(crate) fn end_workflow(&mut self) {
         if self.work != Work::Running {
             return;
         }
         self.work = Work::Ended;
-        let mut returned = BTreeSet::new();
-        for (seq, flush) in mem::take(&mut self.flushes) {
-            let stream = key(flush.stream());
-            let progress = self.streams.entry(stream.clone()).or_default();
-            let (Some(after), Some(failure)) =
-                (progress.taken.remove(&seq), flush.undelivered_refusal())
-            else {
-                continue;
-            };
-            if returned.insert(stream) {
-                progress.refusal = Some(Refusal {
-                    failure: failure.clone(),
-                    after,
-                });
-            }
-        }
-        self.done.clear();
-        self.replay = ReplayResults::default();
+        self.flushes.clear();
+        self.unmatched.clear();
         self.held.retain(|held| matches!(held, Held::Append { .. }));
     }
 
@@ -571,8 +617,7 @@ impl WorkflowStreamState {
         self.streams.clear();
         self.unanswered.clear();
         self.items.clear();
-        self.done.clear();
-        self.replay = ReplayResults::default();
+        self.unmatched.clear();
         self.markers.clear();
     }
 
@@ -602,13 +647,18 @@ impl WorkflowStreamState {
     }
 
     /// The failure of the Workflow Task for a refusal that no delivered `FlushStream` result
-    /// reports, if there is one. A normal completion fails with it.
+    /// reports and no waiting `FlushStream` covers, if there is one. A normal completion fails
+    /// with it.
     pub(crate) fn unreported_refusal(&self) -> Option<String> {
-        let mut refusals = self
-            .streams
-            .iter()
-            .filter_map(|(stream, progress)| Some((stream, &progress.refusal.as_ref()?.failure)));
-        let ((store, id), failure) = refusals.next()?;
+        let mut refusals = self.streams.iter().flat_map(|(stream, progress)| {
+            let refusals = progress.refusals.iter();
+            refusals.map(move |(appended, failure)| (stream, *appended, failure))
+        });
+        let ((store, id), _, failure) = refusals.find(|((store, id), appended, _)| {
+            !self.flushes.values().any(|flush| {
+                flush.stream.store == *store && flush.stream.id == *id && flush.covers(*appended)
+            })
+        })?;
         Some(format!(
             "StreamAppendRefused: The Store \"{store}\" refused an append to Stream \"{id}\", and \
              no FlushStream result reported it: {}: {}",
@@ -618,7 +668,14 @@ impl WorkflowStreamState {
 
     /// The index of the first activation with a result from History to deliver.
     pub(crate) fn next_ready_activation(&self) -> Option<u64> {
-        self.replay.ready.first().map(|(at, _)| *at)
+        let recorded = self
+            .flushes
+            .values()
+            .filter_map(|flush| match &flush.state {
+                FlushState::Recorded(data) => Some(data.activation_index),
+                FlushState::WaitsForHistory | FlushState::Queued | FlushState::Answered(_) => None,
+            });
+        recorded.min()
     }
 
     /// Takes the marker data of the results that the last [`Self::take_jobs`] delivered.
@@ -651,6 +708,11 @@ impl WorkflowStreamState {
                 let flushed = StreamFlushOffset {
                     last_offset: progress.last_offset.clone().unwrap_or_default(),
                 };
+                let refusals = progress.refusals.iter();
+                let refusals = refusals.map(|(seq, failure)| StreamRefusal {
+                    seq: *seq,
+                    failure: Some(failure.clone()),
+                });
                 markers.push(StreamFlushMarkerData {
                     seq: 0,
                     stream_id: id.clone(),
@@ -659,6 +721,7 @@ impl WorkflowStreamState {
                     activation_sub_index: 0,
                     result: Some(stream_flush_marker_data::Result::Flushed(flushed)),
                     appended_through: progress.recorded,
+                    refusals: refusals.collect(),
                 });
             }
         }
@@ -744,18 +807,15 @@ impl WorkflowStreamState {
         Ok(task)
     }
 
-    fn deliver(&mut self, seq: u32, index: u64) -> StreamJob {
-        let flush = self
-            .flushes
-            .remove(&seq)
-            .expect("A ready flush has a machine");
-        let (job, sub_index, data) = flush.deliver(index);
+    fn deliver(&mut self, data: StreamFlushMarkerData) -> StreamJob {
         let progress = self
             .streams
             .entry((data.store.clone(), data.stream_id.clone()))
             .or_default();
-        // Delivering a refusal settles the appends that it covers.
-        progress.taken.remove(&seq);
+        // A refusal up to the flush is reported, or it comes after a reported one in the window.
+        progress
+            .refusals
+            .retain(|(appended, _)| *appended > data.appended_through);
         // A marker of a refusal holds no offset. The completion then records the mark in a marker
         // with `seq` 0, which has the offset for a `FlushStream` of a later Worker.
         if matches!(
@@ -764,6 +824,8 @@ impl WorkflowStreamState {
         ) {
             progress.recorded = progress.recorded.max(data.appended_through);
         }
+        let job = flush_job(&data);
+        let sub_index = data.activation_sub_index;
         self.markers.push(data);
         StreamJob {
             sub_index,

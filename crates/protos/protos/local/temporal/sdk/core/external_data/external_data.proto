@@ -57,11 +57,12 @@ message PatchedMarkerData {
 //   same activation.
 // * The flushes that Core made itself, with `seq` 0. A Workflow Task completion, also one at the
 //   Workflow Task heartbeat, records one such marker for each Stream with an append above the mark
-//   that History records. Its `appended_through` is the mark of the Stream: every append to it up
-//   to that `seq` is settled, since the Store wrote it, or refused it and a `FlushStream` result
-//   delivered that refusal. Its result is `flushed`, with the offset of the last Record that the
-//   run wrote to the Stream. Its activation fields are 0, and lang receives no job for it. Replay
-//   drops the appends up to the mark, also when it merges the Workflow Task into the next one.
+//   that History records. Its `appended_through` is the mark of the Stream: the Store answered
+//   every append to it up to that `seq`, written or refused. Its result is `flushed`, with the
+//   offset of the last Record that the run wrote to the Stream, and `refusals` has the refusals
+//   that no `FlushStream` result has delivered. Its activation fields are 0, and lang receives no
+//   job for it. Replay drops the appends up to the mark, also when it merges the Workflow Task
+//   into the next one.
 message StreamFlushMarkerData {
   // The `seq` of the `FlushStream` command, or 0 for the flushes that Core made.
   uint32 seq = 1;
@@ -86,6 +87,17 @@ message StreamFlushMarkerData {
   // the flush, so every append to the Stream up to this `seq` is settled. Replay drops those
   // appends, and fails as nondeterministic if the commands have another last append.
   uint32 appended_through = 8;
+  // In a marker with `seq` 0, the refusals that no `FlushStream` result has delivered, in the
+  // order of their appends. Replay restores them, so a later `FlushStream` reports each one and
+  // no Worker sends a refused append again.
+  repeated StreamRefusal refusals = 9;
+}
+
+// One refused append.
+message StreamRefusal {
+  // The `seq` of the refused `AppendToStream`.
+  uint32 seq = 1;
+  StreamFailure failure = 2;
 }
 
 message StreamFlushOffset {

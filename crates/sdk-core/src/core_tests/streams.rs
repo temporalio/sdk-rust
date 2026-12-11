@@ -35,7 +35,10 @@ use temporalio_common::protos::{
         ActivityTaskCompletion, FromJsonPayloadExt,
         activity_result::ActivityExecutionResult,
         activity_task::activity_task,
-        external_data::{StreamFlushMarkerData, StreamFlushOffset, stream_flush_marker_data},
+        external_data::{
+            StreamFailure, StreamFlushMarkerData, StreamFlushOffset, StreamRefusal,
+            stream_flush_marker_data,
+        },
         workflow_activation::{
             ResolveStreamFlush, StreamFlushed, WorkflowActivation,
             remove_from_cache::EvictionReason, resolve_stream_flush,
@@ -405,6 +408,7 @@ fn flush_marker(
             },
         )),
         appended_through: appended,
+        refusals: vec![],
     }
 }
 
@@ -1643,10 +1647,10 @@ async fn a_new_worker_sends_only_the_appends_after_the_last_answer() {
     assert_eq!(held, sent_again);
 }
 
-// The Store refuses an append, and Workflow Task 1 completes at its heartbeat while a
-// Local Activity runs. A completion at the heartbeat doesn't fail for the refusal, and the mark of
-// the Stream stays before the refused append. A new Worker takes the run over, pushes the append
-// again, and receives the refusal again, so a later `FlushStream` still fails with it.
+// The Store refuses an append, and Workflow Task 1 completes at its heartbeat while a Local
+// Activity runs. A completion at the heartbeat doesn't fail for the refusal, and its marker with
+// `seq` 0 records the refusal. A new Worker takes the run over and sends nothing, and a later
+// `FlushStream` fails with the refusal from History.
 #[tokio::test]
 async fn a_refusal_outlives_a_heartbeat_until_a_flush_reports_it() {
     let store = store(&[]).await;
@@ -1679,10 +1683,18 @@ async fn a_refusal_outlives_a_heartbeat_until_a_flush_reports_it() {
     }
     run.worker.drain_pollers_and_shutdown_ref().await;
     assert_eq!(run.failed.lock().len(), 0);
-    assert_eq!(
-        markers(&run.sent()[0]),
-        [flush_marker(0, "missing", vec![], 0, 0)]
-    );
+    let not_found = StreamFailure {
+        reason: "STREAM_ERROR_REASON_NOT_FOUND".to_string(),
+        message: "Nobody created the Stream".to_string(),
+    };
+    let refused = StreamFlushMarkerData {
+        refusals: vec![StreamRefusal {
+            seq: 1,
+            failure: Some(not_found),
+        }],
+        ..flush_marker(0, "missing", vec![], 0, 1)
+    };
+    assert_eq!(markers(&run.sent()[0]), [refused]);
 
     let history = run.history.lock().clone();
     let mut opts = StartOpts::new(&store);
@@ -1705,7 +1717,57 @@ async fn a_refusal_outlives_a_heartbeat_until_a_flush_reports_it() {
         panic!("{failure:?}");
     };
     assert_eq!(info.r#type, "stream_not_found");
-    assert_eq!(store.requests().len(), 2);
+    assert_eq!(store.requests().len(), 1);
+}
+
+// History has a marker with `seq` 0 that records the refusal of append 2 to Stream "s", and no
+// marker of `FlushStream` 1, which comes between appends 1 and 2. On a new Worker, flush 1 goes
+// live and covers only append 1, so it succeeds with the offset from History. Flush 2 covers
+// append 2 and fails with the refusal. Nothing reaches the Store.
+#[tokio::test]
+async fn a_refusal_from_history_goes_to_the_flush_that_covers_its_append() {
+    let store = store(&["s"]).await;
+    let offset = 43u64.to_be_bytes().to_vec();
+    let mut t = history(Duration::from_secs(60));
+    t.add_workflow_task_completed();
+    let completed = t.current_event_id();
+    let not_found = StreamFailure {
+        reason: "STREAM_ERROR_REASON_NOT_FOUND".to_string(),
+        message: "Nobody created the Stream".to_string(),
+    };
+    let marker = StreamFlushMarkerData {
+        refusals: vec![StreamRefusal {
+            seq: 2,
+            failure: Some(not_found),
+        }],
+        ..flush_marker(0, "s", offset.clone(), 0, 2)
+    };
+    add_marker(&mut t, completed, &marker);
+    t.add_we_signaled("go", vec![]);
+    t.add_workflow_task_scheduled_and_started();
+    let run = start(t, StartOpts::new(&store));
+    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![append(1, "s"), flush(1, "s"), append(2, "s")],
+        Some(Job::ResolveStreamFlush(result)) if result.seq == 1 => vec![flush(2, "s")],
+        Some(Job::ResolveStreamFlush(_)) => vec![complete()],
+        _ => vec![],
+    };
+    let jobs = run.drive(workflow).await;
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    let results: Vec<Job> = jobs
+        .concat()
+        .into_iter()
+        .filter(|job| matches!(job, Job::ResolveStreamFlush(_)))
+        .collect();
+    let [first, Job::ResolveStreamFlush(second)] = &results[..] else {
+        panic!("{jobs:?}");
+    };
+    assert_eq!(*first, flushed(1, offset));
+    let Some(resolve_stream_flush::Status::Failed(failure)) = &second.status else {
+        panic!("{second:?}");
+    };
+    assert_eq!(failure.message, "Nobody created the Stream");
+    assert_eq!(store.requests(), []);
 }
 
 // The case that the marker of the flushes that Core made exists for. Workflow Task 1 appends and

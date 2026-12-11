@@ -479,7 +479,7 @@ impl WorkflowMachines {
             }
             LocalResolution::Stream(resolution) => {
                 let sub_index = self.next_result_position();
-                self.streams.answered(resolution, sub_index);
+                self.streams.answered(resolution, sub_index)?;
             }
         }
         Ok(result_important)
