@@ -1308,17 +1308,12 @@ impl WorkflowMachines {
         // completion sent one, and it is at the front of the queue.
         if let Some(data) = peeked_marker(event)
             && data?.seq == 0
+            && !matches!(
+                self.commands.front().map(|c| self.machine(c.machine)),
+                Some(Machines::StreamMarkerMachine(_))
+            )
         {
-            let front = self.commands.front().map(|c| self.machine(c.machine));
-            let sent = match front {
-                Some(Machines::StreamMarkerMachine(sent)) => {
-                    super::StateMachine::shared_state(sent)
-                }
-                _ => return Ok(EventHandlingOutcome::Normal),
-            };
-            if sent.seq != 0 {
-                return Ok(EventHandlingOutcome::Normal);
-            }
+            return Ok(EventHandlingOutcome::Normal);
         }
 
         let event_id = event.event_id;
