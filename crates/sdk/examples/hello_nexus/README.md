@@ -10,6 +10,8 @@ and handler share a typed service definition:
   `execute` to wait for the first result in one call, then uses `start` and the returned handle's
   `result` to wait for the workflow-backed operation.
 
+To call the same service without a caller Workflow, see [Standalone Nexus Operations](../standalone_nexus/).
+
 ## Run the sample
 
 Start a local Temporal server with `temporal server start-dev`. Then create the two Namespaces
