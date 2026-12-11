@@ -1378,40 +1378,6 @@ mod tests {
         assert!(live.needs_next_task());
     }
 
-    // A live result keeps the position it arrived at, whether a Store answer or the read time ends
-    // its call. A check that finds no Record parks its read, and delivers nothing.
-    #[test]
-    fn a_live_result_keeps_the_position_it_arrived_at() {
-        let mut live = calls(3);
-        live.append(append(1, "s"), false).unwrap();
-        live.read(read(1, "s", b""), false).unwrap();
-        live.read(waiting_read(2, "t"), false).unwrap();
-        started(&mut live);
-        answer_read(&mut live, 1, page(1, "s", b"", records(b"", 1, 1)), 0);
-        finish(&mut live, 1, 1);
-        answer_read(&mut live, 2, ReadDone::cut(&stream("t"), 2, vec![]), 2);
-        assert_eq!(
-            jobs(&mut live, 0),
-            ["read 1 of 1 at 0", "append 1 at 1", "read 2 of 0 at 2"]
-        );
-        let Some(PeekedMarker::Read(marker)) = live.take_markers().last() else {
-            panic!("The activation has a read marker");
-        };
-        let entries: Vec<(u32, u32)> = marker
-            .reads
-            .iter()
-            .map(|entry| (entry.seq, entry.activation_sub_index))
-            .collect();
-        assert_eq!(entries, [(1, 0), (2, 2)]);
-
-        next_task(&mut live, 7);
-        live.read(waiting_read(3, "u"), false).unwrap();
-        live.check_open_reads();
-        assert_eq!(started(&mut live), ["read 3 of u"]);
-        answer_read(&mut live, 3, page(3, "u", b"", vec![]), 0);
-        assert_eq!(live.waiting_results(), 0);
-    }
-
     // After a heartbeat, an append result is still delivered, but a read result waits. It arrived
     // before anything in the next task, so it goes first there.
     #[test]

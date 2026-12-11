@@ -2,9 +2,12 @@
 
 use super::{STORE, append, complete, count_of, replay, store};
 use crate::common::CoreWfStarter;
+use prost::Message;
 use std::{collections::HashMap, time::Duration};
 use temporalio_client::{
-    NamespacedClient, UntypedSignal, UntypedWorkflow, WorkflowSignalOptions, grpc::WorkflowService,
+    NamespacedClient, UntypedQuery, UntypedSignal, UntypedUpdate, UntypedWorkflow,
+    WorkflowExecuteUpdateOptions, WorkflowQueryOptions, WorkflowSignalOptions,
+    grpc::WorkflowService,
 };
 use temporalio_common::{
     data_converters::RawValue,
@@ -18,8 +21,8 @@ use temporalio_common::{
                 workflow_activation_job::Variant as Job,
             },
             workflow_commands::{
-                ModifyWorkflowProperties, ReadStream, StartTimer,
-                workflow_command::Variant as Command,
+                ModifyWorkflowProperties, QueryResult, QuerySuccess, ReadStream, StartTimer,
+                UpdateResponse, update_response, workflow_command::Variant as Command,
             },
             workflow_completion::WorkflowActivationCompletion,
         },
@@ -41,7 +44,9 @@ use temporalio_streams::{
         AppendRecord, AppendRecordsRequest, ClientProducer, CreateStreamRequest, Producer,
         producer::Kind, sdk::StreamRef,
     },
+    record::field_len,
 };
+use tokio::sync::Notify;
 
 /// Appends `count` Records to Stream `id` as a client, each with its index as its body.
 pub(super) async fn fill(store: &MemoryStore, id: &str, count: usize) {
@@ -592,6 +597,461 @@ async fn a_read_with_no_wait_receives_the_answer_of_the_store() {
         (replayed, reason),
         (live, EvictionReason::LangRequested),
         "{message}"
+    );
+}
+
+/// What Stream `s` receives in [`a_read_parked_by_its_check_forces_no_workflow_task`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Parked {
+    /// A Record, while Workflow code holds the activation of timer 1.
+    RecordAtTimer1,
+    /// No Record over two timers.
+    NoRecord,
+}
+
+// A read with a wait doesn't hold a Workflow Task that has a command for the server, such as a
+// timer. The task completes after one check of the read, and a check that finds no Record parks
+// the read until the next task opens, so the completion forces no new task. The read starts again
+// in the task of each timer, and receives a Record appended then.
+#[rstest::rstest]
+#[case::record_at_timer_1(Parked::RecordAtTimer1)]
+#[case::no_record(Parked::NoRecord)]
+#[tokio::test]
+async fn a_read_parked_by_its_check_forces_no_workflow_task(#[case] parked: Parked) {
+    let (store, runtimes) = store().await;
+    let mut starter = CoreWfStarter::new("a_read_parked_by_its_check");
+    let of_worker = runtimes.clone();
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = of_worker.clone());
+    let core = starter.get_core_worker().await;
+    starter.start_wf().await;
+    let timers = match parked {
+        Parked::RecordAtTimer1 => 1,
+        Parked::NoRecord => 2,
+    };
+    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
+        let timer = |seq: u32| -> Command {
+            StartTimer {
+                seq,
+                start_to_fire_timeout: Some(prost_dur!(from_millis(100))),
+            }
+            .into()
+        };
+        match activation.jobs[0].variant.as_ref() {
+            Some(Job::InitializeWorkflow(_)) => {
+                vec![read_of(1, "s", Duration::from_secs(60)), timer(1)]
+            }
+            Some(Job::FireTimer(fired)) if fired.seq < timers => vec![timer(fired.seq + 1)],
+            Some(Job::FireTimer(_)) if parked == Parked::RecordAtTimer1 => vec![],
+            _ => vec![complete()],
+        }
+    };
+    let drive = async {
+        let mut live = vec![];
+        loop {
+            let activation = core.poll_workflow_activation().await.unwrap();
+            live.push(jobs_of(&activation));
+            if parked == Parked::RecordAtTimer1
+                && matches!(activation.jobs[0].variant, Some(Job::FireTimer(_)))
+            {
+                fill(&store, "s", 1).await;
+            }
+            let commands = workflow(&activation);
+            let ends = matches!(commands[..], [Command::CompleteWorkflowExecution(_)]);
+            let completion = WorkflowActivationCompletion::from_cmds(activation.run_id, commands);
+            core.complete_workflow_activation(completion).await.unwrap();
+            if ends {
+                return live;
+            }
+        }
+    };
+    let live = tokio::time::timeout(Duration::from_secs(30), drive)
+        .await
+        .expect("The Workflow didn't complete");
+    // Each task but the last completes with a timer and no read marker, and none forces the next.
+    let history = starter.get_history().await;
+    let types: Vec<EventType> = history.events.iter().map(|e| e.event_type()).collect();
+    let mut expected = vec![
+        EventType::WorkflowExecutionStarted,
+        EventType::WorkflowTaskScheduled,
+        EventType::WorkflowTaskStarted,
+        EventType::WorkflowTaskCompleted,
+    ];
+    for _ in 0..timers {
+        expected.extend([
+            EventType::TimerStarted,
+            EventType::TimerFired,
+            EventType::WorkflowTaskScheduled,
+            EventType::WorkflowTaskStarted,
+            EventType::WorkflowTaskCompleted,
+        ]);
+    }
+    if parked == Parked::RecordAtTimer1 {
+        expected.push(EventType::MarkerRecorded);
+    }
+    expected.push(EventType::WorkflowExecutionCompleted);
+    assert_eq!(types, expected, "{live:?}");
+    // Each task with a timer has one check, the read's first Store call in that task.
+    let waits: Vec<bool> = store
+        .reads()
+        .iter()
+        .map(|read| read.wait.is_some())
+        .collect();
+    let checks = waits.iter().filter(|waits| !**waits).count();
+    assert_eq!(checks, timers as usize, "{waits:?}");
+    if parked == Parked::RecordAtTimer1 {
+        assert_eq!(waits, [false, true]);
+        assert_eq!(live[2], ["read 1 of 1"]);
+        let markers = read_markers(&history);
+        let [(_, marker)] = &markers[..] else {
+            panic!("{markers:?}");
+        };
+        assert_eq!(marker.reads[0].activation_index, 1);
+    }
+    let (replayed, reason, message) = replay_jobs(&history, &runtimes, workflow).await;
+    assert_eq!(
+        (replayed, reason),
+        (live, EvictionReason::LangRequested),
+        "{message}"
+    );
+}
+
+// The runtime cuts a page at its `max_bytes` while the Store has more Records, so a read from the
+// end of that page has Records to deliver. The completion with timer 1 then forces a new Workflow
+// Task, whose first activation delivers the next page.
+#[tokio::test]
+async fn a_page_cut_by_bytes_forces_the_next_workflow_task() {
+    let (store, runtimes) = store().await;
+    fill(&store, "s", 3).await;
+    let one = store
+        .records("s")
+        .iter()
+        .map(|record| field_len(record.encoded_len()))
+        .max()
+        .unwrap();
+    let mut starter = CoreWfStarter::new("a_page_cut_by_bytes");
+    let of_worker = runtimes.clone();
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = of_worker.clone());
+    let core = starter.get_core_worker().await;
+    starter.start_wf().await;
+    let read = |seq: u32, after_offset: &[u8]| -> Command {
+        ReadStream {
+            seq,
+            stream: Some(StreamRef {
+                id: "s".to_string(),
+                store: STORE.to_string(),
+            }),
+            after_offset: after_offset.to_vec(),
+            max_bytes: one as i64,
+            ..Default::default()
+        }
+        .into()
+    };
+    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
+        match activation.jobs[0].variant.as_ref() {
+            Some(Job::InitializeWorkflow(_)) => vec![read(1, &[])],
+            Some(Job::ResolveStreamRead(result)) if result.seq == 1 => {
+                let Some(resolve_stream_read::Status::Page(page)) = &result.status else {
+                    panic!("The read failed. {result:?}");
+                };
+                let timer = StartTimer {
+                    seq: 1,
+                    start_to_fire_timeout: Some(prost_dur!(from_secs(3600))),
+                };
+                vec![timer.into(), read(2, &page.records[0].offset)]
+            }
+            _ => vec![complete()],
+        }
+    };
+    let drive = async {
+        let mut live = vec![];
+        loop {
+            let activation = core.poll_workflow_activation().await.unwrap();
+            live.push(jobs_of(&activation));
+            let commands = workflow(&activation);
+            let ends = matches!(commands[..], [Command::CompleteWorkflowExecution(_)]);
+            let completion = WorkflowActivationCompletion::from_cmds(activation.run_id, commands);
+            core.complete_workflow_activation(completion).await.unwrap();
+            if ends {
+                return live;
+            }
+        }
+    };
+    let live = tokio::time::timeout(Duration::from_secs(30), drive)
+        .await
+        .expect("The second page never came");
+    assert_eq!(
+        live,
+        [
+            vec!["InitializeWorkflow".to_string()],
+            vec!["read 1 of 1".to_string()],
+            vec!["read 2 of 1".to_string()],
+        ]
+    );
+    // The timer never fires, so the second task is the one the first completion forced.
+    let history = starter.get_history().await;
+    let types: Vec<EventType> = history.events.iter().map(|e| e.event_type()).collect();
+    let expected = [
+        EventType::WorkflowExecutionStarted,
+        EventType::WorkflowTaskScheduled,
+        EventType::WorkflowTaskStarted,
+        EventType::WorkflowTaskCompleted,
+        EventType::MarkerRecorded,
+        EventType::TimerStarted,
+        EventType::WorkflowTaskScheduled,
+        EventType::WorkflowTaskStarted,
+        EventType::WorkflowTaskCompleted,
+        EventType::MarkerRecorded,
+        EventType::WorkflowExecutionCompleted,
+    ];
+    assert_eq!(types, expected);
+    let (replayed, reason, message) = replay_jobs(&history, &runtimes, workflow).await;
+    assert_eq!(
+        (replayed, reason),
+        (live, EvictionReason::LangRequested),
+        "{message}"
+    );
+}
+
+// Workflow code drains Stream `s`. Its page arrives before the read time ends, and Workflow code
+// answers it after that, so the next read runs as a check. With no wait, the check's empty page
+// ends the drain in the same Workflow Task. With a wait, an empty page would make Workflow code
+// read again at once, so the check parks the read until the next task instead, and the completion
+// forces none. Read 1 waits on a held Stream, so its call ends with the read time, which tells the
+// test that the read time is over.
+#[rstest::rstest]
+#[case::no_wait(Duration::ZERO)]
+#[case::a_wait(Duration::from_secs(60))]
+#[tokio::test]
+async fn a_drain_that_crosses_the_read_time_ends_in_its_task_only_with_no_wait(
+    #[case] wait: Duration,
+) {
+    let (store, runtimes) = store().await;
+    let create = CreateStreamRequest {
+        stream_id: "w".to_string(),
+        ..Default::default()
+    };
+    store.create_stream(&create, "w").await.unwrap();
+    store.hold_stream("w");
+    fill(&store, "s", 2).await;
+    let runtimes = runtimes.with_read_time(Duration::from_millis(200)).unwrap();
+    let mut starter = CoreWfStarter::new("a_drain_that_crosses_the_read_time");
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    let core = starter.get_core_worker().await;
+    let client = starter.get_core_client().await;
+    starter.start_wf().await;
+    let handle = client.get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
+    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
+        let mut commands = vec![];
+        for job in activation
+            .jobs
+            .iter()
+            .filter_map(|job| job.variant.as_ref())
+        {
+            match job {
+                Job::InitializeWorkflow(_) => {
+                    commands.extend([
+                        read_of(1, "w", Duration::from_secs(60)),
+                        read_of(2, "s", wait),
+                    ]);
+                }
+                Job::ResolveStreamRead(result) if result.seq != 1 => {
+                    let Some(resolve_stream_read::Status::Page(page)) = &result.status else {
+                        panic!("The read failed. {result:?}");
+                    };
+                    let Some(last) = page.records.last() else {
+                        commands.push(complete());
+                        continue;
+                    };
+                    let next = ReadStream {
+                        seq: result.seq + 1,
+                        stream: Some(StreamRef {
+                            id: "s".to_string(),
+                            store: STORE.to_string(),
+                        }),
+                        after_offset: last.offset.clone(),
+                        wait: Some(wait.try_into().unwrap()),
+                        ..Default::default()
+                    };
+                    commands.push(next.into());
+                }
+                Job::QueryWorkflow(query) => {
+                    let answer = QueryResult {
+                        query_id: query.query_id.clone(),
+                        variant: Some(
+                            QuerySuccess {
+                                response: Some(Payload::default()),
+                            }
+                            .into(),
+                        ),
+                    };
+                    commands.push(answer.into());
+                }
+                _ => {}
+            }
+        }
+        commands
+    };
+    // Notified once Workflow code received the cut page of read 1.
+    let cut = Notify::new();
+    let drive = async {
+        let mut live = vec![];
+        loop {
+            let activation = core.poll_workflow_activation().await.unwrap();
+            let jobs = jobs_of(&activation);
+            if jobs.iter().any(|job| job.starts_with("read 2 ")) {
+                store
+                    .wait_until(|store| {
+                        store.reads().iter().any(|read| read.stream_id == "w")
+                            && store.pending_calls() == 0
+                    })
+                    .await;
+            }
+            let commands = workflow(&activation);
+            let ends = matches!(commands[..], [Command::CompleteWorkflowExecution(_)])
+                || jobs[0] == "QueryWorkflow";
+            if jobs.iter().any(|job| job == "read 1 of 0 cut") {
+                cut.notify_one();
+            }
+            live.push(jobs);
+            let completion = WorkflowActivationCompletion::from_cmds(activation.run_id, commands);
+            core.complete_workflow_activation(completion).await.unwrap();
+            if ends {
+                return live;
+            }
+        }
+    };
+    // Nothing wakes a parked read, so the drain with a wait stops at the cut page. A query sent
+    // then reaches the Workflow only once its task has completed, so History is final when lang
+    // receives the query.
+    let query = async {
+        if wait.is_zero() {
+            return;
+        }
+        cut.notified().await;
+        let query = UntypedQuery::<UntypedWorkflow>::new("q");
+        let options = WorkflowQueryOptions::default();
+        handle
+            .query(query, RawValue::empty(), options)
+            .await
+            .unwrap();
+    };
+    let (live, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(drive, query)
+    })
+    .await
+    .expect("The drain never ended");
+    let waits: Vec<bool> = store
+        .reads()
+        .iter()
+        .filter(|read| read.stream_id == "s")
+        .map(|read| read.wait.is_some())
+        .collect();
+    // The read after the read time asks the Store not to wait.
+    assert_eq!(waits, [!wait.is_zero(), false], "{live:?}");
+    // One Workflow Task, whose completion forces no other. Each activation with read results has
+    // its own marker.
+    let history = starter.get_history().await;
+    let types: Vec<EventType> = history
+        .events
+        .iter()
+        .map(|event| event.event_type())
+        .filter(|event_type| *event_type != EventType::MarkerRecorded)
+        .collect();
+    let mut expected = vec![
+        EventType::WorkflowExecutionStarted,
+        EventType::WorkflowTaskScheduled,
+        EventType::WorkflowTaskStarted,
+        EventType::WorkflowTaskCompleted,
+    ];
+    if wait.is_zero() {
+        expected.push(EventType::WorkflowExecutionCompleted);
+    }
+    assert_eq!(types, expected, "{live:?}");
+    let seqs: Vec<u32> = read_markers(&history)
+        .iter()
+        .flat_map(|(_, marker)| marker.reads.iter().map(|entry| entry.seq))
+        .collect();
+    let drained: &[u32] = if wait.is_zero() { &[1, 2, 3] } else { &[1, 2] };
+    let mut sorted = seqs.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, drained, "{seqs:?}");
+}
+
+// An Update handler's read gets its page with no later event for the Workflow, as in
+// `a_read_with_a_memo_upsert_in_the_first_task_gets_its_page`, though accepting the Update sends
+// the server a message, not a command.
+#[tokio::test]
+async fn an_update_handlers_read_gets_its_page() {
+    let (store, runtimes) = store().await;
+    fill(&store, "s", 3).await;
+    let mut starter = CoreWfStarter::new("an_update_handlers_read");
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    let core = starter.get_core_worker().await;
+    let client = starter.get_core_client().await;
+    starter.start_wf().await;
+    let handle = client.get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
+    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
+        let respond = |response| -> Command {
+            UpdateResponse {
+                protocol_instance_id: "u".to_string(),
+                response: Some(response),
+            }
+            .into()
+        };
+        match activation.jobs[0].variant.as_ref() {
+            Some(Job::InitializeWorkflow(_)) => {
+                let timer = StartTimer {
+                    seq: 1,
+                    start_to_fire_timeout: Some(prost_dur!(from_secs(3600))),
+                };
+                vec![timer.into()]
+            }
+            Some(Job::DoUpdate(_)) => {
+                vec![
+                    respond(update_response::Response::Accepted(())),
+                    read(1, &[]),
+                ]
+            }
+            _ => vec![
+                respond(update_response::Response::Completed(Payload::default())),
+                complete(),
+            ],
+        }
+    };
+    let run = async {
+        let init = core.poll_workflow_activation().await.unwrap();
+        let mut live = vec![jobs_of(&init)];
+        let completion =
+            WorkflowActivationCompletion::from_cmds(init.run_id.clone(), workflow(&init));
+        core.complete_workflow_activation(completion).await.unwrap();
+        let mut options = WorkflowExecuteUpdateOptions::default();
+        options.update_id = Some("u".to_string());
+        let update = UntypedUpdate::<UntypedWorkflow>::new("u");
+        let update = handle.execute_update(update, RawValue::empty(), options);
+        let drive = async {
+            for _ in 0..2 {
+                let activation = core.poll_workflow_activation().await.unwrap();
+                live.push(jobs_of(&activation));
+                let completion = WorkflowActivationCompletion::from_cmds(
+                    activation.run_id.clone(),
+                    workflow(&activation),
+                );
+                core.complete_workflow_activation(completion).await.unwrap();
+            }
+        };
+        let (updated, ()) = tokio::join!(update, drive);
+        updated.unwrap();
+        live
+    };
+    let live = tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .expect("The Update handler received no page");
+    assert_eq!(
+        live[1..],
+        [
+            vec!["DoUpdate".to_string()],
+            vec!["read 1 of 1".to_string()]
+        ]
     );
 }
 
