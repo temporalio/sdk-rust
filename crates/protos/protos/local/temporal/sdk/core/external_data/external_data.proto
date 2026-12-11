@@ -57,7 +57,7 @@ message PatchedMarkerData {
 //   same activation.
 // * The flushes that Core made itself, with `seq` 0. A Workflow Task completion, also one at the
 //   Workflow Task heartbeat, records one such marker for each Stream with an append above the mark
-//   that History records. Its `appended_through` is the mark of the Stream: the Store answered
+//   that History records. Its `appended_through` is the mark of the Stream. The Store answered
 //   every append to it up to that `seq`, written or refused. Its result is `flushed`, with the
 //   offset of the last Record that the run wrote to the Stream, and `refusals` has the refusals
 //   that no `FlushStream` result has delivered. Its activation fields are 0, and lang receives no
