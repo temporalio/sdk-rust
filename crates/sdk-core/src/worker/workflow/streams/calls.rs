@@ -1107,10 +1107,7 @@ fn key(stream: &StreamRef) -> (String, String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        super::{manager::recorded, marker::marker_details},
-        *,
-    };
+    use super::{super::manager::recorded, *};
     use crate::test_help::stream_store::MemoryStore;
     use std::{cell::RefCell, iter, sync::Arc};
     use temporalio_common::protos::{
@@ -1495,30 +1492,5 @@ mod tests {
         live.read(read(1, "s", &[2]), false).unwrap();
         let recorded = live.peeked(recorded_read(1, "s", &[2]), vec![]);
         assert!(matches!(recorded, Err(WFMachinesError::Fatal(_))));
-    }
-
-    // Reads started before any result can all fail with long messages in one activation, and the
-    // marker still stays within its bound. The results that don't fit wait for the next task.
-    #[test]
-    fn a_read_marker_stays_within_its_bound() {
-        let mut live = calls(3);
-        live.runtimes.read_bounds.max_task_read_results = 1000;
-        let id = "s".repeat(4000);
-        for seq in 1..=300 {
-            live.read(read(seq, &id, b""), false).unwrap();
-        }
-        for seq in 1..=300 {
-            let failed = ReadDone::new(&stream(&id), seq, vec![], Err(refused(&"x".repeat(4096))));
-            answer_read(&mut live, seq, failed, seq - 1);
-        }
-        let delivered = live.take_jobs(0).len();
-        let Some(PeekedMarker::Read(marker)) = live.take_markers().last() else {
-            panic!("The activation has a read marker");
-        };
-        let json = &marker_details(&marker)["data"].payloads[0].data;
-        assert!(json.len() <= MAX_READ_MARKER_BYTES, "{}", json.len());
-        assert!(delivered < 300, "{delivered}");
-        assert_eq!(live.waiting_results(), 300 - delivered);
-        assert!(live.needs_next_task());
     }
 }

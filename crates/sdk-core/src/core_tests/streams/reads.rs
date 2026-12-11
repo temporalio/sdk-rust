@@ -1465,48 +1465,6 @@ async fn drive_for_or_until(
     (left, sequence)
 }
 
-// A Workflow Task delivers at most `max_task_read_results` read results (2 here), and a read past
-// that budget starts in the next task. Workflow code reads an empty Stream in a no-wait loop with
-// no other work, so after the first task's results only the held-back read is unfinished. The
-// completion must still force the next task, and a replay produces the same jobs.
-#[tokio::test]
-async fn a_read_that_the_result_budget_holds_back_forces_the_next_task() {
-    const BOUND: u32 = 2;
-    let store = store(&["s"]).await;
-    let mut opts = StartOpts::new(&store);
-    opts.configure =
-        Box::new(|wc| wc.stream_runtimes.read_bounds.max_task_read_results = BOUND as usize);
-    let run = start(history(Duration::from_secs(60)), opts);
-    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
-        match &activation.jobs[0].variant {
-            Some(Job::InitializeWorkflow(_)) => vec![read(1, "s", &[], Duration::ZERO).into()],
-            _ if results(activation).any(|result| result.seq > BOUND) => vec![complete()],
-            _ => results(activation)
-                .map(|result| read(result.seq + 1, "s", &[], Duration::ZERO).into())
-                .collect(),
-        }
-    };
-    let live = tokio::time::timeout(Duration::from_secs(10), run.drive(workflow)).await;
-    let sent = run.sent();
-    let completions = completions(&sent);
-    let live = live.unwrap_or_else(|_| panic!("The Workflow didn't complete: {completions:?}"));
-    let seqs = |completion: &WorkflowTaskCompletion| -> Vec<u32> {
-        read_markers(completion)
-            .iter()
-            .flat_map(|marker| marker.reads.iter().map(|entry| entry.seq))
-            .collect()
-    };
-    let [first, second] = &sent[..] else {
-        panic!("{completions:?}");
-    };
-    assert_eq!(seqs(first), (1..=BOUND).collect::<Vec<u32>>());
-    assert!(first.force_create_new_workflow_task, "{completions:?}");
-    assert_eq!(seqs(second), [BOUND + 1]);
-    assert!(!second.force_create_new_workflow_task, "{completions:?}");
-    run.worker.drain_pollers_and_shutdown_ref().await;
-    assert_eq!(run.replay(workflow).await, live);
-}
-
 // A completion with a query answer always forces a new Workflow Task. An unfinished read in that
 // task leaves one read marker with no entry, so a replay with chunking on doesn't merge the task
 // into the next one.

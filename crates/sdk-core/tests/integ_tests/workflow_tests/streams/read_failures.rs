@@ -1,14 +1,17 @@
-//! Workflow Stream reads against a dev server that fail their Workflow Task, which the server
-//! retries, or that the read time ends.
+//! Workflow Stream reads against a dev server at the limits of a Workflow Task: Store failures that
+//! fail the task, the read time, the read budgets of a task, and a task that never completed.
 
-use super::{HEARTBEAT_TASK_TIMEOUT, STORE, append, complete, replay, store};
+use super::{HEARTBEAT_TASK_TIMEOUT, STORE, append, complete, count_of, replay, store};
 use crate::common::CoreWfStarter;
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 use temporalio_client::{UntypedSignal, UntypedWorkflow, WorkflowSignalOptions};
 use temporalio_common::{
     data_converters::RawValue,
     protos::{
+        constants::STREAM_READ_MARKER_NAME,
         coresdk::{
+            FromJsonPayloadExt,
+            external_data::{StreamReadMarkerData, stream_read_result},
             workflow_activation::{
                 WorkflowActivation, remove_from_cache::EvictionReason, resolve_stream_read,
                 workflow_activation_job::Variant as Job,
@@ -23,7 +26,10 @@ use temporalio_common::{
         },
     },
 };
-use temporalio_sdk_core::test_help::stream_store::{MemoryStore, Op};
+use temporalio_sdk_core::{
+    StreamSettings,
+    test_help::stream_store::{MemoryStore, Op},
+};
 use temporalio_streams::{
     StreamError, StreamStore,
     proto::{
@@ -91,6 +97,33 @@ fn task_ends(history: &History) -> Vec<(i32, TaskEnd)> {
         }
     }
     ends
+}
+
+/// Returns each read marker in `history` with the event id of the completion that recorded it and
+/// the size of the marker's data.
+fn read_markers(history: &History) -> Vec<(i64, usize, StreamReadMarkerData)> {
+    let markers = history
+        .events
+        .iter()
+        .filter_map(|event| match &event.attributes {
+            Some(Attributes::MarkerRecordedEventAttributes(marker))
+                if marker.marker_name == STREAM_READ_MARKER_NAME =>
+            {
+                Some(marker)
+            }
+            _ => None,
+        });
+    markers
+        .map(|marker| {
+            let data = &marker.details["data"].payloads[0];
+            let reads = StreamReadMarkerData::from_json_payload(data).unwrap();
+            (
+                marker.workflow_task_completed_event_id,
+                data.data.len(),
+                reads,
+            )
+        })
+        .collect()
 }
 
 fn job_names(activation: &WorkflowActivation) -> Vec<String> {
@@ -381,4 +414,137 @@ async fn a_completion_that_fails_at_a_read_outage_starts_no_store_call() {
         .map(|(append, _)| append.stream_id)
         .collect();
     assert_eq!(appended, ["c"]);
+}
+
+// A Workflow Task delivers at most 256 read results, and a read past that budget starts in the next
+// task. Workflow code reads an empty Stream in a loop with no wait and no other work, so after the
+// first task's results only the held-back read is unfinished. The completion must still ask for the
+// next task, or the read would never run.
+#[tokio::test]
+async fn a_read_that_the_result_budget_holds_back_runs_in_the_next_task() {
+    const BUDGET: u32 = 256;
+    let (_, runtimes) = store().await;
+    let mut starter = CoreWfStarter::new("a_read_that_the_result_budget_holds_back");
+    let of_worker = runtimes.clone();
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = of_worker.clone());
+    let core = starter.get_core_worker().await;
+    starter.start_wf().await;
+    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
+        let jobs = activation
+            .jobs
+            .iter()
+            .filter_map(|job| job.variant.as_ref());
+        jobs.filter_map(|job| match job {
+            Job::InitializeWorkflow(_) => Some(read(1, "s", &[], Duration::ZERO)),
+            Job::ResolveStreamRead(result) if result.seq > BUDGET => Some(complete()),
+            Job::ResolveStreamRead(result) => Some(read(result.seq + 1, "s", &[], Duration::ZERO)),
+            _ => None,
+        })
+        .collect()
+    };
+    let mut live = vec![];
+    let drive = async {
+        loop {
+            let activation = core.poll_workflow_activation().await.unwrap();
+            live.push(job_names(&activation));
+            let commands = workflow(&activation);
+            let ends = matches!(commands[..], [Command::CompleteWorkflowExecution(_)]);
+            let completion = WorkflowActivationCompletion::from_cmds(activation.run_id, commands);
+            core.complete_workflow_activation(completion).await.unwrap();
+            if ends {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), drive)
+        .await
+        .unwrap();
+    let history = starter.get_history().await;
+    let mut tasks: BTreeMap<i64, Vec<u32>> = BTreeMap::new();
+    for (completed, _, marker) in read_markers(&history) {
+        let seqs = marker.reads.iter().map(|entry| entry.seq);
+        tasks.entry(completed).or_default().extend(seqs);
+    }
+    let tasks: Vec<Vec<u32>> = tasks.into_values().collect();
+    assert_eq!(tasks, [(1..=BUDGET).collect(), vec![BUDGET + 1]]);
+
+    let (replayed, _) = replay(&history, Some(runtimes), workflow).await;
+    let replayed: Vec<Vec<String>> = replayed.iter().map(job_names).collect();
+    assert_eq!(replayed, live);
+}
+
+// A read marker holds at most 1 MiB of results, half the server's limit on a marker's details.
+// The results of one activation that don't fit wait for the next activation. Here the Store fails
+// each read with a long message, and all the failures arrive while Workflow code holds an
+// activation, so they wait for the same activation.
+#[tokio::test]
+async fn read_results_past_the_marker_bound_wait_for_the_next_activation() {
+    const READS: usize = 120;
+    let (store, runtimes) = store().await;
+    let create = CreateStreamRequest {
+        stream_id: "a".to_string(),
+        ..Default::default()
+    };
+    store.create_stream(&create, "a").await.unwrap();
+    store.hold(Op::Read);
+    // A read holds its Store slot while the Store holds it, and append 1 needs one too.
+    let settings = StreamSettings::builder()
+        .max_concurrent_requests(READS + 1)
+        .build();
+    let runtimes = runtimes.with_settings(settings).unwrap();
+    let mut starter = CoreWfStarter::new("read_results_past_the_marker_bound");
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    let core = starter.get_core_worker().await;
+    let run_id = starter.start_wf().await;
+    let respond = |commands: Vec<Command>| {
+        let completion = WorkflowActivationCompletion::from_cmds(run_id.clone(), commands);
+        core.complete_workflow_activation(completion)
+    };
+    let drive = async {
+        let init = core.poll_workflow_activation().await.unwrap();
+        assert_eq!(job_names(&init), ["InitializeWorkflow"]);
+        let reads = (1..=READS as u32).map(|seq| read(seq, "s", &[], Duration::ZERO));
+        respond(reads.chain([append(1, "a", STORE)]).collect())
+            .await
+            .unwrap();
+        let held = core.poll_workflow_activation().await.unwrap();
+        assert_eq!(job_names(&held), ["ResolveStreamAppend"]);
+        store.wait_until(|store| store.reads().len() == READS).await;
+        // JSON writes this control character as six bytes, so each failure takes about 24 KiB of
+        // a marker.
+        let message = "\u{1}".repeat(4096);
+        store.fail(Op::Read, StreamError::invalid_argument(message), usize::MAX);
+        store.release();
+        store.wait_until(|store| store.pending_calls() == 0).await;
+        respond(vec![]).await.unwrap();
+        let mut failed = 0;
+        while failed < READS {
+            let activation = core.poll_workflow_activation().await.unwrap();
+            failed += job_names(&activation)
+                .iter()
+                .filter(|job| *job == "ResolveStreamRead")
+                .count();
+            let commands = if failed < READS {
+                vec![]
+            } else {
+                vec![complete()]
+            };
+            respond(commands).await.unwrap();
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), drive)
+        .await
+        .unwrap();
+    let history = starter.get_history().await;
+    assert_eq!(count_of(&history, EventType::WorkflowExecutionCompleted), 1);
+    let markers = read_markers(&history);
+    let sizes: Vec<usize> = markers.iter().map(|(_, size, _)| *size).collect();
+    assert!(sizes.len() > 1, "{sizes:?}");
+    assert!(sizes.iter().all(|size| *size <= 1024 * 1024), "{sizes:?}");
+    let failures = markers
+        .iter()
+        .flat_map(|(_, _, marker)| &marker.reads)
+        .filter(|entry| matches!(entry.result, Some(stream_read_result::Result::Failure(_))))
+        .count();
+    assert_eq!(failures, READS);
 }
