@@ -306,6 +306,13 @@ pub struct WorkerConfig {
     /// NOTE: Experimental
     #[builder(default = false)]
     pub disable_payload_error_limit: bool,
+
+    /// If set, after shutdown starts, core requests an eviction of each cached workflow run when
+    /// that run has no pending work. These evictions have the `WorkerShutdown` reason. Shutdown
+    /// does not complete until lang completes each eviction. Lang can then tear down its cached
+    /// workflow instances before the worker stops.
+    #[builder(default = false)]
+    pub evict_cached_workflows_on_shutdown: bool,
 }
 
 impl WorkerConfig {

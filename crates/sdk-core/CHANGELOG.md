@@ -36,6 +36,9 @@ relevant information.
 
 ## Unreleased
 
+### Added
+* [lang-internal] The `evict_cached_workflows_on_shutdown` worker option makes Core evict each cached workflow run after shutdown starts, when that run has no pending work. These evictions have the new `WORKER_SHUTDOWN` reason, and shutdown waits until lang completes them.
+
 ### Changed
 * [lang-internal] `StreamStore` methods borrow their request and request id, so a bridge's Store
   clones whatever it keeps past the call. `StreamRuntime` takes the same Store requests by
