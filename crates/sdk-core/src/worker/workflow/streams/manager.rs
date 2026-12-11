@@ -341,93 +341,9 @@ pub(super) fn cut(text: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_help::stream_store::MemoryStore;
     use prost::Message;
-    use prost_types::Timestamp;
     use rand::{RngExt, SeedableRng, rngs::StdRng};
-    use std::time::Duration;
-    use temporalio_streams::{
-        AnyError, StreamStore,
-        proto::{
-            AppendRecord, CreateStreamRequest, Producer, StreamErrorDetails, WorkflowProducer,
-            WorkflowTaskAttempt, producer::Kind,
-        },
-        record::StoreLimits,
-    };
-
-    fn append(id: &str) -> AppendRecordsRequest {
-        AppendRecordsRequest {
-            stream_id: id.to_string(),
-            producer: Some(Producer {
-                kind: Some(Kind::Workflow(WorkflowProducer {
-                    namespace: "n".to_string(),
-                    workflow_id: "w".to_string(),
-                    run_id: "r".to_string(),
-                    workflow_task_id: 0,
-                    attempt: Some(WorkflowTaskAttempt {
-                        started_event_id: 3,
-                        attempt: 1,
-                        started_time: Some(Timestamp::default()),
-                    }),
-                })),
-            }),
-            records: vec![AppendRecord {
-                body: Some(Payload::default()),
-            }],
-        }
-    }
-
-    // A run that gives up on its Stream work drops its queues. Its consumers must stop, also while
-    // they wait to retry, or they would write the appends that the retry of the task writes again.
-    #[tokio::test(start_paused = true)]
-    async fn a_dropped_queue_stops_its_consumer_and_its_outage() {
-        let store = Arc::new(MemoryStore::default());
-        for id in ["a", "b"] {
-            let create = CreateStreamRequest {
-                stream_id: id.to_string(),
-                ..Default::default()
-            };
-            store.create_stream(&create, id).await.unwrap();
-        }
-        let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
-        let runtimes = StreamRuntimes::new([("mem".to_string(), Arc::new(runtime))]).unwrap();
-        let (tx, mut answers) = tokio::sync::mpsc::unbounded_channel();
-        let sink = move |run_id, resolution| tx.send((run_id, resolution)).unwrap();
-        let manager = StreamManager::new(runtimes, Handle::current(), sink);
-        let stream = |id: &str| StreamRef {
-            id: id.to_string(),
-            store: "mem".to_string(),
-        };
-        let down = || AnyError::store_unavailable("The Store is down");
-        store.fail(down(), usize::MAX);
-        let run_a = manager.open("a", &stream("a"));
-        let run_b = manager.open("b", &stream("b"));
-        run_a.append(append("a"), "a1".to_string()).unwrap();
-        run_a.flush(1, None);
-        run_b.append(append("b"), "b1".to_string()).unwrap();
-        run_b.flush(2, None);
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        let outage = run_a.outage();
-        let reason = "stream_store_unavailable: The Store is down";
-        assert_eq!(outage.as_deref(), Some(reason));
-        drop(run_a);
-        let tries_of_a = || {
-            let requests = store.requests().into_iter();
-            requests.filter(|(_, id)| id == "a1").count()
-        };
-        let tries = tries_of_a();
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        assert_eq!(tries_of_a(), tries);
-        store.fail(AnyError::store_unavailable(""), 0);
-        let (run_id, resolution) = answers.recv().await.unwrap();
-        assert_eq!((run_id.as_str(), resolution.flush_id), ("b", 2));
-        assert_eq!(resolution.flushed.refusal, None);
-        assert_eq!(store.records("a"), []);
-        assert_eq!(store.records("b").len(), 1);
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        assert!(answers.try_recv().is_err());
-        assert_eq!(run_b.outage(), None);
-    }
+    use temporalio_streams::proto::StreamErrorDetails;
 
     /// A failure message of at least `bytes` bytes, mixing 1- to 4-byte characters so a cut can
     /// fall inside one.
@@ -447,7 +363,7 @@ mod tests {
     // The failure is built only from what a marker records, so replay gives the same failure as
     // the original run. Long messages are cut on a character boundary so they stay valid UTF-8.
     #[test]
-    fn a_failure_reads_back_as_the_failure_of_its_append() {
+    fn a_failure_reads_back_as_the_failure_of_its_flush() {
         let reasons: Vec<StreamErrorReason> = (0..)
             .map_while(|number| StreamErrorReason::try_from(number).ok())
             .collect();

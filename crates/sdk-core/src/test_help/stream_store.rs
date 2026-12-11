@@ -320,6 +320,8 @@ impl StreamStore for MemoryStore {
 pub struct BatchingStore {
     pub inner: Arc<MemoryStore>,
     answered: AtomicUsize,
+    /// Whether the Store waits before it reads its queues.
+    reads_held: watch::Sender<bool>,
 }
 
 impl BatchingStore {
@@ -327,7 +329,17 @@ impl BatchingStore {
         Self {
             inner,
             answered: AtomicUsize::new(0),
+            reads_held: watch::Sender::new(false),
         }
+    }
+
+    /// Makes the Store wait before it reads its queues, until [`Self::release_reads`].
+    pub fn hold_reads(&self) {
+        self.reads_held.send_replace(true);
+    }
+
+    pub fn release_reads(&self) {
+        self.reads_held.send_replace(false);
     }
 
     /// Waits until the Store has answered `count` flushes.
@@ -339,7 +351,13 @@ impl BatchingStore {
     async fn consume(&self, queue: AppendQueue) {
         let (mut last_offset, mut refusal) = (None, None);
         let mut chunks = queue.ready_chunks(64);
-        while let Some(items) = chunks.next().await {
+        let mut reads_held = self.reads_held.subscribe();
+        loop {
+            // The Store owns the sender, so the wait can't fail.
+            let _ = reads_held.wait_for(|held| !held).await;
+            let Some(items) = chunks.next().await else {
+                break;
+            };
             let mut batch: Option<(AppendRecordsRequest, Vec<String>)> = None;
             let mut flushes = vec![];
             for item in items {

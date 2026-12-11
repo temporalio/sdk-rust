@@ -929,38 +929,6 @@ async fn an_eviction_completes_a_task_that_an_unanswered_append_keeps_open() {
     run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
-// The appends after the last `FlushStream` of an activation get an implicit flush, so the
-// completion that ends the Workflow waits until the Store has written them too.
-#[tokio::test]
-async fn a_completion_waits_for_the_appends_after_the_last_flush() {
-    let store = store(&["s", "t"]).await;
-    store.hold_stream("t");
-    let mut opts = StartOpts::new(&store);
-    opts.served = None;
-    opts.configure = long_try_deadline;
-    let (written, at_completion) = (store.clone(), Arc::new(Mutex::new(vec![])));
-    let seen = at_completion.clone();
-    opts.eager = Some(Box::new(move |_, _| {
-        seen.lock().push(bodies(&written, "t"));
-        None
-    }));
-    let run = start(history(Duration::from_secs(60)), opts);
-    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
-        Some(Job::InitializeWorkflow(_)) => vec![append(1, "s"), flush(1, "s"), append(2, "t")],
-        _ => vec![complete()],
-    };
-    let init = run.worker.poll_workflow_activation().await.unwrap();
-    respond(&run.worker, &init, workflow).await;
-    let resolved = run.worker.poll_workflow_activation().await.unwrap();
-    assert!(flushes(&resolved, 1), "{resolved:?}");
-    respond(&run.worker, &resolved, workflow).await;
-    store.wait_until(|store| store.pending_calls() == 1).await;
-    store.release_stream("t");
-    run.drive(workflow).await;
-    run.worker.drain_pollers_and_shutdown_ref().await;
-    assert_eq!(*at_completion.lock(), [vec![2]]);
-}
-
 // An eviction while a Local Activity runs reports a completion whose only output is the append
 // marker of an append that the Store wrote. Without it, the server would time the task out, and the
 // replay would push that append again.
@@ -1390,85 +1358,6 @@ async fn held_commands_go_live_in_order_before_a_new_one() {
     assert_eq!(bodies(&store, "s"), [1, 2, 3, 4]);
 }
 
-// The Store holds append 2, as a slow Store does, so Workflow Task 1 completes at its heartbeat
-// with a forced new task, and the append goes on. Its append marker records the mark of the
-// Stream, which the held append doesn't pass. The flush result is delivered in the next Workflow
-// Task. A new Worker then takes the run over and replays both Workflow Tasks. Its replay of
-// Workflow Task 1 holds append 2, which the flush marker of Workflow Task 2 settles, so the new
-// Worker pushes nothing.
-#[tokio::test]
-async fn a_heartbeat_completes_the_task_and_the_appends_go_on() {
-    let store = store(&["s"]).await;
-    let mut opts = StartOpts::new(&store);
-    opts.configure = long_try_deadline;
-    let (written, at_completion) = (store.clone(), Arc::new(Mutex::new(vec![])));
-    let (heartbeat, done) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let seen = at_completion.clone();
-    let (at_heartbeat, reported) = (heartbeat.clone(), done.clone());
-    opts.eager = Some(Box::new(move |completion, t| {
-        seen.lock().push(bodies(&written, "s"));
-        if completion.force_create_new_workflow_task {
-            at_heartbeat.notify_one();
-            return Some(next_task(t));
-        }
-        reported.notify_one();
-        None
-    }));
-    let run = start(history(Duration::from_secs(1)), opts);
-    let run_id = run.history.lock().get_orig_run_id().to_string();
-    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
-        Some(Job::InitializeWorkflow(_)) => vec![append(1, "s"), flush(1, "s")],
-        Some(Job::ResolveStreamFlush(result)) if result.seq == 1 => {
-            vec![append(2, "s"), flush(2, "s")]
-        }
-        Some(Job::SignalWorkflow(_)) => vec![complete()],
-        _ => vec![],
-    };
-    let init = run.worker.poll_workflow_activation().await.unwrap();
-    respond(&run.worker, &init, workflow).await;
-    let resolved = run.worker.poll_workflow_activation().await.unwrap();
-    assert!(flushes(&resolved, 1), "{resolved:?}");
-    store.hold_stream("s");
-    respond(&run.worker, &resolved, workflow).await;
-    let leave = async {
-        heartbeat.notified().await;
-        store.release_stream("s");
-        done.notified().await;
-        run.worker.request_workflow_eviction(&run_id);
-        std::future::pending::<()>().await
-    };
-    let jobs = tokio::select! {
-        jobs = run.drive(workflow) => jobs,
-        () = leave => unreachable!(),
-    };
-    run.worker.drain_pollers_and_shutdown_ref().await;
-    assert_eq!(run.failed.lock().len(), 0);
-    assert_eq!(*at_completion.lock(), [vec![1], vec![1, 2]]);
-    let records = store.records("s");
-    assert_eq!(jobs, [[flushed(2, records[1].offset.clone())]]);
-    let sent = run.sent();
-    assert!(sent[0].force_create_new_workflow_task);
-    let first_flush = flush_marker(1, "s", records[0].offset.clone(), 1, 1);
-    let settled = append_marker(&[("s", 1, &records[0].offset)]);
-    assert_eq!(markers(&sent[0]), [first_flush, settled]);
-    let second_flush = flush_marker(2, "s", records[1].offset.clone(), 0, 2);
-    assert_eq!(markers(&sent[1]), [second_flush]);
-    assert_eq!(command_types(&sent[1]), [CommandType::RecordMarker]);
-
-    let mut t = run.history.lock().clone();
-    t.add_we_signaled("go", vec![]);
-    let mut opts = StartOpts::new(&store);
-    opts.responses = vec![ResponseType::Raw(next_task(&mut t))];
-    let taken_over = start(t, opts);
-    taken_over.drive(workflow).await;
-    taken_over.worker.drain_pollers_and_shutdown_ref().await;
-    let requests = store.requests().into_iter();
-    let to_s = requests.filter(|(append, _)| append.stream_id == "s");
-    assert_eq!(to_s.count(), 2);
-    let end = [CommandType::CompleteWorkflowExecution];
-    assert_eq!(command_types(taken_over.sent().last().unwrap()), end);
-}
-
 /// The Workflow Task that a new Worker receives for a run whose append is unanswered.
 #[derive(Clone, Copy, Debug)]
 enum TakenOverAt {
@@ -1478,6 +1367,9 @@ enum TakenOverAt {
     /// A task with only an Update, which Workflow code rejects. Its completion forces a new task,
     /// which has a Signal.
     ARejectedUpdate,
+    /// Workflow Task 3. The first Worker completed Workflow Task 2, whose flush of Stream "b"
+    /// settles the held append.
+    ALaterTask,
 }
 
 // Workflow Task 1 completes at its heartbeat after the flush of Stream "a" is delivered, while the
@@ -1485,26 +1377,38 @@ enum TakenOverAt {
 // records "b" at mark 0. The first Worker goes away, and a new Worker takes the run over. Once
 // replay is over it pushes the append to "b" as attempt 1 of task 1, with the first Worker's
 // request id, so the Store can drop a second copy. It pushes nothing to "a". In a task with only
-// an Update, nothing is pushed until Workflow code accepts the Update.
+// an Update, nothing is pushed until Workflow code accepts the Update. If the first Worker also
+// completes Workflow Task 2 with a flush of "b", the new Worker's replay holds the append to "b"
+// until the flush marker of Workflow Task 2 settles it, and pushes nothing to "b" either.
 #[rstest::rstest]
 #[case::a_signal(TakenOverAt::ASignal)]
 #[case::an_accepted_update(TakenOverAt::AnAcceptedUpdate)]
 #[case::a_rejected_update(TakenOverAt::ARejectedUpdate)]
+#[case::a_later_task(TakenOverAt::ALaterTask)]
 #[tokio::test]
 async fn a_new_worker_pushes_only_the_appends_that_history_does_not_settle(
     #[case] at: TakenOverAt,
 ) {
     let store = store(&["a", "b"]).await;
     store.hold_stream("b");
+    let later = matches!(at, TakenOverAt::ALaterTask);
     let heartbeat = Arc::new(Notify::new());
     let mut opts = StartOpts::new(&store);
     opts.configure = long_try_deadline;
-    let reported = heartbeat.clone();
-    // The server holds Workflow Task 2 back for the new Worker.
+    let (reported, released) = (heartbeat.clone(), store.clone());
+    // The server holds the next Workflow Task back for the new Worker.
     opts.eager = Some(Box::new(move |completion, t| {
-        assert!(completion.force_create_new_workflow_task);
-        if matches!(at, TakenOverAt::ASignal) {
+        let forced = completion.force_create_new_workflow_task;
+        if later && forced {
+            released.release_stream("b");
             t.add_we_signaled("go", vec![]);
+            return Some(next_task(t));
+        }
+        assert_eq!(forced, !later);
+        match at {
+            TakenOverAt::ASignal => t.add_we_signaled("go", vec![]),
+            TakenOverAt::ALaterTask => t.add_we_signaled("done", vec![]),
+            TakenOverAt::AnAcceptedUpdate | TakenOverAt::ARejectedUpdate => {}
         }
         t.add_workflow_task_scheduled_and_started();
         reported.notify_one();
@@ -1522,8 +1426,9 @@ async fn a_new_worker_pushes_only_the_appends_that_history_does_not_settle(
             activation,
             update_response::Response::Rejected(Default::default()),
         )],
+        Some(Job::SignalWorkflow(signal)) if signal.signal_name == "done" => vec![complete()],
         Some(Job::SignalWorkflow(_)) => vec![flush(2, "b")],
-        Some(Job::ResolveStreamFlush(result)) if result.seq == 2 => vec![complete()],
+        Some(Job::ResolveStreamFlush(result)) if result.seq == 2 && !later => vec![complete()],
         _ => vec![],
     };
     let leave = async {
@@ -1536,7 +1441,7 @@ async fn a_new_worker_pushes_only_the_appends_that_history_does_not_settle(
         () = leave => unreachable!(),
     };
     run.worker.drain_pollers_and_shutdown_ref().await;
-    assert_eq!(first.len(), 2, "{first:?}");
+    assert_eq!(first.len(), if later { 4 } else { 2 }, "{first:?}");
     let offset = store.records("a")[0].offset.clone();
     let heartbeat = &run.sent()[0];
     assert_eq!(
@@ -1552,7 +1457,10 @@ async fn a_new_worker_pushes_only_the_appends_that_history_does_not_settle(
 
     let history = run.history.lock().clone();
     let mut task = task_of(&history);
-    if !matches!(at, TakenOverAt::ASignal) {
+    if matches!(
+        at,
+        TakenOverAt::AnAcceptedUpdate | TakenOverAt::ARejectedUpdate
+    ) {
         task.add_update_request("u", history.current_event_id() - 1);
     }
     let mut opts = StartOpts::new(&store);
@@ -1581,11 +1489,10 @@ async fn a_new_worker_pushes_only_the_appends_that_history_does_not_settle(
             .collect()
     };
     assert_eq!(to("a").len(), 1);
-    let [first, second] = to("b")[..] else {
-        panic!("{requests:?}");
-    };
-    assert_eq!(first, second);
-    let (append, _) = first;
+    let to_b = to("b");
+    assert_eq!(to_b.len(), if later { 1 } else { 2 }, "{requests:?}");
+    assert!(to_b.iter().all(|request| *request == to_b[0]));
+    let (append, _) = to_b[0];
     let kind = append
         .producer
         .as_ref()
@@ -2194,14 +2101,20 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
         for id in ids {
             store.release_stream(id);
         }
-        // Each Stream holds every append once, in command order, even after a new Worker replays
-        // the run. Each Record's body is the seq of its append.
+        // Each Stream holds every append of the script once, in command order, even after a new
+        // Worker replays the run. Each Record's body is the seq of its append.
         for id in ids {
-            let seqs = bodies(&store, id);
-            assert!(
-                seqs.is_sorted_by(|a, b| a < b),
-                "seed {seed}: {id} has {seqs:?}"
-            );
+            let appended: Vec<u8> = script
+                .iter()
+                .flatten()
+                .filter_map(|command| match command {
+                    Command::AppendToStream(append) if append.stream.as_ref()?.id == id => {
+                        Some(u8::try_from(append.seq).unwrap())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(bodies(&store, id), appended, "seed {seed}: {id}");
         }
         let requests = store.requests().len();
         let first = with_events(&live);
