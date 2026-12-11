@@ -363,56 +363,6 @@ async fn a_completion_that_fails_at_a_read_outage_starts_no_store_call() {
     assert_eq!(calls_at(&store), ["c"]);
 }
 
-// Only the Store can say that a Stream has no Record past the offset of a read with no wait, so the
-// read time never cuts such a read. If the read time ends while the read's try is waiting, the
-// read asks the Store once more, and the completion records that answer. Here the Store answers
-// the second call.
-#[tokio::test]
-async fn a_read_with_no_wait_gets_the_answer_of_the_store() {
-    let store = store(&["s"]).await;
-    fill(&store, "s", 2).await;
-    store.hold(Op::Read);
-    let mut opts = StartOpts::new(&store);
-    opts.configure =
-        Box::new(|wc| change_settings(wc, |s| s.try_deadline = Duration::from_millis(300)));
-    let run = start(history(Duration::from_secs(60)), opts);
-    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
-        match &activation.jobs[0].variant {
-            Some(Job::InitializeWorkflow(_)) => vec![read(1, "s", &[], Duration::ZERO).into()],
-            _ => vec![complete()],
-        }
-    };
-    // The call after the read time is the read's second request.
-    let release = async {
-        store.wait_until(|store| store.reads().len() == 2).await;
-        store.release();
-    };
-    let drive = tokio::time::timeout(Duration::from_secs(30), run.drive(workflow));
-    let (live, ()) = tokio::join!(drive, release);
-    let live = live.expect("The read never ended");
-    let sent = run.sent();
-    // The first task passed its read time with no command, and the read's second Store call
-    // returned the page.
-    let types = [
-        CommandType::RecordMarker,
-        CommandType::CompleteWorkflowExecution,
-    ];
-    assert_eq!(command_types(&sent[0]), types);
-    let [marker] = &read_markers(&sent[0])[..] else {
-        panic!("{sent:?}");
-    };
-    assert_eq!(recorded_page(&marker.reads[0]).unwrap().record_count, 2);
-    let waits: Vec<bool> = store
-        .reads()
-        .iter()
-        .map(|read| read.wait.is_some())
-        .collect();
-    assert_eq!(waits, [false, false]);
-    assert_eq!(run.failed.lock().clone(), []);
-    run.worker.drain_pollers_and_shutdown_ref().await;
-    assert_eq!(run.replay(workflow).await, live);
-}
-
 /// How History reaches a Worker that doesn't have the run cached.
 #[derive(Clone, Copy, Debug)]
 enum Path {

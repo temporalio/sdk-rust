@@ -1,6 +1,6 @@
 //! Workflow Stream reads against a dev server, so the server writes and pages the History.
 
-use super::{STORE, append, complete, replay, store};
+use super::{STORE, append, complete, count_of, replay, store};
 use crate::common::CoreWfStarter;
 use std::{collections::HashMap, time::Duration};
 use temporalio_client::{
@@ -93,7 +93,8 @@ pub(super) fn read_of(seq: u32, id: &str, wait: Duration) -> Command {
     .into()
 }
 
-/// Returns each job of `activation` as text, with a page's Record count.
+/// Returns each job of `activation` as text, with a page's Record count and ` cut` if the read time
+/// cut it.
 fn jobs_of(activation: &WorkflowActivation) -> Vec<String> {
     activation
         .jobs
@@ -102,7 +103,8 @@ fn jobs_of(activation: &WorkflowActivation) -> Vec<String> {
         .map(|job| match job {
             Job::ResolveStreamRead(read) => match &read.status {
                 Some(resolve_stream_read::Status::Page(page)) => {
-                    format!("read {} of {}", read.seq, page.records.len())
+                    let cut = if page.wait_cut { " cut" } else { "" };
+                    format!("read {} of {}{cut}", read.seq, page.records.len())
                 }
                 _ => format!("read {} failed", read.seq),
             },
@@ -338,7 +340,8 @@ async fn a_read_with_a_memo_upsert_in_the_first_task_gets_its_page() {
 
 // A read holds its Store slot while the Store holds its request, also during the read's wait, and
 // gives the slot back once its call ends with the read time. With one slot, append 1 reaches the
-// Store only then.
+// Store only then. The read receives a cut page, so Workflow code carries on in the same Workflow
+// Task.
 #[tokio::test]
 async fn a_waiting_read_holds_its_store_slot_until_its_read_time_ends() {
     let (store, runtimes) = store().await;
@@ -353,10 +356,11 @@ async fn a_waiting_read_holds_its_store_slot_until_its_read_time_ends() {
         .max_concurrent_requests(1)
         .try_deadline(Duration::from_secs(600))
         .build();
+    let read_time = Duration::from_millis(200);
     let runtimes = runtimes
         .with_settings(settings)
         .unwrap()
-        .with_read_time(Duration::from_millis(200))
+        .with_read_time(read_time)
         .unwrap();
     let mut starter = CoreWfStarter::new("a_waiting_read_holds_its_store_slot");
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
@@ -369,21 +373,12 @@ async fn a_waiting_read_holds_its_store_slot_until_its_read_time_ends() {
             let jobs = jobs_of(&activation);
             let mut commands = vec![];
             if jobs[0] == "InitializeWorkflow" {
-                let waits = ReadStream {
-                    seq: 1,
-                    stream: Some(StreamRef {
-                        id: "w".to_string(),
-                        store: STORE.to_string(),
-                    }),
-                    wait: Some(prost_dur!(from_secs(60))),
-                    ..Default::default()
-                };
-                commands = vec![waits.into(), append(1, "s", STORE)];
+                let waits = read_of(1, "w", Duration::from_secs(60));
+                commands = vec![waits, append(1, "s", STORE)];
             }
             seen.extend(jobs);
-            let ends = ["read 1 of 0", "ResolveStreamAppend"]
-                .iter()
-                .all(|job| seen.iter().any(|seen| seen == job));
+            let ends = seen.iter().any(|job| job.starts_with("read 1 "))
+                && seen.iter().any(|job| job == "ResolveStreamAppend");
             if ends {
                 commands = vec![complete()];
             }
@@ -397,16 +392,207 @@ async fn a_waiting_read_holds_its_store_slot_until_its_read_time_ends() {
     tokio::time::timeout(Duration::from_secs(30), drive)
         .await
         .expect("The append never ran");
-    // The read reached the Store before its read limit, so it asked the Store to wait.
+    assert!(seen.iter().any(|job| job == "read 1 of 0 cut"), "{seen:?}");
+    // The Store is asked to wait for less than the read time, so an answer at the end of the wait
+    // still arrives in time.
     let requests = store.requests();
-    assert!(
-        matches!(
-            &requests[..],
-            [StoreRequest::Read(read), StoreRequest::Append(..)] if read.wait.is_some()
-        ),
-        "{requests:?}"
-    );
+    let [StoreRequest::Read(read), StoreRequest::Append(..)] = &requests[..] else {
+        panic!("{requests:?}");
+    };
+    let wait: Duration = read.wait.unwrap().try_into().unwrap();
+    assert!(wait > Duration::ZERO && wait < read_time, "{wait:?}");
     assert_eq!(store.most_pending_calls(), 1);
+    let history = starter.get_history().await;
+    assert_eq!(count_of(&history, EventType::WorkflowTaskCompleted), 1);
+}
+
+// A check holds its Store slot until the Store answers, as any read does. With one slot, read 2
+// starts after the read time, so it runs as a check, and append 1 waits for the check's answer.
+#[tokio::test]
+async fn a_check_holds_its_store_slot_until_the_store_answers() {
+    let (store, runtimes) = store().await;
+    for id in ["w", "h"] {
+        let create = CreateStreamRequest {
+            stream_id: id.to_string(),
+            ..Default::default()
+        };
+        store.create_stream(&create, id).await.unwrap();
+        store.hold_stream(id);
+    }
+    // Only the read time can end the held read's call, not its try deadline.
+    let settings = StreamSettings::builder()
+        .max_concurrent_requests(1)
+        .try_deadline(Duration::from_secs(600))
+        .build();
+    let runtimes = runtimes
+        .with_settings(settings)
+        .unwrap()
+        .with_read_time(Duration::from_millis(200))
+        .unwrap();
+    let mut starter = CoreWfStarter::new("a_check_holds_its_store_slot");
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    let core = starter.get_core_worker().await;
+    starter.start_wf().await;
+    let mut seen = vec![];
+    let drive = async {
+        let init = core.poll_workflow_activation().await.unwrap();
+        let commands = vec![read_of(1, "w", Duration::from_secs(60))];
+        let completion = WorkflowActivationCompletion::from_cmds(init.run_id, commands);
+        core.complete_workflow_activation(completion).await.unwrap();
+        let cut = core.poll_workflow_activation().await.unwrap();
+        seen.extend(jobs_of(&cut));
+        let commands = vec![read_of(2, "h", Duration::ZERO), append(1, "s", STORE)];
+        let completion = WorkflowActivationCompletion::from_cmds(cut.run_id, commands);
+        core.complete_workflow_activation(completion).await.unwrap();
+        store
+            .wait_until(|store| store.reads().iter().any(|read| read.stream_id == "h"))
+            .await;
+        store.release_stream("h");
+        loop {
+            let activation = core.poll_workflow_activation().await.unwrap();
+            seen.extend(jobs_of(&activation));
+            let ends = seen.iter().any(|job| job == "ResolveStreamAppend");
+            let commands = if ends { vec![complete()] } else { vec![] };
+            let completion = WorkflowActivationCompletion::from_cmds(activation.run_id, commands);
+            core.complete_workflow_activation(completion).await.unwrap();
+            if ends {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), drive)
+        .await
+        .expect("The append never ran");
+    let requests: Vec<String> = store
+        .requests()
+        .into_iter()
+        .map(|request| match request {
+            StoreRequest::Read(read) => read.stream_id,
+            StoreRequest::Append(append, _) => append.stream_id,
+        })
+        .collect();
+    assert_eq!(seen[..2], ["read 1 of 0 cut", "read 2 of 0"], "{seen:?}");
+    assert_eq!(requests, ["w", "h", "s"]);
+    assert_eq!(store.most_pending_calls(), 1);
+}
+
+// A read that waits for a Store slot asks the Store to wait only for what is left of its wait.
+// With one slot, the first try of append 1 holds the slot until its try deadline, so read 1 asks
+// the Store to wait at least that much less than its command does.
+#[tokio::test]
+async fn a_read_that_waits_for_a_store_slot_asks_for_only_the_wait_it_has_left() {
+    let (store, runtimes) = store().await;
+    let create = CreateStreamRequest {
+        stream_id: "a".to_string(),
+        ..Default::default()
+    };
+    store.create_stream(&create, "a").await.unwrap();
+    store.hold_stream("a");
+    let try_deadline = Duration::from_millis(500);
+    let settings = StreamSettings::builder()
+        .max_concurrent_requests(1)
+        .try_deadline(try_deadline)
+        .build();
+    let runtimes = runtimes.with_settings(settings).unwrap();
+    let mut starter = CoreWfStarter::new("a_read_that_waits_for_a_store_slot");
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    let core = starter.get_core_worker().await;
+    starter.start_wf().await;
+    let wait = Duration::from_secs(2);
+    let drive = async {
+        let init = core.poll_workflow_activation().await.unwrap();
+        // Calls start in command order, so the append takes the slot first.
+        let commands = vec![append(1, "a", STORE), read_of(1, "s", wait)];
+        let completion = WorkflowActivationCompletion::from_cmds(init.run_id, commands);
+        core.complete_workflow_activation(completion).await.unwrap();
+        store.wait_until(|store| !store.reads().is_empty()).await;
+        fill(&store, "s", 1).await;
+        let page = core.poll_workflow_activation().await.unwrap();
+        let completion =
+            WorkflowActivationCompletion::from_cmds(page.run_id.clone(), vec![complete()]);
+        core.complete_workflow_activation(completion).await.unwrap();
+        jobs_of(&page)
+    };
+    let page = tokio::time::timeout(Duration::from_secs(30), drive)
+        .await
+        .expect("The read never ended");
+    assert_eq!(page, ["read 1 of 1"]);
+    let asked: Duration = store.reads()[0].wait.unwrap().try_into().unwrap();
+    assert!(
+        asked > Duration::ZERO && asked <= wait - try_deadline,
+        "{asked:?}"
+    );
+}
+
+// Only the Store can say that a Stream has no Record after an offset, so the read time never cuts
+// a read with no wait. When the read time ends while the Store holds the read's try, the read asks
+// the Store once more, and Workflow code receives that answer.
+#[tokio::test]
+async fn a_read_with_no_wait_receives_the_answer_of_the_store() {
+    let (store, runtimes) = store().await;
+    fill(&store, "s", 2).await;
+    store.hold(Op::Read);
+    // Only the read time can end the held try, not its try deadline.
+    let settings = StreamSettings::builder()
+        .try_deadline(Duration::from_secs(600))
+        .build();
+    let runtimes = runtimes
+        .with_settings(settings)
+        .unwrap()
+        .with_read_time(Duration::from_millis(200))
+        .unwrap();
+    let mut starter = CoreWfStarter::new("a_read_with_no_wait_receives_the_answer");
+    let of_worker = runtimes.clone();
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = of_worker.clone());
+    let core = starter.get_core_worker().await;
+    starter.start_wf().await;
+    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
+        match activation.jobs[0].variant.as_ref() {
+            Some(Job::InitializeWorkflow(_)) => vec![read_of(1, "s", Duration::ZERO)],
+            _ => vec![complete()],
+        }
+    };
+    let drive = async {
+        let init = core.poll_workflow_activation().await.unwrap();
+        let completion =
+            WorkflowActivationCompletion::from_cmds(init.run_id.clone(), workflow(&init));
+        core.complete_workflow_activation(completion).await.unwrap();
+        // The second request is the one that the read makes when the read time ends.
+        store.wait_until(|store| store.reads().len() == 2).await;
+        store.release();
+        let page = core.poll_workflow_activation().await.unwrap();
+        let completion =
+            WorkflowActivationCompletion::from_cmds(page.run_id.clone(), workflow(&page));
+        core.complete_workflow_activation(completion).await.unwrap();
+        vec![jobs_of(&init), jobs_of(&page)]
+    };
+    let live = tokio::time::timeout(Duration::from_secs(30), drive)
+        .await
+        .expect("The read never ended");
+    assert_eq!(live[1], ["read 1 of 2"]);
+    let waits: Vec<bool> = store
+        .reads()
+        .iter()
+        .map(|read| read.wait.is_some())
+        .collect();
+    assert_eq!(waits, [false, false]);
+    let history = starter.get_history().await;
+    let types: Vec<EventType> = history.events.iter().map(|e| e.event_type()).collect();
+    let expected = [
+        EventType::WorkflowExecutionStarted,
+        EventType::WorkflowTaskScheduled,
+        EventType::WorkflowTaskStarted,
+        EventType::WorkflowTaskCompleted,
+        EventType::MarkerRecorded,
+        EventType::WorkflowExecutionCompleted,
+    ];
+    assert_eq!(types, expected);
+    let (replayed, reason, message) = replay_jobs(&history, &runtimes, workflow).await;
+    assert_eq!(
+        (replayed, reason),
+        (live, EvictionReason::LangRequested),
+        "{message}"
+    );
 }
 
 /// Replays `history` on a replay Worker with the Stores of `runtimes`, and returns the jobs of

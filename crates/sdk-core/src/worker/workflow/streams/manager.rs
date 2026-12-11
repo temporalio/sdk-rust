@@ -697,49 +697,6 @@ mod tests {
         }
     }
 
-    fn one_slot() -> StreamSettings {
-        StreamSettings {
-            max_concurrent_requests: 1,
-            ..Default::default()
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_check_holds_its_slot_until_the_store_answers() {
-        let (store, manager, mut results) = manager_with(one_slot()).await;
-        store.hold(StoreOp::Read);
-        let mut run = RunCalls::default();
-        run.dispatch(
-            &manager,
-            "r",
-            vec![read(1, Duration::ZERO, true), append(2)],
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(store.requests().len(), 1);
-        store.release();
-        let (_, resolution) = results.recv().await.unwrap();
-        assert_eq!(resolution.call_id, 1);
-        let (_, resolution) = results.recv().await.unwrap();
-        assert_eq!(resolution.call_id, 2);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_read_asks_for_only_the_wait_it_has_left_after_a_slot_wait() {
-        let (store, manager, mut results) = manager_with(one_slot()).await;
-        store.hold(StoreOp::Append);
-        let mut run = RunCalls::default();
-        let read = read(2, Duration::from_secs(2), false);
-        run.dispatch(&manager, "r", vec![append(1), read]);
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        store.release();
-        for _ in 0..2 {
-            results.recv().await.unwrap();
-        }
-        let reads = store.reads();
-        let wait: Duration = reads[0].wait.unwrap().try_into().unwrap();
-        assert!(wait <= Duration::from_secs(1), "{wait:?}");
-    }
-
     // The read time of the Workflow Task ends the call of a read. A read in an outage returns the
     // outage, and a read that is waiting for a Record returns a cut page. A read with no wait asks
     // the Store once more, because Core can't say that the Stream has no Record.
