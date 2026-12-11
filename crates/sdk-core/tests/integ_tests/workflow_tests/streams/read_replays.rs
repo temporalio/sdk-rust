@@ -3,6 +3,7 @@
 
 use super::{STORE, append, complete, replay, store};
 use crate::common::CoreWfStarter;
+use prost::Message;
 use std::{collections::HashSet, sync::Arc, time::Duration};
 use temporalio_client::{
     UntypedQuery, UntypedSignal, UntypedWorkflow, WorkflowQueryOptions, WorkflowSignalOptions,
@@ -43,7 +44,7 @@ use temporalio_streams::{
         AppendRecord, AppendRecordsRequest, ClientProducer, CreateStreamRequest, Producer,
         producer::Kind, sdk::StreamRef,
     },
-    record::StoreLimits,
+    record::{StoreLimits, field_len},
 };
 
 /// Creates Stream `id` and appends `count` Records to it as a client, each with a body of `size`
@@ -793,4 +794,356 @@ async fn a_replay_waiting_for_its_store_holds_up_no_other_workflow(#[case] unans
             vec!["SignalWorkflow"]
         ]
     );
+}
+
+/// What happens while a replay reads the Records of three 7 MiB pages.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LargeReplay {
+    /// Nothing, so the replay gives the jobs of the first run.
+    Unchanged,
+    /// The Store panics on the read of the second part.
+    PanicInALaterPart,
+    /// The Store panics on the read of the first part, before the run exists.
+    PanicInTheFirstPart,
+    /// The Store holds the read of the second part.
+    LaterPartHeld,
+    /// The Stream is gone once the replay has read the first part.
+    GoneInALaterPart,
+    /// Replayed Workflow code completes its first activation with no command, which Core finds
+    /// nondeterministic when it applies the second Workflow Task.
+    NondeterminismFoundByCore,
+    /// Replayed Workflow code fails its first activation as nondeterministic.
+    NondeterminismReportedByLang,
+}
+
+// A Workflow Task delivers at most 16 MiB of Records, so of three 7 MiB pages the first task
+// delivers two. The third waits, forces the next task and comes first in it. A replay reads
+// History's Records in parts of the same budget. The first part holds both markers of the first
+// task, which the replay finds together. The replay reads the second part when it applies the
+// second task, once Workflow code completes its first activation. A failed or held read of that
+// part fails or holds only the replay's task, and Workflow code that fails its first activation
+// leaves the part unread. The Records stay in the Store and in this process, and the server sees
+// only the markers.
+#[rstest::rstest]
+#[case::unchanged(LargeReplay::Unchanged)]
+#[case::panic_in_a_later_part(LargeReplay::PanicInALaterPart)]
+#[case::panic_in_the_first_part(LargeReplay::PanicInTheFirstPart)]
+#[case::later_part_held(LargeReplay::LaterPartHeld)]
+#[case::gone_in_a_later_part(LargeReplay::GoneInALaterPart)]
+#[case::nondeterminism_found_by_core(LargeReplay::NondeterminismFoundByCore)]
+#[case::nondeterminism_reported_by_lang(LargeReplay::NondeterminismReportedByLang)]
+#[tokio::test]
+async fn a_replay_reads_large_records_in_parts(#[case] case: LargeReplay) {
+    let store = Arc::new(MemoryStore::default());
+    fill(&store, "s", 3, 7 << 20).await;
+    let records = store.records("s");
+    let runtime = Arc::new(StreamRuntime::new(store.clone(), StoreLimits::UNBOUNDED));
+    // A held read must not count as an unanswered try.
+    let settings = StreamSettings::builder()
+        .try_deadline(Duration::from_secs(600))
+        .build();
+    let runtimes = StreamRuntimes::new([(STORE.to_string(), runtime)])
+        .unwrap()
+        .with_settings(settings)
+        .unwrap();
+    let opt_in = match case {
+        LargeReplay::NondeterminismFoundByCore | LargeReplay::NondeterminismReportedByLang => {
+            HashSet::from([WorkflowErrorType::Nondeterminism])
+        }
+        LargeReplay::GoneInALaterPart => HashSet::from([WorkflowErrorType::StreamReplay]),
+        _ => HashSet::new(),
+    };
+    let mut starter = CoreWfStarter::new("a_replay_reads_large_records");
+    starter.set_core_cfg_mutator(move |config| {
+        config.stream_runtimes = runtimes.clone();
+        config.workflow_failure_errors = opt_in.clone();
+        config.fetching_concurrency = 1;
+    });
+    let core = starter.get_core_worker().await;
+    let client = starter.get_core_client().await;
+    let run_id = starter.start_wf().await;
+    let handle = client.get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
+    let b = format!("{}_b", starter.get_wf_id());
+    // Workflow code reads `s` one Record at a time with no wait, and completes on a Signal.
+    let last = records[2].offset.clone();
+    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
+        match &activation.jobs[0].variant {
+            Some(Job::InitializeWorkflow(init)) if init.workflow_id == b => vec![complete()],
+            Some(Job::InitializeWorkflow(_)) => vec![read(1, "s", STORE, &[]).into()],
+            Some(Job::ResolveStreamRead(result)) => {
+                let Some(resolve_stream_read::Status::Page(page)) = &result.status else {
+                    panic!("read {} failed", result.seq);
+                };
+                let offset = &page.records[0].offset;
+                if *offset == last {
+                    vec![]
+                } else {
+                    vec![read(result.seq + 1, "s", STORE, offset).into()]
+                }
+            }
+            Some(Job::SignalWorkflow(_)) => vec![complete()],
+            other => panic!("unexpected job {other:?}"),
+        }
+    };
+    let run = async {
+        let (live, _) = run_until_evicted(&core, workflow, Some(4)).await;
+        let first_run = starter.get_history().await;
+        let reads = store.reads().len();
+        if case == LargeReplay::PanicInTheFirstPart {
+            store.panic_once(Op::Read);
+        }
+        let options = WorkflowSignalOptions::default();
+        handle
+            .signal(UntypedSignal::new("go"), RawValue::empty(), options)
+            .await
+            .unwrap();
+        // The jobs of each replay of the run, and the reason each one left the cache.
+        let (mut replays, mut evictions) = (vec![vec![]], vec![]);
+        let mut first_part = 0;
+        loop {
+            let activation = core.poll_workflow_activation().await.unwrap();
+            let id = activation.run_id.clone();
+            if let Some(Job::RemoveFromCache(eviction)) = &activation.jobs[0].variant {
+                let completion = WorkflowActivationCompletion::empty(id.clone());
+                core.complete_workflow_activation(completion).await.unwrap();
+                if id != run_id {
+                    continue;
+                }
+                evictions.push(eviction.reason());
+                if eviction.reason() != EvictionReason::PaginationOrHistoryFetch {
+                    break;
+                }
+                replays.push(vec![]);
+                continue;
+            }
+            let jobs = jobs_of(&activation);
+            let first = replays.len() == 1;
+            let replayed_init = first && jobs == ["InitializeWorkflow"];
+            if replayed_init {
+                first_part = store.reads().len();
+                match case {
+                    LargeReplay::PanicInALaterPart => store.panic_once(Op::Read),
+                    LargeReplay::LaterPartHeld => store.hold(Op::Read),
+                    LargeReplay::GoneInALaterPart => store.forget("s"),
+                    _ => {}
+                }
+            }
+            let completion = match case {
+                LargeReplay::NondeterminismFoundByCore if replayed_init => {
+                    WorkflowActivationCompletion::empty(id)
+                }
+                LargeReplay::NondeterminismReportedByLang if replayed_init => {
+                    let cause = Some(WorkflowTaskFailedCause::NonDeterministicError);
+                    WorkflowActivationCompletion::fail(id, Default::default(), cause)
+                }
+                _ => WorkflowActivationCompletion::from_cmds(id, workflow(&activation)),
+            };
+            let waits_for_the_second_part = case == LargeReplay::LaterPartHeld && replayed_init;
+            replays.last_mut().unwrap().push(jobs);
+            if !waits_for_the_second_part {
+                core.complete_workflow_activation(completion).await.unwrap();
+                continue;
+            }
+            // Workflow B gets its activation while the Store holds the read of A's second part.
+            let mut waiting = Box::pin(core.complete_workflow_activation(completion));
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            store
+                .wait_until(|store| store.reads().len() > first_part)
+                .await;
+            starter.start_wf_with_id(b.clone()).await;
+            let init = core.poll_workflow_activation().await.unwrap();
+            assert_eq!(jobs_of(&init), ["InitializeWorkflow"]);
+            assert_eq!(store.pending_calls(), 1);
+            let completion = WorkflowActivationCompletion::from_cmds(init.run_id, vec![complete()]);
+            core.complete_workflow_activation(completion).await.unwrap();
+            store.release();
+            waiting.await.unwrap();
+        }
+        (live, first_run, reads, replays, evictions)
+    };
+    let (live, first_run, reads, replays, evictions) =
+        tokio::time::timeout(Duration::from_secs(60), run)
+            .await
+            .expect("The replay never ended");
+
+    // Task 1 delivers two pages and forces task 2, whose first activation delivers the third.
+    assert_eq!(
+        live,
+        [
+            vec!["InitializeWorkflow"],
+            vec!["read 1 of 1"],
+            vec!["read 2 of 1"],
+            vec!["read 3 of 1"]
+        ]
+    );
+    let types: Vec<EventType> = first_run
+        .events
+        .iter()
+        .map(|event| event.event_type())
+        .collect();
+    let expected = [
+        EventType::WorkflowExecutionStarted,
+        EventType::WorkflowTaskScheduled,
+        EventType::WorkflowTaskStarted,
+        EventType::WorkflowTaskCompleted,
+        EventType::MarkerRecorded,
+        EventType::MarkerRecorded,
+        EventType::WorkflowTaskScheduled,
+        EventType::WorkflowTaskStarted,
+        EventType::WorkflowTaskCompleted,
+        EventType::MarkerRecorded,
+    ];
+    assert_eq!(types, expected);
+    let places: Vec<Vec<(u32, u64)>> = read_markers(&first_run)
+        .iter()
+        .map(|marker| {
+            let entries = marker.reads.iter();
+            entries
+                .map(|entry| (entry.seq, entry.activation_index))
+                .collect()
+        })
+        .collect();
+    assert_eq!(places, [[(1, 1)], [(2, 2)], [(3, 0)]]);
+
+    let signaled = vec!["SignalWorkflow".to_string()];
+    let whole = [live.clone(), vec![signaled]].concat();
+    let first_task = live[..3].to_vec();
+    let init = vec![vec!["InitializeWorkflow".to_string()]];
+    let expected = match case {
+        LargeReplay::Unchanged | LargeReplay::PanicInTheFirstPart | LargeReplay::LaterPartHeld => {
+            vec![whole]
+        }
+        LargeReplay::PanicInALaterPart => vec![init, whole],
+        LargeReplay::GoneInALaterPart => vec![first_task],
+        LargeReplay::NondeterminismFoundByCore | LargeReplay::NondeterminismReportedByLang => {
+            vec![init]
+        }
+    };
+    assert_eq!(replays, expected, "{evictions:?}");
+    if case == LargeReplay::PanicInALaterPart {
+        assert_eq!(evictions[0], EvictionReason::PaginationOrHistoryFetch);
+    }
+    let history = starter.get_history().await;
+    let failures: Vec<&str> = history
+        .events
+        .iter()
+        .filter_map(|event| match &event.attributes {
+            Some(Attributes::WorkflowTaskFailedEventAttributes(failed)) => {
+                Some(failed.failure.as_ref().unwrap().message.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let panics = matches!(
+        case,
+        LargeReplay::PanicInALaterPart | LargeReplay::PanicInTheFirstPart
+    );
+    match &failures[..] {
+        [message] if panics => assert!(message.contains("test Store panic"), "{message}"),
+        [] if !panics => {}
+        _ => panic!("{failures:?}"),
+    }
+    let last = &history.events.last().unwrap().attributes;
+    match case {
+        LargeReplay::GoneInALaterPart => {
+            let Some(Attributes::WorkflowExecutionFailedEventAttributes(failed)) = last else {
+                panic!("{last:?}");
+            };
+            let failure_info = &failed.failure.as_ref().unwrap().failure_info;
+            let Some(FailureInfo::ApplicationFailureInfo(info)) = failure_info else {
+                panic!("{failure_info:?}");
+            };
+            assert_eq!(info.r#type, "StreamReplayError");
+        }
+        LargeReplay::NondeterminismFoundByCore | LargeReplay::NondeterminismReportedByLang => {
+            let Some(Attributes::WorkflowExecutionFailedEventAttributes(failed)) = last else {
+                panic!("{last:?}");
+            };
+            // Only Core's own error has a message, and Core finds it while it applies the second
+            // task, which needs the second part.
+            let found_by_core = case == LargeReplay::NondeterminismFoundByCore;
+            let message = &failed.failure.as_ref().unwrap().message;
+            assert_eq!(!message.is_empty(), found_by_core, "{message}");
+            let second_part = store.reads()[reads..]
+                .iter()
+                .any(|read| read.after_offset == records[1].offset);
+            assert_eq!(second_part, found_by_core);
+        }
+        _ => assert!(
+            matches!(
+                last,
+                Some(Attributes::WorkflowExecutionCompletedEventAttributes(_))
+            ),
+            "{last:?}"
+        ),
+    }
+}
+
+// A Workflow Task delivers at most 16 MiB of Records. A Record of exactly that size reaches
+// Workflow code, and one byte more fails the read with `stream_unsupported`. A replay with the same
+// Store delivers the same result.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_read_delivers_a_record_up_to_the_byte_limit_of_a_task(#[values(0, 1)] over: usize) {
+    let limit = 16 * 1024 * 1024;
+    // The framing of a Record depends on its size, its Producer and its offset, so it's measured
+    // on a Record of the limit's size in another Store.
+    let sample = MemoryStore::default();
+    fill(&sample, "s", 1, limit).await;
+    let framing = field_len(sample.records("s")[0].encoded_len()) - limit;
+    drop(sample);
+    let store = Arc::new(MemoryStore::default());
+    fill(&store, "s", 1, limit + over - framing).await;
+    let stored = store.records("s");
+    assert_eq!(field_len(stored[0].encoded_len()), limit + over);
+    let runtime = Arc::new(StreamRuntime::new(store.clone(), StoreLimits::UNBOUNDED));
+    let runtimes = StreamRuntimes::new([(STORE.to_string(), runtime)]).unwrap();
+    let mut starter = CoreWfStarter::new("a_read_delivers_a_record_up_to_the_byte_limit");
+    let of_worker = runtimes.clone();
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = of_worker.clone());
+    let core = starter.get_core_worker().await;
+    starter.start_wf().await;
+    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
+        match &activation.jobs[0].variant {
+            Some(Job::InitializeWorkflow(_)) => vec![read(1, "s", STORE, &[]).into()],
+            _ => vec![complete()],
+        }
+    };
+    let results = |activations: &[WorkflowActivation]| -> Vec<resolve_stream_read::Status> {
+        let jobs = activations.iter().flat_map(|activation| &activation.jobs);
+        jobs.filter_map(|job| match &job.variant {
+            Some(Job::ResolveStreamRead(result)) => result.status.clone(),
+            _ => None,
+        })
+        .collect()
+    };
+    let live = results(&run_to_completion(&core, workflow).await);
+    match (over, &live[..]) {
+        (0, [resolve_stream_read::Status::Page(page)]) => assert!(page.records == stored),
+        (1, [resolve_stream_read::Status::Failed(failure)]) => {
+            assert!(
+                failure
+                    .message
+                    .contains("16777216-byte Workflow Task limit"),
+                "{failure:?}"
+            );
+            let Some(FailureInfo::ApplicationFailureInfo(info)) = &failure.failure_info else {
+                panic!("{failure:?}");
+            };
+            assert_eq!(info.r#type, "stream_unsupported");
+        }
+        _ => panic!("The read must have one result"),
+    }
+
+    let history = starter.get_history().await;
+    let replay = replay(&history, Some(runtimes), workflow);
+    let (replayed, eviction) = tokio::time::timeout(Duration::from_secs(20), replay)
+        .await
+        .expect("The replay never ended");
+    assert!(
+        results(&replayed) == live,
+        "The replay changed the result: {:?}",
+        replayed.iter().map(jobs_of).collect::<Vec<_>>()
+    );
+    assert_eq!(eviction.reason(), EvictionReason::LangRequested);
 }

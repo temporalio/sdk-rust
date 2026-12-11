@@ -581,7 +581,7 @@ mod tests {
             workflow::{
                 PermittedWFT,
                 history_update::HistoryPaginator,
-                wft_extraction::{HistfetchRC, WFTExtractor, WFTExtractorOutput},
+                wft_extraction::{HistfetchRC, WFTExtractor},
             },
         },
     };
@@ -613,16 +613,12 @@ mod tests {
         );
     }
 
-    #[rstest::rstest]
-    #[case::drop_extractor(false)]
-    #[case::store_panic(true)]
     #[tokio::test(start_paused = true)]
-    async fn outstanding_replay_read_at_shutdown(#[case] store_panics: bool) {
+    async fn outstanding_replay_read_at_shutdown() {
         let started = Arc::new(Notify::new());
         let notify = started.clone();
         let store = Arc::new(ModelStore::new(Model::new(0, vec![], move |_, _| {
             notify.notify_one();
-            assert!(!store_panics, "test Store panic");
             Some(Fault::Silent)
         })));
         let runtime = Arc::new(StreamRuntime::new(store.clone(), StoreLimits::default()));
@@ -660,7 +656,6 @@ mod tests {
                 .await
                 .unwrap();
         paginator.stream_reader = Some(reader);
-        let token = work.task_token.clone();
         let permit =
             fixed_size_permit_dealer(1)
                 .acquire_owned()
@@ -688,27 +683,10 @@ mod tests {
         ));
         assert!(extractor.next().now_or_never().is_none());
         started.notified().await;
-        if store_panics {
-            // Shutdown can run before the extractor delivers the Store panic.
-            assert!(
-                Arc::strong_count(&rc) > 1,
-                "Shutdown lost the pending fetch"
-            );
-            let Some(Ok(WFTExtractorOutput::FailedFetch {
-                auto_reply_fail: Some(info),
-                ..
-            })) = extractor.next().await
-            else {
-                panic!("Expected a failure of the replaying task");
-            };
-            assert_eq!(info.task_token, token);
-            assert_eq!(Arc::strong_count(&rc), 1);
-        } else {
-            assert_eq!(store.model.lock().reading.0, 1);
-            drop(extractor);
-            tokio::task::yield_now().await;
-            assert_eq!(store.model.lock().reading.0, 0);
-        }
+        assert_eq!(store.model.lock().reading.0, 1);
+        drop(extractor);
+        tokio::task::yield_now().await;
+        assert_eq!(store.model.lock().reading.0, 0);
     }
 
     #[test]

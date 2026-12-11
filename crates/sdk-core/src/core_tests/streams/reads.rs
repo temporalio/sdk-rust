@@ -28,10 +28,7 @@ use temporalio_common::protos::{
         workflow_commands::{SetPatchMarker, UpsertWorkflowSearchAttributes},
         workflow_completion::workflow_activation_completion::Status,
     },
-    temporal::api::{
-        common::v1::{RetryPolicy, SearchAttributes},
-        failure::v1::failure::FailureInfo,
-    },
+    temporal::api::common::v1::{RetryPolicy, SearchAttributes},
 };
 use temporalio_streams::{
     proto::{AppendRecord, AppendRecordsRequest, ClientProducer, ReadRecordsRequest, StreamRecord},
@@ -265,9 +262,6 @@ enum Path {
     /// The poll response holds only the last Workflow Task, so the History is fetched from the
     /// start.
     CacheMiss,
-    /// The poll response holds the whole History, but a replay part holds one marker's Records, so
-    /// the second read's Records arrive while a completion is waiting for them.
-    InALaterPart,
 }
 
 /// Fires the timer most recently started in `t`.
@@ -297,28 +291,6 @@ fn after_timer_1() -> TestHistoryBuilder {
     t
 }
 
-/// What a replay finds when it reads the Records of a read marker again.
-#[derive(Clone, Copy, Debug)]
-enum Replay {
-    /// The Stream is gone.
-    Gone,
-    /// The Stream is gone, and the Workflow Task is on its second attempt.
-    GoneOnALaterAttempt,
-}
-
-fn fails_workflow(wc: &mut WorkerConfig) {
-    wc.workflow_failure_errors = HashSet::from([WorkflowErrorType::StreamReplay]);
-}
-
-fn fails_workflow_for_nondeterminism(wc: &mut WorkerConfig) {
-    wc.workflow_failure_errors = HashSet::from([WorkflowErrorType::Nondeterminism]);
-}
-
-fn fails_workflow_with_parts_of_one_marker(wc: &mut WorkerConfig) {
-    fails_workflow(wc);
-    wc.stream_runtimes.read_bounds.max_task_record_bytes = 1;
-}
-
 /// Reads Stream `r` in Workflow Task 2 and Stream `s` in task 4, with a timer in each task, and
 /// completes after timer 4.
 fn read_in_the_second_and_fourth_tasks(activation: &WorkflowActivation) -> Vec<Command> {
@@ -336,15 +308,11 @@ fn read_in_the_second_and_fourth_tasks(activation: &WorkflowActivation) -> Vec<C
     }
 }
 
-// Replay reads each read marker's Records from the Store again and checks their digest. Missing
-// Records fail the Workflow if the Worker opts in with `WorkflowErrorType::StreamReplay`, also
-// when the replay reads them in a later part, but only on a Workflow Task's first attempt. On a
-// later attempt, only the task fails, and Core doesn't report it again.
-#[rstest::rstest]
-#[case(Path::InALaterPart, Replay::Gone)]
-#[case(Path::FullHistory, Replay::GoneOnALaterAttempt)]
+// A Worker that fails the Workflow for missing Records does so only on a Workflow Task's first
+// attempt, as for nondeterminism. A later attempt of a task that the server already saw fail
+// fails only the task again, and Core doesn't report it.
 #[tokio::test]
-async fn the_replay_rule_holds_on_each_history_path(#[case] path: Path, #[case] replay: Replay) {
+async fn missing_records_on_a_later_attempt_fail_only_the_task() {
     let store = store(&["r", "s"]).await;
     fill(&store, "r", 2).await;
     fill(&store, "s", 3).await;
@@ -375,52 +343,29 @@ async fn the_replay_rule_holds_on_each_history_path(#[case] path: Path, #[case] 
             t.add_workflow_task_scheduled_and_started();
         }
     }
-    let fails_the_workflow = matches!(replay, Replay::Gone);
     // The server schedules a second attempt after the first one fails.
-    if !fails_the_workflow {
-        t.add_workflow_task_scheduled_and_started();
-        let cause = WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure;
-        t.add_workflow_task_failed_with_failure(cause, Default::default());
-    }
+    t.add_workflow_task_scheduled_and_started();
+    let cause = WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure;
+    t.add_workflow_task_failed_with_failure(cause, Default::default());
     let mut whole = next_task(&mut t);
-    let mut opts = StartOpts::new(&store);
     store.forget("s");
     // The mock poller assigns the attempt of its responses, so this task is sent on a channel.
-    if !fails_the_workflow {
-        whole.attempt = 2;
-        let (tasks, receiver) = tokio::sync::mpsc::unbounded_channel();
-        tasks.send(whole.clone()).unwrap();
-        opts.tasks = Some(receiver);
-    }
+    whole.attempt = 2;
+    let mut opts = StartOpts::new(&store);
+    let (tasks, receiver) = tokio::sync::mpsc::unbounded_channel();
+    tasks.send(whole.clone()).unwrap();
+    opts.tasks = Some(receiver);
     opts.responses = vec![ResponseType::Raw(whole)];
     opts.served = None;
-    opts.configure = Box::new(match path {
-        Path::InALaterPart => fails_workflow_with_parts_of_one_marker,
-        _ => fails_workflow,
+    opts.configure = Box::new(|wc| {
+        wc.workflow_failure_errors = HashSet::from([WorkflowErrorType::StreamReplay]);
     });
     let second = start(t, opts);
     second.drive(read_in_the_second_and_fourth_tasks).await;
     second.worker.drain_pollers_and_shutdown_ref().await;
-    let failed = second.failed.lock().clone();
-    assert_eq!(failed, []);
+    assert_eq!(second.failed.lock().clone(), []);
     let sent = second.sent();
-    if !fails_the_workflow {
-        assert!(sent.is_empty(), "{sent:?}");
-        return;
-    }
-    let commands = &sent.last().unwrap().commands;
-    let attributes = commands
-        .last()
-        .and_then(|command| command.attributes.as_ref());
-    let Some(Attributes::FailWorkflowExecutionCommandAttributes(fail)) = attributes else {
-        panic!("{commands:?}");
-    };
-    let info = fail.failure.as_ref().and_then(|f| f.failure_info.as_ref());
-    assert!(
-        matches!(info, Some(FailureInfo::ApplicationFailureInfo(info))
-            if info.r#type == "StreamReplayError"),
-        "{fail:?}"
-    );
+    assert!(sent.is_empty(), "{sent:?}");
 }
 
 /// Answers each completion that sets `force_create_new_workflow_task` with the next Workflow Task,
@@ -944,7 +889,7 @@ fn poll_for_last_task(
             let sticky = hist_to_poll_resp(t, "fake_wf_id", ResponseType::OneTask(tasks)).resp;
             (sticky, vec![page(&events)])
         }
-        Path::FullHistory | Path::InALaterPart => (whole, vec![]),
+        Path::FullHistory => (whole, vec![]),
     }
 }
 
@@ -1337,138 +1282,6 @@ async fn a_replay_goes_on_after_a_task_with_no_job_before_the_next_part(#[case] 
     assert_eq!(replays[0], replays[1]);
 }
 
-// A Store panic while a replay reads a later part fails the Workflow Task and evicts the run, which
-// releases the completion waiting for that part.
-#[tokio::test]
-async fn a_replay_read_panic_releases_the_completion_waiting_for_its_page() {
-    let store = store(&["s"]).await;
-    fill(&store, "s", 3).await;
-    let (_, t, whole) = first_run_with_a_timer_at_each_page(&store, 1).await;
-    let mut opts = StartOpts::new(&store);
-    opts.responses = vec![ResponseType::Raw(whole)];
-    opts.fails = 1;
-    opts.configure = Box::new(|wc| wc.stream_runtimes.read_bounds.max_task_record_bytes = 1);
-    let replay = start(t, opts);
-    let workflow = read_with_a_timer_at_each_page(1);
-    let drive = drive_until_evicted(&replay.worker, |activation| {
-        // Initialization already holds the first page, so its completion waits for the next one.
-        store.panic_once(Op::Read);
-        workflow(activation)
-    });
-    let (jobs, reason) = tokio::time::timeout(Duration::from_secs(10), drive)
-        .await
-        .expect("The completion still waits for the failed replay read");
-    assert_eq!(jobs.len(), 1);
-    assert_eq!(reason, Some(EvictionReason::PaginationOrHistoryFetch));
-    let failed = replay.failed.lock().clone();
-    let [(cause, message)] = failed.as_slice() else {
-        panic!("Expected a failure of the replaying task, got {failed:?}");
-    };
-    assert_eq!(
-        *cause,
-        WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure
-    );
-    assert!(message.contains("test Store panic"), "{message}");
-    replay.worker.drain_pollers_and_shutdown_ref().await;
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Nondeterminism {
-    FoundByCore,
-    ReportedByLang,
-}
-
-// When lang fails the Workflow during a replay, the next Workflow Task isn't applied, so the
-// completion waits for no Records. Nondeterminism that Core finds itself only shows up while
-// applying the next task, which needs the next part.
-#[rstest::rstest]
-#[case::found_by_core(Nondeterminism::FoundByCore)]
-#[case::reported_by_lang(Nondeterminism::ReportedByLang)]
-#[tokio::test]
-async fn a_replay_fails_the_workflow_with_the_next_part_unread(
-    #[case] nondeterminism: Nondeterminism,
-) {
-    let store = store(&["s"]).await;
-    fill(&store, "s", 4).await;
-    let (_, t, whole) = first_run_with_a_timer_at_each_page(&store, 1).await;
-    let mut runs = vec![];
-    // With parts of one marker, the first completion of the replay waits for the second part.
-    for bound in [usize::MAX, 1] {
-        let mut opts = StartOpts::new(&store);
-        opts.responses = vec![ResponseType::Raw(whole.clone())];
-        let label = format!("{nondeterminism:?} bound {bound}");
-        opts.label = label.clone();
-        opts.configure = Box::new(move |wc| {
-            fails_workflow_for_nondeterminism(wc);
-            wc.stream_runtimes.read_bounds.max_task_record_bytes = bound;
-        });
-        let reads = store.reads().len();
-        let replay = start(t.clone(), opts);
-        let mut jobs = vec![];
-        let drive = async {
-            while let Ok(activation) = replay.worker.poll_workflow_activation().await {
-                let run_id = activation.run_id.clone();
-                if evicted(&replay.worker, &activation).await {
-                    break;
-                }
-                jobs.push(jobs_of(&activation));
-                let first = matches!(activation.jobs[0].variant, Some(Job::InitializeWorkflow(_)));
-                let commands = read_with_a_timer_at_each_page(1)(&activation);
-                let completion = match nondeterminism {
-                    Nondeterminism::FoundByCore if first => {
-                        WorkflowActivationCompletion::empty(run_id)
-                    }
-                    Nondeterminism::FoundByCore => {
-                        WorkflowActivationCompletion::from_cmds(run_id, commands)
-                    }
-                    _ if first => {
-                        let cause = Some(WorkflowTaskFailedCause::NonDeterministicError);
-                        WorkflowActivationCompletion::fail(run_id, Default::default(), cause)
-                    }
-                    _ => WorkflowActivationCompletion::from_cmds(run_id, commands),
-                };
-                replay
-                    .worker
-                    .complete_workflow_activation(completion)
-                    .await
-                    .unwrap();
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(30), drive)
-            .await
-            .unwrap_or_else(|_| panic!("{label}: the replay hung"));
-        replay.worker.drain_pollers_and_shutdown_ref().await;
-        let sent: Vec<Vec<CommandType>> = replay.sent().iter().map(command_types).collect();
-        runs.push((job_names(&jobs), sent, store.reads().len() - reads));
-        let message = replay
-            .sent()
-            .iter()
-            .flat_map(|sent| &sent.commands)
-            .find_map(|command| match command.attributes.as_ref()? {
-                Attributes::FailWorkflowExecutionCommandAttributes(fail) => {
-                    Some(fail.failure.as_ref()?.message.clone())
-                }
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("{label}: the Workflow didn't fail"));
-        // After lang's failure the next task isn't applied, so the Workflow fails with lang's
-        // error, which, unlike Core's own, has no message.
-        let applied_next_task = !message.is_empty();
-        let applies_next_task = matches!(nondeterminism, Nondeterminism::FoundByCore);
-        assert_eq!(applied_next_task, applies_next_task, "{label}: {message}");
-    }
-    let fails_the_workflow = vec![vec![CommandType::FailWorkflowExecution]];
-    assert_eq!(runs[0].1, fails_the_workflow);
-    assert_eq!(runs[1].0, runs[0].0);
-    assert_eq!(runs[1].1, fails_the_workflow);
-    // Core finds the error while applying the next task, which needed the second part.
-    let reads = match nondeterminism {
-        Nondeterminism::FoundByCore => [4, 2],
-        Nondeterminism::ReportedByLang => [4, 1],
-    };
-    assert_eq!([runs[0].2, runs[1].2], reads);
-}
-
 /// A Workflow Task or query on its way to a run, with the indexes of its first reads among the
 /// Store's requests.
 struct InFlight {
@@ -1679,59 +1492,6 @@ async fn two_tasks_of_a_run_that_is_not_cached_each_get_their_result() {
     );
 }
 
-// A replay reads its Records outside the stage every poll passes through, which handles one poll or
-// History fetch at a time here, so an unresponsive Store holds up only the Workflows that read it.
-// Here the completion of the first activation waits for the second part.
-#[tokio::test]
-async fn a_poll_passes_while_a_replay_waits_for_a_store() {
-    let store = store(&["s"]).await;
-    fill(&store, "s", 3).await;
-    let (_, t, whole) = first_run_with_a_timer_at_each_page(&store, 1).await;
-    let reads = store.reads().len();
-    let (tasks, receiver) = tokio::sync::mpsc::unbounded_channel();
-    let mut opts = StartOpts::new(&store);
-    opts.tasks = Some(receiver);
-    opts.served = None;
-    opts.cache = 2;
-    opts.configure = Box::new(|wc| {
-        wc.stream_runtimes.read_bounds.max_task_record_bytes = 1;
-        // A read the Store holds must not count as an unanswered try.
-        change_settings(wc, |s| s.try_deadline = Duration::from_secs(600));
-    });
-    let run = start(t, opts);
-    let workflow = read_with_a_timer_at_each_page(1);
-    tasks.send(whole).unwrap();
-    let init = run.worker.poll_workflow_activation().await.unwrap();
-    store.hold(Op::Read);
-    let commands = workflow(&init);
-    let completion = WorkflowActivationCompletion::from_cmds(init.run_id, commands);
-    let mut waiting = Box::pin(run.worker.complete_workflow_activation(completion));
-    assert!(futures_util::poll!(&mut waiting).is_pending());
-    let next = run.worker.poll_workflow_activation();
-    store.wait_until(|store| store.reads().len() > reads).await;
-    // A Workflow with no Stream call still gets its Workflow Task.
-    let other = history(Duration::from_secs(60));
-    tasks.send(task_of(&other)).unwrap();
-    let activation = tokio::time::timeout(Duration::from_secs(30), next)
-        .await
-        .expect("The poll waited for the Store")
-        .unwrap();
-    assert_eq!(activation.run_id, other.get_orig_run_id());
-    let completion = WorkflowActivationCompletion::from_cmds(activation.run_id, vec![complete()]);
-    run.worker
-        .complete_workflow_activation(completion)
-        .await
-        .unwrap();
-    // Once the Store answers, the replay runs to the end.
-    store.release();
-    waiting.await.unwrap();
-    while run.sent().len() < 2 {
-        let activation = run.worker.poll_workflow_activation().await.unwrap();
-        respond(&run.worker, &activation, workflow).await;
-    }
-    run.worker.drain_pollers_and_shutdown_ref().await;
-}
-
 // During a replay, a completion can wait for the Records of its own Workflow Task. A failed History
 // fetch for another task of the same run, here a query, doesn't fail that completion, so its task
 // continues.
@@ -1778,70 +1538,6 @@ async fn a_failed_fetch_of_another_task_fails_no_completion_that_waits_for_recor
     assert_eq!(run.sent().len(), 1);
     assert_eq!(run.failed.lock().clone(), []);
     run.worker.drain_pollers_and_shutdown_ref().await;
-}
-
-/// Returns Workflow code that reads two pages of one Record of Stream `s` in its first Workflow
-/// Task, starts timer 1 at the second page, and completes once timer 1 fires.
-fn two_pages_then_a_timer(activation: &WorkflowActivation) -> Vec<Command> {
-    if let Some(Job::InitializeWorkflow(_)) = &activation.jobs[0].variant {
-        return vec![paged(read(1, "s", &[], Duration::ZERO), 1)];
-    }
-    if fires_a_last_timer(activation) {
-        return vec![complete()];
-    }
-    results(activation)
-        .filter_map(|result| match result.seq {
-            1 => Some(paged(next_read(result)?, 1)),
-            _ => page_of(result).map(|_| timer(1)),
-        })
-        .collect()
-}
-
-// The first Workflow Task of a replay peeks every read marker of a whole completion, so the first
-// part must hold a whole task's Records. Here `max_task_record_bytes` lets a task deliver only one
-// Record, so the second page waits for the next task and its marker goes in the next completion.
-// The replay reads in parts of the same bound.
-#[tokio::test]
-async fn a_replay_reads_each_marker_that_the_first_look_ahead_peeks() {
-    let store = store(&["s"]).await;
-    fill(&store, "s", 3).await;
-    let bound = store
-        .records("s")
-        .iter()
-        .map(|record| field_len(prost::Message::encoded_len(record)))
-        .max()
-        .unwrap();
-    let mut opts = StartOpts::new(&store);
-    opts.configure =
-        Box::new(move |wc| wc.stream_runtimes.read_bounds.max_task_record_bytes = bound);
-    let first = start(history(Duration::from_secs(60)), opts);
-    let mut live = vec![];
-    for _ in 0..3 {
-        let activation = first.worker.poll_workflow_activation().await.unwrap();
-        live.push(jobs_of(&activation));
-        respond(&first.worker, &activation, two_pages_then_a_timer).await;
-    }
-    first.worker.drain_pollers_and_shutdown_ref().await;
-    let mut t = first.history.lock().clone();
-    fire_last_timer(&mut t);
-    let whole = next_task(&mut t);
-    let markers = recorded_markers(&whole.history.as_ref().unwrap().events);
-    assert_eq!(markers.len(), 2, "{markers:?}");
-    assert_ne!(markers[0].1, markers[1].1, "{markers:?}");
-    let label = format!(
-        "read markers {markers:?} (recorded bytes, completion), tasks and parts of {bound} bytes"
-    );
-    let replayed = replay_with_bound(
-        &store,
-        &t,
-        &(whole, vec![]),
-        bound,
-        label.clone(),
-        two_pages_then_a_timer,
-    )
-    .await;
-    let first_run = [live, vec![vec![Job::FireTimer(FireTimer { seq: 1 })]]].concat();
-    assert_eq!(replayed.jobs, job_names(&first_run), "{label}");
 }
 
 /// Describes each completion in `sent` by its command types and whether it forced a new Workflow
@@ -2029,52 +1725,6 @@ async fn a_read_that_the_result_budget_holds_back_forces_the_next_task() {
     assert_eq!(run.replay(workflow).await, live);
 }
 
-// A Workflow Task delivers at most `max_task_record_bytes` of Records, and a page over that budget
-// waits for the next task. The completion forces that task, and its first activation delivers the
-// page.
-#[tokio::test]
-async fn a_held_page_forces_the_next_task_and_comes_first_in_it() {
-    let store = store(&["a", "b"]).await;
-    fill(&store, "a", 1).await;
-    fill(&store, "b", 1).await;
-    let one = store
-        .records("a")
-        .iter()
-        .chain(&store.records("b"))
-        .map(|record| field_len(prost::Message::encoded_len(record)))
-        .max()
-        .unwrap();
-    let mut opts = StartOpts::new(&store);
-    opts.configure = Box::new(move |wc| wc.stream_runtimes.read_bounds.max_task_record_bytes = one);
-    let run = start(history(Duration::from_secs(60)), opts);
-    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
-        match &activation.jobs[0].variant {
-            Some(Job::InitializeWorkflow(_)) => vec![
-                read(1, "a", &[], Duration::ZERO).into(),
-                read(2, "b", &[], Duration::ZERO).into(),
-            ],
-            _ if results(activation).any(|result| result.seq == 2) => vec![complete()],
-            _ => vec![timer(1)],
-        }
-    };
-    let live = run.drive(workflow).await;
-    let names: Vec<Vec<String>> = live
-        .iter()
-        .map(|jobs| jobs.iter().map(summary).collect())
-        .collect();
-    let sent = run.sent();
-    assert!(sent[0].force_create_new_workflow_task, "{names:?}");
-    assert!(
-        command_types(&sent[0]).contains(&CommandType::StartTimer),
-        "{names:?}"
-    );
-    assert!(names[1][0].starts_with("read 1 1 "), "{names:?}");
-    assert_eq!(names[2].len(), 1, "{names:?}");
-    assert!(names[2][0].starts_with("read 2 1 "), "{names:?}");
-    run.worker.drain_pollers_and_shutdown_ref().await;
-    assert_eq!(run.replay(workflow).await, live);
-}
-
 // A completion with a query answer always forces a new Workflow Task. An unfinished read in that
 // task leaves one read marker with no entry, so a replay with chunking on doesn't merge the task
 // into the next one.
@@ -2217,72 +1867,6 @@ async fn the_replays_of_a_worker_read_for_a_bounded_number_of_runs(#[case] runs:
     }
     run.worker.drain_pollers_and_shutdown_ref().await;
     assert_eq!(store.most_pending_calls(), runs);
-}
-
-// A Workflow Task delivers at most 16 MiB of Records. A Record of exactly that size reaches
-// Workflow code, and one byte more fails the read with `stream_unsupported`. Replay matches.
-#[rstest::rstest]
-#[tokio::test]
-async fn workflow_reads_respect_the_hard_record_byte_limit(#[values(0, 1)] over: usize) {
-    fn statuses(jobs: &[Vec<Job>]) -> Vec<&resolve_stream_read::Status> {
-        jobs.iter()
-            .flatten()
-            .filter_map(|job| match job {
-                Job::ResolveStreamRead(read) => read.status.as_ref(),
-                _ => None,
-            })
-            .collect()
-    }
-    let store = store(&["s"]).await;
-    let limit = 16 * 1024 * 1024;
-    // At this size the payload lengths use four-byte varints. Measure the framing with
-    // the same Producer and offset width the Store will return.
-    let sample = StreamRecord {
-        offset: vec![0; 8],
-        producer: client(),
-        body: Some(Payload {
-            data: vec![0; limit],
-            ..Default::default()
-        }),
-    };
-    let overhead = field_len(sample.encoded_len()) - limit;
-    drop(sample);
-    append_sized(&store, "s", limit + over - overhead).await;
-    let stored = store.records("s");
-    assert_eq!(field_len(stored[0].encoded_len()), limit + over);
-    let configure = || {
-        let mut opts = StartOpts::new(&store);
-        let store = store.clone();
-        opts.configure = Box::new(move |wc| {
-            let runtime = StreamRuntime::new(store, StoreLimits::UNBOUNDED);
-            wc.stream_runtimes =
-                StreamRuntimes::new([(STORE.to_string(), Arc::new(runtime))]).unwrap();
-        });
-        opts
-    };
-    let workflow = |activation: &WorkflowActivation| match &activation.jobs[0].variant {
-        Some(Job::InitializeWorkflow(_)) => vec![read(1, "s", &[], Duration::ZERO).into()],
-        _ => vec![complete()],
-    };
-    let run = start(history(Duration::from_secs(60)), configure());
-    let jobs = run.drive(workflow).await;
-    run.worker.drain_pollers_and_shutdown_ref().await;
-    let results = statuses(&jobs);
-    match (over, results.as_slice()) {
-        (0, [resolve_stream_read::Status::Page(page)]) => assert_eq!(page.records, stored),
-        (1, [resolve_stream_read::Status::Failed(error)]) => {
-            assert!(error.message.contains("16777216-byte Workflow Task limit"));
-            assert!(format!("{:?}", error.failure_info).contains("stream_unsupported"));
-        }
-        _ => panic!("the task must deliver exactly one read result"),
-    }
-    let mut opts = configure();
-    opts.replay = true;
-    let replay = start(run.history.lock().clone(), opts);
-    let replay_jobs = replay.drive(workflow).await;
-    replay.worker.drain_pollers_and_shutdown_ref().await;
-    let replay_results = statuses(&replay_jobs);
-    assert!(replay_results == results, "replay changed the read result");
 }
 
 // A heartbeat that fires while lang holds an activation closes the Workflow Task to reads. A read
