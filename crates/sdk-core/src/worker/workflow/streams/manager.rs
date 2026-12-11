@@ -4,11 +4,14 @@
 //!
 //! A try hits an outage when the Store returns `StoreUnavailable` or doesn't answer within
 //! `try_deadline`. The call then backs off and resends the same request, so the Store can tell a
-//! resend from a new write. A call has no time limit of its own, because the Workflow Task bounds
-//! it. If a call is still in an outage at the Workflow Task heartbeat, the run fails the task with
-//! `StreamStoreUnavailable` instead of completing it. [`StreamSettings`] says why. The server then
-//! retries the task, and the new attempt resends the append. A call whose tokio task ends without
-//! an answer, as after a panic, also counts as an outage at the heartbeat.
+//! resend from a new write. An append has no time limit of its own, because the Workflow Task
+//! bounds it. If a call is still in an outage at the Workflow Task heartbeat, the run fails the
+//! task with `StreamStoreUnavailable` instead of completing it. [`StreamSettings`] says why. The
+//! server then retries the task, and the new attempt resends the append. A call whose tokio task
+//! ends without an answer, as after a panic, also counts as an outage at the heartbeat, unless
+//! its read stopped it before. A read doesn't wait for the heartbeat: its call ends when the read
+//! time of its Workflow Task does (see [`read_page`]), and a read that is still in an outage then
+//! returns the outage, which fails the task.
 //!
 //! Any other answer is final. It's delivered to Workflow code and recorded in a marker.
 //!
@@ -18,10 +21,13 @@
 //! its runs. Each Store has its own limit, so a slow Store can't take the slots of another one. A
 //! call over the limit waits for a free slot, and a call that waits to retry gives its slot back.
 //! The wait for a slot isn't an outage. A call that waits for a slot fails its Workflow Task at
-//! the heartbeat only if an earlier try hit an outage.
+//! the heartbeat only if an earlier try hit an outage. A read holds its slot for as long as the
+//! Store holds its request, also during the read's wait, so a Store's limit must leave room for
+//! the reads that wait on it.
 
-use super::{StreamRuntimes, StreamSettings};
-use backon::{BackoffBuilder, ExponentialBuilder};
+use super::{READ_WAIT_SHARE, ReadBounds, StreamRuntimes, StreamSettings, read::ReadDone};
+use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
+use futures_util::future::{AbortRegistration, Abortable};
 use parking_lot::Mutex;
 use std::{
     collections::HashMap,
@@ -31,6 +37,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 use temporalio_client::jittered;
 use temporalio_common::protos::{
@@ -41,10 +48,13 @@ use temporalio_common::protos::{
     },
 };
 use temporalio_streams::{
-    AnyReason, StreamError, StreamRuntime,
-    proto::{AppendRecordsRequest, StreamErrorReason},
+    AnyReason, ReadError, StreamError, StreamRuntime,
+    proto::{
+        AppendRecordsRequest, ReadRecordsRequest, ReadRecordsResponse, StreamErrorReason,
+        sdk::StreamRef,
+    },
 };
-use tokio::{runtime::Handle, sync::Semaphore, task::AbortHandle};
+use tokio::{runtime::Handle, sync::Semaphore, task::AbortHandle, time::Instant};
 
 /// Maximum failure message length in bytes, as delivered to Workflow code and recorded in a
 /// marker. A Store can return error text of any size, and History keeps the message in the marker.
@@ -53,6 +63,10 @@ const MAX_FAILURE_MESSAGE_BYTES: usize = 4096;
 /// Maximum jitter of a retry wait, as a fraction of the wait. Client call retries use the same
 /// value.
 const RETRY_RANDOMIZATION: f64 = 0.2;
+
+/// The shortest time between two Store calls of a read whose Store answers with no Records before
+/// the read's wait is over.
+pub(super) const MIN_ASK_AGAIN: Duration = Duration::from_millis(100);
 
 /// A Store call to start.
 #[derive(Debug)]
@@ -77,6 +91,23 @@ impl Call {
 pub(crate) enum Op {
     /// An append request, and the request id that every try reuses.
     Append(AppendRecordsRequest, String),
+    Read(ReadCall),
+}
+
+#[derive(Debug)]
+pub(crate) struct ReadCall {
+    /// The ref of the command, which the read's marker entry keeps.
+    pub(crate) stream: StreamRef,
+    /// Sent by each try.
+    pub(crate) request: ReadRecordsRequest,
+    /// How long the command asks the read to wait for a Record.
+    pub(crate) wait: Duration,
+    /// Set for a check, which is one try with no wait.
+    pub(crate) check: bool,
+    /// The read time the Workflow Task has left when the call starts. The call ends after it.
+    pub(crate) stop_after: Duration,
+    /// Lets the read stop this call alone. The manager takes it when it starts the call.
+    pub(crate) stop: Option<AbortRegistration>,
 }
 
 #[derive(Debug)]
@@ -89,9 +120,12 @@ pub(crate) struct StreamResolution {
 #[derive(Debug)]
 pub(crate) enum Outcome {
     Append(stream_append_result::Result),
+    Read(ReadDone),
 }
 
 type Sink = Arc<dyn Fn(String, StreamResolution) + Send + Sync>;
+
+const TASK_ENDED: &str = "StreamStoreUnavailable: A Stream Store task ended without a result";
 
 /// Runs a Worker's Store calls on the Worker's tokio runtime, so a slow Store never blocks the
 /// thread that drives the runs. Each run tracks its own calls in a [`RunCalls`].
@@ -112,6 +146,15 @@ pub(crate) struct RunCalls {
 struct Running {
     abort: AbortHandle,
     state: Arc<Mutex<CallState>>,
+    /// The stop handle of a read call. A call that its read stopped is over, even if its tokio
+    /// task died before it could end the call.
+    stop: Option<futures_util::future::AbortHandle>,
+}
+
+impl Running {
+    fn is_stopped(&self) -> bool {
+        self.stop.as_ref().is_some_and(|stop| stop.is_aborted())
+    }
 }
 
 /// What a call shares with its run. Each call has its own lock, which only the call and its run
@@ -154,27 +197,42 @@ impl StreamManager {
             call_id,
             seq,
             store,
-            op,
+            mut op,
         } = call;
-        let Op::Append(request, _) = &op;
-        let stream_id = &request.stream_id;
+        let stop = match &mut op {
+            Op::Append(..) => None,
+            Op::Read(read) => read.stop.take(),
+        };
+        let stop_handle = stop.as_ref().map(AbortRegistration::handle);
+        let (what, stream_id) = match &op {
+            Op::Append(request, _) => ("append", &request.stream_id),
+            Op::Read(read) => ("read", &read.request.stream_id),
+        };
         let runtime = self
             .runtimes
             .get(&store)
             .cloned()
             .expect("The run starts no call on a Store with no runtime");
         let settings = self.runtimes.settings(&store);
+        let bounds = self.runtimes.read_bounds;
         let slots = self.slots[&store].clone();
         let state = Arc::new(Mutex::new(CallState::default()));
         let note = Note {
             state: state.clone(),
-            what: format!("append of Stream \"{stream_id}\" on Store \"{store}\""),
+            what: format!("{what} of Stream \"{stream_id}\" on Store \"{store}\""),
         };
         let sink = self.sink.clone();
         let run_id = run_id.to_string();
         let task = self.handle.spawn(async move {
-            let outcome = run(&runtime, op, settings, &slots, &note).await;
-            if note.end() {
+            let call = run(&runtime, seq, op, settings, bounds, &slots, &note);
+            // A read that stops its call ends it with no result.
+            let outcome = match stop {
+                Some(stop) => Abortable::new(call, stop).await.ok(),
+                None => Some(call.await),
+            };
+            if note.end()
+                && let Some(outcome) = outcome
+            {
                 sink(
                     run_id,
                     StreamResolution {
@@ -188,6 +246,7 @@ impl StreamManager {
         Running {
             abort: task.abort_handle(),
             state,
+            stop: stop_handle,
         }
     }
 }
@@ -195,7 +254,8 @@ impl StreamManager {
 impl RunCalls {
     /// Starts calls of the run `run_id`.
     pub(crate) fn dispatch(&mut self, manager: &StreamManager, run_id: &str, calls: Vec<Call>) {
-        self.calls.retain(|_, call| !call.state.lock().ended);
+        self.calls
+            .retain(|_, call| !call.state.lock().ended && !call.is_stopped());
         for call in calls {
             let call_id = call.call_id;
             self.calls.insert(call_id, manager.spawn(run_id, call));
@@ -220,14 +280,11 @@ impl RunCalls {
                 // A tokio task that finished without ending the call produced no result, as after
                 // a panic.
                 let failed = state.outage.is_some() || call.abort.is_finished();
-                (!state.ended && failed).then(|| (*call_id, state.outage.clone()))
+                let over = state.ended || call.is_stopped();
+                (!over && failed).then(|| (*call_id, state.outage.clone()))
             })
             .min_by_key(|(call_id, _)| *call_id)
-            .map(|(_, outage)| {
-                outage.unwrap_or_else(|| {
-                    "StreamStoreUnavailable: A Stream Store task ended without a result".to_string()
-                })
-            })
+            .map(|(_, outage)| outage.unwrap_or_else(|| TASK_ENDED.to_string()))
     }
 }
 
@@ -239,8 +296,10 @@ impl Drop for RunCalls {
 
 async fn run(
     runtime: &StreamRuntime,
+    seq: u32,
     op: Op,
     settings: StreamSettings,
+    bounds: ReadBounds,
     slots: &Semaphore,
     note: &Note,
 ) -> Outcome {
@@ -256,7 +315,152 @@ async fn run(
                 Err(error) => stream_append_result::Result::Failure(recorded(&error)),
             })
         }
+        Op::Read(read) => {
+            Outcome::Read(read_page(runtime, seq, read, settings, bounds, slots).await)
+        }
     }
+}
+
+/// Reads one page for a live read. A check makes one Store call with no wait. Any other read asks
+/// the Store again, no sooner than [`MIN_ASK_AGAIN`] after the last call, until a Record arrives or
+/// the wait is over, since a Store may answer before the wait it was asked for. It also retries
+/// after an outage.
+///
+/// The read time of the Workflow Task bounds the whole call, in two ways. The read waits for a
+/// Record for at most a share of the time left, so a Store that answers at the end of the wait
+/// still answers in time. And the call ends when the time does:
+///
+/// * A read that is in an outage returns the outage, because an outage isn't an answer.
+/// * A read that is waiting for a Record returns a page with no Records and `wait_cut` set.
+/// * A read with no wait makes one more Store call, as a check does, because only the Store can
+///   say that the Stream has no Record after the offset.
+async fn read_page(
+    runtime: &StreamRuntime,
+    seq: u32,
+    read: ReadCall,
+    settings: StreamSettings,
+    bounds: ReadBounds,
+    slots: &Semaphore,
+) -> ReadDone {
+    let ReadCall {
+        stream,
+        mut request,
+        wait: asked,
+        check,
+        stop_after,
+        ..
+    } = read;
+    let after_offset = request.after_offset.clone();
+    let done = |answer: Result<ReadRecordsResponse, ReadError>| {
+        let records = answer.and_then(|page| {
+            // The runtime returns one Record even if it's over the request's `max_bytes`, but a
+            // Record over the Workflow Task limit would fit in no task.
+            if super::read::record_bytes(&page.records) > super::MAX_TASK_RECORD_BYTES {
+                return Err(ReadError::new(
+                    AnyReason::Unsupported,
+                    format!(
+                        "A Stream Record exceeds the {}-byte Workflow Task limit",
+                        super::MAX_TASK_RECORD_BYTES
+                    ),
+                ));
+            }
+            Ok(page.records)
+        });
+        let records = records.map_err(|error| recorded(&error));
+        ReadDone::new(&stream, seq, after_offset.clone(), records)
+    };
+    let check_deadline = bounds.read_check_deadline;
+    if check {
+        return done(read_once(runtime, &mut request, check_deadline, slots).await);
+    }
+    let wait = asked.min(stop_after.mul_f32(READ_WAIT_SHARE));
+    // A time past the end of the clock never ends the wait.
+    let wait_until = Instant::now().checked_add(wait);
+    let mut waits = retry_waits(&settings);
+    let longest = prost_types::Duration {
+        seconds: i64::MAX,
+        nanos: 0,
+    };
+    let mut outage = None;
+    let tries = async {
+        loop {
+            // A read holds its slot while the Store holds its request, so also during its wait.
+            // The slot comes first, so the Store isn't asked to wait longer than the read has
+            // left.
+            let slot = slots
+                .acquire()
+                .await
+                .expect("The manager never closes its slots");
+            let asked = Instant::now();
+            let wait = wait_until.map_or(wait, |at| at.saturating_duration_since(asked));
+            request.wait = (!wait.is_zero()).then(|| wait.try_into().unwrap_or(longest));
+            // The Store can take the whole wait to answer, so the try's deadline includes it.
+            let deadline = settings.try_deadline.saturating_add(wait);
+            let read = runtime.read_records(&request);
+            let answer = tokio::time::timeout(deadline, read).await;
+            drop(slot);
+            let page = match answer.unwrap_or_else(|_| Err(no_answer(deadline))) {
+                Ok(page) => page,
+                Err(error) if is_outage(&error) => {
+                    outage = Some(error);
+                    tokio::time::sleep(next_wait(&mut waits)).await;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            outage = None;
+            let left = wait_until.map(|at| at.saturating_duration_since(Instant::now()));
+            if !page.records.is_empty() || left.is_some_and(|left| left.is_zero()) {
+                return Ok(page);
+            }
+            let next = asked + MIN_ASK_AGAIN;
+            match wait_until {
+                Some(at) if next >= at => {
+                    tokio::time::sleep_until(at).await;
+                    return Ok(page);
+                }
+                _ => tokio::time::sleep_until(next).await,
+            }
+            waits = retry_waits(&settings);
+        }
+    };
+    let answer = tokio::time::timeout(stop_after, tries).await;
+    match (answer, outage) {
+        (Ok(answer), _) => {
+            let mut done = done(answer);
+            if wait < asked && done.is_empty_page() {
+                done.set_wait_cut();
+            }
+            done
+        }
+        (Err(_), Some(outage)) => done(Err(outage)),
+        (Err(_), None) if asked.is_zero() => {
+            done(read_once(runtime, &mut request, check_deadline, slots).await)
+        }
+        (Err(_), None) => ReadDone::cut(&stream, seq, after_offset),
+    }
+}
+
+/// Makes one Store call with no wait and its own deadline. A check is one such call, and so is the
+/// last call of a read with no wait.
+async fn read_once(
+    runtime: &StreamRuntime,
+    request: &mut ReadRecordsRequest,
+    deadline: Duration,
+    slots: &Semaphore,
+) -> Result<ReadRecordsResponse, ReadError> {
+    request.wait = None;
+    let _slot = slots
+        .acquire()
+        .await
+        .expect("The manager never closes its slots");
+    let read = runtime.read_records(request);
+    let answer = tokio::time::timeout(deadline, read).await;
+    answer.unwrap_or_else(|_| Err(no_answer(deadline)))
+}
+
+fn no_answer(time: Duration) -> ReadError {
+    StreamError::store_unavailable(format!("The Store gave no answer in {time:?}"))
 }
 
 /// Sends the request, resending while the Store reports an outage or doesn't answer. There's no
@@ -272,12 +476,7 @@ where
     R: Copy + From<AnyReason> + Into<StreamErrorReason>,
     F: Future<Output = Result<T, StreamError<R>>>,
 {
-    let mut waits = ExponentialBuilder::new()
-        .with_min_delay(settings.retry_initial_interval)
-        .with_factor(2.0)
-        .with_max_delay(settings.retry_max_interval)
-        .without_max_times()
-        .build();
+    let mut waits = retry_waits(&settings);
     loop {
         // The wait for a slot doesn't count against `try_deadline`.
         let slot = slots
@@ -295,10 +494,23 @@ where
             )),
         };
         note.set(&error);
-        // Jitter keeps many runs from retrying in lockstep.
-        let wait = jittered(waits.next().unwrap_or_default(), RETRY_RANDOMIZATION);
-        tokio::time::sleep(wait).await;
+        tokio::time::sleep(next_wait(&mut waits)).await;
     }
+}
+
+/// The waits between tries, doubling from `retry_initial_interval` up to `retry_max_interval`.
+pub(super) fn retry_waits(settings: &StreamSettings) -> ExponentialBackoff {
+    ExponentialBuilder::new()
+        .with_min_delay(settings.retry_initial_interval)
+        .with_factor(2.0)
+        .with_max_delay(settings.retry_max_interval)
+        .without_max_times()
+        .build()
+}
+
+/// Jitter keeps many runs from retrying in lockstep.
+pub(super) fn next_wait(waits: &mut ExponentialBackoff) -> Duration {
+    jittered(waits.next().unwrap_or_default(), RETRY_RANDOMIZATION)
 }
 
 /// A call's handle to the state it shares with its run.
@@ -374,7 +586,7 @@ pub(super) fn failure_of(recorded: &StreamFailure) -> Failure {
 
 /// Truncates `text` on a character boundary to at most [`MAX_FAILURE_MESSAGE_BYTES`], ending in
 /// `...`.
-fn cut(text: String) -> String {
+pub(super) fn cut(text: String) -> String {
     if text.len() <= MAX_FAILURE_MESSAGE_BYTES {
         return text;
     }
@@ -387,19 +599,22 @@ fn cut(text: String) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        super::test_store::{Entry, Fault, Model, ModelStore, client},
+        *,
+    };
     use crate::test_help::stream_store::{MemoryStore, Op as StoreOp, Request as StoreRequest};
     use prost::Message;
     use prost_types::Timestamp;
     use rand::{RngExt, SeedableRng, rngs::StdRng};
-    use std::time::Duration;
+    use temporalio_common::protos::coresdk::external_data::stream_read_result;
     use temporalio_streams::{
-        AnyError, StreamStore,
+        AnyError, ReadReason, StreamStore,
         proto::{
-            AppendRecord, CreateStreamRequest, Producer, StreamErrorDetails, WorkflowProducer,
-            WorkflowTaskAttempt, producer::Kind,
+            AppendRecord, CreateStreamRequest, Producer, StreamErrorDetails, StreamRecord,
+            WorkflowProducer, WorkflowTaskAttempt, producer::Kind,
         },
-        record::StoreLimits,
+        record::{StoreLimits, field_len},
     };
     use tokio::sync::mpsc;
 
@@ -437,6 +652,129 @@ mod tests {
         }
     }
 
+    type Results = mpsc::UnboundedReceiver<(String, StreamResolution)>;
+
+    /// Creates a manager backed by a [`MemoryStore`] that has the Stream `s`.
+    async fn manager_with(settings: StreamSettings) -> (Arc<MemoryStore>, StreamManager, Results) {
+        let store = Arc::new(MemoryStore::default());
+        let create = CreateStreamRequest {
+            stream_id: "s".to_string(),
+            ..Default::default()
+        };
+        store.create_stream(&create, "c").await.unwrap();
+        let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
+        let runtimes = StreamRuntimes::new([("mem".to_string(), Arc::new(runtime))])
+            .unwrap()
+            .with_settings(settings)
+            .unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let sink = move |run_id, resolution| tx.send((run_id, resolution)).unwrap();
+        let manager = StreamManager::new(runtimes, Handle::current(), sink);
+        (store, manager, rx)
+    }
+
+    fn read(call_id: u64, wait: Duration, check: bool) -> Call {
+        Call {
+            call_id,
+            seq: 1,
+            store: "mem".to_string(),
+            op: Op::Read(ReadCall {
+                stream: StreamRef {
+                    id: "s".to_string(),
+                    store: "mem".to_string(),
+                },
+                request: ReadRecordsRequest {
+                    stream_id: "s".to_string(),
+                    max_records: 1,
+                    max_bytes: 1000,
+                    ..Default::default()
+                },
+                wait,
+                check,
+                stop_after: Duration::MAX,
+                stop: None,
+            }),
+        }
+    }
+
+    // The read time of the Workflow Task ends the call of a read. A read in an outage returns the
+    // outage, and a read that is waiting for a Record returns a cut page. A read with no wait asks
+    // the Store once more, because Core can't say that the Stream has no Record.
+    #[rstest::rstest]
+    #[case::waiting_on_a_silent_store(Duration::from_secs(30), false, None, 2)]
+    #[case::waiting_out_an_outage(Duration::from_secs(30), true, Some("Down"), 2)]
+    #[case::no_wait_on_a_silent_store(
+        Duration::ZERO,
+        false,
+        Some("The Store gave no answer in 1s"),
+        3
+    )]
+    #[case::no_wait_in_an_outage(Duration::ZERO, true, Some("Down"), 2)]
+    #[tokio::test(start_paused = true)]
+    async fn the_read_time_ends_the_call_of_a_read(
+        #[case] wait: Duration,
+        #[case] down: bool,
+        #[case] outage: Option<&str>,
+        #[case] seconds: u64,
+    ) {
+        let (store, manager, mut results) = manager_with(StreamSettings::default()).await;
+        if down {
+            let error = StreamError::store_unavailable("Down");
+            store.fail(StoreOp::Read, error, usize::MAX);
+        } else {
+            store.hold(StoreOp::Read);
+        }
+        let mut call = read(1, wait, false);
+        if let Op::Read(read) = &mut call.op {
+            read.stop_after = Duration::from_secs(2);
+        }
+        let mut run = RunCalls::default();
+        let started = Instant::now();
+        run.dispatch(&manager, "r", vec![call]);
+        let (_, resolution) = results.recv().await.unwrap();
+        assert_eq!(started.elapsed(), Duration::from_secs(seconds));
+        let Outcome::Read(done) = resolution.outcome else {
+            panic!("A read gives the result of a read");
+        };
+        match (outage, &done.entry.result) {
+            (Some(message), Some(stream_read_result::Result::Failure(failure))) => {
+                let unavailable = StreamErrorReason::StoreUnavailable.as_str_name();
+                assert_eq!(
+                    (failure.reason.as_str(), failure.message.as_str()),
+                    (unavailable, message)
+                );
+            }
+            (None, Some(stream_read_result::Result::Page(page))) => {
+                assert!(page.record_count == 0 && page.wait_cut, "{page:?}");
+            }
+            (_, other) => panic!("{other:?}"),
+        }
+        if !down {
+            assert_eq!(store.reads().len(), if wait.is_zero() { 2 } else { 1 });
+        }
+    }
+
+    // A read call whose Store task died counts as an outage at the heartbeat, but not once its
+    // read stopped it. The read replaces such a call with a check, and a later Workflow Task must
+    // not fail for it.
+    #[tokio::test]
+    async fn a_dead_read_call_is_no_outage_once_its_read_stopped_it() {
+        let (store, manager, _results) = manager_with(StreamSettings::default()).await;
+        store.panic_once(StoreOp::Read);
+        let (stop, registration) = futures_util::future::AbortHandle::new_pair();
+        let mut call = read(1, Duration::from_secs(30), false);
+        if let Op::Read(read) = &mut call.op {
+            read.stop = Some(registration);
+        }
+        let mut run = RunCalls::default();
+        run.dispatch(&manager, "r", vec![call]);
+        // The Store wakes the test in the poll in which the call's task dies.
+        store.wait_until(|store| !store.reads().is_empty()).await;
+        assert_eq!(run.outage().as_deref(), Some(TASK_ENDED));
+        stop.abort();
+        assert_eq!(run.outage(), None);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_cancel_stops_the_calls_of_a_run_and_their_outage() {
         let store = Arc::new(MemoryStore::default());
@@ -462,7 +800,7 @@ mod tests {
         let tries_of_a = || {
             let requests = store.requests().into_iter();
             requests
-                .filter(|StoreRequest::Append(_, id)| id != "r4")
+                .filter(|request| matches!(request, StoreRequest::Append(_, id) if id != "r4"))
                 .count()
         };
         let tries = tries_of_a();
@@ -563,5 +901,232 @@ mod tests {
             };
             assert_eq!(read_back, expected, "seed {seed}: {reason:?}");
         }
+    }
+
+    /// The read that a test runs. The Store checks each request against it.
+    #[derive(Default)]
+    struct Reading {
+        after_offset: Vec<u8>,
+        max_records: i32,
+        /// When the wait of the read is over, unless it never is.
+        wait_until: Option<Instant>,
+        /// The tries of the read that the Store answered.
+        answers: usize,
+        /// The tries of the read that hit an outage.
+        outages: usize,
+        violations: Vec<String>,
+    }
+
+    /// Returns up to 40 Records that arrive over time.
+    fn entries(rng: &mut StdRng) -> Vec<Entry> {
+        let mut at = Duration::ZERO;
+        (0..rng.random_range(0..40u16))
+            .map(|index| {
+                at += Duration::from_millis(rng.random_range(0..30));
+                let offset = (index * 2 + 1).to_be_bytes().to_vec();
+                let record = StreamRecord {
+                    offset,
+                    body: Some(Payload {
+                        data: vec![0; rng.random_range(0..100)],
+                        ..Default::default()
+                    }),
+                    producer: Some(client()),
+                };
+                Entry { at, record }
+            })
+            .collect()
+    }
+
+    // A Store may return before its requested wait. Core polls again from the same offset to
+    // avoid making Workflow code schedule another read while the wait is still open.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_gives_one_answer_of_the_store_at_once_or_none_once_its_wait_is_over() {
+        let (mut ends, mut outages, mut early, mut loops, mut again) = ([0; 2], 0, 0, 0, 0);
+        for seed in 0..100 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let entries = entries(&mut rng);
+            let after_offset = match rng.random_range(0..=entries.len()) {
+                0 => vec![],
+                at => entries[at - 1].record.offset.clone(),
+            };
+            let wait = match rng.random_range(0..4) {
+                0 => Duration::ZERO,
+                // Longer than the time in which all Records arrive.
+                1 => Duration::from_secs(2),
+                _ => Duration::from_millis(rng.random_range(1..300)),
+            };
+            let settings = StreamSettings {
+                retry_initial_interval: Duration::from_millis(1),
+                retry_max_interval: Duration::from_millis(5),
+                try_deadline: Duration::from_millis(20),
+                ..Default::default()
+            };
+            let fails = rng.random_bool(0.3);
+            let reading = Arc::new(Mutex::new(Reading::default()));
+            let checked = reading.clone();
+            let fault = move |rng: &mut StdRng, request: &ReadRecordsRequest| {
+                let mut reading = checked.lock();
+                // The Store waits at most the time that the read has left.
+                let left = reading.wait_until.map_or(Duration::MAX, |until| {
+                    until.saturating_duration_since(Instant::now())
+                });
+                let wait = request
+                    .wait
+                    .map_or(Duration::ZERO, |wait| wait.try_into().unwrap());
+                // An empty answer leaves the lower bound unchanged for every retry.
+                let rules = [
+                    request.max_records == reading.max_records,
+                    request.after_offset == reading.after_offset,
+                    wait <= left,
+                ];
+                if let Some(rule) = rules.iter().position(|kept| !kept) {
+                    let violation = format!("seed {seed}: rule {rule} of a request");
+                    reading.violations.push(violation);
+                }
+                let fault = match rng.random_range(0..100) {
+                    0..=4 => Some(Fault::Fails(StreamError::store_unavailable("Down"))),
+                    5..=7 => Some(Fault::Silent),
+                    8 if fails => {
+                        let gone = ReadError::operation(ReadReason::NotFound, "Gone");
+                        Some(Fault::Fails(gone))
+                    }
+                    _ => None,
+                };
+                reading.answers += usize::from(fault.is_none());
+                reading.outages += usize::from(match &fault {
+                    Some(Fault::Fails(error)) => is_outage(error),
+                    Some(Fault::Silent) => true,
+                    None => false,
+                });
+                fault
+            };
+            let ignores_wait = rng.random_bool(0.3);
+            let store = Arc::new(ModelStore::new(Model {
+                ignores_wait,
+                ..Model::new(seed, entries, fault)
+            }));
+            let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
+            let runtimes = StreamRuntimes::new([("mem".to_string(), Arc::new(runtime))])
+                .unwrap()
+                .with_settings(settings)
+                .unwrap();
+            let (tx, mut results) = mpsc::unbounded_channel();
+            let sink = move |_, resolution: StreamResolution| tx.send(resolution).unwrap();
+            let manager = StreamManager::new(runtimes, Handle::current(), sink);
+            let mut run = RunCalls::default();
+            let (mut cursor, mut got) = (after_offset.clone(), vec![]);
+            for call_id in 1.. {
+                let max_records = rng.random_range(1..=10);
+                let max_bytes = rng.random_range(1..2000);
+                let started = Instant::now();
+                {
+                    let mut reading = reading.lock();
+                    reading.after_offset.clone_from(&cursor);
+                    reading.max_records = max_records;
+                    reading.wait_until = started.checked_add(wait);
+                    reading.answers = 0;
+                }
+                let request = ReadRecordsRequest {
+                    stream_id: "s".to_string(),
+                    after_offset: cursor.clone(),
+                    max_records,
+                    max_bytes,
+                    wait: None,
+                };
+                let read = ReadCall {
+                    stream: StreamRef {
+                        id: "s".to_string(),
+                        store: "mem".to_string(),
+                    },
+                    request,
+                    wait,
+                    check: false,
+                    stop_after: Duration::MAX,
+                    stop: None,
+                };
+                let call = Call {
+                    call_id,
+                    seq: call_id as u32,
+                    store: "mem".to_string(),
+                    op: Op::Read(read),
+                };
+                run.dispatch(&manager, "r", vec![call]);
+                let resolution = loop {
+                    let look = Duration::from_millis(rng.random_range(1..40));
+                    tokio::select! {
+                        resolution = results.recv() => break resolution.unwrap(),
+                        () = tokio::time::sleep(look) => {
+                            // A read that waits for its next try reports no outage through its
+                            // run's calls, which is how an append fails its Workflow Task at the
+                            // heartbeat.
+                            assert_eq!(run.outage(), None, "seed {seed}");
+                        }
+                    }
+                };
+                let Outcome::Read(done) = resolution.outcome else {
+                    panic!("seed {seed}: a read gives the result of a read");
+                };
+                let answers = reading.lock().answers;
+                match &done.entry.result {
+                    Some(stream_read_result::Result::Page(_)) => {}
+                    // A read ends with a failure only if its Store can fail a read.
+                    other => {
+                        assert!(fails, "seed {seed}: {other:?}");
+                        ends[0] += 1;
+                        break;
+                    }
+                };
+                // The page is the last answer of the Store. Only a read with a wait polls the Store
+                // again, and it waits at least `MIN_ASK_AGAIN` between two polls.
+                assert!(answers == 1 || !wait.is_zero(), "seed {seed}");
+                let spaced = MIN_ASK_AGAIN * u32::try_from(answers - 1).unwrap();
+                assert!(started.elapsed() >= spaced, "seed {seed}");
+                again += usize::from(answers > 1);
+                let records = done.records;
+                let bytes: usize = records
+                    .iter()
+                    .map(|record| field_len(record.encoded_len()))
+                    .sum();
+                assert!(records.len() <= max_records as usize, "seed {seed}");
+                assert!(
+                    bytes <= max_bytes as usize || records.len() == 1,
+                    "seed {seed}"
+                );
+                if let Some(last) = records.last() {
+                    cursor.clone_from(&last.offset);
+                }
+                let came = !records.is_empty();
+                got.extend(records);
+                let all = store.records_after(&after_offset);
+                assert!(all.starts_with(&got), "seed {seed}");
+                // A page with no Record arrives only when the wait is over, also if the Store
+                // answered earlier.
+                if !came {
+                    assert!(started.elapsed() >= wait, "seed {seed}");
+                    if !ignores_wait {
+                        let came = store.records_came_after(&after_offset);
+                        assert_eq!(got, came, "seed {seed}");
+                    }
+                    ends[1] += 1;
+                    break;
+                }
+                loops += usize::from(call_id > 1);
+            }
+            let violations = [
+                reading.lock().violations.clone(),
+                store.model.lock().violations.clone(),
+            ];
+            assert_eq!(violations.concat(), Vec::<String>::new(), "seed {seed}");
+            early += store.model.lock().answered_early;
+            outages += reading.lock().outages;
+        }
+        // The scripts cover each way that a read ends. They also cover an outage, a Store that
+        // answers before the wait is over, a Stream that needs several reads, and a read that
+        // polls the Store again.
+        let reached = [outages, early, loops, again];
+        assert!(
+            ends.iter().chain(&reached).all(|count| *count > 0),
+            "{ends:?} {reached:?}"
+        );
     }
 }

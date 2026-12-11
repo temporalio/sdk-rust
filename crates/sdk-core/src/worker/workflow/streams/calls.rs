@@ -1,66 +1,134 @@
 //! The Stream calls of one run.
 //!
-//! [`WorkflowStreamState`] holds the state machine of each append, and decides which append to a
-//! Stream starts next, which activation delivers each result, and what each activation's marker
-//! records. It does no I/O. The Worker's [`StreamManager`](super::StreamManager) runs the Store
-//! calls that it requests.
+//! [`WorkflowStreamState`] holds the state machine of each append and the state of each read, and
+//! decides which call starts next, which activation delivers each result, and what each
+//! activation's markers record. It does no I/O. The Worker's
+//! [`StreamManager`](super::StreamManager) runs the Store calls that it requests.
 //!
 //! # Order
 //!
 //! Appends to one Stream go to the Store one at a time, in command order. Each Stream has a queue,
 //! keyed by Store name and Stream id, and only the head of a queue runs. Appends to different
-//! Streams run concurrently.
+//! Streams run concurrently. Reads are in no queue.
 //!
 //! # Activation index
 //!
 //! Replay must deliver each result in the same activation as the original run, or a Workflow that
 //! races two appends could take a different branch. So each marker entry records the index of its
 //! activation. The `activation_order` module defines how the index is counted, and how Stream and
-//! Local Activity results within one activation are ordered.
+//! Local Activity results within one activation are ordered. Reads and appends count their `seq`s
+//! separately, so [`CallKey`] keys a call by both.
 //!
 //! # Replay
 //!
 //! Before the first activation of a Workflow Task, the run looks ahead in History for the task's
 //! markers and passes them to [`WorkflowStreamState::peeked`]. A result whose command Workflow code
 //! hasn't issued yet waits for that command. Once replay is over, every append whose result isn't
-//! in History goes live, in `seq` order.
+//! in History goes live, in `seq` order, and so does every read.
 //!
-//! The live appends of a cached run can't take a result recorded by another attempt or Worker.
-//! They wait for their own Store calls, and only replaying appends take results from History. So
+//! The live calls of a cached run can't take a result recorded by another attempt or Worker.
+//! They wait for their own Store calls, and only replaying calls take results from History. So
 //! when another attempt or Worker completes a Workflow Task of the run and records a Stream marker,
 //! the run is evicted and its replacement replays from History.
+//!
+//! # Reads
+//!
+//! A read asks the Store for one page: the Records after `after_offset`, up to `max_records` of
+//! them and `max_bytes` of their size. A page can hold one Record over `max_bytes`, so that a large
+//! Record still reaches Workflow code. To read on, Workflow code sends the next read from the
+//! offset of the last Record it received. Offsets are bytes the Store picks, and can have gaps.
+//!
+//! A read can wait for a Record, so Workflow code sees a new Record soon after a writer appends it,
+//! without a timer or a new Workflow Task for each look. Such a read can wait a long time, so it
+//! must neither hold its Workflow Task open for the whole wait nor make new Workflow Tasks while
+//! its Stream has nothing new:
+//!
+//! * Read time: The reads of a Workflow Task hold it open only for its read time
+//!   (`StreamRuntimes::with_read_time`), which ends before the task's heartbeat, so a read alone
+//!   never holds a task until its heartbeat. The run needs no timer for it: each read's Store call
+//!   is given the read time that is left, and ends itself when that time is over (see
+//!   `manager::read_page`).
+//! * Cut read: A read that is still waiting for a Record when the read time ends receives a page
+//!   with no Records and `wait_cut` set, so Workflow code has an answer in this task and can carry
+//!   on. It reads again from the same offset if it still wants a Record. The page is the answer of
+//!   the read's Store call, so it takes its turn among the other local results. A read with no
+//!   wait is never cut, because only the Store can say that the Stream has no Record after the
+//!   offset. Its call asks the Store once more instead.
+//! * Check: One Store call with no wait and a short deadline. A read that is still running when
+//!   its Workflow Task is about to complete is replaced by a check, so the completion stops no
+//!   read the Store has Records for. A read that starts after the read time is a check too. A
+//!   check always holds the task open, because it's short.
+//! * Parked read: A read with a wait whose check finds no Record stops until the next Workflow
+//!   Task opens, and asks for none, so a Stream with no new Records costs no Workflow Tasks.
+//! * More Records: A completion asks for a new Workflow Task right away if a read is known to have
+//!   a result for it: a result is waiting, or the result budget held the read back.
+//! * Heartbeat: Once a task's heartbeat fires, no read starts or delivers a live result until the
+//!   next task, so a read result doesn't hold up the completion. A completion with a live read
+//!   then asks for the next task, which finishes the read. So after a heartbeat that goes
+//!   unreported, any live read, even a parked one, costs one extra Workflow Task, which is the
+//!   price of never leaving a read stranded.
+//! * Budgets: One Workflow Task delivers at most `MAX_TASK_RECORD_BYTES` of Records, and a page
+//!   that doesn't fit waits for the next task. Replay reads History's Records in parts of this
+//!   size, so a part has room for a whole task's Records (see `replay`). One Workflow Task also
+//!   delivers at most `MAX_TASK_READ_RESULTS` read results, and a new read past that waits for the
+//!   next task. Without that, Workflow code reading an empty Stream in a loop with no wait would
+//!   receive result after result in one task. A read marker holds at most `MAX_READ_MARKER_BYTES`,
+//!   and results past that wait for the next activation, which records them in a new marker.
+//! * Outage: A Store outage isn't an answer, so Workflow code never receives it as a result. A
+//!   read retries while its Store is down. If the Store is still down when the read time ends, or
+//!   when the read's check runs, the Store call returns the outage, which fails the Workflow Task
+//!   that started the call if that task is still open. Otherwise the read starts again in the
+//!   next task.
+//!
+//! A live result's position among its activation's results is the order it arrived in, as for an
+//! append. A read result that waits past the end of its Workflow Task, such as a page over the
+//! budget, is renumbered when the next task opens, ahead of anything that arrives in that task.
 
 use super::{
-    StreamRuntimes, TaskState, WorkflowTask,
-    manager::{Call, Outcome, StreamResolution},
+    DEFAULT_PAGE_BYTES, DEFAULT_PAGE_RECORDS, MAX_READ_MARKER_BYTES, MarkerReads, StreamRuntimes,
+    TaskState, WorkflowTask,
+    manager::{Call, Op, Outcome, ReadCall, StreamResolution},
     marker::PeekedMarker,
+    read::{ReadDone, read_job},
+    replay::{ReplayError, offset_text, unread_page},
 };
 use crate::worker::workflow::{
-    WFMachinesError, machines::stream_append_state_machine::StreamAppendMachine,
+    WFMachinesError, activation_order::LocalResultSlot,
+    machines::stream_append_state_machine::StreamAppendMachine,
 };
+use futures_util::future::AbortHandle;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
-    fmt,
+    fmt, mem,
+    time::Duration,
 };
 use temporalio_common::protos::coresdk::{
-    external_data::{StreamAppendMarkerData, StreamAppendResult},
+    external_data::{
+        StreamAppendMarkerData, StreamAppendResult, StreamReadMarkerData, StreamReadResult,
+    },
     workflow_activation::workflow_activation_job,
-    workflow_commands::AppendToStream,
+    workflow_commands::{AppendToStream, ReadStream},
 };
 use temporalio_streams::{
-    ids::validate_stream_id,
-    proto::{WorkflowProducer, sdk::StreamRef},
+    AnyReason, ReadError,
+    ids::{validate_offset, validate_stream_id},
+    proto::{
+        ReadRecordsRequest, StreamErrorReason, StreamRecord, WorkflowProducer, sdk::StreamRef,
+    },
 };
 
+/// A read and an append can have the same `seq`, so a call is keyed by both its kind and `seq`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum CallKey {
     Append(u32),
+    Read(u32),
 }
 
 impl fmt::Display for CallKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CallKey::Append(seq) => write!(f, "append {seq}"),
+            CallKey::Read(seq) => write!(f, "read {seq}"),
         }
     }
 }
@@ -72,21 +140,111 @@ pub(in crate::worker::workflow) struct StreamJob {
     pub(in crate::worker::workflow) job: workflow_activation_job::Variant,
 }
 
+/// One `ReadStream` command and the state of its read.
+struct Read {
+    stream: StreamRef,
+    /// Sent by each Store call of the read.
+    request: ReadRecordsRequest,
+    /// How long the command asks the read to wait for a Record.
+    wait: Duration,
+    /// Set once the read had a check in the current Workflow Task. A read whose check found no
+    /// Record doesn't start again in the same task.
+    checked: bool,
+    state: ReadState,
+}
+
+enum ReadState {
+    /// Not yet known whether History has a result for the read.
+    WaitingForHistory,
+    /// A live read with no Store call, which starts when a Workflow Task opens.
+    Waiting,
+    Running(RunningCall),
+    /// The Store answered, and the result is waiting for an activation.
+    Done(ReadDone),
+    /// History has the result, which is waiting for the activation its marker records.
+    Replayed,
+}
+
+/// The running Store call of a live read.
+struct RunningCall {
+    id: u64,
+    /// Set for a check.
+    check: bool,
+    /// The Workflow Task that was open when the call started. An outage fails only that task.
+    task: Option<WorkflowTask>,
+    /// Stops the call. A read stops its call alone when it is replaced by a check and when a
+    /// completion parks it. A stopped run cancels all its calls instead.
+    stop: AbortHandle,
+}
+
+/// A read entry from History, with the Records that replay read again for its page.
+struct HeldRead {
+    entry: StreamReadResult,
+    records: Result<Vec<StreamRecord>, ReplayError>,
+}
+
+/// A result from History whose command Workflow code has issued.
+enum Ready {
+    /// The append's machine holds the result.
+    Append(u32),
+    Read(StreamReadResult, Vec<StreamRecord>),
+}
+
 /// Results from the Stream markers in History that replay hasn't delivered yet.
 #[derive(Default)]
 struct ReplayResults {
     /// Maps `seq` to the recorded result of an append that Workflow code hasn't issued yet.
     unmatched_appends: HashMap<u32, StreamAppendResult>,
-    /// Results whose command Workflow code has issued, as (index of the activation that delivers
-    /// the result, call), so the earliest activation comes first.
-    ready: BTreeSet<(u64, CallKey)>,
+    /// Maps `seq` to the recorded result of a read that Workflow code hasn't issued yet.
+    unmatched_reads: HashMap<u32, HeldRead>,
+    /// Maps (index of the activation that delivers the result, call) to a result whose command
+    /// Workflow code has issued, so the earliest activation comes first.
+    ready: BTreeMap<(u64, CallKey), Ready>,
 }
 
 impl ReplayResults {
     fn has_due_result(&self, activation: u64) -> bool {
         self.ready
-            .first()
-            .is_some_and(|(index, _)| *index <= activation)
+            .first_key_value()
+            .is_some_and(|((index, _), _)| *index <= activation)
+    }
+
+    /// Gives a replayed read the result History has for it. Fails as nondeterministic if History
+    /// has another Stream, Store or offset for the read, and with the replay's error if it couldn't
+    /// read the entry's Records.
+    fn match_read(&mut self, seq: u32, read: &mut Read) -> Result<(), WFMachinesError> {
+        let Some(held) = self.unmatched_reads.remove(&seq) else {
+            return Ok(());
+        };
+        let entry = &held.entry;
+        if read.stream.id != entry.stream_id || read.stream.store != entry.store {
+            return Err(WFMachinesError::Nondeterminism(format!(
+                "Stream read {seq} is for Stream `{}` in Store `{}`, and History has it for \
+                 Stream `{}` in Store `{}`",
+                read.stream.id, read.stream.store, entry.stream_id, entry.store
+            )));
+        }
+        let after_offset = &read.request.after_offset;
+        if entry.after_offset != *after_offset {
+            return Err(WFMachinesError::Nondeterminism(format!(
+                "Stream read {seq} reads the Records after {}, and History has them after {}",
+                offset_text(after_offset),
+                offset_text(&entry.after_offset)
+            )));
+        }
+        // Changed Workflow code can't cause this. Only a cached run that another attempt or
+        // Worker overtook has a live call for the read, so fail the Workflow Task and let the run
+        // replay.
+        if !matches!(read.state, ReadState::WaitingForHistory) {
+            return Err(WFMachinesError::Fatal(format!(
+                "History has a result of Stream read {seq}, which isn't waiting for one"
+            )));
+        }
+        let records = held.records?;
+        read.state = ReadState::Replayed;
+        let at = (held.entry.activation_index, CallKey::Read(seq));
+        self.ready.insert(at, Ready::Read(held.entry, records));
+        Ok(())
     }
 }
 
@@ -104,16 +262,32 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     history_task: Option<WorkflowTask>,
     /// Maps `seq` to its append, until Workflow code receives its result.
     appends: BTreeMap<u32, StreamAppendMachine>,
+    /// Maps `seq` to its read, until Workflow code receives the result.
+    reads: HashMap<u32, Read>,
     /// Maps (Store name, Stream id) to the live appends to that Stream, in command order. Only the
     /// head of a queue runs.
     queues: HashMap<(String, String), VecDeque<CallKey>>,
     /// The `seq` of the last append command. A new append's `seq` must be greater.
     last_append: u32,
-    /// Live calls whose result is waiting for an activation.
-    done: BTreeSet<CallKey>,
+    /// The `seq` of the last read command. A new read's `seq` must be greater.
+    last_read: u32,
+    /// The Record bytes delivered to Workflow code in the current Workflow Task.
+    task_record_bytes: usize,
+    /// The read results delivered to Workflow code in the current Workflow Task.
+    task_read_results: usize,
+    /// Set if the current Workflow Task completes with a command for the server. A page with
+    /// Records from a check then waits for the next task, so the command goes out right away.
+    hold_checks: bool,
+    /// The reads whose page is waiting for the next Workflow Task.
+    held_pages: BTreeSet<u32>,
+    /// Maps each live call whose result is waiting for an activation to the result's position
+    /// among the Local Activity resolutions and Stream results of that activation.
+    done: BTreeMap<CallKey, u32>,
     replay: ReplayResults,
-    /// Results of the current activation, for its marker.
+    /// Append results of the current activation, for its marker.
     marker: StreamAppendMarkerData,
+    /// Read results of the current activation, for its marker.
+    read_marker: StreamReadMarkerData,
     /// True once the current Workflow Task has a Stream marker.
     marked: bool,
     /// Calls to start, until the run hands them to the manager.
@@ -140,11 +314,18 @@ impl WorkflowStreamState {
             task: TaskState::NoTask,
             history_task: None,
             appends: BTreeMap::new(),
+            reads: HashMap::new(),
             queues: HashMap::new(),
             last_append: 0,
-            done: BTreeSet::new(),
+            last_read: 0,
+            task_record_bytes: 0,
+            task_read_results: 0,
+            hold_checks: false,
+            held_pages: BTreeSet::new(),
+            done: BTreeMap::new(),
             replay: ReplayResults::default(),
             marker: StreamAppendMarkerData::default(),
+            read_marker: StreamReadMarkerData::default(),
             marked: false,
             calls: vec![],
         }
@@ -153,9 +334,39 @@ impl WorkflowStreamState {
     pub(crate) fn set_task(&mut self, state: TaskState) {
         if state == TaskState::NoTask {
             self.marked = false;
+            self.task_record_bytes = 0;
+            self.task_read_results = 0;
+        }
+        if !matches!(state, TaskState::Completing(_)) {
+            self.hold_checks = false;
+        }
+        if state.is_open() {
+            self.held_pages.clear();
+            for read in self.reads.values_mut() {
+                read.checked = false;
+            }
+            // Results still waiting arrived before anything in the new task, so they go first,
+            // keeping their order.
+            let mut waiting: Vec<(u32, CallKey)> = self
+                .done
+                .iter()
+                .map(|(&call, &position)| (position, call))
+                .collect();
+            waiting.sort_unstable();
+            for (position, (_, call)) in (0..).zip(waiting) {
+                self.done.insert(call, position);
+            }
         }
         self.task = state;
         self.start_heads();
+    }
+
+    /// Moves an open task to [`TaskState::Completing`]. A heartbeat can fire after the task's
+    /// completion went out, and then there's no task to close.
+    pub(crate) fn complete_task(&mut self) {
+        if let TaskState::Open(task) = self.task {
+            self.set_task(TaskState::Completing(task));
+        }
     }
 
     /// Sets the Workflow Task whose activations come next, from its started event in History.
@@ -179,21 +390,9 @@ impl WorkflowStreamState {
             stream,
             bodies,
         } = command;
-        // A repeated seq would give two appends one request id, and a Store would treat the
-        // second as a resend of the first.
-        if seq <= self.last_append {
-            return Err(WFMachinesError::Fatal(format!(
-                "Stream append has seq {seq}, and it must be greater than {}",
-                self.last_append
-            )));
-        }
-        self.last_append = seq;
+        next_seq("append", seq, &mut self.last_append)?;
         let call = CallKey::Append(seq);
-        let stream =
-            stream.ok_or_else(|| WFMachinesError::Fatal(format!("Stream {call} has no Stream")))?;
-        validate_stream_id(&stream.id).map_err(|error| {
-            WFMachinesError::Fatal(format!("Stream {call} is invalid: {}", error.message))
-        })?;
+        let stream = valid_stream(call, stream)?;
         let recorded = self.replay.unmatched_appends.remove(&seq);
         let append = if recorded.is_some() || held {
             let origin = self.history_task.ok_or_else(|| {
@@ -203,7 +402,7 @@ impl WorkflowStreamState {
             // Lookahead found the result before Workflow code issued the command.
             if let Some(entry) = recorded {
                 let index = append.peek(entry)?;
-                self.replay.ready.insert((index, call));
+                self.replay.ready.insert((index, call), Ready::Append(seq));
             }
             append
         } else {
@@ -224,32 +423,154 @@ impl WorkflowStreamState {
         Ok(())
     }
 
-    /// Applies a Store call's result, at position `sub_index` among its activation's results, and
-    /// starts the next append to the same Stream. Returns false if no append is waiting for the
-    /// result.
-    pub(crate) fn resolve(&mut self, resolution: StreamResolution, sub_index: u32) -> bool {
+    /// Handles a new `ReadStream` command. A `held` read can't start a Store call, as for
+    /// [`Self::append`].
+    pub(crate) fn read(&mut self, command: ReadStream, held: bool) -> Result<(), WFMachinesError> {
+        if self.stopped {
+            return Ok(());
+        }
+        let ReadStream {
+            seq,
+            stream,
+            after_offset,
+            wait,
+            max_records,
+            max_bytes,
+        } = command;
+        next_seq("read", seq, &mut self.last_read)?;
+        let call = CallKey::Read(seq);
+        let held = held || self.replay.unmatched_reads.contains_key(&seq);
+        let stream = valid_stream(call, stream)?;
+        if !held {
+            self.runtimes.check_store(&stream)?;
+        }
+        let invalid = |message: String| {
+            WFMachinesError::Fatal(format!("Stream {call} is invalid: {message}"))
+        };
+        validate_offset(&after_offset, "The offset", AnyReason::InvalidArgument)
+            .map_err(|error| invalid(error.message))?;
+        let maximums = [
+            ("max_records", i64::from(max_records)),
+            ("max_bytes", max_bytes),
+        ];
+        if let Some((field, max)) = maximums.into_iter().find(|(_, max)| *max < 0) {
+            return Err(invalid(format!(
+                "The `{field}` of the read is {max}, which is negative"
+            )));
+        }
+        let wait = wait.map(Duration::try_from).transpose();
+        let wait = wait.map_err(|_| invalid("The wait of the read is negative".to_string()))?;
+        let wait = wait.unwrap_or_default();
+        // A page must fit a task that has delivered no Records yet.
+        let room = self.runtimes.read_bounds.max_task_record_bytes;
+        let max_bytes = match max_bytes {
+            0 => DEFAULT_PAGE_BYTES,
+            max => max,
+        };
+        let request = ReadRecordsRequest {
+            stream_id: stream.id.clone(),
+            after_offset,
+            max_records: match max_records {
+                0 => DEFAULT_PAGE_RECORDS,
+                max => max,
+            },
+            max_bytes: max_bytes.min(i64::try_from(room).unwrap_or(i64::MAX)),
+            wait: None,
+        };
+        let mut read = Read {
+            stream,
+            request,
+            wait,
+            checked: false,
+            state: if held {
+                ReadState::WaitingForHistory
+            } else {
+                ReadState::Waiting
+            },
+        };
+        self.replay.match_read(seq, &mut read)?;
+        self.reads.insert(seq, read);
+        self.run_read(seq);
+        Ok(())
+    }
+
+    /// Applies a Store call's result, at position `sub_index` among its activation's results. For
+    /// an append, starts the next append to the same Stream. Returns false if no call is waiting
+    /// for the result.
+    ///
+    /// A Store outage isn't an answer to a read. A call that returns one fails the Workflow Task
+    /// that started it, if that task is still open. Otherwise the read starts again when a task
+    /// opens. So does a read whose check finds no Record, if the read has a wait.
+    pub(crate) fn resolve(
+        &mut self,
+        resolution: StreamResolution,
+        sub_index: u32,
+    ) -> Result<bool, WFMachinesError> {
         let StreamResolution {
             call_id,
             seq,
-            outcome: Outcome::Append(result),
+            outcome,
         } = resolution;
-        let Some(append) = self.appends.get_mut(&seq) else {
-            return false;
-        };
-        if !append.resolve(call_id, result, sub_index) {
-            return false;
-        }
-        let queue = key(append.stream());
-        self.done.insert(CallKey::Append(seq));
-        // Only the head of a queue runs, so this append is the head.
-        if let Some(calls) = self.queues.get_mut(&queue) {
-            calls.pop_front();
-            if calls.is_empty() {
-                self.queues.remove(&queue);
+        let result = match outcome {
+            Outcome::Append(result) => {
+                let Some(append) = self.appends.get_mut(&seq) else {
+                    return Ok(false);
+                };
+                if !append.resolve(call_id, result) {
+                    return Ok(false);
+                }
+                let queue = key(append.stream());
+                self.done.insert(CallKey::Append(seq), sub_index);
+                // Only the head of a queue runs, so this append is the head.
+                if let Some(calls) = self.queues.get_mut(&queue) {
+                    calls.pop_front();
+                    if calls.is_empty() {
+                        self.queues.remove(&queue);
+                    }
+                }
+                self.start_head(&queue);
+                return Ok(true);
             }
+            Outcome::Read(result) => result,
+        };
+        let Some(read) = self.reads.get_mut(&seq) else {
+            return Ok(false);
+        };
+        let ReadState::Running(RunningCall {
+            id, check, task, ..
+        }) = read.state
+        else {
+            return Ok(false);
+        };
+        if id != call_id {
+            return Ok(false);
         }
-        self.start_head(&queue);
-        true
+        let outage = result
+            .failure()
+            .filter(|failure| failure.reason == StreamErrorReason::StoreUnavailable.as_str_name());
+        if let Some(failure) = outage {
+            if self.task.is_open() && self.task.task() == task {
+                let error = ReadError::store_unavailable(failure.message.clone());
+                return Err(WFMachinesError::Stream(format!(
+                    "StreamStoreUnavailable: read of Stream \"{}\" on Store \"{}\": {error}",
+                    read.stream.id, read.stream.store
+                )));
+            }
+            read.state = ReadState::Waiting;
+            self.run_read(seq);
+            return Ok(true);
+        }
+        if check && result.is_empty_page() && !read.wait.is_zero() {
+            read.state = ReadState::Waiting;
+            self.run_read(seq);
+            return Ok(true);
+        }
+        if check && self.hold_checks && !result.records.is_empty() {
+            self.held_pages.insert(seq);
+        }
+        read.state = ReadState::Done(result);
+        self.done.insert(CallKey::Read(seq), sub_index);
+        Ok(true)
     }
 
     /// The number of live results waiting for the next activation.
@@ -262,7 +583,7 @@ impl WorkflowStreamState {
         // A stopped run delivers no result, not even one from History.
         !self.stopped
             && (self.replay.has_due_result(activation)
-                || (self.task.is_open() && !self.done.is_empty()))
+                || (self.task.task().is_some() && !self.deliverable().is_empty()))
     }
 
     /// Takes the Stream results for the activation with index `activation`. The caller queues each
@@ -274,42 +595,99 @@ impl WorkflowStreamState {
         }
         let mut jobs = vec![];
         while self.replay.has_due_result(activation)
-            && let Some((index, CallKey::Append(seq))) = self.replay.ready.pop_first()
+            && let Some(((index, _), ready)) = self.replay.ready.pop_first()
         {
-            jobs.push(self.deliver_append(seq, index));
+            jobs.push(match ready {
+                Ready::Append(seq) => self.deliver_append(seq, index, 0),
+                Ready::Read(entry, records) => {
+                    self.reads.remove(&entry.seq);
+                    let job = StreamJob {
+                        sub_index: entry.activation_sub_index,
+                        job: read_job(&entry, records).into(),
+                    };
+                    // Replay sends the recorded entry unchanged, so the marker command equals the
+                    // marker in History.
+                    self.read_marker.reads.push(entry);
+                    self.marked = true;
+                    job
+                }
+            });
         }
-        if self.task.is_open() {
-            // Core doesn't limit the size of this marker. Each result has a bounded size, and one
-            // activation delivers only a few results per Stream. A marker over the namespace's
-            // payload size limit fails the Workflow Task when Core sends the completion.
-            while let Some(CallKey::Append(seq)) = self.done.pop_first() {
-                jobs.push(self.deliver_append(seq, activation));
+        if self.task.task().is_some() {
+            // `deliverable` keeps each read marker under its size limit, but Core doesn't limit the
+            // size of the append marker. Each append result has a bounded size, and one activation
+            // delivers only a few results per Stream. A marker over the namespace's payload size
+            // limit fails the Workflow Task when Core sends the completion.
+            for (call, sub_index) in self.deliverable() {
+                self.done.remove(&call);
+                jobs.push(match call {
+                    CallKey::Append(seq) => self.deliver_append(seq, activation, sub_index),
+                    CallKey::Read(seq) => self.deliver_read(seq, activation, sub_index),
+                });
             }
         }
         jobs
     }
 
-    /// Takes a marker found during History lookahead. Each result goes to its append, or waits
-    /// for the command if Workflow code hasn't issued it yet.
-    pub(crate) fn peeked(&mut self, marker: PeekedMarker) -> Result<(), WFMachinesError> {
-        let PeekedMarker::Append(data) = marker;
-        for append in data.appends {
-            let seq = append.seq;
-            if let Some(machine) = self.appends.get_mut(&seq) {
-                let index = machine.peek(append)?;
-                self.replay.ready.insert((index, CallKey::Append(seq)));
-            } else if self.replay.unmatched_appends.insert(seq, append).is_some() {
-                return Err(WFMachinesError::Fatal(format!(
-                    "History has two results of Stream append {seq}"
-                )));
+    /// Takes a marker found during History lookahead. Each result goes to its call, or waits for
+    /// the command if Workflow code hasn't issued it yet. `records` holds the Records replay read
+    /// for each entry of a read marker, by the entry's index.
+    pub(crate) fn peeked(
+        &mut self,
+        marker: PeekedMarker,
+        mut records: MarkerReads,
+    ) -> Result<(), WFMachinesError> {
+        match marker {
+            PeekedMarker::Append(data) => {
+                for append in data.appends {
+                    let seq = append.seq;
+                    if let Some(machine) = self.appends.get_mut(&seq) {
+                        let index = machine.peek(append)?;
+                        let at = (index, CallKey::Append(seq));
+                        self.replay.ready.insert(at, Ready::Append(seq));
+                    } else if self.replay.unmatched_appends.insert(seq, append).is_some() {
+                        return Err(WFMachinesError::Fatal(format!(
+                            "History has two results of Stream append {seq}"
+                        )));
+                    }
+                }
+            }
+            PeekedMarker::Read(data) => {
+                for (index, entry) in data.reads.into_iter().enumerate() {
+                    let seq = entry.seq;
+                    let records = if unread_page(&entry).is_some() {
+                        records
+                            .get_mut(index)
+                            .and_then(Option::take)
+                            .unwrap_or_else(|| {
+                                Err(ReplayError::Unavailable(format!(
+                                    "Replay read no Records of Stream read {seq}"
+                                )))
+                            })
+                    } else {
+                        Ok(vec![])
+                    };
+                    let held = HeldRead { entry, records };
+                    if self.replay.unmatched_reads.insert(seq, held).is_some() {
+                        return Err(WFMachinesError::Fatal(format!(
+                            "History has two results of Stream read {seq}"
+                        )));
+                    }
+                    if let Some(read) = self.reads.get_mut(&seq) {
+                        self.replay.match_read(seq, read)?;
+                    }
+                }
             }
         }
         Ok(())
     }
 
-    /// Once replay is over, makes every append whose result isn't in History live. An append that
-    /// started in an earlier Workflow Task keeps that task as its origin.
+    /// Once replay is over, makes every append whose result isn't in History live, and every read.
+    /// An append that started in an earlier Workflow Task keeps that task as its origin.
     pub(crate) fn start_unrecorded_operations(&mut self) -> Result<(), WFMachinesError> {
+        if self.stopped {
+            return Ok(());
+        }
         // Appends to one Stream must enter its queue in command order, and `appends` iterates in
         // `seq` order.
         for (&seq, append) in &mut self.appends {
@@ -320,77 +698,309 @@ impl WorkflowStreamState {
                     .push_back(CallKey::Append(seq));
             }
         }
+        let mut waiting: Vec<_> = self
+            .reads
+            .iter_mut()
+            .filter(|(_, read)| matches!(read.state, ReadState::WaitingForHistory))
+            .collect();
+        // The first read without a runtime fails the task, so it's the same one each time.
+        waiting.sort_unstable_by_key(|(seq, _)| **seq);
+        for (_, read) in waiting {
+            self.runtimes.check_store(&read.stream)?;
+            read.state = ReadState::Waiting;
+        }
         self.start_heads();
         Ok(())
     }
 
-    /// Drops every append whose result Workflow code hasn't received. The run then cancels its
-    /// Store calls.
+    /// Drops every read and every append whose result Workflow code hasn't received. The run then
+    /// cancels its Store calls.
     pub(crate) fn stop(&mut self) {
         self.calls.clear();
         self.appends.clear();
         self.stopped = true;
+        self.reads.clear();
         self.queues.clear();
         self.done.clear();
     }
 
-    /// Whether Workflow code is still waiting for an append result, so the run needs another
-    /// Workflow Task.
+    /// Whether the run needs another Workflow Task right away: Workflow code is still waiting for
+    /// an append result, or a read needs one (see [`Self::reads_need_next_task`]).
     pub(crate) fn needs_next_task(&self) -> bool {
-        !self.appends.is_empty()
+        !self.appends.is_empty() || self.reads_need_next_task()
+    }
+
+    /// Whether a read needs another Workflow Task right away. That's when a read is known to have a
+    /// result for it (see [`Self::knows_more`]), and when the task is completing with a live read:
+    /// after a heartbeat no read starts, delivers its result or is replaced by a check, so only
+    /// the next task can finish it.
+    pub(crate) fn reads_need_next_task(&self) -> bool {
+        let completing = matches!(self.task, TaskState::Completing(_));
+        self.reads.values().any(|read| {
+            self.knows_more(read)
+                || (completing
+                    && !matches!(
+                        read.state,
+                        ReadState::WaitingForHistory | ReadState::Replayed
+                    ))
+        })
+    }
+
+    /// Whether `read` is known to have a result for the next Workflow Task: its result is waiting,
+    /// or the result budget is holding it back.
+    fn knows_more(&self, read: &Read) -> bool {
+        matches!(read.state, ReadState::Done(_)) || self.budget_holds(read)
+    }
+
+    /// Whether `read` is waiting only because the current Workflow Task delivered as many read
+    /// results as it can. A read whose check found no Record is waiting for a Record instead. The
+    /// next task counts from zero, so such a read asks for one new task at most.
+    fn budget_holds(&self, read: &Read) -> bool {
+        matches!(read.state, ReadState::Waiting)
+            && !read.checked
+            && self.task_read_results >= self.runtimes.read_bounds.max_task_read_results
+    }
+
+    /// Stops each live read with no result for the next Workflow Task, before the current task
+    /// completes without asking for one. The read starts again when the next task opens, so a
+    /// read of a Stream with no new Records asks the server for no task.
+    pub(crate) fn stop_idle_reads(&mut self) {
+        let idle: Vec<u32> = self
+            .reads
+            .iter()
+            .filter(|(_, read)| {
+                !self.knows_more(read)
+                    && !matches!(
+                        read.state,
+                        ReadState::WaitingForHistory | ReadState::Replayed
+                    )
+            })
+            .map(|(seq, _)| *seq)
+            .collect();
+        for seq in idle {
+            let read = self.reads.get_mut(&seq).expect("The read was just listed");
+            if let ReadState::Running(call) = &read.state {
+                stop_call(&mut self.calls, call);
+            }
+            read.state = ReadState::Waiting;
+        }
+    }
+
+    /// Records, if `hold`, that the current Workflow Task completes with a command for the
+    /// server. Records from a check then wait for the next task, so the command goes out right
+    /// away.
+    pub(crate) fn hold_check_pages(&mut self, hold: bool) {
+        self.hold_checks |= hold;
+    }
+
+    /// Readies the live reads for a completion of the current Workflow Task. A read with no answer
+    /// in this task is replaced by a check, so the completion stops no read the Store has Records
+    /// for, and asks for no new task while a Store is down: a check that hits an outage fails the
+    /// task.
+    pub(crate) fn check_open_reads(&mut self) {
+        if !self.task.is_open() {
+            return;
+        }
+        let mut stopped: Vec<u32> = self
+            .reads
+            .iter()
+            .filter(|(_, read)| matches!(&read.state, ReadState::Running(call) if !call.check))
+            .filter(|(_, read)| !read.checked)
+            .map(|(seq, _)| *seq)
+            .collect();
+        stopped.sort_unstable();
+        for seq in stopped {
+            let read = self.reads.get_mut(&seq).expect("The read was just listed");
+            if let ReadState::Running(call) = &read.state {
+                stop_call(&mut self.calls, call);
+            }
+            read.state = ReadState::Waiting;
+            self.start_read(seq, true);
+        }
     }
 
     /// The number of live calls holding the Workflow Task open, as a running Local Activity does.
-    pub(crate) fn outstanding(&self) -> usize {
-        self.appends
+    /// A read holds it only while the task has no command or message for the server, and its call
+    /// ends with the read time. A check always holds it, so a command waits for one check at
+    /// most. A page waiting for the next task holds nothing.
+    pub(crate) fn outstanding(&self, has_work_for_server: bool) -> usize {
+        let appends = self
+            .appends
             .values()
             .filter(|append| append.holds_task())
-            .count()
+            .count();
+        let reads = self
+            .reads
+            .values()
+            .filter(|read| match read.state {
+                ReadState::Running(ref call) => call.check || !has_work_for_server,
+                _ => false,
+            })
+            .count();
+        appends + reads
     }
 
     /// The index of the first activation with a result from History to deliver.
     pub(crate) fn next_ready_activation(&self) -> Option<u64> {
-        self.replay.ready.first().map(|(at, _)| *at)
+        self.replay.ready.keys().next().map(|(at, _)| *at)
     }
 
-    /// Takes the marker for the live results delivered by the last [`Self::take_jobs`], if any.
-    pub(crate) fn take_marker(&mut self) -> Option<StreamAppendMarkerData> {
-        (!self.marker.appends.is_empty()).then(|| std::mem::take(&mut self.marker))
+    /// Takes the markers for the results the last [`Self::take_jobs`] delivered: one for its append
+    /// results, then one for its read results, each only if it delivered any.
+    pub(crate) fn take_markers(&mut self) -> impl Iterator<Item = PeekedMarker> + use<> {
+        let appends = (!self.marker.appends.is_empty())
+            .then(|| PeekedMarker::Append(mem::take(&mut self.marker)));
+        let reads = (!self.read_marker.reads.is_empty())
+            .then(|| PeekedMarker::Read(mem::take(&mut self.read_marker)));
+        appends.into_iter().chain(reads)
     }
 
-    /// Returns the marker with no results that a Workflow Task completion needs while a live
-    /// append is unfinished and the task has no Stream marker yet. The marker gives the completion
-    /// an event. With chunking on, replay can merge a completion that has no event into the next
-    /// Workflow Task, and would then deliver one of that task's results one activation early.
-    pub(crate) fn take_completion_marker(&mut self) -> Option<PeekedMarker> {
-        let unfinished = !self.done.is_empty() || self.outstanding() > 0;
-        (unfinished && !self.marked).then(|| PeekedMarker::Append(Default::default()))
+    /// Returns the marker with no results that a Workflow Task completion needs when the task has
+    /// no Stream marker yet. The marker gives the completion an event. With chunking on, replay can
+    /// merge a completion that has no event into the next Workflow Task. A completion needs one in
+    /// two cases:
+    ///
+    /// * An append is unfinished: The merge would deliver one of the next task's results one
+    ///   activation early.
+    /// * Workflow code is waiting for a read and the completion is `forced` and has no event of its
+    ///   own, with chunking on: The merge would count the next task's activations from the wrong
+    ///   start. A read rarely holds a task open, so an unforced completion doesn't record one, or a
+    ///   parked read would add an event to every Workflow Task.
+    pub(crate) fn take_completion_marker(
+        &mut self,
+        forced: bool,
+        has_command_event: bool,
+        chunking_disabled: bool,
+    ) -> Option<PeekedMarker> {
+        if self.marked {
+            return None;
+        }
+        let appends_unfinished = self
+            .done
+            .keys()
+            .any(|call| matches!(call, CallKey::Append(_)))
+            || self.appends.values().any(StreamAppendMachine::holds_task);
+        let marker = if appends_unfinished {
+            PeekedMarker::Append(StreamAppendMarkerData::default())
+        } else if forced && !has_command_event && !chunking_disabled && !self.reads.is_empty() {
+            PeekedMarker::Read(StreamReadMarkerData::default())
+        } else {
+            return None;
+        };
+        self.marked = true;
+        Some(marker)
     }
 
     pub(crate) fn is_stopped(&self) -> bool {
         self.stopped
     }
 
-    pub(crate) fn take_calls(&mut self) -> Vec<Call> {
-        std::mem::take(&mut self.calls)
+    /// Takes the calls to start. `read_time_left` is the read time the Workflow Task has left, and
+    /// a read's call ends after it. With no read time left, a read runs as a check.
+    pub(crate) fn take_calls(&mut self, read_time_left: Duration) -> Vec<Call> {
+        for call in &mut self.calls {
+            let (Op::Read(read_call), Some(read)) = (&mut call.op, self.reads.get_mut(&call.seq))
+            else {
+                continue;
+            };
+            if read_time_left.is_zero()
+                && let ReadState::Running(running) = &mut read.state
+            {
+                (read_call.check, running.check, read.checked) = (true, true, true);
+            }
+            read_call.stop_after = read_time_left;
+        }
+        mem::take(&mut self.calls)
     }
 
-    fn deliver_append(&mut self, seq: u32, index: u64) -> StreamJob {
-        let append = self
-            .appends
-            .remove(&seq)
-            .expect("A ready append has a machine");
-        let (job, sub_index, entry) = append.deliver(index);
-        self.marker.appends.push(entry);
-        self.marked = true;
-        StreamJob {
-            sub_index,
-            job: job.into(),
+    /// The live results the next activation delivers, with their positions. Appends always fit.
+    /// Reads are only delivered while the task is open, and fit in arrival order until the first
+    /// one over the Record budget, the read result budget or [`MAX_READ_MARKER_BYTES`]. The rest
+    /// wait: for the next activation if only the marker is full, and for the next Workflow Task
+    /// otherwise.
+    fn deliverable(&self) -> Vec<(CallKey, u32)> {
+        let mut waiting: Vec<(u32, CallKey)> = self
+            .done
+            .iter()
+            .map(|(&call, &position)| (position, call))
+            .collect();
+        waiting.sort_unstable();
+        let mut bytes = self.task_record_bytes;
+        let mut results = self.task_read_results;
+        let mut marker_bytes = 0;
+        let mut full = !self.task.is_open();
+        let mut deliverable = vec![];
+        for (position, call) in waiting {
+            if let CallKey::Read(seq) = call {
+                let (page, entry) = match self.reads.get(&seq).map(|read| &read.state) {
+                    Some(ReadState::Done(done)) => (done.bytes, done.marker_bytes),
+                    _ => (0, 0),
+                };
+                let max = self.runtimes.read_bounds.max_task_record_bytes;
+                // A task that has delivered no Records yet takes a page of any size the manager
+                // accepted.
+                let fits = page == 0 || bytes == 0 || (bytes <= max && page <= max - bytes);
+                full |= self.held_pages.contains(&seq)
+                    || !fits
+                    || results >= self.runtimes.read_bounds.max_task_read_results
+                    || marker_bytes + entry > MAX_READ_MARKER_BYTES;
+                if full {
+                    continue;
+                }
+                bytes += page;
+                results += 1;
+                marker_bytes += entry;
+            }
+            deliverable.push((call, position));
         }
+        // Markers list their results by `seq`.
+        deliverable.sort_unstable();
+        deliverable
+    }
+
+    fn run_read(&mut self, seq: u32) {
+        if !self.task.is_open() {
+            return;
+        }
+        let Some(read) = self.reads.get(&seq) else {
+            return;
+        };
+        if !matches!(read.state, ReadState::Waiting) || read.checked || self.budget_holds(read) {
+            return;
+        }
+        self.start_read(seq, false);
+    }
+
+    fn start_read(&mut self, seq: u32, check: bool) {
+        let read = self.reads.get_mut(&seq).expect("The caller found the read");
+        let call_id = Call::next_id();
+        let (stop, registration) = AbortHandle::new_pair();
+        read.state = ReadState::Running(RunningCall {
+            id: call_id,
+            check,
+            task: self.task.task(),
+            stop,
+        });
+        read.checked |= check;
+        let call = Call {
+            call_id,
+            seq,
+            store: read.stream.store.clone(),
+            op: Op::Read(ReadCall {
+                stream: read.stream.clone(),
+                request: read.request.clone(),
+                wait: read.wait,
+                check,
+                // Set when the run takes the call.
+                stop_after: Duration::MAX,
+                stop: Some(registration),
+            }),
+        };
+        self.calls.push(call);
     }
 
     fn start_heads(&mut self) {
-        if !self.task.is_open() {
+        if self.task.task().is_none() {
             return;
         }
         let heads: Vec<CallKey> = self
@@ -401,10 +1011,15 @@ impl WorkflowStreamState {
         for call in heads {
             self.start(call);
         }
+        let mut reads: Vec<u32> = self.reads.keys().copied().collect();
+        reads.sort_unstable();
+        for seq in reads {
+            self.run_read(seq);
+        }
     }
 
     fn start_head(&mut self, queue: &(String, String)) {
-        if !self.task.is_open() {
+        if self.task.task().is_none() {
             return;
         }
         if let Some(&call) = self.queues.get(queue).and_then(VecDeque::front) {
@@ -413,17 +1028,427 @@ impl WorkflowStreamState {
     }
 
     fn start(&mut self, call: CallKey) {
-        let CallKey::Append(seq) = call;
-        if let Some(call) = self
-            .appends
-            .get_mut(&seq)
-            .and_then(|append| append.start(&self.producer))
+        if let CallKey::Append(seq) = call
+            && let Some(call) = self
+                .appends
+                .get_mut(&seq)
+                .and_then(|append| append.start(&self.producer))
         {
             self.calls.push(call);
         }
     }
+
+    fn deliver_append(&mut self, seq: u32, index: u64, sub_index: u32) -> StreamJob {
+        let append = self
+            .appends
+            .remove(&seq)
+            .expect("A ready append has a machine");
+        let slot = LocalResultSlot {
+            activation_index: index,
+            sub_index,
+        };
+        let (job, sub_index, entry) = append.deliver(slot);
+        self.marker.appends.push(entry);
+        self.marked = true;
+        StreamJob {
+            sub_index,
+            job: job.into(),
+        }
+    }
+
+    fn deliver_read(&mut self, seq: u32, index: u64, sub_index: u32) -> StreamJob {
+        let read = self.reads.remove(&seq).expect("A done read is present");
+        let ReadState::Done(done) = read.state else {
+            unreachable!("A deliverable read is done");
+        };
+        let entry = StreamReadResult {
+            activation_index: index,
+            activation_sub_index: sub_index,
+            ..done.entry
+        };
+        self.task_record_bytes += done.bytes;
+        self.task_read_results += 1;
+        let job = read_job(&entry, done.records).into();
+        self.read_marker.reads.push(entry);
+        self.marked = true;
+        StreamJob { sub_index, job }
+    }
+}
+
+/// Checks that `seq` is above the last one of its kind. A repeated `seq` would give two appends
+/// one request id, and a Store would treat the second as a resend of the first.
+fn next_seq(kind: &str, seq: u32, last: &mut u32) -> Result<(), WFMachinesError> {
+    if seq <= *last {
+        return Err(WFMachinesError::Fatal(format!(
+            "Stream {kind} has seq {seq}, and it must be greater than {last}"
+        )));
+    }
+    *last = seq;
+    Ok(())
+}
+
+fn valid_stream(call: CallKey, stream: Option<StreamRef>) -> Result<StreamRef, WFMachinesError> {
+    let stream =
+        stream.ok_or_else(|| WFMachinesError::Fatal(format!("Stream {call} has no Stream")))?;
+    validate_stream_id(&stream.id).map_err(|error| {
+        WFMachinesError::Fatal(format!("Stream {call} is invalid: {}", error.message))
+    })?;
+    Ok(stream)
+}
+
+/// Stops the Store call of a read. A call not yet handed to the run's Store calls never starts.
+fn stop_call(calls: &mut Vec<Call>, call: &RunningCall) {
+    calls.retain(|queued| queued.call_id != call.id);
+    call.stop.abort();
 }
 
 fn key(stream: &StreamRef) -> (String, String) {
     (stream.store.clone(), stream.id.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::manager::recorded, *};
+    use crate::test_help::stream_store::MemoryStore;
+    use std::{cell::RefCell, iter, sync::Arc};
+    use temporalio_common::protos::{
+        coresdk::{
+            external_data::{StreamFailure, stream_read_result},
+            workflow_activation::{
+                ResolveStreamRead, resolve_stream_read, workflow_activation_job::Variant,
+            },
+        },
+        temporal::api::common::v1::Payload,
+    };
+    use temporalio_streams::{
+        AnyError, StreamRuntime, proto::WorkflowTaskAttempt, record::StoreLimits,
+    };
+
+    /// The calls of a new run with a runtime for the Store `mem`, in the Workflow Task that started
+    /// at event `task`.
+    fn calls(task: i64) -> WorkflowStreamState {
+        let runtime = StreamRuntime::new(Arc::new(MemoryStore::default()), StoreLimits::default());
+        let runtimes = StreamRuntimes::new([("mem".to_string(), Arc::new(runtime))]).unwrap();
+        let mut calls = WorkflowStreamState::new("n", "w", "r", runtimes);
+        calls.set_task(TaskState::Open(task_attempt(task)));
+        calls
+    }
+
+    fn next_task(calls: &mut WorkflowStreamState, task: i64) {
+        calls.set_task(TaskState::NoTask);
+        calls.set_task(TaskState::Open(task_attempt(task)));
+    }
+
+    fn task_attempt(started_event_id: i64) -> WorkflowTask {
+        WorkflowTask {
+            workflow_task_id: (started_event_id - 4).max(0),
+            attempt: WorkflowTaskAttempt {
+                started_event_id,
+                attempt: 1,
+                started_time: None,
+            },
+        }
+    }
+
+    fn stream(id: &str) -> StreamRef {
+        StreamRef {
+            id: id.to_string(),
+            store: "mem".to_string(),
+        }
+    }
+
+    fn read(seq: u32, id: &str, after_offset: &[u8]) -> ReadStream {
+        ReadStream {
+            seq,
+            stream: Some(stream(id)),
+            after_offset: after_offset.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    /// A read of Stream `id` from its start that waits up to a second for a Record.
+    fn waiting_read(seq: u32, id: &str) -> ReadStream {
+        ReadStream {
+            wait: Some(prost_types::Duration {
+                seconds: 1,
+                nanos: 0,
+            }),
+            ..read(seq, id, b"")
+        }
+    }
+
+    /// `count` Records after `after_offset`, each with `size` bytes of data.
+    fn records(after_offset: &[u8], count: u8, size: usize) -> Vec<StreamRecord> {
+        let start = after_offset.first().copied().unwrap_or(0);
+        (1..=count)
+            .map(|at| StreamRecord {
+                offset: vec![start + at],
+                body: Some(Payload {
+                    data: vec![0; size],
+                    ..Default::default()
+                }),
+                producer: None,
+            })
+            .collect()
+    }
+
+    /// The Store's answer to read `seq` of `id` after `after_offset`: a page of `records`.
+    fn page(seq: u32, id: &str, after_offset: &[u8], records: Vec<StreamRecord>) -> ReadDone {
+        ReadDone::new(&stream(id), seq, after_offset.to_vec(), Ok(records))
+    }
+
+    fn refused(message: &str) -> StreamFailure {
+        recorded(&AnyError::invalid_argument(message))
+    }
+
+    thread_local! {
+        /// The stop handle of each read call that [`started`] returned and that hasn't stopped.
+        static RUNNING: RefCell<Vec<AbortHandle>> = const { RefCell::new(vec![]) };
+    }
+
+    /// The calls started and stopped since the last look, as `append 1 of s`, `read 1 of s` or
+    /// `stop`.
+    fn started(calls: &mut WorkflowStreamState) -> Vec<String> {
+        let mut running = RUNNING.take();
+        let mut started: Vec<String> = calls
+            .take_calls(Duration::MAX)
+            .into_iter()
+            .map(|call| match call.op {
+                Op::Append(append, _) => format!("append {} of {}", call.seq, append.stream_id),
+                Op::Read(read) => {
+                    let stop = read.stop.as_ref().expect("A read call can be stopped");
+                    running.push(stop.handle());
+                    format!("read {} of {}", call.seq, read.request.stream_id)
+                }
+            })
+            .collect();
+        let stopped = running.iter().filter(|stop| stop.is_aborted()).count();
+        running.retain(|stop| !stop.is_aborted());
+        RUNNING.set(running);
+        started.extend(iter::repeat_n("stop".to_string(), stopped));
+        started.sort();
+        started
+    }
+
+    fn call_of(calls: &WorkflowStreamState, seq: u32) -> u64 {
+        let ReadState::Running(call) = &calls.reads[&seq].state else {
+            panic!("read {seq} isn't running");
+        };
+        call.id
+    }
+
+    fn answer_read(calls: &mut WorkflowStreamState, seq: u32, done: ReadDone, sub_index: u32) {
+        let resolution = StreamResolution {
+            call_id: call_of(calls, seq),
+            seq,
+            outcome: Outcome::Read(done),
+        };
+        assert!(calls.resolve(resolution, sub_index).unwrap());
+    }
+
+    /// The results of the activation with index `activation`, as `append 1 at 0`, `read 3 of 2 at
+    /// 1` with the page's Record count, or `read 4 failed at 2`.
+    fn jobs(calls: &mut WorkflowStreamState, activation: u64) -> Vec<String> {
+        let mut jobs: Vec<(u32, String)> = calls
+            .take_jobs(activation)
+            .into_iter()
+            .map(|StreamJob { sub_index, job }| {
+                let job = match job {
+                    Variant::ResolveStreamAppend(append) => format!("append {}", append.seq),
+                    Variant::ResolveStreamRead(ResolveStreamRead {
+                        seq,
+                        status: Some(resolve_stream_read::Status::Page(page)),
+                    }) => format!("read {seq} of {}", page.records.len()),
+                    Variant::ResolveStreamRead(read) => format!("read {} failed", read.seq),
+                    other => panic!("{other:?}"),
+                };
+                (sub_index, format!("{job} at {sub_index}"))
+            })
+            .collect();
+        jobs.sort();
+        jobs.into_iter().map(|(_, job)| job).collect()
+    }
+
+    // With no read time left, a read runs as a check: one Store call with no wait. If the check
+    // finds no Record, the read delivers nothing and starts again in the next Workflow Task.
+    #[test]
+    fn a_read_dispatched_with_no_read_time_left_runs_as_a_check() {
+        let mut live = calls(3);
+        live.read(waiting_read(1, "s"), false).unwrap();
+        let taken = live.take_calls(Duration::ZERO);
+        let [
+            Call {
+                op: Op::Read(call), ..
+            },
+        ] = taken.as_slice()
+        else {
+            panic!("Expected one read, got {taken:?}");
+        };
+        assert!(call.check);
+        answer_read(&mut live, 1, page(1, "s", b"", vec![]), 0);
+        assert_eq!(live.waiting_results(), 0);
+        assert_eq!(started(&mut live), Vec::<String>::new());
+        next_task(&mut live, 7);
+        assert_eq!(started(&mut live), ["read 1 of s"]);
+    }
+
+    // A Store outage isn't an answer. A read call that returns one fails the Workflow Task that
+    // started it. If that task is over, the read starts again in the next one instead.
+    #[test]
+    fn a_read_call_that_returns_an_outage_fails_only_the_task_that_started_it() {
+        let down = || {
+            let failure = StreamFailure {
+                reason: StreamErrorReason::StoreUnavailable
+                    .as_str_name()
+                    .to_string(),
+                message: "Down".to_string(),
+            };
+            ReadDone::new(&stream("s"), 1, vec![], Err(failure))
+        };
+        let mut live = calls(3);
+        live.read(waiting_read(1, "s"), false).unwrap();
+        started(&mut live);
+        let resolution = StreamResolution {
+            call_id: call_of(&live, 1),
+            seq: 1,
+            outcome: Outcome::Read(down()),
+        };
+        let error = live.resolve(resolution, 0).unwrap_err();
+        assert!(
+            matches!(&error, WFMachinesError::Stream(message)
+                if message.starts_with("StreamStoreUnavailable: read of Stream \"s\"")),
+            "{error:?}"
+        );
+
+        let mut live = calls(3);
+        live.read(waiting_read(1, "s"), false).unwrap();
+        started(&mut live);
+        next_task(&mut live, 7);
+        answer_read(&mut live, 1, down(), 0);
+        assert_eq!(live.waiting_results(), 0);
+        assert_eq!(started(&mut live), ["read 1 of s"]);
+
+        // After its task's heartbeat the outage fails nothing either, and the completion asks for
+        // the next task, which starts the read again.
+        let mut live = calls(3);
+        live.read(waiting_read(1, "s"), false).unwrap();
+        started(&mut live);
+        live.complete_task();
+        answer_read(&mut live, 1, down(), 0);
+        assert_eq!(live.waiting_results(), 0);
+        assert!(live.needs_next_task());
+    }
+
+    // A read issued after a heartbeat doesn't start, and a completion with it asks for the next
+    // Workflow Task, which starts it.
+    #[test]
+    fn a_read_issued_after_a_heartbeat_needs_the_next_task() {
+        let mut live = calls(3);
+        live.complete_task();
+        live.read(read(1, "s", b""), false).unwrap();
+        assert_eq!(started(&mut live), Vec::<String>::new());
+        assert!(live.needs_next_task());
+        assert_eq!(live.outstanding(false), 0);
+        next_task(&mut live, 7);
+        assert_eq!(started(&mut live), ["read 1 of s"]);
+    }
+
+    // Only a Store answer that ends its call delivers a result. A check from an earlier Workflow
+    // Task that hits an outage starts its read again, an answer for a call a completion stopped is
+    // too late, and a completion drops a result it can't deliver.
+    #[test]
+    fn only_an_answer_that_ends_its_call_delivers_a_result() {
+        let mut live = calls(3);
+        live.read(read(1, "s", b""), false).unwrap();
+        live.check_open_reads();
+        assert_eq!(started(&mut live), ["read 1 of s"]);
+        next_task(&mut live, 7);
+        let down = StreamFailure {
+            reason: StreamErrorReason::StoreUnavailable
+                .as_str_name()
+                .to_string(),
+            message: "Down".to_string(),
+        };
+        answer_read(
+            &mut live,
+            1,
+            ReadDone::new(&stream("s"), 1, vec![], Err(down)),
+            0,
+        );
+        assert_eq!(started(&mut live), ["read 1 of s"]);
+        assert_eq!(live.waiting_results(), 0);
+
+        live.read(read(2, "t", b""), false).unwrap();
+        started(&mut live);
+        let call_id = call_of(&live, 2);
+        live.stop_idle_reads();
+        let late = StreamResolution {
+            call_id,
+            seq: 2,
+            outcome: Outcome::Read(page(2, "t", b"", records(b"", 1, 1))),
+        };
+        assert!(!live.resolve(late, 0).unwrap());
+        assert_eq!(live.waiting_results(), 0);
+
+        live.set_task(TaskState::Open(task_attempt(11)));
+        started(&mut live);
+        answer_read(&mut live, 2, page(2, "t", b"", vec![]), 0);
+        assert_eq!(live.waiting_results(), 1);
+        live.stop_idle_reads();
+        assert_eq!(live.waiting_results(), 1);
+        assert!(live.needs_next_task());
+    }
+
+    // A read the Store has no Record for asks for no Workflow Task. The completion stops it, and
+    // the next task starts it again.
+    #[test]
+    fn a_completion_stops_a_read_with_no_result_until_the_next_task() {
+        let mut live = calls(3);
+        live.read(read(1, "s", b""), false).unwrap();
+        assert_eq!(started(&mut live), ["read 1 of s"]);
+        answer_read(&mut live, 1, page(1, "s", b"", records(b"", 2, 1)), 0);
+        assert_eq!(jobs(&mut live, 0), ["read 1 of 2 at 0"]);
+        live.read(read(2, "s", &[2]), false).unwrap();
+        assert_eq!(started(&mut live), ["read 2 of s"]);
+        assert!(!live.needs_next_task());
+        live.stop_idle_reads();
+        assert_eq!(started(&mut live), ["stop"]);
+        // A forced completion records an empty read marker only if its task has no Stream marker.
+        assert_eq!(live.take_completion_marker(true, false, false), None);
+        next_task(&mut live, 7);
+        assert_eq!(started(&mut live), ["read 2 of s"]);
+        assert_eq!(
+            live.take_completion_marker(true, false, false),
+            Some(PeekedMarker::Read(Default::default()))
+        );
+    }
+
+    /// A read marker with a failed result for read `seq` of Stream `id` after `after_offset`, so
+    /// replay reads no Records for it.
+    fn recorded_read(seq: u32, id: &str, after_offset: &[u8]) -> PeekedMarker {
+        PeekedMarker::Read(StreamReadMarkerData {
+            reads: vec![StreamReadResult {
+                seq,
+                stream_id: id.to_string(),
+                store: "mem".to_string(),
+                after_offset: after_offset.to_vec(),
+                result: Some(stream_read_result::Result::Failure(refused("down"))),
+                ..Default::default()
+            }],
+        })
+    }
+
+    // A second result of one read can only come from another attempt or Worker, so it fails the
+    // Workflow Task.
+    #[test]
+    fn a_second_result_of_one_read_fails_the_task() {
+        let mut replay = calls(9);
+        replay.peeked(recorded_read(1, "s", &[2]), vec![]).unwrap();
+        let second = replay.peeked(recorded_read(1, "s", &[2]), vec![]);
+        assert!(matches!(second, Err(WFMachinesError::Fatal(_))));
+        let mut live = calls(3);
+        live.read(read(1, "s", &[2]), false).unwrap();
+        let recorded = live.peeked(recorded_read(1, "s", &[2]), vec![]);
+        assert!(matches!(recorded, Err(WFMachinesError::Fatal(_))));
+    }
 }

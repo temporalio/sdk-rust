@@ -98,3 +98,50 @@ message StreamFailure {
   // Truncated to 4096 bytes.
   string message = 2;
 }
+
+// The JSON data of a `core_stream_read` marker, one for each activation that delivers read
+// results. A page can be far larger than a History event may be, so the marker holds no Records.
+// For each page it holds the offset the page starts after, its Record count and a digest of the
+// Records. Replay reads the Records from the Store again and checks them against the digest. The
+// `bytes` fields are Base64 in the JSON.
+//
+// A marker with no results is recorded when a Workflow Task completes with no other event while
+// Workflow code is waiting for a read. Without an event, replay can't tell where that task ended.
+message StreamReadMarkerData {
+  // The results this activation delivers to Workflow code.
+  repeated StreamReadResult reads = 1;
+}
+
+// The result of one read, as given to Workflow code, without the Records.
+message StreamReadResult {
+  // The `seq` of the `ReadStream` command.
+  uint32 seq = 1;
+  string stream_id = 2;
+  // The Store name in the command's `stream`, empty if it named none. Replay checks it and
+  // `stream_id` against the command, and reads the Records again from that Store.
+  string store = 3;
+  // The index of the activation that delivers the result, counted from 0 within its Workflow
+  // Task. Replay delivers the result in the activation with this index.
+  uint64 activation_index = 4;
+  // The `after_offset` of the command. Replay reads the page's Records after it.
+  bytes after_offset = 5;
+  oneof result {
+    StreamReadPage page = 6;
+    StreamFailure failure = 7;
+  }
+  // The position of this result among the Stream results and Local Activity resolutions of its
+  // activation, counted from 0. See `StreamAppendResult.activation_sub_index`.
+  uint32 activation_sub_index = 8;
+}
+
+// A page given to Workflow code, without its Records.
+message StreamReadPage {
+  uint32 record_count = 1;
+  // A version byte, which is 1, then the first 16 bytes of a SHA-256 hash of the Records in an
+  // encoding Core owns. Empty for a page with no Records.
+  bytes digest = 2;
+  // The size of the Records in bytes, counted the way a read's `max_bytes` counts them. Replay
+  // asks the Store for that many bytes.
+  uint64 record_bytes = 3;
+  bool wait_cut = 4;
+}
