@@ -101,9 +101,12 @@ impl StreamManager {
                     sink(run_id.clone(), StreamResolution { flush_id, flushed });
                 }
             };
+            // The consumer can answer its last flush and end in one poll, so the forwarder still
+            // forwards what is answered.
+            tokio::pin!(forward);
             tokio::select! {
-                () = consume => {}
-                () = forward => {}
+                () = consume => forward.await,
+                () = &mut forward => {}
             }
         });
         RunAppender {

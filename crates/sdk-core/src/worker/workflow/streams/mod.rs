@@ -756,7 +756,14 @@ impl WorkflowStreamState {
             .or_default();
         // Delivering a refusal settles the appends that it covers.
         progress.taken.remove(&seq);
-        progress.recorded = progress.recorded.max(data.appended_through);
+        // A marker of a refusal holds no offset. The completion then records the mark in a marker
+        // with `seq` 0, which has the offset for a `FlushStream` of a later Worker.
+        if matches!(
+            data.result,
+            Some(stream_flush_marker_data::Result::Flushed(_))
+        ) {
+            progress.recorded = progress.recorded.max(data.appended_through);
+        }
         self.markers.push(data);
         StreamJob {
             sub_index,

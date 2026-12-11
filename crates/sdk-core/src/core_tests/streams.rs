@@ -843,6 +843,36 @@ async fn a_completion_that_fails_at_the_heartbeat_pushes_nothing() {
     assert_eq!(calls_at(&store), ["a", "c"]);
 }
 
+// A consumer that drops a flush with no answer breaks its contract, and Core can't tell what the
+// Store wrote. The Workflow Task then fails at its heartbeat, and its retry sends the append again
+// as a new attempt.
+#[tokio::test]
+async fn a_flush_that_the_store_drops_fails_the_task_at_its_heartbeat() {
+    let store = store(&["s"]).await;
+    let batching = Arc::new(BatchingStore::new(store.clone()));
+    batching.drop_a_flush();
+    let mut opts = StartOpts::new(&store);
+    opts.runtimes = runtimes(batching.clone());
+    opts.fails = 1;
+    let run = start(history(Duration::from_secs(1)), opts);
+    let drive = run.drive(|_| vec![append(1, "s")]);
+    let driven = tokio::time::timeout(Duration::from_secs(30), drive).await;
+    assert_eq!(driven.expect("The run was never evicted").len(), 1);
+    let message = format!(
+        "StreamStoreUnavailable: The consumer of Stream \"s\" on Store \"{STORE}\" ended with no \
+         answer"
+    );
+    let failed = run.failed.lock().clone();
+    assert_eq!(
+        failed,
+        [(
+            WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure,
+            message
+        )]
+    );
+    run.worker.drain_pollers_and_shutdown_ref().await;
+}
+
 // Core evicts a run only after it reports the failed Workflow Task. Until then a consumer could
 // still write or retry as the failed attempt, and the retry of the task writes the same Records
 // again. So the run stops its consumers before the report.
@@ -881,6 +911,49 @@ async fn a_failed_task_stops_its_consumers_before_core_reports_it() {
     assert!(driven.expect("The run was never evicted").is_empty());
     run.worker.drain_pollers_and_shutdown_ref().await;
     assert_eq!(run.failed.lock().len(), 1);
+}
+
+// The marker of a refusal holds no offset. So the completion after a failed `FlushStream` also
+// records a marker with `seq` 0, which gives a later Worker the offset of the last Record.
+#[tokio::test]
+async fn a_completion_after_a_failed_flush_records_the_last_offset() {
+    let store = store(&["s"]).await;
+    let mut opts = StartOpts::new(&store);
+    opts.served = None;
+    let run = start(history(Duration::from_secs(60)), opts);
+    let init = run.worker.poll_workflow_activation().await.unwrap();
+    // Append 2 has no Record, so the check before the push refuses it.
+    let no_record = AppendToStream {
+        seq: 2,
+        stream: stream_ref("s"),
+        bodies: vec![],
+    };
+    let commands = vec![append(1, "s"), no_record.into(), flush(1, "s")];
+    let completion = WorkflowActivationCompletion::from_cmds(init.run_id.clone(), commands);
+    run.worker
+        .complete_workflow_activation(completion)
+        .await
+        .unwrap();
+    let refused = run.worker.poll_workflow_activation().await.unwrap();
+    assert!(flushes(&refused, 1), "{refused:?}");
+    respond(&run.worker, &refused, |_| vec![timer(1)]).await;
+    run.worker.request_workflow_eviction(&init.run_id);
+    run.drive(|_| vec![]).await;
+    let sent = run.sent();
+    let [completion] = &sent[..] else {
+        panic!("{sent:?}");
+    };
+    let markers = markers(completion);
+    let [refusal, mark] = &markers[..] else {
+        panic!("{markers:?}");
+    };
+    assert!(matches!(
+        refusal.result,
+        Some(stream_flush_marker_data::Result::Failure(_))
+    ));
+    let offset = store.records("s")[0].offset.clone();
+    assert_eq!(*mark, flush_marker(0, "s", offset, 0, 2));
+    run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
 // Evicting a run completes the Workflow Task that its unanswered append keeps open, with a forced

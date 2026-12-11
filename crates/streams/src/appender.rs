@@ -103,9 +103,9 @@ impl fmt::Debug for StreamAppender {
 /// A consumer:
 ///
 /// - writes the appends in queue order, also across its retries,
-/// - answers the flushes in queue order, each once every append before it is written or refused,
-///   with the offset of the last Record written since its previous answer and the first refusal
-///   since then,
+/// - answers the flushes in queue order, each once every append before it is written or refused.
+///   An answer has the offset of the last Record written, and the first refusal, among the appends
+///   between its flush and the previous flush,
 /// - goes on with the later appends after a refusal,
 /// - never answers a flush with an outage. It keeps trying, and it can show the failure to the
 ///   caller with [`Self::set_outage`] while it waits,
@@ -200,8 +200,8 @@ pub enum AppendItem {
 pub struct FlushAnswer(oneshot::Sender<Flushed>);
 
 impl FlushAnswer {
-    /// Answers the flush with the offset of the last Record written since the previous answer
-    /// and the first refusal since then.
+    /// Answers the flush with the offset of the last Record written, and the first refusal, among
+    /// the appends between this flush and the previous one.
     ///
     /// An empty offset, or one over [`MAX_OFFSET_BYTES`](crate::ids::MAX_OFFSET_BYTES), breaks
     /// the contract. The caller then receives no offset and, unless the answer has a refusal
@@ -232,7 +232,7 @@ fn checked(flushed: Flushed) -> Flushed {
     Flushed::new(None, flushed.refusal.or(Some(corrupt.into())))
 }
 
-/// What one flush covers: the appends since the previous answer of the same queue.
+/// The result of the appends between one flush and the previous flush of the same queue.
 #[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct Flushed {

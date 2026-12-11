@@ -8,7 +8,7 @@ use std::{
     mem,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -148,6 +148,31 @@ impl MemoryStore {
             .get(id)
             .map(|s| s.records.clone())
             .unwrap_or_default()
+    }
+
+    /// Writes `appends` in one call. Each append keeps its own request id and has its own result.
+    /// [`Self::requests`] shows the call as one request with every Record and the joined ids.
+    async fn append_batch(
+        &self,
+        appends: &[(AppendRecordsRequest, String)],
+    ) -> Vec<Result<AppendRecordsResponse, AppendError>> {
+        let Some(((first, _), rest)) = appends.split_first() else {
+            return vec![];
+        };
+        let mut call = first.clone();
+        let records = rest.iter().flat_map(|(request, _)| request.records.clone());
+        call.records.extend(records);
+        let ids: Vec<&str> = appends.iter().map(|(_, id)| id.as_str()).collect();
+        if let Err(error) = self.arrive(&call, &ids.join(",")).await {
+            return appends.iter().map(|_| Err(error.clone().into())).collect();
+        }
+        let mut state = self.state.lock();
+        let results = appends
+            .iter()
+            .map(|(request, id)| state.append(request, id));
+        let results = results.collect();
+        self.changes.send_modify(|count| *count += 1);
+        results
     }
 
     /// Records the append, then applies any fault set by `hold`, `hold_from`, `hold_stream` or
@@ -323,6 +348,9 @@ pub struct BatchingStore {
     answered: AtomicUsize,
     /// Whether the Store waits before it reads its queues.
     reads_held: watch::Sender<bool>,
+    /// Whether the Store drops the next flush with no answer and reads on, which breaks the
+    /// contract of a consumer.
+    drops_a_flush: AtomicBool,
 }
 
 impl BatchingStore {
@@ -331,7 +359,13 @@ impl BatchingStore {
             inner,
             answered: AtomicUsize::new(0),
             reads_held: watch::Sender::new(false),
+            drops_a_flush: AtomicBool::new(false),
         }
+    }
+
+    /// Makes the Store drop the next flush with no answer.
+    pub fn drop_a_flush(&self) {
+        self.drops_a_flush.store(true, Ordering::Release);
     }
 
     /// Makes the Store wait before it reads its queues, until [`Self::release_reads`].
@@ -350,6 +384,7 @@ impl BatchingStore {
     }
 
     async fn consume(&self, queue: AppendQueue) {
+        // The offset and the refusal of the appends since the last answer.
         let (mut last_offset, mut refusal) = (None, None);
         let mut chunks = queue.ready_chunks(64);
         let mut reads_held = self.reads_held.subscribe();
@@ -359,68 +394,71 @@ impl BatchingStore {
             let Some(items) = chunks.next().await else {
                 break;
             };
-            let mut batch: Option<(AppendRecordsRequest, Vec<String>)> = None;
-            let mut flushes = vec![];
+            let mut batch: Vec<(AppendRecordsRequest, String)> = vec![];
+            // Each flush of the chunk, with the number of appends of `batch` before it.
+            let mut flushes: Vec<(usize, FlushAnswer)> = vec![];
             for item in items {
                 match item {
                     AppendItem::Append {
                         request,
                         request_id,
-                    } => match &mut batch {
-                        Some((written, ids)) if written.producer == request.producer => {
-                            written.records.extend(request.records);
-                            ids.push(request_id);
-                        }
-                        _ => {
-                            self.write(batch.take(), &mut last_offset, &mut refusal)
+                    } => {
+                        let first = batch.first();
+                        if first.is_some_and(|(first, _)| first.producer != request.producer) {
+                            let (batch, flushes) = (mem::take(&mut batch), mem::take(&mut flushes));
+                            self.write(batch, flushes, &mut last_offset, &mut refusal)
                                 .await;
-                            self.answer(mem::take(&mut flushes), &mut last_offset, &mut refusal)
-                                .await;
-                            batch = Some((request, vec![request_id]));
                         }
-                    },
-                    AppendItem::Flush(answer) => flushes.push(answer),
+                        batch.push((request, request_id));
+                    }
+                    AppendItem::Flush(answer) => flushes.push((batch.len(), answer)),
                 }
             }
-            self.write(batch, &mut last_offset, &mut refusal).await;
-            self.answer(flushes, &mut last_offset, &mut refusal).await;
+            self.write(batch, flushes, &mut last_offset, &mut refusal)
+                .await;
         }
     }
 
+    /// Writes `batch` in one call, then answers `flushes` in order. Each answer has the last
+    /// offset and the first refusal of the appends between its flush and the previous one.
     async fn write(
         &self,
-        batch: Option<(AppendRecordsRequest, Vec<String>)>,
+        batch: Vec<(AppendRecordsRequest, String)>,
+        flushes: Vec<(usize, FlushAnswer)>,
         last_offset: &mut Option<Vec<u8>>,
         refusal: &mut Option<AppendError>,
     ) {
-        let Some((request, ids)) = batch else {
-            return;
-        };
-        match self.inner.append_records(&request, &ids.join(",")).await {
-            Ok(appended) => *last_offset = Some(appended.last_offset),
+        let mut results = self.inner.append_batch(&batch).await.into_iter();
+        let note = |result, last_offset: &mut Option<Vec<u8>>, refusal: &mut Option<_>| match result
+        {
+            Ok(AppendRecordsResponse {
+                last_offset: at, ..
+            }) => *last_offset = Some(at),
             Err(refused) => _ = refusal.get_or_insert(refused),
-        }
-    }
-
-    /// Answers `flushes` in order. The first answer has the offset and the refusal since the
-    /// previous answer.
-    async fn answer(
-        &self,
-        flushes: Vec<FlushAnswer>,
-        last_offset: &mut Option<Vec<u8>>,
-        refusal: &mut Option<AppendError>,
-    ) {
-        let count = flushes.len();
-        if count == 0 {
-            return;
-        }
-        for answer in flushes {
+        };
+        let (mut answered, mut noted) = (0, 0);
+        for (appends_before, answer) in flushes {
+            for result in results.by_ref().take(appends_before - noted) {
+                note(result, last_offset, refusal);
+            }
+            noted = appends_before;
+            if self.drops_a_flush.swap(false, Ordering::AcqRel) {
+                continue;
+            }
             answer.answer(Flushed::new(last_offset.take(), refusal.take()));
+            answered += 1;
+        }
+        // A chunk can end between an append and its flush, which then reports it.
+        for result in results {
+            note(result, last_offset, refusal);
+        }
+        if answered == 0 {
+            return;
         }
         // Core polls this consumer and the forwarder of its answers in one tokio task. On a
         // current-thread runtime the yield lets the answers reach the run before a test sees them.
         tokio::task::yield_now().await;
-        self.answered.fetch_add(count, Ordering::Release);
+        self.answered.fetch_add(answered, Ordering::Release);
         self.inner.changes.send_modify(|changes| *changes += 1);
     }
 }
