@@ -434,19 +434,19 @@ message RequestCancelNexusOperation {
 //
 // * Store: A `stream` with an empty Store name uses the Stream runtime the Worker registered under
 //   the empty name. If there is none, the Workflow Task fails.
-// * Workflow Task: Core reports a normal completion of the task only once the Store has answered
-//   every append. At the task's heartbeat, as for a running Local Activity, Core completes the
-//   task with a forced new task, and the appends that are still unanswered carry over to it. The
-//   task fails instead in three cases, and the server retries it:
+// * Workflow Task: Core reports a normal completion only once the Store has answered every
+//   append. At the Workflow Task heartbeat, as for a running Local Activity, Core completes the
+//   Workflow Task with a forced new one, which waits for the appends that are still unanswered.
+//   The Workflow Task fails instead in three cases, and the server retries it:
 //   * At the heartbeat, the Store is in an outage for an append of the run.
 //   * At the heartbeat, the command that ends the Workflow still waits for an append.
 //   * At a normal completion, the Store refused an append, and no `FlushStream` result has
 //     reported the refusal.
 // * Producer: The Records are written by the run's Workflow Producer, identified by the Workflow
-//   Task that issued the append. All attempts of that task share one Producer, and a later
-//   attempt sorts after an earlier one. A retry writes the task's appends again as its own
-//   attempt, so readers can tell which attempt wrote a Record. A fencing Store refuses an earlier
-//   attempt once a later one has written.
+//   Task that issued the append. All attempts of that Workflow Task share one Producer, and a
+//   later attempt sorts after an earlier one. A retry writes the appends again as its own attempt,
+//   so readers can tell which attempt wrote a Record. A fencing Store refuses an earlier attempt
+//   once a later one has written.
 // * Resends: A try that the Store doesn't answer is resent with the same request id, so the Store
 //   can answer the resend without a second copy. A Store remembers a limited number of batches
 //   for each Producer, so a Worker that stops between two completions can leave more written
@@ -461,8 +461,8 @@ message RequestCancelNexusOperation {
 //   append is detected at the next `FlushStream` of its Stream. A live append with a `seq` that
 //   History already settles is a nondeterminism error.
 // * End of Workflow: The command that ends the Workflow waits for the appends before it, as the
-//   completion of any other Workflow Task does. If the heartbeat comes first, the task fails, and
-//   the retry runs the Workflow Task again.
+//   completion of any other Workflow Task does. If the heartbeat comes first, the Workflow Task
+//   fails, and the retry runs it again.
 message AppendToStream {
     // Lang's incremental sequence number for appends, starting at 1. The Workflow Task fails if a
     // `seq` isn't greater than the previous one. The `seq` is part of the request id, so two
@@ -476,7 +476,7 @@ message AppendToStream {
 // Waits until the Store has written or refused every `AppendToStream` of the Stream before this
 // command. The result comes in a `ResolveStreamFlush` job, in a later activation, and a
 // `core_stream_flush` marker records it, so replay delivers it with no Store call. After a
-// completion at the task heartbeat, the result comes in a later Workflow Task.
+// completion at the Workflow Task heartbeat, the result comes in a later Workflow Task.
 //
 // * Result: It fails with the first refusal among the appends of the Stream that no earlier
 //   `FlushStream` result reported. Otherwise it succeeds, also when it covers no append, with the

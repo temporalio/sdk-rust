@@ -192,12 +192,12 @@ impl StreamRuntimes {
 /// An append is retried when the Store returns
 /// [`AnyReason::StoreUnavailable`](temporalio_streams::AnyReason::StoreUnavailable) or doesn't
 /// respond within `try_deadline`, and the queue reports the outage until a try has an answer. If
-/// any queue of the run reports an outage at the Workflow Task heartbeat, Core fails the task
-/// rather than completing it, since a completion would only force a new task and add events to
-/// History while the Store is down. The server retries the failed task later. A Store that is
-/// slow but answers makes the task complete at its heartbeat, and the appends go on in the next
-/// task. A task with the command that ends the Workflow fails at its heartbeat while its appends
-/// are unanswered, since its completion would send that command first.
+/// a queue of the run reports an outage at the Workflow Task heartbeat, Core fails the Workflow
+/// Task, since a completion would only force a new one and add events to History while the Store
+/// is down. The server retries it later. If the Store is slow but answers, the Workflow Task
+/// completes at its heartbeat, and the appends continue in the next one. The Workflow Task with
+/// the command that ends the Workflow fails at its heartbeat while its appends are unanswered,
+/// since its completion would send that command first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, bon::Builder)]
 #[non_exhaustive]
 pub struct StreamSettings {

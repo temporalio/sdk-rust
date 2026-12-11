@@ -855,9 +855,8 @@ impl ManagedRun {
             // new Local Activities may run again on the retry.
             let outstanding = self.wfm.machines.outstanding_local_work() > 0;
             let streams = self.wfm.machines.streams();
-            // A Store outage at the heartbeat fails the task (see `StreamSettings`). So does an
-            // append that the command ending the Workflow still waits for, since a completion at
-            // the heartbeat would send that command first.
+            // A completion at the heartbeat would only add events while the Store is down, or send
+            // the last command before its appends.
             if heartbeat_timeout_pending && streams.outstanding() > 0 {
                 if let Some(outage) = self.stream_manager.outage() {
                     return Err(WFMachinesError::Stream(outage));
@@ -870,9 +869,8 @@ impl ManagedRun {
                     ));
                 }
             }
-            // A completion with nothing outstanding fails for a refusal that no `FlushStream`
-            // result reported. A completion at the heartbeat keeps the refusal for a later
-            // `FlushStream`.
+            // Workflow code must learn of a refusal. A completion at the heartbeat keeps it for a
+            // later `FlushStream`, and a normal completion fails for it.
             if !outstanding
                 && !data.has_pending_query
                 && !self.wfm.machines.activation_needed()
@@ -917,7 +915,7 @@ impl ManagedRun {
                 }
                 if completing_la_heartbeat || !data.query_responses.is_empty() {
                     // Reporting a query while a Local Activity or Stream flush is still running
-                    // must request another WFT, or its result could arrive with no task to deliver
+                    // must request another WFT, or its result could arrive with no WFT to deliver
                     // it on.
                     let hb_timeout_handle = sink_heartbeat_timeout_start(
                         self.run_id().to_string(),
@@ -1062,7 +1060,7 @@ impl ManagedRun {
     /// events in `work` include a Stream marker. The run's pushed flushes can't take results from
     /// that marker, and its `appended_through` doesn't count the other Worker's appends, so the
     /// run must replay from History. Checking up front saves a failed Workflow Task. Otherwise the
-    /// machines fail the task at the recorded result, and the run replays then.
+    /// machines fail the Workflow Task at the recorded result, and the run replays then.
     fn missed_task_with_stream_marker(&self, work: &PreparedWFT) -> bool {
         let machines = &self.wfm.machines;
         let update = &work.update;
@@ -1378,7 +1376,7 @@ impl ManagedRun {
         let workflow_id = self.wfm.machines.workflow_id.clone();
         let broken_eviction = data.activation_was_eviction && self.am_broken;
         // A completion would send the command that ends the Workflow before its appends are
-        // answered, so the server times the task out instead.
+        // answered, so the server times the Workflow Task out instead.
         let last_command_waits = self.wfm.machines.streams().last_command_waits();
         let preview = self.wfm.machines.preview_wft_response();
         let replaying = preview.replaying;
@@ -1402,7 +1400,7 @@ impl ManagedRun {
         // saw the final event in the workflow, or if we are playing back for the express purpose of
         // fulfilling a query. Eviction only reports output buffered by prior normal activations.
         // If the run's Stream work goes on, eviction also completes the Workflow Task and forces
-        // a new one, so the task doesn't time out on the server.
+        // a new one, so it doesn't time out on the server.
         let should_respond = !(preview.activation_needed
             || (replaying && !data.is_forced_failure)
             || is_query_playback
@@ -1437,8 +1435,7 @@ impl ManagedRun {
                     .is_some_and(|t| t.info.previous_started_event_id == 0)
                 && preview.only_rejects_updates();
             let committed = preview.commit();
-            // A queue spans the Workflow Tasks of a heartbeat chain, until a completion has no
-            // unanswered flush.
+            // Unanswered flushes keep the queues open after a completion. This one left none.
             if self.wfm.machines.streams().outstanding() == 0 {
                 self.stream_manager.close();
             }

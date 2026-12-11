@@ -532,8 +532,6 @@ impl WorkflowMachines {
         self.outstanding_local_activity_count() + self.streams.outstanding()
     }
 
-    /// The run's Stream state. The run pushes its items and gives up on its Stream work through
-    /// it, and asks it what keeps a completion from being reported.
     pub(crate) fn streams(&self) -> &WorkflowStreamState {
         &self.streams
     }
@@ -544,7 +542,7 @@ impl WorkflowMachines {
 
     /// Returns true if the run can start a Local Activity or push a Stream command now. A replay
     /// Worker never can. Its History can end in a Workflow Task that doesn't complete, which the
-    /// machines treat as a live task, and a replay must not write to a Store.
+    /// machines treat as a live Workflow Task, and a replay must not write to a Store.
     fn can_execute_local_work(&self) -> bool {
         !self.replaying && !self.update_only_task && !self.worker_config.replay_only
     }
@@ -837,9 +835,9 @@ impl WorkflowMachines {
             });
             if accepts_update {
                 self.update_only_task = false;
-                // Stream commands held back while the task had only an Update go live first, so a
-                // later command of the same Stream in this completion can't reach the Store before
-                // them.
+                // Stream commands held back while the Workflow Task had only an Update go live
+                // first, so a later command of the same Stream in this completion can't reach the
+                // Store before them.
                 if self.can_execute_local_work() {
                     self.streams.start_unrecorded_operations()?;
                 }
@@ -1164,8 +1162,8 @@ impl WorkflowMachines {
             self.update_only_task = !Self::has_non_update_jobs(pending_jobs);
         }
         // Wait until marker lookahead is applied before starting LAs and pushing Stream commands
-        // that History doesn't have. This also covers a live task whose started event was already
-        // consumed by a legacy query.
+        // that History doesn't have. This also covers a live Workflow Task whose started event was
+        // already consumed by a legacy query.
         if self.can_execute_local_work() {
             self.streams.start_unrecorded_operations()?;
             let mut resps = vec![];
@@ -2162,7 +2160,7 @@ pub(crate) struct WFTResponsePreview<'a> {
     pub(crate) activation_needed: bool,
     pub(crate) have_seen_terminal_event: bool,
     pub(crate) have_pending_la_resolutions: bool,
-    /// If this task completes, force another task, since the run's Stream work goes on.
+    /// If this Workflow Task completes, force another one, since the run's Stream work goes on.
     pub(crate) needs_replacement_task: bool,
 }
 

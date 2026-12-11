@@ -37,15 +37,10 @@ relevant information.
 ## Unreleased
 
 ### Added
-* [lang-internal] Core pushes `AppendToStream` and the new `FlushStream` commands into one ordered
-  append queue per Stream of `WorkerConfig::stream_runtimes`. An append has no result. Lang must
-  handle the new `ResolveStreamFlush` activation job, which `core_stream_flush` markers record, so
-  replay makes no Store call. Unanswered appends keep the Workflow Task open, as running Local
-  Activities do. At the task heartbeat Core completes the task with a forced new task and the
-  appends go on, unless a queue is in a Store outage or the command that ends the Workflow still
-  waits for an append. Either fails the task with a message that starts with
-  `StreamStoreUnavailable:`. A refusal that no `FlushStream` result reported fails a normal
-  completion with `StreamAppendRefused:`.
+* [lang-internal] `AppendToStream` has no result, and Core pushes it into one ordered append queue
+  per Stream of `WorkerConfig::stream_runtimes`. The new `FlushStream` command returns the offset
+  of the last Record, or the first refusal, in a `ResolveStreamFlush` job that lang must handle. A
+  Workflow Task can fail with `StreamStoreUnavailable:` or `StreamAppendRefused:`.
 * [lang-internal] `StreamRuntimes::with_settings` sets the retry settings, try deadline and
   request limit of Core's append consumer for every Store that has no settings of its own, and
   `StreamRuntimes::with_store_settings` sets them for one Store. Each Store has its own request

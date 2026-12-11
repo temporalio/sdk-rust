@@ -40,7 +40,7 @@ use futures_util::future::BoxFuture;
 /// Return [`AnyReason::StoreUnavailable`](crate::AnyReason::StoreUnavailable) for an outage that
 /// a later try may resolve. For a Store that declines [`Self::consume_appends`], Core retries the
 /// appends of Workflow code. It fails the Workflow Task if an append is still in an outage at the
-/// task's heartbeat. A read outage at the read limit or final check also fails the task.
+/// heartbeat. A read outage at the read limit or final check also fails the Workflow Task.
 ///
 /// # Runtime checks
 ///
@@ -100,8 +100,8 @@ pub trait StreamStore: Send + Sync + 'static {
     /// retry. [`AppendQueue`] has the contract of a consumer, and [`AppendQueue::set_outage`] is
     /// how the caller learns of an outage.
     ///
-    /// The returned future runs on the caller's task, so spawn nothing for it. The caller stops
-    /// it by dropping the future. The default gives the queue back, and the caller then writes the
+    /// The caller polls the returned future, so spawn nothing for it. The caller stops it by
+    /// dropping the future. The default gives the queue back, and the caller then writes the
     /// appends with [`Self::append_records`].
     fn consume_appends<'a>(&'a self, queue: AppendQueue) -> AppendConsumer<'a> {
         AppendConsumer::Declined(queue)

@@ -1,28 +1,14 @@
 //! Opens the append queues of a Worker's runs, and runs the consumer of each queue in its own
 //! tokio task. A Store that gives the queue back has Core's consumer write it.
 //!
-//! # Outages
-//!
-//! Core's consumer writes one append at a time. A try hits an outage when the Store returns
-//! `StoreUnavailable` or doesn't answer within `try_deadline`. The consumer then backs off and
-//! resends the same request, so the Store can tell a resend from a new write. It never gives up,
-//! because the Workflow Task heartbeat bounds it. While a try waits to retry, the queue shows the
-//! outage, and a run with a queue that shows one at the heartbeat fails the task with
-//! `StreamStoreUnavailable` instead of completing it. [`StreamSettings`] says why. The server then
-//! retries the task, and the new attempt pushes the appends again.
-//!
-//! Any other answer is final, and the answer of the next flush reports a refusal.
-//!
-//! # Concurrency
-//!
-//! The Worker has at most `max_concurrent_requests` requests in flight to each Store, across all
-//! its runs. Each Store has its own limit, so a slow Store can't take the slots of another one. A
-//! try over the limit waits for a free slot, and a try that waits to retry gives its slot back.
+//! Core's consumer writes one append at a time, and resends an append while the Store is in an
+//! outage. [`StreamSettings`] has the retry and outage rules, and the limit of requests in flight
+//! to each Store.
 //!
 //! # Order of answers
 //!
-//! The answers of one queue reach the run in queue order, from one task that waits for them one
-//! by one. The result of a `FlushStream` comes from the answers before it, so an answer that
+//! The answers of one queue reach the run in queue order, from one tokio task that waits for them
+//! one by one. The result of a `FlushStream` comes from the answers before it, so an answer that
 //! overtook an earlier one could put a refusal in the wrong result.
 
 use super::{StreamRuntimes, StreamSettings, cut, is_outage};
@@ -87,8 +73,8 @@ impl StreamManager {
         }
     }
 
-    /// Opens the queue of the run `run_id` for `stream`, and starts the task that consumes it and
-    /// forwards its answers.
+    /// Opens the queue of the run `run_id` for `stream`, and starts the tokio task that consumes it
+    /// and forwards its answers.
     pub(super) fn open(&self, run_id: &str, stream: &StreamRef) -> RunAppender {
         let store = &stream.store;
         let runtime = self
@@ -131,8 +117,8 @@ impl StreamManager {
 /// A pushed flush with its id, and the refusal of the check of the append before it, if any.
 type Pending = (u64, PendingFlush, Option<AppendError>);
 
-/// The caller's end of one append queue of a run, and the task that consumes the queue and
-/// forwards its answers. Dropping it ends the queue and stops the task.
+/// The caller's end of one append queue of a run, and the tokio task that consumes the queue and
+/// forwards its answers. Dropping it ends the queue and stops the tokio task.
 pub(super) struct RunAppender {
     appender: StreamAppender,
     pending: mpsc::UnboundedSender<Pending>,
@@ -152,8 +138,8 @@ impl RunAppender {
     /// first.
     pub(super) fn flush(&self, flush_id: u64, refused: Option<AppendError>) {
         let pending = self.appender.flush();
-        // The receiver lives as long as the task. Once the task has ended, the flush has no
-        // answer, which is what the run sees at the heartbeat.
+        // A send fails only once the tokio task has ended. The run then fails the Workflow Task
+        // at its heartbeat.
         let _ = self.pending.send((flush_id, pending, refused));
     }
 
@@ -162,8 +148,8 @@ impl RunAppender {
         self.appender.outage()
     }
 
-    /// Whether the tokio task has ended, as after a panic of the Store or a dropped flush. Its
-    /// flushes then never receive an answer.
+    /// Whether the tokio task has ended, as after a dropped flush. Its flushes then never receive
+    /// an answer.
     pub(super) fn ended(&self) -> bool {
         self.task.is_finished()
     }

@@ -1,0 +1,1 @@
+Add an ordered append queue for each Stream (`StreamRuntime::open_appender`, `StreamAppender`, `AppendQueue`). A Store can take the queue with `StreamStore::consume_appends` to batch and retry the appends itself, and by default it gives the queue back.

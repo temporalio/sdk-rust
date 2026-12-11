@@ -16,11 +16,11 @@
 //!
 //! # Lookahead
 //!
-//! A Workflow Task's markers come after its completed event in History, but Workflow code received
-//! their results during the task. So before a task's first activation, replay looks ahead at its
-//! events and hands each marker to its flush, where the result waits for the activation that the
-//! marker records. If Workflow code hasn't issued the command yet, the result waits for the
-//! command.
+//! The markers of a Workflow Task come after its completed event in History, but Workflow code
+//! received their results during that Workflow Task. So before its first activation, replay looks
+//! ahead at its events and hands each marker to its flush, where the result waits for the
+//! activation that the marker records. If Workflow code hasn't issued the command yet, the result
+//! waits for the command.
 
 use super::{OnEventWrapper, StateMachine, TransitionResult, WFMachinesError, fsm};
 use crate::worker::workflow::streams::marker::flush_job;
@@ -42,17 +42,17 @@ fsm! {
     Executing --(Schedule) --> Queued;
     Replaying --(Schedule) --> WaitingResolveFromMarkerLookAhead;
 
-    // Live path: the queue answers the flush, and a marker records the result.
+    // Live. The queue answers the flush, and a marker records the result.
     Queued --(StoreAnswer(StoreAnswer), shared resolve) --> StoreResultReady;
     StoreResultReady --(Deliver(u64), deliver) --> Delivered;
 
-    // Replay path: History has the result, so nothing is pushed.
+    // Replay. History has the result, so nothing is pushed.
     WaitingResolveFromMarkerLookAhead --(HandleKnownResult(StreamFlushMarkerData), on_known_result)
       --> RecordedResult;
     RecordedResult --(Deliver(u64), deliver) --> Delivered;
 
-    // Replay ends, or an Update-only task's Update is accepted, with no result in History for the
-    // flush, so it goes live.
+    // Replay ends, or the Update of an Update-only Workflow Task is accepted, and History has no
+    // result for the flush. Core then pushes it.
     WaitingResolveFromMarkerLookAhead --(StartedNonReplayWFT) --> Queued;
 }
 
@@ -310,7 +310,7 @@ mod tests {
 
     // Another attempt or Worker records a flush's result, and a cached run sees that marker while
     // its own flush is in the queue. Workflow code is the same in both, so this must fail the
-    // task, not fail the Workflow as nondeterministic.
+    // Workflow Task, not fail the Workflow as nondeterministic.
     #[test]
     fn a_recorded_result_for_a_pushed_flush_fails_the_task() {
         let stream = StreamRef {

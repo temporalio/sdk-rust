@@ -1,12 +1,12 @@
-//! The activation index, and the order of the Stream results and Local Activity results inside
-//! one activation.
+//! The activation index, and the order of the Stream flush results and Local Activity results
+//! inside one activation.
 //!
 //! Core counts the activations of each Workflow Task from 0. Every activation counts except
 //! query-only ones. That includes one that leaves no History event, such as one for a rejected
 //! update. The count restarts at each Workflow Task, so such an activation doesn't shift the
-//! indexes in later tasks. When an activation delivers a Local Activity result or a Stream result,
-//! the marker of that result records the index. A replay holds each result until the activation
-//! with that index.
+//! indexes in later tasks. When an activation delivers a Local Activity result or a Stream flush
+//! result, the marker of that result records the index. A replay holds each result until the
+//! activation with that index.
 //!
 //! When no job needs an activation, a replay looks at the results that it still holds. If the
 //! Workflow Task has a Stream marker or the History has chunking off, the replay raises the index
@@ -15,11 +15,11 @@
 //! Activity result in the current activation. Markers from older Core versions have no index, so
 //! their results are delivered as soon as possible.
 //!
-//! Within an activation, Stream and Local Activity results share one slot of the job order and
-//! keep the order they arrived in, because Workflow code that races the two can branch on which
-//! one comes first. Each marker records its result's position in that slot as
+//! Within an activation, Stream flush and Local Activity results share one slot of the job order
+//! and keep the order they arrived in, because Workflow code that races the two can branch on
+//! which one comes first. Each marker records its result's position in that slot as
 //! `activation_sub_index`, and replay puts the result back there. For example, if Local Activity
-//! 1, append 1 and Local Activity 2 complete in that order, Workflow code receives them in that
+//! 1, flush 1 and Local Activity 2 complete in that order, Workflow code receives them in that
 //! order and their markers record positions 0, 1 and 2.
 //!
 //! In a Workflow Task without a Stream marker, replay can merge the results of several activations,

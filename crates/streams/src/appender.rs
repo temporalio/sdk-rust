@@ -1,4 +1,4 @@
-//! The queue of the appends to one Stream, with the flushes between them. Each append names its
+//! The queue of the appends to one Stream, with the flushes between them. Each append has its
 //! Producer, and one queue can hold the appends of several, such as the Workflow Tasks of one run.
 //!
 //! The caller pushes into a [`StreamAppender`], and a consumer reads the [`AppendQueue`] in push
@@ -152,11 +152,8 @@ pub struct AppendQueue {
 }
 
 impl AppendQueue {
-    /// Shows `failure` to the caller while the consumer waits to retry a try that failed. Core
-    /// fails a Workflow Task whose queue shows an outage at the task heartbeat. A consumer that
-    /// never shows one makes its tasks complete at their heartbeats through an outage, and the
-    /// appends carry over to the next task. The task that ends the Workflow fails at its
-    /// heartbeat instead.
+    /// Shows `failure` to the caller while the consumer waits to retry. Core fails a Workflow Task
+    /// at its heartbeat if one of its queues shows an outage.
     pub fn set_outage(&self, failure: impl fmt::Display) {
         *self.outage.lock() = Some(failure.to_string());
     }
@@ -284,11 +281,10 @@ impl fmt::Debug for PendingFlush {
 pub struct FlushDropped;
 
 /// What a Store does with a queue that
-/// [`StreamStore::consume_appends`](crate::StreamStore::consume_appends) offers it. Declining
-/// isn't a failure, so this isn't a `Result`.
+/// [`StreamStore::consume_appends`](crate::StreamStore::consume_appends) offers it.
 pub enum AppendConsumer<'a> {
-    /// The Store consumes the queue. The caller runs the future on its own task, and dropping it
-    /// stops the Store's writes.
+    /// The Store consumes the queue. The caller polls the future, and dropping it stops the
+    /// Store's writes.
     Taken(BoxFuture<'a, ()>),
     /// The Store gives the queue back, and the caller consumes it.
     Declined(AppendQueue),

@@ -3,42 +3,33 @@
 //! flush returns to the run as a local input.
 //!
 //! [`WorkflowStreamState`] turns `AppendToStream` and `FlushStream` commands into the items that
-//! [`RunStreams`] pushes into the append queue of each Stream, in command order. It holds the
-//! state machine of each `FlushStream`, takes the answers of the flushes, and decides which
-//! activation delivers each `FlushStream` result. It does no I/O. `manager` runs the consumers of
-//! the queues, `marker` encodes the History markers, and `runtimes` holds the Worker's Stream
-//! runtimes and their settings.
+//! [`RunStreams`] pushes into the queues, in command order. It holds the state machine of each
+//! `FlushStream`, takes the answers of the flushes, and decides which activation delivers each
+//! `FlushStream` result. It does no I/O. `manager` runs the consumers of the queues, `marker`
+//! encodes the History markers, and `runtimes` holds the Worker's Stream runtimes and settings.
 //!
 //! # Workflow Task
 //!
-//! Core pushes a flush after each append, so the answer of each append raises the mark of its
-//! Stream. Lang receives no job for such a flush, and History records no marker. Each pushed
-//! flush counts as outstanding work until its answer arrives, as a running Local Activity does.
-//! So a normal completion waits until the Store has answered every append. At the Workflow Task
-//! heartbeat the run completes the Workflow Task with a forced new one, and the flushes that are
-//! still unanswered keep that next Workflow Task open. The Workflow Task with the command that
-//! ends the Workflow fails at its heartbeat instead, since its completion would send that command
-//! first.
+//! Core pushes a flush after each append. Lang receives no job for that flush, and its answer
+//! raises the mark of the Stream. Like a running Local Activity, an unanswered flush is
+//! outstanding work, so a normal completion waits until the Store has answered every append.
+//! [`StreamSettings`] says what happens at the Workflow Task heartbeat.
 //!
 //! # Marks
 //!
-//! Each Stream has a mark: every append to it with a `seq` up to the mark is settled. An append is
-//! settled once the Store wrote it, or refused it and a `FlushStream` result delivered the
-//! refusal. A flush answer settles the appends before its flush, unless it has a refusal, which
-//! holds the mark back until a `FlushStream` result delivers it. A flush marker records the last
-//! append to its Stream before the flush, which is settled once the result is delivered. A
-//! completion records the mark of each Stream with an append above the mark that History has, in
-//! a `core_stream_flush` marker with `seq` 0 for that Stream. The marks are per Stream because the
-//! answer of one Stream's flush says nothing about the appends to another.
+//! Each Stream has a mark, and every append to the Stream with a `seq` up to the mark is settled.
+//! An append is settled once the Store wrote it, or refused it and a `FlushStream` result
+//! delivered the refusal. So a refusal holds the mark back until a `FlushStream` result delivers
+//! it. A completion records the mark of each Stream with an append above the mark that History
+//! has, in a `core_stream_flush` marker with `seq` 0. The marks are per Stream because the answer
+//! of one Stream's flush says nothing about the appends to another.
 //!
 //! # `FlushStream` results
 //!
-//! The answers of one queue arrive in queue order. Each Stream keeps the first refusal that no
-//! `FlushStream` answer took, and the offset of the last Record that the run wrote to it. Replay
-//! restores that offset from the markers. The answer of a `FlushStream` takes that refusal as its
-//! result, or else succeeds with that offset. A refusal that no delivered `FlushStream` result
-//! reports fails a normal completion. A completion at the heartbeat keeps it for a later
-//! `FlushStream`.
+//! The answers of one queue arrive in queue order. A `FlushStream` fails with the first refusal
+//! of its Stream that no earlier `FlushStream` took. Otherwise it returns the offset of the last
+//! Record that the run wrote to the Stream, which replay restores from the markers. A refusal
+//! that no delivered `FlushStream` result reports fails a normal completion.
 //!
 //! # Activation index
 //!
@@ -50,13 +41,12 @@
 //! # Replay
 //!
 //! Replay pushes nothing. Before the first activation of a Workflow Task, the run looks ahead in
-//! History for the task's markers and passes them to [`WorkflowStreamState::peeked`], which raises
-//! the marks that History records. A replayed append up to the mark of its Stream is dropped. Any
-//! other replayed command waits, and an append keeps the Workflow Task that issued it. Once replay
-//! is over, each waiting command that History doesn't settle is pushed, in command order, and an
-//! append writes as the attempt of its own Workflow Task with the same request id as the first
-//! run. A `FlushStream` result can be in a later Workflow Task than its command, and a result
-//! whose command Workflow code hasn't issued yet waits for that command.
+//! History for the markers of that Workflow Task and passes them to
+//! [`WorkflowStreamState::peeked`], which raises the marks. A replayed append up to the mark of
+//! its Stream is dropped. Any other replayed command waits. Once replay is over, each waiting
+//! command is pushed, in command order, and an append writes as the attempt of the Workflow Task
+//! that issued it, with the request id of the first run. A `FlushStream` result can be in a later
+//! Workflow Task than its command.
 
 pub(super) mod manager;
 pub(super) mod marker;
@@ -127,7 +117,7 @@ pub(in crate::worker::workflow) struct StreamJob {
 
 /// What the run pushes into the append queue of a Stream.
 #[derive(Debug)]
-// Each item moves once into its queue, so a box would only add an allocation per append.
+// An item is pushed once, so its size costs one copy.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum StreamItem {
     /// An append, and the id of the flush that Core pushes after it.
@@ -227,7 +217,7 @@ enum Work {
     /// A command ended the Workflow. The appends before it still get their flushes, and no
     /// result is delivered.
     Ended,
-    /// The run gave up on its Stream work. Nothing is pushed or delivered.
+    /// The run stopped its Stream work. Nothing is pushed or delivered.
     Abandoned,
 }
 
@@ -238,7 +228,7 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     runtimes: StreamRuntimes,
     task: TaskState,
     /// The Workflow Task whose activations the run is processing, read from History. It's the
-    /// task of an append that Workflow code issues during replay.
+    /// Workflow Task of an append that Workflow code issues during replay.
     history_task: Option<WorkflowTask>,
     work: Work,
     /// The `seq` of the last append command. A new append's `seq` must be greater.
@@ -544,10 +534,8 @@ impl WorkflowStreamState {
         Ok(())
     }
 
-    /// Stops the deliveries when a command ends the Workflow. The flushes in the queues still
-    /// keep the completion waiting. A `FlushStream` result that Workflow code hasn't received is
-    /// dropped, and a refusal that it reports goes back to its Stream, unreported. It comes before
-    /// any refusal that the Stream has, since its answer came first.
+    /// Stops the deliveries when a command ends the Workflow. A refusal that Workflow code hasn't
+    /// received returns to its Stream, so the completion fails for it.
     pub(crate) fn end_workflow(&mut self) {
         if self.work != Work::Running {
             return;
@@ -594,9 +582,9 @@ impl WorkflowStreamState {
         self.unanswered.len()
     }
 
-    /// Whether the run's Stream work goes on after a completion, so the completion must force
-    /// another Workflow Task: a flush is unanswered, Workflow code still waits for a `FlushStream`
-    /// result, or an append isn't settled.
+    /// Whether a completion must force another Workflow Task for the run's Stream work. That holds
+    /// while a flush is unanswered, Workflow code waits for a `FlushStream` result, or an append
+    /// isn't settled.
     pub(crate) fn needs_next_task(&self) -> bool {
         self.work != Work::Abandoned
             && (!self.unanswered.is_empty()
@@ -638,9 +626,9 @@ impl WorkflowStreamState {
         mem::take(&mut self.markers)
     }
 
-    /// Whether a completion records a `core_stream_flush` marker with `seq` 0: the run has an
-    /// append above the mark that History records for its Stream. The completion that ends the
-    /// Workflow records none, since no Workflow Task follows it.
+    /// Whether a completion records a `core_stream_flush` marker with `seq` 0, which it does when
+    /// the run has an append above the mark that History records for its Stream. The completion
+    /// that ends the Workflow records none, since no Workflow Task follows it.
     pub(crate) fn needs_completion_markers(&self) -> bool {
         self.work == Work::Running
             && self
@@ -650,9 +638,8 @@ impl WorkflowStreamState {
     }
 
     /// Takes the `core_stream_flush` markers with `seq` 0 of a completion, one for each Stream
-    /// with an append above its recorded mark, with the current mark. A marker is written also
-    /// when the mark didn't change, as at a heartbeat. With no event in History, a chunked replay
-    /// merges the Workflow Task into the next one and gives its appends the wrong Producer.
+    /// with an append above its recorded mark. A marker is written also when the mark didn't
+    /// change. With no event in History, a chunked replay merges the Workflow Task into the next.
     pub(crate) fn take_completion_markers(&mut self) -> Vec<StreamFlushMarkerData> {
         if self.work != Work::Running {
             return vec![];
@@ -742,9 +729,9 @@ impl WorkflowStreamState {
         });
     }
 
-    /// The Workflow Task that a live command writes as. A run only goes live during a Workflow
-    /// Task, so a run with none has a bug, which should fail a Workflow Task and not the Worker.
-    /// Also fails if the Worker has no runtime for the Store.
+    /// Returns the Workflow Task that a live command writes as. Fails if the run has none, which
+    /// is a bug that should fail a Workflow Task and not the Worker, or if the Worker has no
+    /// runtime for the Store.
     fn live_task(
         &self,
         stream: &StreamRef,
@@ -804,13 +791,12 @@ pub(crate) struct WorkflowTask {
     pub(super) attempt: WorkflowTaskAttempt,
 }
 
-/// Whether the run has a Workflow Task open, which its live Stream commands write as.
+/// The open Workflow Task of the run, if any. A live append writes as its attempt.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum TaskState {
     /// Nothing can be pushed.
     #[default]
     NoTask,
-    /// New appends write as this task's attempt.
     Open(WorkflowTask),
 }
 
@@ -853,9 +839,9 @@ impl Streams {
 pub(super) struct RunStreams {
     streams: Arc<Streams>,
     run_id: String,
-    /// The run's queues, by Store name and Stream id. A queue lives from its first item until a
-    /// completion is reported with no unanswered flush, so it spans the Workflow Tasks of a
-    /// heartbeat chain. Each append in it writes as the Workflow Task that issued it.
+    /// The run's queues, by Store name and Stream id. A queue stays open until a completion is
+    /// reported with every flush answered. So an append can be written after its Workflow Task
+    /// completed at the heartbeat.
     appenders: HashMap<(String, String), RunAppender>,
 }
 

@@ -1570,7 +1570,7 @@ async fn a_new_worker_sends_only_the_appends_after_the_last_answer() {
     assert_eq!(held, sent_again);
 }
 
-// An implicit flush receives a refusal, and Workflow Task 1 completes at its heartbeat while a
+// The Store refuses an append, and Workflow Task 1 completes at its heartbeat while a
 // Local Activity runs. A completion at the heartbeat doesn't fail for the refusal, and the mark of
 // the Stream stays before the refused append. A new Worker takes the run over, pushes the append
 // again, and receives the refusal again, so a later `FlushStream` still fails with it.

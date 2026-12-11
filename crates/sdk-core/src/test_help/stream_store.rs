@@ -24,7 +24,7 @@ use temporalio_streams::{
 };
 use tokio::sync::watch;
 
-/// A written batch. A resend with the same attempt key and request id gets these offsets back
+/// A written batch. A resend with the same attempt key and request id receives these offsets
 /// instead of writing the batch again.
 struct Written {
     key: [u8; ATTEMPT_KEY_LEN],
@@ -33,8 +33,8 @@ struct Written {
 }
 
 struct Stream {
-    /// The Record at index `i` gets offset `base + 16 * (i + 1)`. Each Stream has its own base, so
-    /// an offset from the wrong Stream gets caught.
+    /// The Record at index `i` has offset `base + 16 * (i + 1)`. Each Stream has its own base, so
+    /// a test catches an offset from the wrong Stream.
     base: u64,
     records: Vec<StreamRecord>,
     /// The last `WINDOW` batches of each Producer, keyed by Producer key, oldest first.
@@ -64,7 +64,7 @@ struct State {
 pub const WINDOW: usize = 4;
 
 /// In-memory Store that detects resends and fences. On each Stream, a resend of one of a
-/// Producer's last `WINDOW` batches gets that batch's offsets back, even from an earlier attempt.
+/// Producer's last `WINDOW` batches receives that batch's offsets, even from an earlier attempt.
 /// Any other write from an earlier attempt, after a later attempt has written, is FENCED.
 #[derive(Default)]
 pub struct MemoryStore {
@@ -108,7 +108,8 @@ impl MemoryStore {
     }
 
     /// Performs the next `times` append calls but returns `StoreUnavailable`, as if the response
-    /// were lost. Core then resends, so tests can check that the resend gets the original offsets.
+    /// were lost. Core then resends, so tests can check that the resend receives the original
+    /// offsets.
     pub fn lose_answers(&self, times: usize) {
         self.state.lock().lost_answers = times;
     }
