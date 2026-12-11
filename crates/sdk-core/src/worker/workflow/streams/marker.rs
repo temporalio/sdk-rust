@@ -1,17 +1,16 @@
-//! The Stream markers. A `core_stream_flush` marker records the result of one `FlushStream`, and
-//! a `core_stream_append` marker records how far the appends to each Stream are settled when a
-//! Workflow Task completes. A marker lives as long as the run's History, so later Core versions
-//! must still decode the JSON this one writes.
+//! The `core_stream_flush` markers. A marker records the result of one `FlushStream`, or, with
+//! `seq` 0, how far the appends to one Stream are settled when a Workflow Task completes. History
+//! keeps each marker, so later Core versions must still decode the JSON that this one writes.
 
 use super::manager::failure_of;
 use crate::worker::workflow::WFMachinesError;
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::HashMap;
 use temporalio_common::protos::{
-    constants::{STREAM_APPEND_MARKER_NAME, STREAM_FLUSH_MARKER_NAME},
+    constants::STREAM_FLUSH_MARKER_NAME,
     coresdk::{
         AsJsonPayloadExt, FromJsonPayloadExt,
-        external_data::{StreamAppendMarkerData, StreamFlushMarkerData, stream_flush_marker_data},
+        external_data::{StreamFlushMarkerData, stream_flush_marker_data},
         workflow_activation::{ResolveStreamFlush, StreamFlushed, resolve_stream_flush},
     },
     temporal::api::{
@@ -23,29 +22,6 @@ use temporalio_streams::proto::StreamErrorReason;
 
 /// Must not change, because History holds markers written by earlier releases.
 const MARKER_DATA_KEY: &str = "data";
-
-/// Stream marker data, decoded from a marker event or built for a marker command.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum PeekedMarker {
-    Flush(StreamFlushMarkerData),
-    Append(StreamAppendMarkerData),
-}
-
-impl PeekedMarker {
-    pub(crate) fn name(&self) -> &'static str {
-        match self {
-            PeekedMarker::Flush(_) => STREAM_FLUSH_MARKER_NAME,
-            PeekedMarker::Append(_) => STREAM_APPEND_MARKER_NAME,
-        }
-    }
-
-    pub(crate) fn details(&self) -> HashMap<String, Payloads> {
-        match self {
-            PeekedMarker::Flush(data) => marker_details(data),
-            PeekedMarker::Append(data) => marker_details(data),
-        }
-    }
-}
 
 /// Builds the job that delivers the flush result of `data` to Workflow code. Live runs and replays
 /// both build it from the marker data, so Workflow code receives the same job either way.
@@ -80,20 +56,16 @@ pub(crate) fn is_stream_marker(event: &HistoryEvent) -> bool {
 
 /// Decodes a Stream marker event. Returns `None` for any other event, and an error if the marker
 /// doesn't decode or holds a result this Worker can't deliver.
-pub(crate) fn peeked_marker(event: &HistoryEvent) -> Option<Result<PeekedMarker, WFMachinesError>> {
-    let marker = marker_of(event)?;
-    Some(if marker.marker_name == STREAM_FLUSH_MARKER_NAME {
-        decode_flush(marker).map(PeekedMarker::Flush)
-    } else {
-        data(marker).map(PeekedMarker::Append)
-    })
+pub(crate) fn peeked_marker(
+    event: &HistoryEvent,
+) -> Option<Result<StreamFlushMarkerData, WFMachinesError>> {
+    marker_of(event).map(decode_flush)
 }
 
 fn marker_of(event: &HistoryEvent) -> Option<&MarkerRecordedEventAttributes> {
     match event.attributes.as_ref()? {
         history_event::Attributes::MarkerRecordedEventAttributes(marker)
-            if [STREAM_FLUSH_MARKER_NAME, STREAM_APPEND_MARKER_NAME]
-                .contains(&marker.marker_name.as_str()) =>
+            if marker.marker_name == STREAM_FLUSH_MARKER_NAME =>
         {
             Some(marker)
         }
@@ -120,6 +92,10 @@ fn decode_flush(
     let data: StreamFlushMarkerData = data(marker)?;
     match &data.result {
         None => Err(bad(format!("has no result of flush {}", data.seq))),
+        // A refusal holds the mark back, so the marker of the flushes that Core made has none.
+        Some(stream_flush_marker_data::Result::Failure(_)) if data.seq == 0 => Err(bad(
+            "of the flushes that Core made has a failure".to_string(),
+        )),
         // A failure is built from its reason, and a later Core version may record a reason this
         // one doesn't know.
         Some(stream_flush_marker_data::Result::Failure(failure))
@@ -138,9 +114,7 @@ fn decode_flush(
 mod tests {
     use super::{super::manager::recorded, *};
     use serde_json::{Value, json};
-    use temporalio_common::protos::coresdk::external_data::{
-        StreamAppendProgress, StreamFlushOffset,
-    };
+    use temporalio_common::protos::coresdk::external_data::StreamFlushOffset;
     use temporalio_streams::{AppendError, AppendReason};
 
     fn event(name: &str, details: HashMap<String, Payloads>) -> HistoryEvent {
@@ -157,8 +131,8 @@ mod tests {
     }
 
     /// The JSON of the one detail of `marker`, which must be under the `data` key.
-    fn json_of(marker: &PeekedMarker) -> String {
-        let details = marker.details();
+    fn json_of(marker: &StreamFlushMarkerData) -> String {
+        let details = marker_details(marker);
         let keys: Vec<&str> = details.keys().map(String::as_str).collect();
         assert_eq!(keys, ["data"]);
         let [data] = &details["data"].payloads[..] else {
@@ -166,7 +140,7 @@ mod tests {
         };
         let encoding = HashMap::from([("encoding".to_string(), b"json/plain".to_vec())]);
         assert_eq!(data.metadata, encoding);
-        let decoded = peeked_marker(&event(marker.name(), details.clone()));
+        let decoded = peeked_marker(&event(STREAM_FLUSH_MARKER_NAME, details.clone()));
         assert_eq!(decoded.unwrap().unwrap(), *marker);
         String::from_utf8(data.data.clone()).unwrap()
     }
@@ -189,9 +163,14 @@ mod tests {
             result: Some(result),
             appended_through: 7,
         };
+        let made_by_core = StreamFlushMarkerData {
+            activation_index: 0,
+            activation_sub_index: 0,
+            ..flush(0, "orders", flushed.clone())
+        };
         let cases = [
             (
-                PeekedMarker::Flush(flush(3, "orders", flushed)),
+                flush(3, "orders", flushed),
                 concat!(
                     r#"{"seq":3,"stream_id":"orders","store":"redis","activation_index":1,"#,
                     r#""activation_sub_index":2,"appended_through":7,"result":{"flushed":{"#,
@@ -199,7 +178,7 @@ mod tests {
                 ),
             ),
             (
-                PeekedMarker::Flush(flush(4, "audit", failed)),
+                flush(4, "audit", failed),
                 concat!(
                     r#"{"seq":4,"stream_id":"audit","store":"redis","activation_index":1,"#,
                     r#""activation_sub_index":2,"appended_through":7,"result":{"failure":{"#,
@@ -207,17 +186,11 @@ mod tests {
                 ),
             ),
             (
-                PeekedMarker::Append(StreamAppendMarkerData {
-                    streams: vec![StreamAppendProgress {
-                        stream_id: "orders".to_string(),
-                        store: "redis".to_string(),
-                        appended_through: 7,
-                        last_offset: 43u64.to_be_bytes().to_vec(),
-                    }],
-                }),
+                made_by_core,
                 concat!(
-                    r#"{"streams":[{"stream_id":"orders","store":"redis","appended_through":7,"#,
-                    r#""last_offset":"AAAAAAAAACs="}]}"#,
+                    r#"{"seq":0,"stream_id":"orders","store":"redis","activation_index":0,"#,
+                    r#""activation_sub_index":0,"appended_through":7,"result":{"flushed":{"#,
+                    r#""last_offset":"AAAAAAAAACs="}}}"#,
                 ),
             ),
         ];
@@ -230,24 +203,33 @@ mod tests {
     // Workflow Task rather than panic the Worker or count as nondeterminism.
     #[test]
     fn a_marker_that_this_core_cannot_deliver_fails_the_task() {
-        let fatal = |result: Value| {
+        let fatal = |seq: u32, result: Value| {
             let data = json!({
-                "seq": 99, "stream_id": "s", "store": "mem", "activation_index": 0,
+                "seq": seq, "stream_id": "s", "store": "mem", "activation_index": 0,
                 "activation_sub_index": 0, "result": result, "appended_through": 0,
             });
             let details = marker_details(&data);
             match peeked_marker(&event(STREAM_FLUSH_MARKER_NAME, details)) {
                 Some(Err(WFMachinesError::Fatal(message))) => message,
-                other => panic!("expected a fatal marker error, got {other:?}"),
+                other => panic!("expected a fatal marker error, received {other:?}"),
             }
         };
-        assert!(fatal(json!({"later": {}})).starts_with("The Stream marker doesn't decode:"));
+        assert!(fatal(99, json!({"later": {}})).starts_with("The Stream marker doesn't decode:"));
         assert_eq!(
-            fatal(Value::Null),
+            fatal(99, Value::Null),
             "The Stream marker has no result of flush 99"
         );
+        let fenced =
+            json!({"failure": {"reason": "STREAM_ERROR_REASON_FENCED", "message": "late"}});
         assert_eq!(
-            fatal(json!({"failure": {"reason": "FUTURE", "message": "unknown"}})),
+            fatal(0, fenced),
+            "The Stream marker of the flushes that Core made has a failure"
+        );
+        assert_eq!(
+            fatal(
+                99,
+                json!({"failure": {"reason": "FUTURE", "message": "unknown"}})
+            ),
             "The Stream marker has a failure with the reason `FUTURE`, which this Worker \
              doesn't know"
         );

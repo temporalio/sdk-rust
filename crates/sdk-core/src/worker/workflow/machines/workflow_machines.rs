@@ -44,10 +44,7 @@ use crate::{
                 upsert_search_attributes_state_machine::upsert_search_attrs_internal,
             },
             nondeterminism,
-            streams::{
-                PeekedMarker, StreamJob, TaskState, WorkflowStreamState, WorkflowTask,
-                peeked_marker,
-            },
+            streams::{StreamJob, TaskState, WorkflowStreamState, WorkflowTask, peeked_marker},
         },
     },
 };
@@ -69,6 +66,7 @@ use temporalio_common::{
         VERSION_SEARCH_ATTR_KEY,
         coresdk::{
             common::{LocalActivityOrigin, NamespacedWorkflowExecution, VersioningIntent},
+            external_data::StreamFlushMarkerData,
             workflow_activation::{
                 self, NotifyHasPatch, UpdateRandomSeed, WorkflowActivation, workflow_activation_job,
             },
@@ -678,7 +676,7 @@ impl WorkflowMachines {
         // be the last one.
         for data in self.streams.take_markers() {
             self.add_cmd_to_wf_task(
-                stream_marker(PeekedMarker::Flush(data)),
+                stream_marker(data),
                 Default::default(),
                 CommandIdKind::CoreInternal,
             );
@@ -1079,7 +1077,7 @@ impl WorkflowMachines {
         enum DelayedAction {
             LocalActivityMarker(Box<CompleteLocalActivityData>),
             ProtocolMessage(IncomingProtocolMessage),
-            StreamMarker(PeekedMarker),
+            StreamMarker(StreamFlushMarkerData),
         }
         let mut delayed_actions = vec![];
         // Scan through to the next WFT, searching for any patch / la markers, so that we can
@@ -1306,13 +1304,19 @@ impl WorkflowMachines {
             }
         }
 
-        // Replay pushes nothing, so it sends no append marker. A live run that receives its own
+        // Replay sends no marker of the flushes that Core made. A live run that receives its own
         // completion sent one, and it is at the front of the queue.
         if let Some(data) = peeked_marker(event)
-            && let PeekedMarker::Append(_) = data?
+            && data?.seq == 0
         {
             let front = self.commands.front().map(|c| self.machine(c.machine));
-            if !matches!(front, Some(Machines::StreamMarkerMachine(_))) {
+            let sent = match front {
+                Some(Machines::StreamMarkerMachine(sent)) => {
+                    super::StateMachine::shared_state(sent)
+                }
+                _ => return Ok(EventHandlingOutcome::Normal),
+            };
+            if sent.seq != 0 {
                 return Ok(EventHandlingOutcome::Normal);
             }
         }
@@ -2172,14 +2176,14 @@ impl WFTResponsePreview<'_> {
     pub(crate) fn has_output(&self) -> bool {
         self.me.has_reportable_commands()
             || !self.me.message_outbox.is_empty()
-            || self.me.streams.needs_append_marker()
+            || self.me.streams.needs_completion_markers()
             || self.needs_replacement_task
     }
 
     /// Tests the buffered output, before committing any completion marker.
     pub(crate) fn only_rejects_updates(&self) -> bool {
         !self.me.has_reportable_commands()
-            && !self.me.streams.needs_append_marker()
+            && !self.me.streams.needs_completion_markers()
             && !self.me.message_outbox.is_empty()
             && self.me.message_outbox.iter().all(|m| {
                 m.body
@@ -2190,12 +2194,11 @@ impl WFTResponsePreview<'_> {
 
     pub(crate) fn commit(self) -> CommittedWFTResponse {
         // `prepare_commands` runs after every activation, even when the task stays open. Only a
-        // completion that will be sent to the server needs this marker.
-        if let Some(data) = self.me.streams.take_append_marker() {
-            let marker = self.me.add_new_command_machine(
-                stream_marker(PeekedMarker::Append(data)),
-                Default::default(),
-            );
+        // completion that will be sent to the server needs these markers.
+        for data in self.me.streams.take_completion_markers() {
+            let marker = self
+                .me
+                .add_new_command_machine(stream_marker(data), Default::default());
             self.me
                 .machine_mut(marker.machine)
                 .handle_command(marker.command.command_type())

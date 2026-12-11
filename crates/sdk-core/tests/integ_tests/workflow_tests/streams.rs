@@ -17,18 +17,13 @@ use temporalio_client::{
 use temporalio_common::{
     data_converters::RawValue,
     protos::{
-        constants::{
-            LOCAL_ACTIVITY_MARKER_NAME, STREAM_APPEND_MARKER_NAME, STREAM_FLUSH_MARKER_NAME,
-        },
+        constants::{LOCAL_ACTIVITY_MARKER_NAME, STREAM_FLUSH_MARKER_NAME},
         coresdk::{
             ActivityTaskCompletion, FromJsonPayloadExt,
             activity_result::ActivityExecutionResult,
             activity_task::activity_task,
             common::extract_local_activity_marker_data,
-            external_data::{
-                StreamAppendMarkerData, StreamAppendProgress, StreamFlushMarkerData,
-                StreamFlushOffset, stream_flush_marker_data,
-            },
+            external_data::{StreamFlushMarkerData, StreamFlushOffset, stream_flush_marker_data},
             workflow_activation::{
                 ResolveStreamFlush, StreamFlushed, WorkflowActivation,
                 remove_from_cache::EvictionReason, resolve_stream_flush,
@@ -194,30 +189,17 @@ fn failure_type(result: &ResolveStreamFlush) -> (String, String) {
     (info.r#type.clone(), message.clone())
 }
 
-/// A Stream marker from History.
-#[derive(Debug, PartialEq)]
-enum Marker {
-    Flush(StreamFlushMarkerData),
-    Append(StreamAppendMarkerData),
-}
-
 /// Returns the Stream markers of each completed Workflow Task in `history`, in event order.
-fn markers_by_task(history: &History) -> Vec<Vec<Marker>> {
-    let mut tasks: Vec<Vec<Marker>> = vec![];
+fn markers_by_task(history: &History) -> Vec<Vec<StreamFlushMarkerData>> {
+    let mut tasks: Vec<Vec<StreamFlushMarkerData>> = vec![];
     for event in &history.events {
         match &event.attributes {
             Some(Attributes::WorkflowTaskCompletedEventAttributes(_)) => tasks.push(vec![]),
-            Some(Attributes::MarkerRecordedEventAttributes(marker)) => {
+            Some(Attributes::MarkerRecordedEventAttributes(marker))
+                if marker.marker_name == STREAM_FLUSH_MARKER_NAME =>
+            {
                 let data = &marker.details["data"].payloads[0];
-                let marker = match marker.marker_name.as_str() {
-                    STREAM_FLUSH_MARKER_NAME => {
-                        Marker::Flush(StreamFlushMarkerData::from_json_payload(data).unwrap())
-                    }
-                    STREAM_APPEND_MARKER_NAME => {
-                        Marker::Append(StreamAppendMarkerData::from_json_payload(data).unwrap())
-                    }
-                    _ => continue,
-                };
+                let marker = StreamFlushMarkerData::from_json_payload(data).unwrap();
                 tasks.last_mut().unwrap().push(marker);
             }
             _ => {}
@@ -226,30 +208,26 @@ fn markers_by_task(history: &History) -> Vec<Vec<Marker>> {
     tasks
 }
 
-/// The append marker that records each of `streams` as (Stream id, mark, last offset), in
-/// [`STORE`].
-fn append_marker(streams: &[(&str, u32, &[u8])]) -> Marker {
-    let streams = streams
-        .iter()
-        .map(|(id, appended_through, last_offset)| StreamAppendProgress {
-            stream_id: id.to_string(),
-            store: STORE.to_string(),
-            appended_through: *appended_through,
-            last_offset: last_offset.to_vec(),
-        });
-    Marker::Append(StreamAppendMarkerData {
-        streams: streams.collect(),
-    })
+/// The marker of the flushes that Core made for Stream `id` in [`STORE`], with the mark of the
+/// Stream and the offset of the last Record written to it.
+fn core_flush_marker(id: &str, appended_through: u32, last_offset: &[u8]) -> StreamFlushMarkerData {
+    StreamFlushMarkerData {
+        seq: 0,
+        stream_id: id.to_string(),
+        store: STORE.to_string(),
+        activation_index: 0,
+        activation_sub_index: 0,
+        result: Some(stream_flush_marker_data::Result::Flushed(
+            StreamFlushOffset {
+                last_offset: last_offset.to_vec(),
+            },
+        )),
+        appended_through,
+    }
 }
 
 fn flush_markers(history: &History) -> Vec<StreamFlushMarkerData> {
-    let markers = markers_by_task(history).into_iter().flatten();
-    markers
-        .filter_map(|marker| match marker {
-            Marker::Flush(data) => Some(data),
-            Marker::Append(_) => None,
-        })
-        .collect()
+    markers_by_task(history).into_iter().flatten().collect()
 }
 
 /// Summarizes each job of `activation` as `init`, `flush 3`, `local 2`, `signal` or `query`.
@@ -410,7 +388,7 @@ async fn appends_keep_their_order_and_replay_with_no_store() {
         assert_eq!(record.producer.as_ref(), Some(&producer));
     }
     // Each flush has a marker with the index of the activation that delivered its result. The
-    // flushes cover every append, so the completion has no append marker.
+    // flushes cover every append, so the completion records no marker with `seq` 0.
     let mut expected: Vec<(u32, u64)> = vec![];
     for (index, results) in live.iter().enumerate() {
         expected.extend(results.iter().map(|result| (result.seq, index as u64)));
@@ -719,13 +697,14 @@ async fn a_refusal_that_no_flush_reports_fails_the_task_until_it_is_gone() {
 }
 
 // A flush marker records the last append to its Stream before the flush, so a Workflow Task that
-// flushes every append has no append marker. A task with an append that no marker covers yet has
-// exactly one append marker, which records how far each such Stream is settled, whatever the
-// number of appends. The completion that ends the Workflow has none.
+// flushes every append records only the markers of its `FlushStream` commands. For each Stream
+// with an append that no marker covers yet, a Workflow Task records one `core_stream_flush` marker
+// with `seq` 0, with how far that Stream is settled, whatever the number of appends. The
+// completion that ends the Workflow records none.
 #[tokio::test]
-async fn each_task_records_its_appends_in_its_flush_markers_or_one_append_marker() {
+async fn each_task_records_how_far_each_stream_is_settled_in_flush_markers() {
     let (store, runtimes) = store(&["s", "t"]).await;
-    let mut starter = CoreWfStarter::new("append_markers");
+    let mut starter = CoreWfStarter::new("stream_marks");
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
     let core = starter.get_core_worker().await;
     let client = starter.get_core_client().await;
@@ -799,28 +778,26 @@ async fn each_task_records_its_appends_in_its_flush_markers_or_one_append_marker
             .find(|record| record.body.as_ref().unwrap().data == seq.to_be_bytes());
         record.unwrap().offset.clone()
     };
-    let flush = |seq, appended_through| {
-        Marker::Flush(StreamFlushMarkerData {
-            seq,
-            stream_id: "s".to_string(),
-            store: STORE.to_string(),
-            activation_index: 1,
-            activation_sub_index: 0,
-            result: Some(stream_flush_marker_data::Result::Flushed(
-                StreamFlushOffset {
-                    last_offset: offset("s", appended_through),
-                },
-            )),
-            appended_through,
-        })
+    let flush = |seq, appended_through| StreamFlushMarkerData {
+        seq,
+        stream_id: "s".to_string(),
+        store: STORE.to_string(),
+        activation_index: 1,
+        activation_sub_index: 0,
+        result: Some(stream_flush_marker_data::Result::Flushed(
+            StreamFlushOffset {
+                last_offset: offset("s", appended_through),
+            },
+        )),
+        appended_through,
     };
     let expected = vec![
         vec![flush(1, 1)],
-        vec![append_marker(&[
-            ("s", 4, &offset("s", 4)),
-            ("t", 3, &offset("t", 3)),
-        ])],
-        vec![flush(2, 5), append_marker(&[("t", 6, &offset("t", 6))])],
+        vec![
+            core_flush_marker("s", 4, &offset("s", 4)),
+            core_flush_marker("t", 3, &offset("t", 3)),
+        ],
+        vec![flush(2, 5), core_flush_marker("t", 6, &offset("t", 6))],
         vec![],
     ];
     assert_eq!(markers_by_task(&history), expected);
@@ -1364,7 +1341,8 @@ async fn a_store_outage_fails_the_task_at_its_heartbeat(#[case] outage: Outage) 
         })
         .collect();
     assert_eq!([first_attempt, retry_attempt], attempts[..]);
-    // The completion that ends the Workflow has no append marker, since no task follows it.
+    // The completion that ends the Workflow records no marker with `seq` 0, since no Workflow Task
+    // follows it.
     let markers = markers_by_task(&history).into_iter().flatten().count();
     assert_eq!(markers, usize::from(!last));
 }
@@ -1425,9 +1403,9 @@ async fn a_slow_store_makes_the_task_complete_at_its_heartbeat() {
     let (last, heartbeats) = tasks.split_last().unwrap();
     assert!(!heartbeats.is_empty());
     for markers in heartbeats {
-        assert_eq!(markers, &[append_marker(&[("s", 0, &[])])]);
+        assert_eq!(markers, &[core_flush_marker("s", 0, &[])]);
     }
-    let [Marker::Flush(flush)] = &last[..] else {
+    let [flush] = &last[..] else {
         panic!("{tasks:?}");
     };
     assert_eq!((flush.seq, flush.appended_through), (1, appends));
@@ -1615,8 +1593,8 @@ async fn stores_keep_their_own_queues_and_request_limits() {
 // The command that ends the Workflow waits like any other completion: the server sees the
 // completion only once the Store has every Record of the task, also of the appends in the same
 // activation. A flush result that Workflow code hasn't received then is dropped, with no job and
-// no marker. The completion has no append marker, since no task follows it. A replay with no Store
-// gives the same activations.
+// no marker. The completion records no marker with `seq` 0, since no Workflow Task follows it. A
+// replay with no Store gives the same activations.
 #[tokio::test]
 async fn the_last_command_waits_for_the_appends_before_it() {
     let (store, runtimes) = store(&["a", "before", "after"]).await;
@@ -1676,7 +1654,7 @@ async fn the_last_command_waits_for_the_appends_before_it() {
         bodies(&store, "after"),
     ];
     assert_eq!(written, [[1], [2], [3]]);
-    // The only completion records flush 1, and neither flush 2 nor an append marker.
+    // The only completion records flush 1, and neither flush 2 nor a marker with `seq` 0.
     let completed = history
         .events
         .iter()
@@ -2033,7 +2011,8 @@ async fn a_resend_after_its_task_completed_equals_the_first_request(#[case] issu
 }
 
 // While appends run, Workflow Tasks complete at their heartbeat or when lang answers a query, and
-// each of these completions has an append marker, also when the marks didn't change. So a chunked
+// each of these completions records a marker with `seq` 0 for each unsettled Stream, also when the
+// marks didn't change. So a chunked
 // replay keeps each task apart from the next one. The flush of Stream `s` is delivered in task 1,
 // and the flushes of `t` and `u` in task 4, once the Store answers them. A replay with no Store
 // delivers the same activations.
@@ -2149,14 +2128,17 @@ async fn completions_while_appends_run_replay_as_the_first_run() {
         EventType::WorkflowTaskCompleted,
         EventType::MarkerRecorded,
         EventType::MarkerRecorded,
+        EventType::MarkerRecorded,
         EventType::WorkflowExecutionSignaled,
         EventType::WorkflowTaskScheduled,
         EventType::WorkflowTaskStarted,
         EventType::WorkflowTaskCompleted,
         EventType::MarkerRecorded,
+        EventType::MarkerRecorded,
         EventType::WorkflowTaskScheduled,
         EventType::WorkflowTaskStarted,
         EventType::WorkflowTaskCompleted,
+        EventType::MarkerRecorded,
         EventType::MarkerRecorded,
         EventType::WorkflowTaskScheduled,
         EventType::WorkflowTaskStarted,
@@ -2166,29 +2148,23 @@ async fn completions_while_appends_run_replay_as_the_first_run() {
         EventType::WorkflowExecutionCompleted,
     ];
     assert_eq!(types, expected);
-    let unsettled = append_marker(&[("t", 0, &[]), ("u", 0, &[])]);
-    let tasks: Vec<Vec<_>> = markers_by_task(&history)
-        .into_iter()
-        .map(|markers| {
-            markers
-                .into_iter()
-                .map(|marker| match marker {
-                    Marker::Flush(data) => Some(data.seq),
-                    append => {
-                        assert_eq!(append, unsettled);
-                        None
-                    }
-                })
-                .collect()
-        })
-        .collect();
-    let expected = [
-        vec![Some(1), None],
-        vec![None],
-        vec![None],
-        vec![Some(2), Some(3)],
+    let unsettled = [
+        core_flush_marker("t", 0, &[]),
+        core_flush_marker("u", 0, &[]),
     ];
-    assert_eq!(tasks, expected);
+    let tasks = markers_by_task(&history);
+    for markers in &tasks {
+        let made_by_core: Vec<_> = markers.iter().filter(|marker| marker.seq == 0).collect();
+        assert!(
+            made_by_core.is_empty() || made_by_core.iter().copied().eq(&unsettled),
+            "{markers:?}"
+        );
+    }
+    let seqs: Vec<Vec<u32>> = tasks
+        .iter()
+        .map(|markers| markers.iter().map(|marker| marker.seq).collect())
+        .collect();
+    assert_eq!(seqs, [vec![1, 0, 0], vec![0, 0], vec![0, 0], vec![2, 3]]);
     // Each append reaches the Store once, with its own request id.
     let ids: HashSet<String> = store.requests().into_iter().map(|(_, id)| id).collect();
     assert_eq!((store.requests().len(), ids.len()), (3, 3));

@@ -14,7 +14,7 @@ pub(super) mod marker;
 
 pub(in crate::worker::workflow) use calls::{StreamItem, StreamJob, WorkflowStreamState};
 pub(crate) use manager::{StreamManager, StreamResolution};
-pub(crate) use marker::{PeekedMarker, is_stream_marker, peeked_marker};
+pub(crate) use marker::{is_stream_marker, marker_details, peeked_marker};
 
 use crate::{
     WorkerConfig,

@@ -17,7 +17,7 @@ use crate::{
             WorkflowTaskCompletion,
             mocks::{mock_manual_worker_client, mock_worker_client},
         },
-        streams::PeekedMarker,
+        streams::marker_details,
     },
 };
 use futures_util::{FutureExt, StreamExt, stream};
@@ -30,15 +30,12 @@ use std::{
     time::{Duration, Instant},
 };
 use temporalio_common::protos::{
-    constants::{STREAM_APPEND_MARKER_NAME, STREAM_FLUSH_MARKER_NAME},
+    constants::STREAM_FLUSH_MARKER_NAME,
     coresdk::{
         ActivityTaskCompletion, FromJsonPayloadExt,
         activity_result::ActivityExecutionResult,
         activity_task::activity_task,
-        external_data::{
-            StreamAppendMarkerData, StreamAppendProgress, StreamFlushMarkerData, StreamFlushOffset,
-            stream_flush_marker_data,
-        },
+        external_data::{StreamFlushMarkerData, StreamFlushOffset, stream_flush_marker_data},
         workflow_activation::{
             ResolveStreamFlush, StreamFlushed, WorkflowActivation,
             remove_from_cache::EvictionReason, resolve_stream_flush,
@@ -377,25 +374,26 @@ fn answer(activation: &WorkflowActivation) -> Option<Command> {
 }
 
 /// Adds `marker` to `t`, as a command of the Workflow Task completed at event `completed`.
-fn add_marker(t: &mut TestHistoryBuilder, completed: i64, marker: &PeekedMarker) {
+fn add_marker(t: &mut TestHistoryBuilder, completed: i64, marker: &StreamFlushMarkerData) {
     t.add(MarkerRecordedEventAttributes {
-        marker_name: marker.name().to_string(),
-        details: marker.details(),
+        marker_name: STREAM_FLUSH_MARKER_NAME.to_string(),
+        details: marker_details(marker),
         workflow_task_completed_event_id: completed,
         ..Default::default()
     });
 }
 
 /// The marker of flush `seq` of Stream `id`, which returned `offset` in activation `activation`
-/// after append `appended_through`.
+/// after append `appended_through`. A marker with `seq` 0 records the flushes that Core made, with
+/// the mark of the Stream.
 fn flush_marker(
     seq: u32,
     id: &str,
     offset: Vec<u8>,
     activation: u64,
     appended: u32,
-) -> PeekedMarker {
-    PeekedMarker::Flush(StreamFlushMarkerData {
+) -> StreamFlushMarkerData {
+    StreamFlushMarkerData {
         seq,
         stream_id: id.to_string(),
         store: STORE.to_string(),
@@ -407,22 +405,7 @@ fn flush_marker(
             },
         )),
         appended_through: appended,
-    })
-}
-
-/// The append marker that records each of `streams` as (Stream id, mark, last offset).
-fn append_marker(streams: &[(&str, u32, &[u8])]) -> PeekedMarker {
-    let streams = streams
-        .iter()
-        .map(|(id, appended_through, last_offset)| StreamAppendProgress {
-            stream_id: id.to_string(),
-            store: STORE.to_string(),
-            appended_through: *appended_through,
-            last_offset: last_offset.to_vec(),
-        });
-    PeekedMarker::Append(StreamAppendMarkerData {
-        streams: streams.collect(),
-    })
+    }
 }
 
 /// Adds the events the server writes for `completion` to `history`.
@@ -613,21 +596,15 @@ fn flushed(seq: u32, offset: Vec<u8>) -> Job {
 }
 
 /// Returns each Stream marker in `completion`, in order.
-fn markers(completion: &WorkflowTaskCompletion) -> Vec<PeekedMarker> {
+fn markers(completion: &WorkflowTaskCompletion) -> Vec<StreamFlushMarkerData> {
     let commands = completion.commands.iter();
     commands
         .filter_map(|command| match command.attributes.as_ref() {
-            Some(Attributes::RecordMarkerCommandAttributes(marker)) => {
-                let data = marker.details.get("data").map(|data| &data.payloads[0]);
-                match marker.marker_name.as_str() {
-                    STREAM_FLUSH_MARKER_NAME => Some(PeekedMarker::Flush(
-                        StreamFlushMarkerData::from_json_payload(data?).unwrap(),
-                    )),
-                    STREAM_APPEND_MARKER_NAME => Some(PeekedMarker::Append(
-                        StreamAppendMarkerData::from_json_payload(data?).unwrap(),
-                    )),
-                    _ => None,
-                }
+            Some(Attributes::RecordMarkerCommandAttributes(marker))
+                if marker.marker_name == STREAM_FLUSH_MARKER_NAME =>
+            {
+                let data = &marker.details.get("data")?.payloads[0];
+                Some(StreamFlushMarkerData::from_json_payload(data).unwrap())
             }
             _ => None,
         })
@@ -720,8 +697,8 @@ fn update_response(
 // A History can end in a Workflow Task that never completed. The machines treat that task as
 // live, but a replay Worker must still not push its Stream commands. The eviction at the end of
 // the replay would stop a consumer before it reaches the Store, so the test also checks the
-// completion. Its append marker records Stream "a" at mark 0, and it has no flush marker. An
-// answered flush would have raised the mark.
+// completion. It records Stream "a" at mark 0 in a `core_stream_flush` marker with `seq` 0, and it
+// has no other marker. An answered flush would have raised the mark.
 #[tokio::test]
 async fn a_replay_worker_makes_no_store_call_in_a_task_that_never_completed() {
     let store = store(&["a"]).await;
@@ -757,26 +734,33 @@ async fn a_replay_worker_makes_no_store_call_in_a_task_that_never_completed() {
     let sent = sent.lock().clone();
     assert!(!sent.is_empty());
     let markers: Vec<_> = sent.iter().flat_map(markers).collect();
-    assert_eq!(markers, [append_marker(&[("a", 0, &[])])], "{sent:?}");
+    assert_eq!(markers, [flush_marker(0, "a", vec![], 0, 0)], "{sent:?}");
     assert!(store.requests().is_empty());
 }
 
-// Workflow Task 1 of History completes with an append marker that settles Stream "s" up to append
-// 1 and records the offset of its Record. A new Worker replays it with Workflow code that issues
-// the same append, and a live `FlushStream` with no append before it returns that offset. If the
-// replayed code issues no append, its live append 1 is one that History settles, so the Workflow
-// Task fails as nondeterministic. Nothing reaches the Store in either case.
+// Workflow Task 1 of History completes with a `core_stream_flush` marker with `seq` 0, which
+// settles Stream "s" up to append 1 and records the offset of its Record. A new Worker replays it
+// with Workflow code that issues the same append, and a live `FlushStream` with no append before it
+// returns that offset. If the replayed code issues no append, its live append 1 is one that History
+// settles, so the Workflow Task fails as nondeterministic. Nothing reaches the Store in either
+// case.
 #[rstest::rstest]
 #[case::the_same_append(true)]
 #[case::one_append_less(false)]
 #[tokio::test]
-async fn a_replayed_append_marker_restores_the_mark_and_the_last_offset(#[case] same: bool) {
+async fn a_marker_of_the_flushes_that_core_made_restores_the_mark_and_the_offset(
+    #[case] same: bool,
+) {
     let store = store(&["s"]).await;
     let offset = 43u64.to_be_bytes().to_vec();
     let mut t = history(Duration::from_secs(60));
     t.add_workflow_task_completed();
     let completed = t.current_event_id();
-    add_marker(&mut t, completed, &append_marker(&[("s", 1, &offset)]));
+    add_marker(
+        &mut t,
+        completed,
+        &flush_marker(0, "s", offset.clone(), 0, 1),
+    );
     t.add_we_signaled("go", vec![]);
     t.add_workflow_task_scheduled_and_started();
     let mut opts = StartOpts::new(&store);
@@ -900,8 +884,8 @@ async fn a_failed_task_stops_its_consumers_before_core_reports_it() {
 }
 
 // Evicting a run completes the Workflow Task that its unanswered append keeps open, with a forced
-// new task, so the task doesn't time out on the server. The append marker records the Stream at
-// mark 0, so the run that replaces this one pushes the append again. The eviction stopped the
+// new task, so the task doesn't time out on the server. Its marker with `seq` 0 records the Stream
+// at mark 0, so the run that replaces this one pushes the append again. The eviction stopped the
 // consumer, so the Store writes nothing for this run.
 #[tokio::test]
 async fn an_eviction_completes_a_task_that_an_unanswered_append_keeps_open() {
@@ -921,7 +905,7 @@ async fn an_eviction_completes_a_task_that_an_unanswered_append_keeps_open() {
         panic!("{sent:?}");
     };
     assert!(completion.force_create_new_workflow_task);
-    assert_eq!(markers(completion), [append_marker(&[("s", 0, &[])])]);
+    assert_eq!(markers(completion), [flush_marker(0, "s", vec![], 0, 0)]);
     // The call that the Store holds ended with its consumer.
     store.wait_until(|store| store.pending_calls() == 0).await;
     store.release();
@@ -955,7 +939,10 @@ async fn an_eviction_reports_the_marker_of_settled_appends() {
     };
     assert!(completion.force_create_new_workflow_task);
     let offset = store.records("s")[0].offset.clone();
-    assert_eq!(markers(completion), [append_marker(&[("s", 1, &offset)])]);
+    assert_eq!(
+        markers(completion),
+        [flush_marker(0, "s", offset.clone(), 0, 1)]
+    );
     run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
@@ -1011,7 +998,10 @@ async fn a_refusal_after_a_heartbeat_fails_the_next_normal_completion() {
     let [heartbeat] = &sent[..] else {
         panic!("{sent:?}");
     };
-    assert_eq!(markers(heartbeat), [append_marker(&[("missing", 0, &[])])]);
+    assert_eq!(
+        markers(heartbeat),
+        [flush_marker(0, "missing", vec![], 0, 0)]
+    );
     let failed = run.failed.lock().clone();
     let [(_, message)] = &failed[..] else {
         panic!("{failed:?}");
@@ -1099,9 +1089,9 @@ async fn an_eviction_reports_nothing_while_the_last_command_waits() {
 }
 
 // A new Worker replays the run from History. Each completed Workflow Task recorded the last append
-// that it pushed, in a flush marker or in its append marker, so the replay drops those appends and
-// the Store receives none of them again. A legacy query first replays the run with no Workflow
-// Task open.
+// that it pushed in its flush markers, one with `seq` 0 for a Stream that no `FlushStream` covers,
+// so the replay drops those appends and the Store receives none of them again. A legacy query
+// first replays the run with no Workflow Task open.
 #[rstest::rstest]
 #[case::flushed(true)]
 #[case::not_flushed(false)]
@@ -1373,13 +1363,14 @@ enum TakenOverAt {
 }
 
 // Workflow Task 1 completes at its heartbeat after the flush of Stream "a" is delivered, while the
-// Store holds the earlier append to Stream "b". The flush marker settles "a", and the append marker
-// records "b" at mark 0. The first Worker goes away, and a new Worker takes the run over. Once
-// replay is over it pushes the append to "b" as attempt 1 of task 1, with the first Worker's
-// request id, so the Store can drop a second copy. It pushes nothing to "a". In a task with only
-// an Update, nothing is pushed until Workflow code accepts the Update. If the first Worker also
-// completes Workflow Task 2 with a flush of "b", the new Worker's replay holds the append to "b"
-// until the flush marker of Workflow Task 2 settles it, and pushes nothing to "b" either.
+// Store holds the earlier append to Stream "b". The marker of flush 1 settles "a", and a marker
+// with `seq` 0 records "b" at mark 0. The first Worker goes away, and a new Worker takes the run
+// over. Once replay is over it pushes the append to "b" as attempt 1 of task 1, with the first
+// Worker's request id, so the Store can drop a second copy. It pushes nothing to "a". In a task
+// with only an Update, nothing is pushed until Workflow code accepts the Update. If the first
+// Worker also completes Workflow Task 2 with a flush of "b", the new Worker's replay holds the
+// append to "b" until the flush marker of Workflow Task 2 settles it, and pushes nothing to "b"
+// either.
 #[rstest::rstest]
 #[case::a_signal(TakenOverAt::ASignal)]
 #[case::an_accepted_update(TakenOverAt::AnAcceptedUpdate)]
@@ -1448,7 +1439,7 @@ async fn a_new_worker_pushes_only_the_appends_that_history_does_not_settle(
         markers(heartbeat),
         [
             flush_marker(1, "a", offset, 1, 2),
-            append_marker(&[("b", 0, &[])])
+            flush_marker(0, "b", vec![], 0, 0)
         ]
     );
     // The first Worker's call ended with its consumer, before the Store wrote it.
@@ -1509,8 +1500,8 @@ async fn a_new_worker_pushes_only_the_appends_that_history_does_not_settle(
 
 // One activation issues more appends to Stream "s" than the Store remembers batches for each
 // Producer, and a Local Activity that keeps Workflow Task 1 open. The Store writes all but the last
-// append and holds that one, so the Workflow Task completes at its heartbeat, and its append marker
-// records the last answered append. A new Worker takes the run over and sends only the held
+// append and holds that one, so the Workflow Task completes at its heartbeat, and its marker with
+// `seq` 0 records the last answered append. A new Worker takes the run over and sends only the held
 // append, with the request id of its first try, so the Store has each Record once.
 #[tokio::test]
 async fn a_new_worker_sends_only_the_appends_after_the_last_answer() {
@@ -1551,7 +1542,7 @@ async fn a_new_worker_sends_only_the_appends_after_the_last_answer() {
     let answered = store.records("s");
     let last = answered.last().unwrap().offset.clone();
     let mark = u32::try_from(appends - 1).unwrap();
-    let marker = append_marker(&[("s", mark, &last)]);
+    let marker = flush_marker(0, "s", last.clone(), 0, mark);
     assert_eq!(markers(&run.sent()[0]), [marker]);
     // The first Worker's call ended with its consumer, before the Store wrote it.
     store.wait_until(|store| store.pending_calls() == 0).await;
@@ -1617,7 +1608,7 @@ async fn a_refusal_outlives_a_heartbeat_until_a_flush_reports_it() {
     assert_eq!(run.failed.lock().len(), 0);
     assert_eq!(
         markers(&run.sent()[0]),
-        [append_marker(&[("missing", 0, &[])])]
+        [flush_marker(0, "missing", vec![], 0, 0)]
     );
 
     let history = run.history.lock().clone();
@@ -1644,12 +1635,12 @@ async fn a_refusal_outlives_a_heartbeat_until_a_flush_reports_it() {
     assert_eq!(store.requests().len(), 2);
 }
 
-// The case that the append marker exists for. Workflow Task 1 appends and starts a Local Activity
-// that runs past the heartbeat, so the task completes at the heartbeat with no other command. The
-// run is evicted during task 2, and its replacement replays both tasks. With chunking on, a task
-// with no event in History would merge into the open task, which runs live, so the replay would
-// push append 1 again. With chunking off, the replayed append would wait and go live when task 2
-// starts. The append marker drops it in both cases.
+// The case that the marker of the flushes that Core made exists for. Workflow Task 1 appends and
+// starts a Local Activity that runs past the heartbeat, so the task completes at the heartbeat
+// with no other command. The run is evicted during task 2, and its replacement replays both tasks.
+// With chunking on, a task with no event in History would merge into the open task, which runs
+// live, so the replay would push append 1 again. With chunking off, the replayed append would wait
+// and go live when task 2 starts. The marker with `seq` 0 drops it in both cases.
 #[rstest::rstest]
 #[case::chunking_on(false)]
 #[case::chunking_off(true)]
@@ -1708,7 +1699,7 @@ async fn a_task_that_completes_at_its_heartbeat_replays_its_appends_once(#[case]
     let offset = store.records("s")[0].offset.clone();
     assert_eq!(
         markers(&run.sent()[0]),
-        [append_marker(&[("s", 1, &offset)])]
+        [flush_marker(0, "s", offset.clone(), 0, 1)]
     );
 }
 

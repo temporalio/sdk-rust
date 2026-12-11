@@ -24,9 +24,9 @@
 //! refusal. A flush answer settles the appends before its flush, unless it has a refusal, which
 //! holds the mark back until a `FlushStream` result delivers it. A flush marker records the last
 //! append to its Stream before the flush, which is settled once the result is delivered. A
-//! completion records, in a `core_stream_append` marker, the mark of each Stream with an append
-//! above the mark that History has. The marks are per Stream because the answer of one Stream's
-//! flush says nothing about the appends to another.
+//! completion records the mark of each Stream with an append above the mark that History has, in
+//! a `core_stream_flush` marker with `seq` 0 for that Stream. The marks are per Stream because the
+//! answer of one Stream's flush says nothing about the appends to another.
 //!
 //! # `FlushStream` results
 //!
@@ -55,10 +55,7 @@
 //! run. A `FlushStream` result can be in a later Workflow Task than its command, and a result
 //! whose command Workflow code hasn't issued yet waits for that command.
 
-use super::{
-    StreamResolution, StreamRuntimes, TaskState, WorkflowTask, manager::recorded,
-    marker::PeekedMarker,
-};
+use super::{StreamResolution, StreamRuntimes, TaskState, WorkflowTask, manager::recorded};
 use crate::worker::workflow::{
     WFMachinesError, machines::stream_flush_state_machine::StreamFlushMachine,
 };
@@ -70,8 +67,7 @@ use std::{
 use temporalio_common::protos::{
     coresdk::{
         external_data::{
-            StreamAppendMarkerData, StreamAppendProgress, StreamFailure, StreamFlushMarkerData,
-            stream_flush_marker_data,
+            StreamFailure, StreamFlushMarkerData, StreamFlushOffset, stream_flush_marker_data,
         },
         workflow_activation::workflow_activation_job,
         workflow_commands::{AppendToStream, FlushStream},
@@ -155,8 +151,8 @@ struct StreamProgress {
     pushed: u32,
     /// The `seq` of the last append that the answered flushes cover.
     answered: u32,
-    /// The mark that History has, from a flush marker or an append marker. It includes the
-    /// markers that the run sent and the server hasn't recorded yet.
+    /// The mark that History has, from the flush markers. It includes the markers that the run
+    /// sent and the server hasn't recorded yet.
     recorded: u32,
     refusal: Option<Refusal>,
     /// Maps each `FlushStream` whose answer took a refusal that Workflow code hasn't received to
@@ -450,26 +446,10 @@ impl WorkflowStreamState {
     }
 
     /// Takes a marker found during History lookahead, raises the mark that History records for its
-    /// Streams, and restores the last offset that the marker records. A flush result goes to its
-    /// flush, which can wait from an earlier Workflow Task, or waits for the command if Workflow
-    /// code hasn't issued it yet.
-    pub(crate) fn peeked(&mut self, marker: PeekedMarker) -> Result<(), WFMachinesError> {
-        let data = match marker {
-            PeekedMarker::Append(data) => {
-                for settled in data.streams {
-                    let progress = self
-                        .streams
-                        .entry((settled.store, settled.stream_id))
-                        .or_default();
-                    progress.recorded = progress.recorded.max(settled.appended_through);
-                    if !settled.last_offset.is_empty() {
-                        progress.last_offset = Some(settled.last_offset);
-                    }
-                }
-                return Ok(());
-            }
-            PeekedMarker::Flush(data) => data,
-        };
+    /// Stream, and restores the last offset that it records. The result of a `FlushStream` goes to
+    /// its flush, which can wait from an earlier Workflow Task, or waits for the command if
+    /// Workflow code hasn't issued it yet.
+    pub(crate) fn peeked(&mut self, data: StreamFlushMarkerData) -> Result<(), WFMachinesError> {
         let progress = self
             .streams
             .entry((data.store.clone(), data.stream_id.clone()))
@@ -481,6 +461,10 @@ impl WorkflowStreamState {
             progress.last_offset = Some(flushed.last_offset.clone());
         }
         let seq = data.seq;
+        // No `FlushStream` waits for the marker of the flushes that Core made.
+        if seq == 0 {
+            return Ok(());
+        }
         if let Some(flush) = self.flushes.get_mut(&seq) {
             let index = flush.peek(data)?;
             self.replay.ready.insert((index, seq));
@@ -626,10 +610,10 @@ impl WorkflowStreamState {
         mem::take(&mut self.markers)
     }
 
-    /// Whether a completion needs an append marker: the run has an append above the mark that
-    /// History records for its Stream. The completion that ends the Workflow needs none, since no
-    /// Workflow Task follows it.
-    pub(crate) fn needs_append_marker(&self) -> bool {
+    /// Whether a completion records a `core_stream_flush` marker with `seq` 0: the run has an
+    /// append above the mark that History records for its Stream. The completion that ends the
+    /// Workflow records none, since no Workflow Task follows it.
+    pub(crate) fn needs_completion_markers(&self) -> bool {
         self.work == Work::Running
             && self
                 .streams
@@ -637,27 +621,33 @@ impl WorkflowStreamState {
                 .any(|progress| progress.issued > progress.recorded)
     }
 
-    /// Takes the append marker of a completion, if it needs one, with the current mark of each
-    /// Stream that has an append above its recorded mark. The mark can be unchanged at a
-    /// heartbeat. The marker is still written, because without an event in History a replay with
-    /// chunking merges the task into the next one and takes its appends for that task's.
-    pub(crate) fn take_append_marker(&mut self) -> Option<StreamAppendMarkerData> {
-        if !self.needs_append_marker() {
-            return None;
+    /// Takes the `core_stream_flush` markers with `seq` 0 of a completion, one for each Stream
+    /// with an append above its recorded mark, with the current mark. A marker is written also
+    /// when the mark didn't change, as at a heartbeat. With no event in History, a chunked replay
+    /// merges the Workflow Task into the next one and gives its appends the wrong Producer.
+    pub(crate) fn take_completion_markers(&mut self) -> Vec<StreamFlushMarkerData> {
+        if self.work != Work::Running {
+            return vec![];
         }
-        let mut streams = vec![];
+        let mut markers = vec![];
         for ((store, id), progress) in &mut self.streams {
             if progress.issued > progress.recorded {
                 progress.recorded = progress.mark();
-                streams.push(StreamAppendProgress {
+                let flushed = StreamFlushOffset {
+                    last_offset: progress.last_offset.clone().unwrap_or_default(),
+                };
+                markers.push(StreamFlushMarkerData {
+                    seq: 0,
                     stream_id: id.clone(),
                     store: store.clone(),
+                    activation_index: 0,
+                    activation_sub_index: 0,
+                    result: Some(stream_flush_marker_data::Result::Flushed(flushed)),
                     appended_through: progress.recorded,
-                    last_offset: progress.last_offset.clone().unwrap_or_default(),
                 });
             }
         }
-        Some(StreamAppendMarkerData { streams })
+        markers
     }
 
     pub(crate) fn take_items(&mut self) -> Vec<StreamItem> {

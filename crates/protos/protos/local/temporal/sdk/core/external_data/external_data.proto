@@ -49,11 +49,21 @@ message PatchedMarkerData {
   bool deprecated = 2;
 }
 
-// The data of a `core_stream_flush` marker, one per `FlushStream` command. Core stores it as a
-// JSON payload in the marker's `data` detail, as it does for `LocalActivityMarkerData`, so the
-// Temporal UI can show it. Replay delivers the result from the marker in the same activation.
+// The data of a `core_stream_flush` marker. Core stores it as a JSON payload in the marker's
+// `data` detail, as it does for `LocalActivityMarkerData`, so the Temporal UI can show it. A marker
+// has one of two uses.
+//
+// * The result of one `FlushStream` command. Replay delivers the result from the marker in the
+//   same activation.
+// * The flushes that Core made itself, with `seq` 0. A Workflow Task completion, also one at the
+//   Workflow Task heartbeat, records one such marker for each Stream with an append above the mark
+//   that History records. Its `appended_through` is the mark of the Stream: every append to it up
+//   to that `seq` is settled, since the Store wrote it, or refused it and a `FlushStream` result
+//   delivered that refusal. Its result is `flushed`, with the offset of the last Record that the
+//   run wrote to the Stream. Its activation fields are 0, and lang receives no job for it. Replay
+//   drops the appends up to the mark, also when it merges the Workflow Task into the next one.
 message StreamFlushMarkerData {
-  // The `seq` of the `FlushStream` command.
+  // The `seq` of the `FlushStream` command, or 0 for the flushes that Core made.
   uint32 seq = 1;
   string stream_id = 2;
   // The Store name in the command's `stream`, empty if it named none. Replay checks it and
@@ -80,28 +90,6 @@ message StreamFlushMarkerData {
 
 message StreamFlushOffset {
   bytes last_offset = 1;
-}
-
-// The data of a `core_stream_append` marker, at most one per Workflow Task completion. A
-// completion has one if the run has an append above the mark that History records for its
-// Stream, also a completion at the Workflow Task heartbeat. It records how far the appends to
-// each such Stream are settled, and the offset of the last Record written to it. It gives replay
-// the appends to drop, also when replay merges the Workflow Task into the next one.
-message StreamAppendMarkerData {
-  repeated StreamAppendProgress streams = 1;
-}
-
-// How far the appends to one Stream are settled.
-message StreamAppendProgress {
-  string stream_id = 1;
-  // The Store name in the commands' `stream`, empty if they named none.
-  string store = 2;
-  // Every append to the Stream with a `seq` up to this one is settled: the Store wrote it, or
-  // refused it and a `FlushStream` result delivered that refusal.
-  uint32 appended_through = 3;
-  // The offset of the last Record that the run wrote to the Stream, empty if it wrote none.
-  // Replay restores it, so a later `FlushStream` returns the same offset on any Worker.
-  bytes last_offset = 4;
 }
 
 // Why a Stream call failed. The failure Workflow code receives is built from these two fields
