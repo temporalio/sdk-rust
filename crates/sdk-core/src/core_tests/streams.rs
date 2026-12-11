@@ -59,7 +59,7 @@ use temporalio_common::protos::{
         failure::v1::{Failure, failure::FailureInfo},
         history::v1::{
             MarkerRecordedEventAttributes, WorkflowExecutionUpdateAcceptedEventAttributes,
-            WorkflowExecutionUpdateCompletedEventAttributes,
+            WorkflowExecutionUpdateCompletedEventAttributes, history_event,
         },
         query::v1::WorkflowQuery,
         update::v1::{Acceptance, Response as UpdateOutcome},
@@ -1334,7 +1334,17 @@ async fn a_cached_run_that_missed_a_task_with_a_flush_in_flight_replays_from_his
             // The other Worker completes Workflow Task 2 at its heartbeat, before an answer comes.
             store.hold_stream("s");
         }
-        let t = run.history.lock().clone();
+        let mut t = run.history.lock().clone();
+        if delivered {
+            // The heartbeat of the other Worker must not be due before its answer on a slow machine.
+            t.modify_event(1, |started| {
+                if let Some(history_event::Attributes::WorkflowExecutionStartedEventAttributes(a)) =
+                    &mut started.attributes
+                {
+                    a.workflow_task_timeout = Some(Duration::from_secs(60).try_into().unwrap());
+                }
+            });
+        }
         let run_id = t.get_orig_run_id().to_string();
         let completed = Arc::new(Notify::new());
         let mut opts = StartOpts::new(&store);
