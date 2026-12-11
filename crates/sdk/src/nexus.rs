@@ -198,7 +198,6 @@ pub struct TemporalNexusClient {
     client: Client,
     worker_task_queue: String,
     request: proto::StartOperationRequest,
-    outbound_links: Arc<Mutex<Vec<Link>>>,
 }
 
 /// Information about the Nexus request currently being served.
@@ -242,7 +241,7 @@ impl TemporalNexusClient {
 
     /// Start a workflow that completes this Nexus operation when it completes.
     ///
-    /// The Nexus request ID is used as the workflow start RPC's idempotency key.
+    /// The Nexus request ID, when present, is used as the workflow start RPC's idempotency key.
     ///
     /// The workflow ID identifies the operation, including cancellation. Do not reuse it for
     /// independent operations, since a delayed cancellation could target a later execution.
@@ -262,13 +261,6 @@ impl TemporalNexusClient {
         let links = caller_links_from_nexus(&self.request.links)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| TemporalOperationError::handler("BAD_REQUEST", error, false))?;
-        // Older servers accept only workflow-event links at the top level of a start request.
-        options.links.extend(
-            links
-                .iter()
-                .filter(|link| matches!(link.variant, Some(link::Variant::WorkflowEvent(_))))
-                .cloned(),
-        );
         if !self.request.callback.is_empty() {
             let mut header = self.request.callback_header.clone();
             // Completion can reach the caller before AsyncSuccess supplies the operation identity.
@@ -281,18 +273,7 @@ impl TemporalNexusClient {
                 links,
             });
         }
-        let response_link = temporalio_client::__internal::start_nexus_workflow(
-            &self.client,
-            workflow,
-            input,
-            options,
-            &self.request.request_id,
-        )
-        .await
-        .map_err(TemporalOperationError::from)?;
-        if let Some(link) = response_link {
-            self.outbound_links.lock().push(link);
-        }
+        self.client.start_workflow(workflow, input, options).await?;
         Ok(TemporalOperationResult::Async(TemporalOperationToken {
             token,
             output: PhantomData,
@@ -500,7 +481,8 @@ impl<S: NexusService> NexusServiceHandler<S> {
                             payload,
                         )
                         .map_err(TemporalOperationError::input_conversion_error)?;
-                    let outbound_links = client.outbound_links.clone();
+                    let outbound_links = Arc::new(Mutex::new(Vec::new()));
+                    let handler_links = outbound_links.clone();
                     let input = NexusOperationStartInput {
                         context,
                         input: Box::new(input),
@@ -523,7 +505,7 @@ impl<S: NexusService> NexusServiceHandler<S> {
                                 client.client,
                                 client.request.request_id.clone(),
                                 request_links,
-                                client.outbound_links.clone(),
+                                handler_links,
                                 |scoped_client| {
                                     handler(
                                         input.context,
@@ -757,7 +739,8 @@ impl From<WorkflowStartError> for TemporalOperationError {
         match error {
             WorkflowStartError::Rpc(status) => status.into(),
             WorkflowStartError::PayloadConversion(error) => error.into(),
-            error @ WorkflowStartError::AlreadyStarted { .. } => {
+            error @ (WorkflowStartError::AlreadyStarted { .. }
+            | WorkflowStartError::NexusRequestIdAlreadyUsed(_)) => {
                 HandlerError::new(HandlerErrorType::Internal, error.to_string())
                     .with_retry_behavior(HandlerErrorRetryBehavior::NonRetryable)
                     .with_source(error)
@@ -778,6 +761,12 @@ impl From<WorkflowInteractionError> for TemporalOperationError {
             }
             WorkflowInteractionError::PayloadConversion(error) => error.into(),
             WorkflowInteractionError::Other(error) => Self::Unexpected(error),
+            WorkflowInteractionError::NexusRequestIdAlreadyUsed(error) => {
+                HandlerError::new(HandlerErrorType::Internal, error.to_string())
+                    .with_retry_behavior(HandlerErrorRetryBehavior::NonRetryable)
+                    .with_source(error)
+                    .into()
+            }
             error => HandlerError::new(HandlerErrorType::Internal, "Internal handler error")
                 .with_source(error)
                 .into(),
@@ -1017,7 +1006,6 @@ async fn dispatch(
                     client,
                     worker_task_queue: context.task_queue.to_owned(),
                     request: start,
-                    outbound_links: Arc::default(),
                 },
                 converter,
                 &services.interceptors,
@@ -1666,7 +1654,7 @@ mod tests {
                                 send("first", Default::default()).await?;
                                 assert!(matches!(
                                     send("requires-explicit-id", Default::default()).await,
-                                    Err(WorkflowInteractionError::NexusSignalRequestIdAlreadyUsed)
+                                    Err(WorkflowInteractionError::NexusRequestIdAlreadyUsed(_))
                                 ));
                                 barrier.wait().await;
                                 for signal in ["second", "no-backlink"] {
