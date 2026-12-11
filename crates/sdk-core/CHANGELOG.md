@@ -36,16 +36,6 @@ relevant information.
 
 ## Unreleased
 
-### Added
-* [lang-internal] Core runs `AppendToStream` commands through `WorkerConfig::stream_runtimes` and
-  records their results in `core_stream_append` markers, so replay makes no Store call. Lang must
-  handle the new `ResolveStreamAppend` activation job. A Store outage that lasts until the Workflow
-  Task heartbeat fails the task with a message that starts with `StreamStoreUnavailable:`.
-* [lang-internal] `StreamRuntimes::with_settings` sets the retry settings, try deadline and
-  request limit for every Store that has no settings of its own, and
-  `StreamRuntimes::with_store_settings` sets them for one Store. Each Store has its own request
-  limit, `max_concurrent_requests`, 100 by default. Build `StreamSettings` with its builder.
-
 ### Changed
 * [lang-internal] `StreamStore` methods borrow their request and request id, so a bridge's Store
   clones whatever it keeps past the call. `StreamRuntime` takes the same Store requests by

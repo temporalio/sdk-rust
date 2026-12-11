@@ -3,9 +3,8 @@ use crate::{
     abstractions::dbg_panic,
     telemetry::metrics::workflow_type,
     worker::workflow::{
-        managed_run::{IncomingWft, RunUpdateAct},
+        managed_run::RunUpdateAct,
         run_cache::RunCache,
-        streams::Streams,
         wft_extraction::{HistfetchRC, HistoryFetchReq, WFTExtractorOutput},
         *,
     },
@@ -67,7 +66,6 @@ impl WFStream {
         wft_stream: impl Stream<Item = Result<WFTExtractorOutput, tonic::Status>> + Send + 'static,
         local_rx: impl Stream<Item = LocalInput> + Send + 'static,
         local_activity_request_sink: Option<impl LocalActivityRequestSink>,
-        streams: Arc<Streams>,
     ) -> impl Stream<Item = Result<WFStreamOutput, PollError>> {
         let all_inputs = stream::select_with_strategy(
             local_rx.map(Into::into),
@@ -79,14 +77,13 @@ impl WFStream {
             // Priority always goes to the local stream
             |_: &mut ()| PollNext::Left,
         );
-        Self::build_internal(all_inputs, basics, local_activity_request_sink, streams)
+        Self::build_internal(all_inputs, basics, local_activity_request_sink)
     }
 
     fn build_internal(
         all_inputs: impl Stream<Item = WFStreamInput>,
         basics: WorkflowBasics,
         local_activity_request_sink: Option<impl LocalActivityRequestSink>,
-        streams: Arc<Streams>,
     ) -> impl Stream<Item = Result<WFStreamOutput, PollError>> {
         let mut state = WFStream {
             buffered_polls_need_cache_slot: Default::default(),
@@ -95,7 +92,6 @@ impl WFStream {
                 (basics.sdk_name.clone(), basics.sdk_version.clone()),
                 basics.server_capabilities,
                 local_activity_request_sink,
-                streams,
                 basics.metrics.clone(),
             ),
             shutdown_token: basics.shutdown_token,
@@ -261,10 +257,10 @@ impl WFStream {
         // If the run already exists, possibly buffer the work and return early if we can't handle
         // it yet.
         let pwft = if let Some(rh) = self.runs.get_mut(&pwft.work.execution.run_id) {
-            match rh.buffer_or_return_wft(pwft) {
-                IncomingWft::Process(pwft) => pwft,
-                IncomingWft::Buffered => return Ok(None),
-                IncomingWft::Evicting(act) => return Ok(act),
+            if let Some(w) = rh.buffer_wft_if_outstanding_work(pwft) {
+                w
+            } else {
+                return Ok(None);
             }
         } else {
             pwft

@@ -1090,28 +1090,6 @@ pub mod coresdk {
                     Ok(helper.map(|Helper(external)| external))
                 }
             }
-
-            pub(crate) mod base64_bytes {
-                use super::*;
-                use base64::{Engine, prelude::BASE64_STANDARD};
-
-                pub(crate) fn serialize<S>(value: &[u8], serializer: S) -> Result<S::Ok, S::Error>
-                where
-                    S: Serializer,
-                {
-                    serializer.serialize_str(&BASE64_STANDARD.encode(value))
-                }
-
-                pub(crate) fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
-                where
-                    D: Deserializer<'de>,
-                {
-                    let encoded = String::deserialize(deserializer)?;
-                    BASE64_STANDARD
-                        .decode(encoded)
-                        .map_err(serde::de::Error::custom)
-                }
-            }
         }
     }
     pub mod workflow_activation {
@@ -1283,9 +1261,6 @@ pub mod coresdk {
                         }
                         workflow_activation_job::Variant::ResolveNexusOperation(_) => {
                             write!(f, "ResolveNexusOperation")
-                        }
-                        workflow_activation_job::Variant::ResolveStreamAppend(r) => {
-                            write!(f, "ResolveStreamAppend({})", r.seq)
                         }
                     }
                 }
@@ -1652,12 +1627,6 @@ pub mod coresdk {
             impl Display for RequestCancelNexusOperation {
                 fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
                     write!(f, "RequestCancelNexusOperation({})", self.seq)
-                }
-            }
-
-            impl Display for AppendToStream {
-                fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-                    write!(f, "AppendToStream({})", self.seq)
                 }
             }
 
