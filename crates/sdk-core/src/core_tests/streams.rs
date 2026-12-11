@@ -1285,6 +1285,136 @@ async fn a_cached_run_that_meets_another_workers_task_replays_from_history() {
     assert_eq!(store.requests().len(), 1);
 }
 
+// Workflow Task 1 completes at its heartbeat while the Store holds append 1 to Stream "s", so
+// `FlushStream` 1 is in flight. Its answer comes after the completion and waits for the next
+// Workflow Task. Another Worker completes Workflow Task 2, with or without the result of flush 1,
+// and then Workflow Task 3 reaches the cached run. The run fails it before any activation, with a
+// cause other than nondeterminism, and the retry replays the other Worker's History.
+#[rstest::rstest]
+#[case::with_the_result(true)]
+#[case::without_the_result(false)]
+#[tokio::test]
+async fn a_cached_run_that_missed_a_task_with_a_flush_in_flight_replays_from_history(
+    #[case] delivered: bool,
+) {
+    let store = store(&["s"]).await;
+    store.hold_stream("s");
+    let batching = Arc::new(BatchingStore::new(store.clone()));
+    let heartbeat = Arc::new(Notify::new());
+    let mut opts = StartOpts::new(&store);
+    opts.runtimes = runtimes(batching.clone());
+    opts.configure = long_try_deadline;
+    opts.fails = 1;
+    let reported = heartbeat.clone();
+    // The server creates Workflow Task 2 for the completion at the heartbeat, and the other Worker
+    // takes it.
+    opts.eager = Some(Box::new(move |completion, t| {
+        if completion.force_create_new_workflow_task {
+            t.add_workflow_task_scheduled_and_started();
+            reported.notify_one();
+        }
+        None
+    }));
+    let (tasks, receiver) = tokio::sync::mpsc::unbounded_channel();
+    opts.tasks = Some(receiver);
+    let t = history(Duration::from_secs(1));
+    tasks.send(task_of(&t)).unwrap();
+    let run = start(t, opts);
+    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![append(1, "s"), flush(1, "s")],
+        Some(Job::SignalWorkflow(_)) => vec![complete()],
+        _ => vec![],
+    };
+    let other_worker = async {
+        heartbeat.notified().await;
+        store.release_stream("s");
+        // Append 1 and flush 1 each receive an answer.
+        batching.wait_for_answers(2).await;
+        if !delivered {
+            // The other Worker completes Workflow Task 2 at its heartbeat, before an answer comes.
+            store.hold_stream("s");
+        }
+        let t = run.history.lock().clone();
+        let run_id = t.get_orig_run_id().to_string();
+        let completed = Arc::new(Notify::new());
+        let mut opts = StartOpts::new(&store);
+        opts.responses = vec![ResponseType::Raw(task_of(&t))];
+        opts.configure = long_try_deadline;
+        let reported = completed.clone();
+        opts.eager = Some(Box::new(move |_, _| {
+            reported.notify_one();
+            None
+        }));
+        let other = start(t, opts);
+        let leave = async {
+            completed.notified().await;
+            other.worker.request_workflow_eviction(&run_id);
+            std::future::pending::<()>().await
+        };
+        tokio::select! {
+            _ = other.drive(workflow) => {}
+            () = leave => unreachable!(),
+        }
+        other.worker.drain_pollers_and_shutdown_ref().await;
+        // A held call of the other Worker ended with its consumer.
+        store.wait_until(|store| store.pending_calls() == 0).await;
+        store.release_stream("s");
+        let mut t = other.history.lock().clone();
+        t.add_we_signaled("done", vec![]);
+        tasks.send(next_task(&mut t)).unwrap();
+        t
+    };
+    let (cached, mut t) = tokio::join!(run.drive(workflow), other_worker);
+    assert!(
+        matches!(&cached[..], [init] if matches!(init[..], [Job::InitializeWorkflow(_)])),
+        "{cached:?}"
+    );
+    let failed = run.failed.lock().clone();
+    let [(cause, message)] = &failed[..] else {
+        panic!("{failed:?}");
+    };
+    assert_ne!(
+        *cause,
+        WorkflowTaskFailedCause::NonDeterministicError,
+        "{failed:?}"
+    );
+    // The run fails at the result of flush 1 in History if there is one, and else at the Workflow
+    // Task that it missed.
+    let cause_text = match delivered {
+        true => "result of Stream flush 1",
+        false => "which this run didn't complete",
+    };
+    assert!(message.contains(cause_text), "{failed:?}");
+
+    t.add_workflow_task_failed_with_failure(*cause, Default::default());
+    t.add_workflow_task_scheduled_and_started();
+    let mut retry = task_of(&t);
+    retry.attempt = 2;
+    tasks.send(retry).unwrap();
+    let replayed = run.drive(workflow).await;
+    drop(tasks);
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    let offset = store.records("s")[0].offset.clone();
+    // The retry replays the result of flush 1 if History has it. Else flush 1 goes live, and its
+    // answer can come with the Signal.
+    match &replayed[..] {
+        [_, result, signal] if delivered => {
+            assert_eq!(*result, [flushed(1, offset)]);
+            assert!(
+                matches!(signal[..], [Job::SignalWorkflow(_)]),
+                "{replayed:?}"
+            );
+        }
+        [_, signal] if !delivered => {
+            assert!(matches!(signal[0], Job::SignalWorkflow(_)), "{replayed:?}");
+        }
+        _ => panic!("{replayed:?}"),
+    }
+    let last = command_types(run.sent().last().unwrap());
+    assert_eq!(last.last(), Some(&CommandType::CompleteWorkflowExecution));
+    assert_eq!(bodies(&store, "s"), [1]);
+}
+
 // A run can't push the commands of a task that has only an Update, until Workflow code accepts the
 // Update. Commands held then go live first, in command order, so a later command of the same Stream
 // can't reach the Store before them. Core never writes a completed Workflow Task with appends and

@@ -1145,6 +1145,18 @@ impl WorkflowMachines {
                 }
             }
         }
+        // A cached run that missed a Workflow Task would replay it with its own flushes and their
+        // answers. Fail the Workflow Task, so that the run replays from History.
+        let last_completed = self.last_history_from_server.previous_wft_started_id;
+        if last_completed > last_handled_wft_started_id
+            && !self.preparing_legacy_query
+            && (self.streams.outstanding() > 0 || self.streams.waiting_results() > 0)
+        {
+            return Err(fatal!(
+                "History has the Workflow Task started at event {last_completed}, which this run \
+                 didn't complete, and the run has Stream work in flight"
+            ));
+        }
         self.release_held_local_activity_resolutions_if_idle()?;
 
         let pending_jobs = self.drive_me.peek_pending_jobs();
