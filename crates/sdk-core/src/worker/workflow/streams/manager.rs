@@ -25,32 +25,21 @@
 //! by one. The result of a `FlushStream` comes from the answers before it, so an answer that
 //! overtook an earlier one could put a refusal in the wrong result.
 
-use super::{StreamRuntimes, StreamSettings};
+use super::{StreamRuntimes, StreamSettings, cut, is_outage};
 use backon::{BackoffBuilder, ExponentialBuilder};
 use futures_util::StreamExt;
 use std::{collections::HashMap, sync::Arc};
 use temporalio_client::jittered;
-use temporalio_common::protos::{
-    coresdk::external_data::StreamFailure,
-    temporal::api::{
-        common::v1::{Payload, Payloads},
-        failure::v1::{ApplicationFailureInfo, Failure, failure::FailureInfo},
-    },
-};
 use temporalio_streams::{
     AppendConsumer, AppendError, AppendItem, AppendQueue, Flushed, PendingFlush, StreamAppender,
     StreamError, StreamRuntime,
-    proto::{AppendRecordsRequest, AppendRecordsResponse, StreamErrorReason, sdk::StreamRef},
+    proto::{AppendRecordsRequest, AppendRecordsResponse, sdk::StreamRef},
 };
 use tokio::{
     runtime::Handle,
     sync::{Semaphore, mpsc},
     task::AbortHandle,
 };
-
-/// Maximum failure message length in bytes, as delivered to Workflow code and recorded in a
-/// marker. A Store can return error text of any size, and History keeps the message in the marker.
-const MAX_FAILURE_MESSAGE_BYTES: usize = 4096;
 
 /// Maximum jitter of a retry wait, as a fraction of the wait. Client call retries use the same
 /// value.
@@ -273,156 +262,5 @@ async fn tries(
         // Jitter keeps many runs from retrying in lockstep.
         let wait = jittered(waits.next().unwrap_or_default(), RETRY_RANDOMIZATION);
         tokio::time::sleep(wait).await;
-    }
-}
-
-/// Whether `error` is a Store outage, which a retry may get past.
-pub(super) fn is_outage<R: Copy + Into<StreamErrorReason>>(error: &StreamError<R>) -> bool {
-    error.reason.into() == StreamErrorReason::StoreUnavailable
-}
-
-/// Converts `error` to the reason and message that a marker records.
-pub(super) fn recorded<R: Copy + Into<StreamErrorReason>>(error: &StreamError<R>) -> StreamFailure {
-    StreamFailure {
-        reason: error.reason.into().as_str_name().to_string(),
-        message: cut(error.message.clone()),
-    }
-}
-
-/// Builds the failure Workflow code receives for `recorded`. Its type is the reason's token, and
-/// its details hold the encoded `StreamErrorDetails`. It's built only from what the marker holds,
-/// so replay gives the same failure as the original run.
-pub(super) fn failure_of(recorded: &StreamFailure) -> Failure {
-    let reason = StreamErrorReason::from_str_name(&recorded.reason)
-        .expect("The decode of a marker checks the reason of each failure");
-    let error = StreamError {
-        reason,
-        message: recorded.message.clone(),
-    };
-    Failure {
-        message: recorded.message.clone(),
-        failure_info: Some(FailureInfo::ApplicationFailureInfo(
-            ApplicationFailureInfo {
-                r#type: error.token(),
-                non_retryable: !is_outage(&error),
-                details: Some(Payloads {
-                    payloads: vec![Payload {
-                        metadata: HashMap::from([
-                            ("encoding".to_string(), b"binary/protobuf".to_vec()),
-                            (
-                                "messageType".to_string(),
-                                b"temporal.api.stream.v1.StreamErrorDetails".to_vec(),
-                            ),
-                        ]),
-                        data: error.details(),
-                        ..Default::default()
-                    }],
-                }),
-                ..Default::default()
-            },
-        )),
-        ..Default::default()
-    }
-}
-
-/// Truncates `text` on a character boundary to at most [`MAX_FAILURE_MESSAGE_BYTES`], ending in
-/// `...`.
-pub(super) fn cut(text: String) -> String {
-    if text.len() <= MAX_FAILURE_MESSAGE_BYTES {
-        return text;
-    }
-    let mut end = MAX_FAILURE_MESSAGE_BYTES - "...".len();
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &text[..end])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use prost::Message;
-    use rand::{RngExt, SeedableRng, rngs::StdRng};
-    use temporalio_streams::proto::StreamErrorDetails;
-
-    /// A failure message of at least `bytes` bytes, mixing 1- to 4-byte characters so a cut can
-    /// fall inside one.
-    fn message(rng: &mut StdRng, bytes: usize) -> String {
-        let chars = ['x', 'é', '€', '𝄞'];
-        let mut message: String = (0..rng.random_range(0..8))
-            .map(|_| chars[rng.random_range(0..4)])
-            .collect();
-        let fill = chars[rng.random_range(0..4)];
-        let count = bytes
-            .saturating_sub(message.len())
-            .div_ceil(fill.len_utf8());
-        message.push_str(&fill.to_string().repeat(count));
-        message
-    }
-
-    // The failure is built only from what a marker records, so replay gives the same failure as
-    // the original run. Long messages are cut on a character boundary so they stay valid UTF-8.
-    #[test]
-    fn a_failure_reads_back_as_the_failure_of_its_flush() {
-        let reasons: Vec<StreamErrorReason> = (0..)
-            .map_while(|number| StreamErrorReason::try_from(number).ok())
-            .collect();
-        for seed in 0..300 {
-            let mut rng = StdRng::seed_from_u64(seed);
-            let reason = reasons[rng.random_range(0..reasons.len())];
-            // Most messages are near the cut, and the others far below or above it.
-            let bytes = match rng.random_range(0..10) {
-                0..=5 => rng.random_range(4070..4100),
-                6..=7 => rng.random_range(0..50),
-                _ => rng.random_range(0..10_000),
-            };
-            let text = message(&mut rng, bytes);
-            let error = StreamError {
-                reason,
-                message: text.clone(),
-            };
-            let read_back = failure_of(&recorded(&error));
-            let kept = &read_back.message;
-            if text.len() <= 4096 {
-                assert_eq!(*kept, text, "seed {seed}");
-            } else {
-                let start = kept.strip_suffix("...");
-                let start = start.unwrap_or_else(|| panic!("seed {seed}: no `...`"));
-                assert!(text.starts_with(start) && kept.len() <= 4096, "seed {seed}");
-                let next = text[start.len()..].chars().next().unwrap();
-                assert!(kept.len() + next.len_utf8() > 4096, "seed {seed}");
-            }
-            // The type is the reason's token, the details hold the reason, and only an outage
-            // leaves `non_retryable` unset.
-            let details = StreamErrorDetails {
-                reason: reason as i32,
-            };
-            let payload = Payload {
-                metadata: HashMap::from([
-                    ("encoding".to_string(), b"binary/protobuf".to_vec()),
-                    (
-                        "messageType".to_string(),
-                        b"temporal.api.stream.v1.StreamErrorDetails".to_vec(),
-                    ),
-                ]),
-                data: details.encode_to_vec(),
-                ..Default::default()
-            };
-            let name = reason.as_str_name().strip_prefix("STREAM_ERROR_REASON_");
-            let info = ApplicationFailureInfo {
-                r#type: format!("stream_{}", name.unwrap().to_ascii_lowercase()),
-                non_retryable: reason != StreamErrorReason::StoreUnavailable,
-                details: Some(Payloads {
-                    payloads: vec![payload],
-                }),
-                ..Default::default()
-            };
-            let expected = Failure {
-                message: kept.clone(),
-                failure_info: Some(FailureInfo::ApplicationFailureInfo(info)),
-                ..Default::default()
-            };
-            assert_eq!(read_back, expected, "seed {seed}: {reason:?}");
-        }
     }
 }

@@ -2,7 +2,7 @@
 //! `seq` 0, how far the appends to one Stream are settled when a Workflow Task completes. History
 //! keeps each marker, so later Core versions must still decode the JSON that this one writes.
 
-use super::manager::failure_of;
+use super::failure_of;
 use crate::worker::workflow::WFMachinesError;
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::HashMap;
@@ -112,7 +112,7 @@ fn decode_flush(
 
 #[cfg(test)]
 mod tests {
-    use super::{super::manager::recorded, *};
+    use super::{super::recorded, *};
     use serde_json::{Value, json};
     use temporalio_common::protos::coresdk::external_data::StreamFlushOffset;
     use temporalio_streams::{AppendError, AppendReason};
