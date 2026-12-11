@@ -73,7 +73,7 @@
 //!   delivers at most `MAX_TASK_READ_RESULTS` read results, and a new read past that waits for the
 //!   next task. Without that, Workflow code reading an empty Stream in a loop with no wait would
 //!   receive result after result in one task. A read marker holds at most `MAX_READ_MARKER_BYTES`,
-//!   and results past that wait for the next task too.
+//!   and results past that wait for the next activation, which records them in a new marker.
 //! * Outage: A Store outage isn't an answer, so Workflow code never receives it as a result. A
 //!   read retries while its Store is down. If the Store is still down when the read time ends, or
 //!   when the read's check runs, the Store call returns the outage, which fails the Workflow Task
@@ -916,7 +916,8 @@ impl WorkflowStreamState {
     /// The live results the next activation delivers, with their positions. Appends always fit.
     /// Reads are only delivered while the task is open, and fit in arrival order until the first
     /// one over the Record budget, the read result budget or [`MAX_READ_MARKER_BYTES`]. The rest
-    /// wait for the next Workflow Task.
+    /// wait: for the next activation if only the marker is full, and for the next Workflow Task
+    /// otherwise.
     fn deliverable(&self) -> Vec<(CallKey, u32)> {
         let mut waiting: Vec<(u32, CallKey)> = self
             .done
