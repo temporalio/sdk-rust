@@ -1112,9 +1112,7 @@ mod tests {
     use std::{cell::RefCell, iter, sync::Arc};
     use temporalio_common::protos::{
         coresdk::{
-            external_data::{
-                StreamAppendOffsets, StreamFailure, stream_append_result, stream_read_result,
-            },
+            external_data::{StreamFailure, stream_read_result},
             workflow_activation::{
                 ResolveStreamRead, resolve_stream_read, workflow_activation_job::Variant,
             },
@@ -1155,14 +1153,6 @@ mod tests {
         StreamRef {
             id: id.to_string(),
             store: "mem".to_string(),
-        }
-    }
-
-    fn append(seq: u32, id: &str) -> AppendToStream {
-        AppendToStream {
-            seq,
-            stream: Some(stream(id)),
-            bodies: vec![Payload::default()],
         }
     }
 
@@ -1251,22 +1241,6 @@ mod tests {
             call_id: call_of(calls, seq),
             seq,
             outcome: Outcome::Read(done),
-        };
-        assert!(calls.resolve(resolution, sub_index).unwrap());
-    }
-
-    fn finish(calls: &mut WorkflowStreamState, seq: u32, sub_index: u32) {
-        let call_id = calls.appends[&seq]
-            .call_id()
-            .expect("The append is running");
-        let result = stream_append_result::Result::Appended(StreamAppendOffsets {
-            first_offset: vec![seq as u8],
-            last_offset: vec![seq as u8],
-        });
-        let resolution = StreamResolution {
-            call_id,
-            seq,
-            outcome: Outcome::Append(result),
         };
         assert!(calls.resolve(resolution, sub_index).unwrap());
     }

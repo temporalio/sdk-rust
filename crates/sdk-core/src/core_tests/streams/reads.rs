@@ -21,18 +21,15 @@ use temporalio_common::protos::{
     coresdk::{
         ActivityTaskCompletion,
         activity_result::ActivityExecutionResult,
-        external_data::{
-            StreamReadMarkerData, StreamReadPage, StreamReadResult, stream_read_result,
-        },
+        external_data::{StreamReadPage, StreamReadResult, stream_read_result},
         workflow_activation::{FireTimer, ResolveStreamRead, StreamPage, resolve_stream_read},
         workflow_commands::{SetPatchMarker, UpsertWorkflowSearchAttributes},
         workflow_completion::workflow_activation_completion::Status,
     },
-    temporal::api::common::v1::{RetryPolicy, SearchAttributes},
+    temporal::api::common::v1::SearchAttributes,
 };
-use temporalio_streams::{
-    proto::{AppendRecord, AppendRecordsRequest, ClientProducer, ReadRecordsRequest, StreamRecord},
-    record::field_len,
+use temporalio_streams::proto::{
+    AppendRecord, AppendRecordsRequest, ClientProducer, ReadRecordsRequest, StreamRecord,
 };
 
 fn client() -> Option<Producer> {
@@ -88,23 +85,6 @@ fn read(seq: u32, id: &str, after_offset: &[u8], wait: Duration) -> ReadStream {
         wait: Some(wait.try_into().unwrap()),
         ..Default::default()
     }
-}
-
-/// Returns the data of each read marker in `completion`, in order.
-fn read_markers(completion: &WorkflowTaskCompletion) -> Vec<StreamReadMarkerData> {
-    completion
-        .commands
-        .iter()
-        .filter_map(|command| match command.attributes.as_ref() {
-            Some(Attributes::RecordMarkerCommandAttributes(marker))
-                if marker.marker_name == STREAM_READ_MARKER_NAME =>
-            {
-                let data = &marker.details["data"].payloads[0];
-                Some(StreamReadMarkerData::from_json_payload(data).unwrap())
-            }
-            _ => None,
-        })
-        .collect()
 }
 
 fn jobs_of(activation: &WorkflowActivation) -> Vec<Job> {
@@ -1397,72 +1377,6 @@ async fn a_failed_fetch_of_another_task_fails_no_completion_that_waits_for_recor
     assert_eq!(run.sent().len(), 1);
     assert_eq!(run.failed.lock().clone(), []);
     run.worker.drain_pollers_and_shutdown_ref().await;
-}
-
-/// Describes each completion in `sent` by its command types and whether it forced a new Workflow
-/// Task, for failure messages.
-fn completions(sent: &[WorkflowTaskCompletion]) -> Vec<String> {
-    sent.iter()
-        .map(|sent| {
-            let forced = sent.force_create_new_workflow_task;
-            format!("{:?} forced {forced}", command_types(sent))
-        })
-        .collect()
-}
-
-/// Drives `run` with `workflow` until the run leaves the cache or `limit` passes. Returns whether
-/// the run left the cache, and a failure message listing the jobs of each activation, each
-/// completion, the History events and the number of Store reads.
-async fn drive_for(
-    run: &Run,
-    limit: Duration,
-    workflow: impl FnMut(&WorkflowActivation) -> Vec<Command>,
-) -> (bool, String) {
-    drive_for_or_until(run, limit, std::future::pending(), workflow).await
-}
-
-/// As [`drive_for`], but also stops once `until` resolves.
-async fn drive_for_or_until(
-    run: &Run,
-    limit: Duration,
-    until: impl Future<Output = ()>,
-    mut workflow: impl FnMut(&WorkflowActivation) -> Vec<Command>,
-) -> (bool, String) {
-    let seen = std::cell::RefCell::new(vec![]);
-    let watched = |activation: &WorkflowActivation| {
-        let jobs: Vec<String> = activation
-            .jobs
-            .iter()
-            .filter_map(|job| job.variant.as_ref().map(summary))
-            .collect();
-        seen.borrow_mut().push(jobs);
-        workflow(activation)
-    };
-    let drive = async {
-        tokio::select! {
-            _ = run.drive(watched) => true,
-            () = until => false,
-        }
-    };
-    let left = tokio::time::timeout(limit, drive).await.unwrap_or(false);
-    let completions = completions(&run.sent());
-    let events: Vec<EventType> = run
-        .history
-        .lock()
-        .get_full_history_info()
-        .unwrap()
-        .into_events()
-        .iter()
-        .map(HistoryEvent::event_type)
-        .collect();
-    let failed = run.failed.lock().clone();
-    let sequence = format!(
-        "activations {:?}, completions {completions:?}, failed tasks {failed:?}, History \
-         {events:?}, {} reads of the Store",
-        seen.borrow(),
-        run.store.reads().len()
-    );
-    (left, sequence)
 }
 
 // A Worker's replays read Records for at most `REPLAY_READ_RUNS` runs at a time, which bounds the
