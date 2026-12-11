@@ -50,10 +50,6 @@ pub(crate) fn marker_details(data: &impl Serialize) -> HashMap<String, Payloads>
     HashMap::from([(MARKER_DATA_KEY.to_string(), data.into())])
 }
 
-pub(crate) fn is_stream_marker(event: &HistoryEvent) -> bool {
-    marker_of(event).is_some()
-}
-
 /// Decodes a Stream marker event. Returns `None` for any other event, and an error if the marker
 /// doesn't decode or holds a result this Worker can't deliver.
 pub(crate) fn peeked_marker(

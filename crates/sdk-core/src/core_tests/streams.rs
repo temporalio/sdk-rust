@@ -75,11 +75,7 @@ use temporalio_streams::{
     },
     record::StoreLimits,
 };
-use tokio::sync::{
-    Notify,
-    mpsc::{UnboundedReceiver, UnboundedSender},
-    oneshot::{self, error::TryRecvError},
-};
+use tokio::sync::{Notify, mpsc::UnboundedReceiver};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 const STORE: &str = "mem";
@@ -139,9 +135,6 @@ struct StartOpts {
     /// When set, the poller serves the Workflow Tasks the test sends here as soon as they arrive,
     /// instead of `responses`, so Core can receive a task while an activation is outstanding.
     tasks: Option<UnboundedReceiver<PollWorkflowTaskQueueResponse>>,
-    /// While handling completion `number`, the mock server sends the Workflow Task this returns
-    /// to `tasks`, closes `tasks`, and doesn't respond until Core has taken that task.
-    during_report: Option<(UnboundedSender<PollWorkflowTaskQueueResponse>, NextTask)>,
     store: Arc<MemoryStore>,
     /// Defaults to one runtime serving `store` as [`STORE`].
     runtimes: StreamRuntimes,
@@ -169,7 +162,6 @@ impl StartOpts {
         Self {
             responses: vec![ResponseType::AllHistory],
             tasks: None,
-            during_report: None,
             store: store.clone(),
             runtimes: runtimes(store.clone()),
             served: Some(Box::new(|_, t| Some(next_task(t)))),
@@ -192,16 +184,12 @@ struct Run {
     failed: Arc<Mutex<Vec<(WorkflowTaskFailedCause, String)>>>,
     /// History built from the completions.
     history: Arc<Mutex<TestHistoryBuilder>>,
-    /// Resolves once the test has dropped its sender and Core has taken every Workflow Task from
-    /// `StartOpts::tasks`.
-    all_taken: Option<oneshot::Receiver<()>>,
 }
 
 fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
     let StartOpts {
         responses,
         tasks,
-        during_report,
         store,
         runtimes,
         mut served,
@@ -229,14 +217,8 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
             sent,
             failed,
             history,
-            all_taken: None,
         };
     }
-    let (taken, all_taken) = oneshot::channel();
-    let (mut during_report, all_taken) = match during_report {
-        Some((sender, next_task)) => (Some((Some(sender), next_task, all_taken)), None),
-        None => (None, Some(all_taken)),
-    };
     let (kept, written) = (sent.clone(), history.clone());
     let complete = move |completion: &WorkflowTaskCompletion| {
         kept.lock().push(completion.clone());
@@ -259,19 +241,6 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
                 .filter(|_| forced && completion.return_new_workflow_task)
                 .and_then(|next_task| next_task(number, &mut history)),
         };
-        if let Some((sender, next_task, taken)) = during_report.as_mut()
-            && let Some(task) = next_task(number, &mut history)
-        {
-            let sender = sender.take().expect("One task comes during a report");
-            sender.send(task).unwrap();
-            drop(sender);
-            // Core takes the Workflow Task on its own thread, so spin here until it has.
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while matches!(taken.try_recv(), Err(TryRecvError::Empty)) {
-                assert!(Instant::now() < deadline, "Core never took the task");
-                std::thread::yield_now();
-            }
-        }
         Ok(RespondWorkflowTaskCompletedResponse {
             workflow_task,
             ..Default::default()
@@ -301,10 +270,7 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
             build_mock_pollers(cfg)
         }
         Some(tasks) => {
-            let input = UnboundedReceiverStream::new(tasks).chain(stream::once(async move {
-                let _ = taken.send(());
-                std::future::pending().await
-            }));
+            let input = UnboundedReceiverStream::new(tasks).chain(stream::pending());
             let mut client = mock_worker_client();
             let mut complete = complete;
             client
@@ -340,7 +306,6 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
         sent,
         failed,
         history,
-        all_taken: all_taken.filter(|_| from_channel),
     }
 }
 
@@ -1249,140 +1214,75 @@ async fn a_new_worker_pushes_no_append_of_a_completed_task(#[case] flushed: bool
     );
 }
 
-/// How a cached run receives a Workflow Task after another attempt or Worker has completed the
-/// run's previous one.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum OtherTask {
-    /// The cached run completes Workflow Task 1, and another Worker completes task 2.
-    WithNoActivationOut,
-    /// Attempt 1 of Workflow Task 1 fails. While the first activation of attempt 2 is
-    /// outstanding, another Worker completes a later attempt with the started event id of
-    /// attempt 2.
-    AtTheSameStartedEventId,
-}
-
-// A cached run can't take results recorded by another attempt or Worker. Its `appended_through`
-// doesn't count that Worker's appends, and a flush it pushed waits for its own answer. So it
-// replays from History instead.
-#[rstest::rstest]
-#[case(OtherTask::WithNoActivationOut)]
-#[case(OtherTask::AtTheSameStartedEventId)]
+// Attempt 1 of Workflow Task 1 fails. While the cached run works on attempt 2, another Worker
+// completes attempt 2 first and records its own result of flush 1. The cached run meets that marker
+// when it receives Workflow Task 2. Workflow code is the same on both Workers, so the Workflow Task
+// fails with a cause other than nondeterminism, and the retry replays the other Worker's result.
 #[tokio::test]
-async fn a_cached_run_that_meets_another_workers_task_replays_from_history(
-    #[case] other_task: OtherTask,
-) {
+async fn a_cached_run_that_meets_another_workers_task_replays_from_history() {
     let store = store(&["s"]).await;
-    let retried = other_task == OtherTask::AtTheSameStartedEventId;
     let mut t = history(Duration::from_secs(60));
-    if retried {
-        let cause = WorkflowTaskFailedCause::Unspecified;
-        t.add_workflow_task_failed_with_failure(cause, Default::default());
-        t.add_workflow_task_scheduled_and_started();
-    }
+    let cause = WorkflowTaskFailedCause::Unspecified;
+    t.add_workflow_task_failed_with_failure(cause, Default::default());
+    t.add_workflow_task_scheduled_and_started();
     let mut first = task_of(&t);
-    first.attempt = if retried { 2 } else { 1 };
+    first.attempt = 2;
     let workflow: Workflow = |activation| match &activation.jobs[0].variant {
         Some(Job::InitializeWorkflow(_)) => vec![append(1, "s"), flush(1, "s")],
-        Some(Job::SignalWorkflow(signal)) if signal.signal_name == "go" => {
-            vec![append(2, "s"), flush(2, "s")]
-        }
         Some(Job::SignalWorkflow(_)) => vec![complete()],
         _ => vec![],
     };
     let mut opts = StartOpts::new(&store);
     opts.configure = long_try_deadline;
     opts.served = None;
+    opts.fails = 1;
     let (tasks, receiver) = tokio::sync::mpsc::unbounded_channel();
     opts.tasks = Some(receiver);
-    let mut run = start(t, opts);
+    let run = start(t, opts);
     tasks.send(first).unwrap();
     let init = run.worker.poll_workflow_activation().await.unwrap();
-    // The other attempt or Worker records the result of each flush in its marker.
-    let (recorded, at) = if retried {
-        // It delivers the result of flush 1 in the second activation of the retried task 1, and
-        // the cached run's first activation is still out when its task arrives.
-        let mut other = run.history.lock().clone();
-        other.add_workflow_task_completed();
-        let completed = other.current_event_id();
-        add_marker(&mut other, completed, &flush_marker(1, "s", vec![7], 1, 1));
-        other.add_we_signaled("done", vec![]);
-        let next = next_task(&mut other);
-        tasks.send(next).unwrap();
-        drop(tasks);
-        run.all_taken.take().unwrap().await.unwrap();
-        respond(&run.worker, &init, workflow).await;
-        assert_eq!(run.drive(workflow).await.len(), 0);
-        (flushed(1, vec![7]), 1)
-    } else {
-        respond(&run.worker, &init, workflow).await;
-        let resolved = run.worker.poll_workflow_activation().await.unwrap();
-        assert!(flushes(&resolved, 1), "{resolved:?}");
-        respond(&run.worker, &resolved, workflow).await;
-        // Another Worker completes Workflow Task 2 and records the result of flush 2.
-        let mut other = run.history.lock().clone();
-        other.add_we_signaled("go", vec![]);
-        other.add_workflow_task_scheduled_and_started();
-        other.add_workflow_task_completed();
-        let completed = other.current_event_id();
-        add_marker(&mut other, completed, &flush_marker(2, "s", vec![7], 1, 2));
-        other.add_we_signaled("done", vec![]);
-        tasks.send(next_task(&mut other)).unwrap();
-        drop(tasks);
-        assert_eq!(run.drive(workflow).await.len(), 0);
-        (flushed(2, vec![7]), 3)
+    // The other Worker delivers the result of flush 1 in the second activation of attempt 2.
+    let mut other = run.history.lock().clone();
+    other.add_workflow_task_completed();
+    let completed = other.current_event_id();
+    add_marker(&mut other, completed, &flush_marker(1, "s", vec![7], 1, 1));
+    other.add_we_signaled("done", vec![]);
+    tasks.send(next_task(&mut other)).unwrap();
+    respond(&run.worker, &init, workflow).await;
+    let cached = run.drive(workflow).await;
+    let [jobs] = &cached[..] else {
+        panic!("{cached:?}");
     };
+    assert!(
+        matches!(jobs[..], [Job::ResolveStreamFlush(_)]),
+        "{cached:?}"
+    );
+    let failed = run.failed.lock().clone();
+    let [(cause, _)] = &failed[..] else {
+        panic!("{failed:?}");
+    };
+    assert_ne!(
+        *cause,
+        WorkflowTaskFailedCause::NonDeterministicError,
+        "{failed:?}"
+    );
+
+    other.add_workflow_task_failed_with_failure(*cause, Default::default());
+    other.add_workflow_task_scheduled_and_started();
+    let mut retry = task_of(&other);
+    retry.attempt = 2;
+    tasks.send(retry).unwrap();
     let replayed = run.drive(workflow).await;
-    assert_eq!(replayed[at], [recorded], "{replayed:?}");
+    drop(tasks);
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    assert_eq!(replayed[1], [flushed(1, vec![7])], "{replayed:?}");
     assert!(matches!(
         replayed.last().unwrap()[..],
         [Job::SignalWorkflow(_)]
     ));
-    run.worker.drain_pollers_and_shutdown_ref().await;
-    // The cached run pushed only its own append 1, and only when it wasn't overtaken.
-    assert_eq!(store.requests().len(), usize::from(!retried));
-}
-
-// A Workflow Task that comes directly after the run's own completion, even one that arrives while
-// that completion is still being reported, has no marker from another attempt or Worker, so the
-// cached run continues without a replay.
-#[tokio::test]
-async fn a_task_that_comes_while_core_reports_a_completion_keeps_the_run() {
-    let store = store(&["s"]).await;
-    let t = history(Duration::from_secs(60));
-    let (tasks, receiver) = tokio::sync::mpsc::unbounded_channel();
-    tasks.send(task_of(&t)).unwrap();
-    let mut opts = StartOpts::new(&store);
-    opts.tasks = Some(receiver);
-    opts.served = None;
-    // The Worker takes Workflow Task 2, which has a Signal, before the server responds to the
-    // completion of task 1.
-    opts.during_report = Some((
-        tasks,
-        Box::new(|number, t| {
-            (number == 1).then(|| {
-                t.add_we_signaled("go", vec![]);
-                next_task(t)
-            })
-        }),
-    ));
-    let run = start(t, opts);
-    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
-        Some(Job::InitializeWorkflow(_)) => vec![append(1, "s"), flush(1, "s")],
-        Some(Job::SignalWorkflow(_)) => vec![complete()],
-        _ => vec![],
-    };
-    let jobs = run.drive(workflow).await;
-    // The cached run processes Workflow Task 2 once the report finishes, without an eviction or a
-    // replay.
-    assert_eq!(jobs.len(), 3, "{jobs:?}");
-    assert!(
-        matches!(jobs[1][..], [Job::ResolveStreamFlush(_)]),
-        "{jobs:?}"
-    );
-    assert!(matches!(jobs[2][..], [Job::SignalWorkflow(_)]), "{jobs:?}");
-    assert_eq!(run.sent().len(), 2);
+    let end = [CommandType::CompleteWorkflowExecution];
+    assert_eq!(command_types(run.sent().last().unwrap()), end);
     assert_eq!(store.requests().len(), 1);
-    run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
 // A run can't push the commands of a task that has only an Update, until Workflow code accepts the

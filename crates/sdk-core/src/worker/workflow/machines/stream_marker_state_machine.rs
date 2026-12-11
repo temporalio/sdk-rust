@@ -31,7 +31,7 @@ fsm! {
     shared_state StreamFlushMarkerData;
 
     Created --(CommandRecordMarker) --> CommandIssued;
-    CommandIssued --(MarkerRecorded(RecordedMarker), shared on_marker_recorded)
+    CommandIssued --(MarkerRecorded(StreamFlushMarkerData), shared on_marker_recorded)
       --> MarkerCommandRecorded;
 }
 
@@ -50,13 +50,6 @@ pub(super) fn stream_marker(data: StreamFlushMarkerData) -> NewMachineWithComman
 
 #[derive(Debug, derive_more::Display)]
 pub(super) enum StreamMarkerCommand {}
-
-/// A marker event from History, and whether its Workflow Task is being replayed.
-#[derive(Debug, Clone)]
-pub(super) struct RecordedMarker {
-    data: StreamFlushMarkerData,
-    replaying: bool,
-}
 
 #[derive(Debug, Default, Clone, derive_more::Display)]
 pub(super) struct Created;
@@ -77,23 +70,16 @@ impl CommandIssued {
     fn on_marker_recorded(
         self,
         sent: &mut StreamFlushMarkerData,
-        recorded: RecordedMarker,
+        recorded: StreamFlushMarkerData,
     ) -> StreamMarkerMachineTransition<MarkerCommandRecorded> {
-        if recorded.data == *sent {
+        if recorded == *sent {
             return TransitionResult::default();
         }
-        let message = format!(
-            "History has the Stream marker {:?}, and this run sent {sent:?}",
-            recorded.data
-        );
-        // A live run sends the results of its own flushes, so only a cached run that another
-        // attempt or Worker overtook can differ from History. Fail the Workflow Task and let the
-        // run replay.
-        TransitionResult::Err(if recorded.replaying {
-            WFMachinesError::Nondeterminism(message)
-        } else {
-            WFMachinesError::Fatal(message)
-        })
+        let message =
+            format!("History has the Stream marker {recorded:?}, and this run sent {sent:?}");
+        // Replay sends the marker data that it read from History, so only a cached run that
+        // another attempt or Worker overtook can differ. Fail the Workflow Task, not the Workflow.
+        TransitionResult::Err(WFMachinesError::Fatal(message))
     }
 }
 
@@ -112,10 +98,7 @@ impl TryFrom<HistEventData> for StreamMarkerMachineEvents {
 
     fn try_from(e: HistEventData) -> Result<Self, Self::Error> {
         match peeked_marker(&e.event) {
-            Some(data) => Ok(Self::MarkerRecorded(RecordedMarker {
-                data: data?,
-                replaying: e.replaying,
-            })),
+            Some(data) => Ok(Self::MarkerRecorded(data?)),
             None => Err(WFMachinesError::Nondeterminism(format!(
                 "StreamMarkerMachine does not handle {}",
                 e.event

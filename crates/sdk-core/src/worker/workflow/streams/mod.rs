@@ -53,7 +53,7 @@ pub(super) mod marker;
 mod runtimes;
 
 pub(crate) use manager::{StreamManager, StreamResolution};
-pub(crate) use marker::{is_stream_marker, marker_details, peeked_marker};
+pub(crate) use marker::{marker_details, peeked_marker};
 pub use runtimes::{StreamRuntimes, StreamRuntimesError, StreamSettings};
 
 use crate::{
