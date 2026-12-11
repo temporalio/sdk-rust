@@ -15,7 +15,7 @@ use crate::{
             WftFailureKind, WorkflowTaskInfo,
             history_update::HistoryPaginator,
             machines::WorkflowMachines,
-            streams::{RunStreams, Streams},
+            streams::{RunStreams, StreamManager},
         },
     },
 };
@@ -113,7 +113,7 @@ impl ManagedRun {
         basics: RunBasics,
         wft: PermittedWFT,
         local_activity_request_sink: Option<Rc<dyn LocalActivityRequestSink>>,
-        streams: Arc<Streams>,
+        streams: Arc<StreamManager>,
     ) -> (Self, RunUpdateAct) {
         let metrics = basics.metrics.clone();
         let config = basics.worker_config.clone();

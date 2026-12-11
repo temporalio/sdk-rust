@@ -56,12 +56,9 @@ pub(crate) use manager::{StreamManager, StreamResolution};
 pub(crate) use marker::{marker_details, peeked_marker};
 pub use runtimes::{StreamRuntimes, StreamRuntimesError, StreamSettings};
 
-use crate::{
-    WorkerConfig,
-    worker::workflow::{
-        LocalResolution, LocalResolutionMsg, RunBasics, WFMachinesError,
-        workflow_stream::{LocalInput, LocalInputs},
-    },
+use crate::worker::workflow::{
+    RunBasics, WFMachinesError,
+    workflow_stream::{LocalInput, LocalInputs},
 };
 use futures_util::future::{AbortRegistration, Abortable};
 use manager::RunAppender;
@@ -99,7 +96,6 @@ use temporalio_streams::{
         producer::Kind, sdk::StreamRef,
     },
 };
-use tokio::{runtime::Handle, sync::mpsc::UnboundedSender};
 use tracing::Span;
 
 /// A Stream, by Store name and Stream id.
@@ -854,35 +850,9 @@ pub(crate) struct WorkflowTask {
     pub(super) attempt: WorkflowTaskAttempt,
 }
 
-/// A Worker's [`StreamManager`], plus the local input channel that it and the heartbeat timer send
-/// to.
-pub(super) struct Streams {
-    manager: StreamManager,
-    local_tx: UnboundedSender<LocalInput>,
-}
-
-impl Streams {
-    /// Must be called on the Worker's tokio runtime, which then runs the consumers of the queues.
-    pub(super) fn new(config: &WorkerConfig, local_tx: UnboundedSender<LocalInput>) -> Self {
-        let results = local_tx.clone();
-        let sink = move |run_id, resolution| {
-            let input = LocalInputs::LocalResolution(LocalResolutionMsg {
-                run_id,
-                res: LocalResolution::Stream(resolution),
-            });
-            let span = Span::current();
-            let _ = results.send(LocalInput { input, span });
-        };
-        Self {
-            manager: StreamManager::new(config.stream_runtimes.clone(), Handle::current(), sink),
-            local_tx,
-        }
-    }
-}
-
 /// A Worker's Stream manager, scoped to one run, and the run's append queues.
 pub(super) struct RunStreams {
-    streams: Arc<Streams>,
+    manager: Arc<StreamManager>,
     run_id: String,
     /// The run's queues, by Store name and Stream id. A queue stays open until a completion is
     /// reported with every flush answered. So an append can be written after its Workflow Task
@@ -891,9 +861,9 @@ pub(super) struct RunStreams {
 }
 
 impl RunStreams {
-    pub(super) fn new(streams: Arc<Streams>, basics: &RunBasics) -> Self {
+    pub(super) fn new(manager: Arc<StreamManager>, basics: &RunBasics) -> Self {
         Self {
-            streams,
+            manager,
             run_id: basics.run_id.clone(),
             appenders: HashMap::new(),
         }
@@ -949,7 +919,7 @@ impl RunStreams {
 
     fn appender(&mut self, stream: &StreamRef) -> &RunAppender {
         let key = (stream.store.clone(), stream.id.clone());
-        let manager = &self.streams.manager;
+        let manager = &self.manager;
         let run_id = &self.run_id;
         self.appenders
             .entry(key)
@@ -960,7 +930,7 @@ impl RunStreams {
     /// Local Activity manager. Must be called on the thread that drives the runs.
     pub(super) fn heartbeat_at(&self, deadline: Instant, abort: AbortRegistration) {
         let run_id = self.run_id.clone();
-        let local_tx = self.streams.local_tx.clone();
+        let local_tx = self.manager.local_tx.clone();
         let span = Span::current();
         let timer = async move {
             tokio::time::sleep_until(deadline.into()).await;

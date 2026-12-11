@@ -4,7 +4,7 @@ use crate::{
     worker::workflow::{
         HistoryUpdate, LocalActivityRequestSink, PermittedWFT, RequestEvictMsg, RunBasics,
         managed_run::{ManagedRun, RunUpdateAct},
-        streams::Streams,
+        streams::StreamManager,
     },
 };
 use lru::LruCache;
@@ -21,7 +21,7 @@ pub(super) struct RunCache {
     /// Run id -> Data
     runs: LruCache<String, ManagedRun>,
     local_activity_request_sink: Option<Rc<dyn LocalActivityRequestSink>>,
-    streams: Arc<Streams>,
+    streams: Arc<StreamManager>,
 
     metrics: MetricsContext,
 }
@@ -32,7 +32,7 @@ impl RunCache {
         sdk_name_and_version: (String, String),
         server_capabilities: get_system_info_response::Capabilities,
         local_activity_request_sink: Option<impl LocalActivityRequestSink>,
-        streams: Arc<Streams>,
+        streams: Arc<StreamManager>,
         metrics: MetricsContext,
     ) -> Self {
         // The cache needs room for at least one run, otherwise we couldn't do anything. In

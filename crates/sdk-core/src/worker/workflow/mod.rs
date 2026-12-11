@@ -39,7 +39,7 @@ use crate::{
             history_update::HistoryPaginator,
             machines::MachineError,
             managed_run::RunUpdateAct,
-            streams::{StreamResolution, Streams},
+            streams::{StreamManager, StreamResolution},
             wft_extraction::{HistoryFetchReq, WFTExtractor, WFTStreamIn},
             wft_poller::validate_wft,
             workflow_stream::{LocalInput, LocalInputs, WFStream},
@@ -191,7 +191,10 @@ impl Workflows {
     ) -> Self {
         let (local_tx, local_rx) = unbounded_channel();
         let (fetch_tx, fetch_rx) = unbounded_channel();
-        let streams = Arc::new(Streams::new(&basics.worker_config, local_tx.clone()));
+        let streams = Arc::new(StreamManager::new(
+            basics.worker_config.stream_runtimes.clone(),
+            local_tx.clone(),
+        ));
         let shutdown_tok = basics.shutdown_token.clone();
         let task_queue = basics.worker_config.task_queue.clone();
         let max_eager_activity_reservations_per_workflow_task = basics

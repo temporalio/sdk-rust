@@ -12,6 +12,10 @@
 //! overtook an earlier one could put a refusal in the wrong result.
 
 use super::{StreamRuntimes, StreamSettings, cut, is_outage};
+use crate::worker::workflow::{
+    LocalResolution, LocalResolutionMsg,
+    workflow_stream::{LocalInput, LocalInputs},
+};
 use backon::{BackoffBuilder, ExponentialBuilder};
 use futures_util::StreamExt;
 use std::{collections::HashMap, sync::Arc};
@@ -23,9 +27,10 @@ use temporalio_streams::{
 };
 use tokio::{
     runtime::Handle,
-    sync::{Semaphore, mpsc},
+    sync::{Semaphore, mpsc, mpsc::UnboundedSender},
     task::AbortHandle,
 };
+use tracing::Span;
 
 /// Maximum jitter of a retry wait, as a fraction of the wait. Client call retries use the same
 /// value.
@@ -38,25 +43,23 @@ pub(crate) struct StreamResolution {
     pub(crate) flushed: Flushed,
 }
 
-type Sink = Arc<dyn Fn(String, StreamResolution) + Send + Sync>;
-
 /// Opens the append queues of a Worker's runs, and runs their consumers on the Worker's tokio
 /// runtime, so a slow Store never blocks the thread that drives the runs.
 pub(crate) struct StreamManager {
     runtimes: StreamRuntimes,
     handle: Handle,
-    sink: Sink,
+    /// The local inputs of the runs, which receive the flush answers and the heartbeat timeouts.
+    pub(super) local_tx: UnboundedSender<LocalInput>,
     /// The free request slots of each Store, keyed by Store name.
     slots: HashMap<String, Arc<Semaphore>>,
 }
 
 impl StreamManager {
-    /// Creates a manager that runs consumers on `handle` and passes each flush answer, with its
-    /// run id, to `sink`.
-    pub(crate) fn new(
+    /// Creates a manager that runs consumers on the current tokio runtime, which must be the
+    /// Worker's, and sends each flush answer to its run through `local_tx`.
+    pub(in crate::worker::workflow) fn new(
         runtimes: StreamRuntimes,
-        handle: Handle,
-        sink: impl Fn(String, StreamResolution) + Send + Sync + 'static,
+        local_tx: UnboundedSender<LocalInput>,
     ) -> Self {
         let slots = runtimes
             .stores()
@@ -67,8 +70,8 @@ impl StreamManager {
             .collect();
         Self {
             runtimes,
-            handle,
-            sink: Arc::new(sink),
+            handle: Handle::current(),
+            local_tx,
             slots,
         }
     }
@@ -86,7 +89,7 @@ impl StreamManager {
         let slots = self.slots[store].clone();
         let (appender, queue) = runtime.open_appender();
         let (pending, mut flushes) = mpsc::unbounded_channel::<Pending>();
-        let sink = self.sink.clone();
+        let local_tx = self.local_tx.clone();
         let run_id = run_id.to_string();
         let task = self.handle.spawn(async move {
             let consume = consume_appends(queue, &runtime, settings, &slots);
@@ -98,7 +101,12 @@ impl StreamManager {
                         break;
                     };
                     let flushed = Flushed::new(flushed.last_offset, flushed.refusal.or(refused));
-                    sink(run_id.clone(), StreamResolution { flush_id, flushed });
+                    let input = LocalInputs::LocalResolution(LocalResolutionMsg {
+                        run_id: run_id.clone(),
+                        res: LocalResolution::Stream(StreamResolution { flush_id, flushed }),
+                    });
+                    let span = Span::current();
+                    let _ = local_tx.send(LocalInput { input, span });
                 }
             };
             // The consumer can answer its last flush and end in one poll, so the forwarder still
