@@ -1,4 +1,4 @@
-//! Tests for Workflow Stream appends and flushes that need what a dev server can't give: a scripted
+//! Tests for Workflow Stream appends and flushes that a dev server can't run. They need a scripted
 //! History, a second Worker on the same run, or exact control of when the Store answers. The mock
 //! server writes each completion into History, so a replay Worker can replay the same run.
 

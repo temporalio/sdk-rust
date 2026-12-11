@@ -1634,7 +1634,7 @@ async fn stores_keep_their_own_queues_and_request_limits(#[case] first: FirstApp
     assert_eq!(count_of(&history, EventType::WorkflowTaskFailed), 0);
 }
 
-// The command that ends the Workflow waits like any other completion: the server sees the
+// The command that ends the Workflow waits like any other completion. The server sees the
 // completion only once the Store has every Record of the task, also of the appends in the same
 // activation. A flush result that Workflow code hasn't received then is dropped, with no job and
 // no marker. The completion records no marker with `seq` 0, since no Workflow Task follows it. A
