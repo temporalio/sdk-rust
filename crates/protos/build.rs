@@ -173,11 +173,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "coresdk.external_data.LocalActivityMarkerData.backoff",
             "#[serde(with = \"sdk_helpers::opt_duration\")]",
         )
+        .field_attribute(
+            "coresdk.external_data.StreamAppendOffsets.first_offset",
+            "#[serde(with = \"sdk_helpers::base64_bytes\")]",
+        )
+        .field_attribute(
+            "coresdk.external_data.StreamAppendOffsets.last_offset",
+            "#[serde(with = \"sdk_helpers::base64_bytes\")]",
+        )
         .skip_debug(["temporal.api.common.v1.Payload"]);
 
     for prefix in SERDE_DERIVE_PREFIXES {
         builder = builder.type_attribute(*prefix, SERDE_ATTR);
     }
+    // Stream markers encode `oneof` cases in snake case. This must come after the serde derive
+    // added by the loop above, or rustc warns.
+    builder = builder.type_attribute(
+        "coresdk.external_data.StreamAppendResult.result",
+        "#[serde(rename_all = \"snake_case\")]",
+    );
 
     #[cfg(feature = "vendored-protox")]
     {

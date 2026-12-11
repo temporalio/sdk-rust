@@ -1,0 +1,516 @@
+//! The state machine of one `AppendToStream` command.
+//!
+//! An append writes Records to a Stream in a Store. It works like a Local Activity. The command
+//! doesn't add any event to History. Core makes the Store call while the Workflow Task is open,
+//! delivers the result to Workflow code in an activation, and records the result in a
+//! `core_stream_append` marker. A replay takes the result from the marker (and doesn't write the
+//! Records again).
+//!
+//! # Producer and attempt
+//!
+//! The Store keeps the Producer of each Record. The Producer of an append is the run, plus the
+//! Workflow Task in which the append started. Core identifies that task by the started event id of
+//! the last completed task before it. Every attempt of the task has that same id, so all the
+//! attempts are one Producer. The attempt (its started event id, number and start time) tells them
+//! apart, and later attempts sort after earlier ones.
+//!
+//! A Store may fence. Once a later attempt of a Producer writes to a Stream, the Store answers
+//! FENCED to earlier attempts, so a Worker that loses its Workflow Task to a retry can't write
+//! after the retry does.
+//!
+//! # Request id
+//!
+//! Each append sends a request id. It has the run id, the attempt key of its Producer, and its
+//! `seq`, as in `run-1/<attempt key>/3`. Each try sends the same id, so the Store can answer a
+//! resend with the first offsets instead of writing the Records twice.
+//!
+//! # Markers
+//!
+//! One marker holds all the append results of one activation. Appends don't send any command to
+//! the server. A `StreamMarkerMachine` owns the marker command instead, and checks that History
+//! has the marker. An append is done once Workflow code has its result, since the marker command
+//! then holds it.
+//!
+//! `WorkflowStreamState` decides when an append starts. This machine builds the Store request.
+//!
+//! # Lookahead
+//!
+//! A Workflow Task's markers come after its completed event in History, but Workflow code received
+//! their results during the task. So before a task's first activation, replay looks ahead at its
+//! events and hands each marker result to its append, where it waits for the activation the marker
+//! records. If Workflow code hasn't issued the command yet, the result waits for the command.
+//!
+//! # An append that runs past the end of its Workflow Task
+//!
+//! A Workflow Task can complete while an append is `Queued` or `Writing`, for example at a
+//! heartbeat. On the same Worker the append continues, and its result arrives in a later Workflow
+//! Task.
+//!
+//! If another Worker takes over the run, it replays, and its machine for that append waits in
+//! `WaitingResolveFromMarkerLookAhead`. Its origin is the replayed Workflow Task in which Workflow
+//! code issued the command, read from that task's events in History. The server writes those events
+//! with the ids, attempt and start time that the first Worker polled, so once the run is live, the
+//! machine writes as the same Producer attempt and sends the same request id as the first Worker.
+
+use super::{OnEventWrapper, StateMachine, TransitionResult, WFMachinesError, fsm};
+use crate::worker::workflow::streams::{
+    StreamRuntimes, WorkflowTask,
+    manager::{Call, Op},
+    marker::append_job,
+};
+use temporalio_common::protos::{
+    coresdk::{
+        external_data::{StreamAppendResult, stream_append_result},
+        workflow_activation::ResolveStreamAppend,
+    },
+    temporal::api::common::v1::Payload,
+};
+use temporalio_streams::{
+    attempt::attempt_key,
+    proto::{
+        AppendRecord, AppendRecordsRequest, Producer, WorkflowProducer, producer::Kind,
+        sdk::StreamRef,
+    },
+};
+
+fsm! {
+    pub(crate) name StreamAppendMachine;
+    command AppendCommand;
+    error WFMachinesError;
+    shared_state AppendData;
+
+    // Core creates the machine in one of these two states.
+    Executing --(Schedule) --> Queued;
+    Replaying --(Schedule) --> WaitingResolveFromMarkerLookAhead;
+
+    // Live path: the Store call runs, and a marker records its result.
+    Queued --(QueueHead(WorkflowProducer), shared start) --> Writing;
+    Writing --(StoreResult(StoreAnswer), shared resolve) --> StoreResultReady;
+    StoreResultReady --(Deliver(u64), deliver) --> Delivered;
+
+    // Replay path: History has the result, so no Store call runs.
+    WaitingResolveFromMarkerLookAhead --(HandleKnownResult(StreamAppendResult), on_known_result)
+      --> RecordedResult;
+    RecordedResult --(Deliver(u64), deliver) --> Delivered;
+
+    // Replay ends, or an Update-only task's Update is accepted, with no result in History for the
+    // append, so it goes live.
+    WaitingResolveFromMarkerLookAhead --(StartedNonReplayWFT, on_started_non_replay_wft)
+      --> Queued;
+}
+
+#[derive(Clone)]
+pub(crate) struct AppendData {
+    seq: u32,
+    stream: StreamRef,
+    /// Workflow Task the append started in. The append writes as this task's Producer attempt,
+    /// even when another Worker resends it.
+    origin: WorkflowTask,
+}
+
+/// The Store's answer to an append, and the result's position among its activation's Local
+/// Activity resolutions and Stream results.
+pub(crate) struct StoreAnswer {
+    result: stream_append_result::Result,
+    sub_index: u32,
+}
+
+pub(crate) enum AppendCommand {
+    Run(Call),
+    /// Deliver the result to Workflow code at this position in the activation.
+    Notify(ResolveStreamAppend, u32),
+    /// Add the result to the activation's marker.
+    RecordResult(StreamAppendResult),
+}
+
+/// A new append of a run that can make Store calls now.
+#[derive(Clone)]
+pub(crate) struct Executing {
+    bodies: Vec<Payload>,
+}
+
+/// A new append of a replaying run.
+#[derive(Clone)]
+pub(crate) struct Replaying {
+    bodies: Vec<Payload>,
+}
+
+/// Replaying, and it isn't known yet whether History has a result for the append.
+#[derive(Clone)]
+pub(crate) struct WaitingResolveFromMarkerLookAhead {
+    bodies: Vec<Payload>,
+}
+
+/// A live append waiting for earlier appends to its Stream, or for a Workflow Task to open.
+#[derive(Clone)]
+pub(crate) struct Queued {
+    bodies: Vec<Payload>,
+}
+
+/// The Store call with this id is running.
+#[derive(Clone)]
+pub(crate) struct Writing {
+    call_id: u64,
+}
+
+/// The Store has answered, and the result is waiting for the next activation.
+#[derive(Clone)]
+pub(crate) struct StoreResultReady(StreamAppendResult);
+
+/// History has the result, which is waiting for the activation its marker records.
+#[derive(Clone)]
+pub(crate) struct RecordedResult(StreamAppendResult);
+
+/// Workflow code and the marker command of the delivering activation both have the result.
+#[derive(Default, Clone)]
+pub(crate) struct Delivered;
+
+impl From<Replaying> for WaitingResolveFromMarkerLookAhead {
+    fn from(replaying: Replaying) -> Self {
+        Self {
+            bodies: replaying.bodies,
+        }
+    }
+}
+
+impl From<Executing> for Queued {
+    fn from(executing: Executing) -> Self {
+        Self {
+            bodies: executing.bodies,
+        }
+    }
+}
+
+impl WaitingResolveFromMarkerLookAhead {
+    fn on_started_non_replay_wft(self) -> StreamAppendMachineTransition<Queued> {
+        TransitionResult::ok(
+            [],
+            Queued {
+                bodies: self.bodies,
+            },
+        )
+    }
+
+    fn on_known_result(
+        self,
+        entry: StreamAppendResult,
+    ) -> StreamAppendMachineTransition<RecordedResult> {
+        TransitionResult::ok([], RecordedResult(entry))
+    }
+}
+
+impl Queued {
+    fn start(
+        self,
+        data: &mut AppendData,
+        run: WorkflowProducer,
+    ) -> StreamAppendMachineTransition<Writing> {
+        let origin = data.origin;
+        let run_id = run.run_id.clone();
+        let producer = Producer {
+            kind: Some(Kind::Workflow(WorkflowProducer {
+                workflow_task_id: origin.workflow_task_id,
+                attempt: Some(origin.attempt),
+                ..run
+            })),
+        };
+        let attempt: String = attempt_key(producer.kind.as_ref())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let request_id = format!("{run_id}/{attempt}/{}", data.seq);
+        let request = AppendRecordsRequest {
+            stream_id: data.stream.id.clone(),
+            producer: Some(producer),
+            records: self
+                .bodies
+                .into_iter()
+                .map(|body| AppendRecord { body: Some(body) })
+                .collect(),
+        };
+        let call_id = Call::next_id();
+        let call = Call {
+            call_id,
+            seq: data.seq,
+            store: data.stream.store.clone(),
+            op: Op::Append(request, request_id),
+        };
+        TransitionResult::ok([AppendCommand::Run(call)], Writing { call_id })
+    }
+}
+
+impl Writing {
+    fn resolve(
+        self,
+        data: &mut AppendData,
+        answer: StoreAnswer,
+    ) -> StreamAppendMachineTransition<StoreResultReady> {
+        let entry = StreamAppendResult {
+            seq: data.seq,
+            stream_id: data.stream.id.clone(),
+            store: data.stream.store.clone(),
+            activation_index: 0,
+            result: Some(answer.result),
+            activation_sub_index: answer.sub_index,
+        };
+        TransitionResult::ok([], StoreResultReady(entry))
+    }
+}
+
+impl StoreResultReady {
+    fn deliver(mut self, index: u64) -> StreamAppendMachineTransition<Delivered> {
+        self.0.activation_index = index;
+        TransitionResult::commands([
+            AppendCommand::Notify(append_job(&self.0), self.0.activation_sub_index),
+            AppendCommand::RecordResult(self.0),
+        ])
+    }
+}
+
+impl RecordedResult {
+    /// Replay sends the recorded entry unchanged, so the marker command equals the marker in
+    /// History.
+    fn deliver(self, _: u64) -> StreamAppendMachineTransition<Delivered> {
+        TransitionResult::commands([
+            AppendCommand::Notify(append_job(&self.0), self.0.activation_sub_index),
+            AppendCommand::RecordResult(self.0),
+        ])
+    }
+}
+
+impl StreamAppendMachine {
+    /// Creates the machine for a new command of a run that can make Store calls. The append
+    /// then waits in the queue of its Stream. Fails if the run has no Workflow Task, or if the
+    /// Worker has no runtime for its Store.
+    pub(crate) fn executing(
+        seq: u32,
+        stream: StreamRef,
+        bodies: Vec<Payload>,
+        task: Option<WorkflowTask>,
+        runtimes: &StreamRuntimes,
+    ) -> Result<Self, WFMachinesError> {
+        let origin = live_task(seq, &stream, task, runtimes)?;
+        let data = AppendData {
+            seq,
+            stream,
+            origin,
+        };
+        let mut machine = Self::from_parts(Executing { bodies }.into(), data);
+        machine
+            .on_event_mut(StreamAppendMachineEvents::Schedule)
+            .expect("A new append can be scheduled");
+        Ok(machine)
+    }
+
+    /// Creates the machine for a new command of a run that can't make Store calls, as during a
+    /// replay, issued in the Workflow Task `origin`. It waits until [`Self::peek`] gives it the
+    /// result from History, or [`Self::encountered_non_replay_wft`] makes it live.
+    pub(crate) fn replaying(
+        seq: u32,
+        stream: StreamRef,
+        bodies: Vec<Payload>,
+        origin: WorkflowTask,
+    ) -> Self {
+        let data = AppendData {
+            seq,
+            stream,
+            origin,
+        };
+        let mut machine = Self::from_parts(Replaying { bodies }.into(), data);
+        machine
+            .on_event_mut(StreamAppendMachineEvents::Schedule)
+            .expect("A new append can be scheduled");
+        machine
+    }
+
+    pub(crate) fn stream(&self) -> &StreamRef {
+        &self.shared_state.stream
+    }
+
+    /// Makes a replayed append live once replay is over and History has no result for it. Returns
+    /// true if the append is now queued on its Stream, and false if it wasn't waiting for a result
+    /// from History. Fails if the run has no Workflow Task, or if the Worker has no runtime for its
+    /// Store.
+    pub(crate) fn encountered_non_replay_wft(
+        &mut self,
+        task: Option<WorkflowTask>,
+        runtimes: &StreamRuntimes,
+    ) -> Result<bool, WFMachinesError> {
+        if !matches!(
+            self.state(),
+            StreamAppendMachineState::WaitingResolveFromMarkerLookAhead(_)
+        ) {
+            return Ok(false);
+        }
+        let data = &self.shared_state;
+        live_task(data.seq, &data.stream, task, runtimes)?;
+        self.on_event_mut(StreamAppendMachineEvents::StartedNonReplayWFT)
+            .expect("A replayed append with no result can go live");
+        Ok(true)
+    }
+
+    /// Takes the append's result from History and returns the index of the activation that
+    /// delivers it. Fails as nondeterministic if History records another Stream or Store for the
+    /// append.
+    pub(crate) fn peek(&mut self, entry: StreamAppendResult) -> Result<u64, WFMachinesError> {
+        let stream = self.stream();
+        let seq = entry.seq;
+        // Changed Workflow code can't cause this. Only a cached run that another attempt or Worker
+        // overtook has a live call for the append, so fail the Workflow Task and let the run
+        // replay.
+        if !matches!(
+            self.state(),
+            StreamAppendMachineState::WaitingResolveFromMarkerLookAhead(_)
+        ) {
+            return Err(WFMachinesError::Fatal(format!(
+                "History has a result of Stream append {seq}, which isn't waiting for one"
+            )));
+        }
+        if stream.id != entry.stream_id || stream.store != entry.store {
+            return Err(WFMachinesError::Nondeterminism(format!(
+                "Stream append {seq} is for Stream `{}` in Store `{}`, and History has it for \
+                 Stream `{}` in Store `{}`",
+                stream.id, stream.store, entry.stream_id, entry.store
+            )));
+        }
+        let index = entry.activation_index;
+        self.on_event_mut(StreamAppendMachineEvents::HandleKnownResult(entry))
+            .expect("An unmatched append takes its recorded result");
+        Ok(index)
+    }
+
+    /// Starts the Store call of a `Queued` append. `None` in any other state.
+    pub(crate) fn start(&mut self, run: &WorkflowProducer) -> Option<Call> {
+        if !matches!(self.state(), StreamAppendMachineState::Queued(_)) {
+            return None;
+        }
+        let mut effects = self
+            .on_event_mut(StreamAppendMachineEvents::QueueHead(run.clone()))
+            .expect("The head of the Stream queue can start");
+        let Some(AppendCommand::Run(call)) = effects.pop() else {
+            unreachable!("Starting an append produces a Store request");
+        };
+        Some(call)
+    }
+
+    pub(crate) fn call_id(&self) -> Option<u64> {
+        match self.state() {
+            StreamAppendMachineState::Writing(writing) => Some(writing.call_id),
+            _ => None,
+        }
+    }
+
+    /// Takes the Store's answer to `call_id`, with the result's position `sub_index` in its
+    /// activation. Returns false if the append isn't running that call, which happens when the
+    /// answer is for a run that was evicted and replaced.
+    pub(crate) fn resolve(
+        &mut self,
+        call_id: u64,
+        result: stream_append_result::Result,
+        sub_index: u32,
+    ) -> bool {
+        if self.call_id() != Some(call_id) {
+            return false;
+        }
+        let answer = StoreAnswer { result, sub_index };
+        self.on_event_mut(StreamAppendMachineEvents::StoreResult(answer))
+            .expect("A running append takes its Store result");
+        true
+    }
+
+    /// Delivers the result in activation `index`. Returns the job, the result's position in the
+    /// activation, and its entry for the activation's marker.
+    pub(crate) fn deliver(mut self, index: u64) -> (ResolveStreamAppend, u32, StreamAppendResult) {
+        let mut effects = self
+            .on_event_mut(StreamAppendMachineEvents::Deliver(index))
+            .expect("A ready append can deliver its result")
+            .into_iter();
+        let (Some(AppendCommand::Notify(job, sub_index)), Some(AppendCommand::RecordResult(entry))) =
+            (effects.next(), effects.next())
+        else {
+            unreachable!("A delivered append produces its job and its marker entry");
+        };
+        (job, sub_index, entry)
+    }
+
+    /// Whether a live append is still waiting for its result, which keeps the Workflow Task open
+    /// as a running Local Activity does.
+    pub(crate) fn holds_task(&self) -> bool {
+        matches!(
+            self.state(),
+            StreamAppendMachineState::Queued(_) | StreamAppendMachineState::Writing(_)
+        )
+    }
+}
+
+/// Returns an error rather than panicking if `task` is `None`. A run only goes live during a
+/// Workflow Task, so that would be a bug, and it should fail a Workflow Task, not the Worker.
+fn live_task(
+    seq: u32,
+    stream: &StreamRef,
+    task: Option<WorkflowTask>,
+    runtimes: &StreamRuntimes,
+) -> Result<WorkflowTask, WFMachinesError> {
+    let task = task.ok_or_else(|| {
+        WFMachinesError::Fatal(format!(
+            "Stream append {seq} went live with no Workflow Task"
+        ))
+    })?;
+    runtimes.check_store(stream)?;
+    Ok(task)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_help::stream_store::MemoryStore;
+    use std::sync::Arc;
+    use temporalio_common::protos::coresdk::external_data::StreamAppendOffsets;
+    use temporalio_streams::{StreamRuntime, proto::WorkflowTaskAttempt, record::StoreLimits};
+
+    /// A live append with seq 1 to Stream `s` in Store `mem`.
+    fn live_append() -> StreamAppendMachine {
+        let runtime = StreamRuntime::new(Arc::new(MemoryStore::default()), StoreLimits::default());
+        let runtimes = StreamRuntimes::new([("mem".to_string(), Arc::new(runtime))]).unwrap();
+        let stream = StreamRef {
+            id: "s".to_string(),
+            store: "mem".to_string(),
+        };
+        let task = WorkflowTask {
+            workflow_task_id: 0,
+            attempt: WorkflowTaskAttempt::default(),
+        };
+        StreamAppendMachine::executing(1, stream, vec![], Some(task), &runtimes)
+            .expect("The Worker has a runtime for the Store")
+    }
+
+    // A run is evicted while its Store call is running, and its replacement starts its own call
+    // for the same append. The late answer to the first call has the old call id, so it must
+    // not match the new run's call.
+    #[test]
+    fn an_answer_to_another_call_resolves_nothing() {
+        let mut append = live_append();
+        let call = append.start(&WorkflowProducer::default()).unwrap();
+        let appended = || stream_append_result::Result::Appended(StreamAppendOffsets::default());
+        assert!(!append.resolve(call.call_id + 1, appended(), 0));
+        assert_eq!(append.call_id(), Some(call.call_id));
+        assert!(append.resolve(call.call_id, appended(), 0));
+        assert_eq!(append.call_id(), None);
+    }
+
+    // Another attempt or Worker records an append's result, and a cached run sees that marker
+    // while its own call for the append is live. Workflow code is the same in both, so this must
+    // fail the task, not fail the Workflow as nondeterministic.
+    #[test]
+    fn a_recorded_result_for_a_live_append_fails_the_task() {
+        let mut append = live_append();
+        let entry = StreamAppendResult {
+            seq: 1,
+            stream_id: "s".to_string(),
+            store: "mem".to_string(),
+            ..Default::default()
+        };
+        let error = append.peek(entry).unwrap_err();
+        assert!(matches!(error, WFMachinesError::Fatal(_)), "{error:?}");
+    }
+}
