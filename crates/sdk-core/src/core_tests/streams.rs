@@ -1425,6 +1425,85 @@ async fn a_cached_run_that_missed_a_task_with_a_flush_in_flight_replays_from_his
     assert_eq!(bodies(&store, "s"), [1]);
 }
 
+// Workflow Task 1 completes at its heartbeat while the Store holds append 1 to Stream "s". Another
+// Worker completes Workflow Task 2 and records the mark of "s", and then a legacy query reaches the
+// cached run. A query can't fail a Workflow Task, so the run answers it and fails Workflow Task 3.
+#[tokio::test]
+async fn a_cached_run_that_missed_a_task_fails_the_task_after_a_legacy_query() {
+    let store = store(&["s"]).await;
+    store.hold_stream("s");
+    let heartbeat = Arc::new(Notify::new());
+    let mut opts = StartOpts::new(&store);
+    opts.configure = long_try_deadline;
+    opts.fails = 1;
+    opts.legacy_queries = 1;
+    let reported = heartbeat.clone();
+    // The server creates Workflow Task 2 for the completion at the heartbeat, and the other Worker
+    // takes it.
+    opts.eager = Some(Box::new(move |completion, t| {
+        if completion.force_create_new_workflow_task {
+            t.add_workflow_task_scheduled_and_started();
+            reported.notify_one();
+        }
+        None
+    }));
+    let (tasks, receiver) = tokio::sync::mpsc::unbounded_channel();
+    opts.tasks = Some(receiver);
+    let t = history(Duration::from_secs(1));
+    tasks.send(task_of(&t)).unwrap();
+    let run = start(t, opts);
+    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![append(1, "s")],
+        Some(Job::QueryWorkflow(_)) => answer(activation).into_iter().collect(),
+        Some(Job::SignalWorkflow(_)) => vec![complete()],
+        _ => vec![],
+    };
+    let other_worker = async {
+        heartbeat.notified().await;
+        // The run's own answer for append 1 arrives and waits for the next Workflow Task.
+        store.release_stream("s");
+        let mut t = run.history.lock().clone();
+        t.add_workflow_task_completed();
+        let completed = t.current_event_id();
+        add_marker(&mut t, completed, &flush_marker(0, "s", vec![7], 0, 1));
+        let mut legacy = task_of(&t);
+        legacy.query = Some(query());
+        // The server sends a query with no Workflow Task of its own.
+        legacy.started_event_id = 0;
+        tasks.send(legacy).unwrap();
+        t
+    };
+    let to_the_query = async {
+        loop {
+            let activation = run.worker.poll_workflow_activation().await.unwrap();
+            respond(&run.worker, &activation, workflow).await;
+            if matches!(activation.jobs[0].variant, Some(Job::QueryWorkflow(_))) {
+                break;
+            }
+        }
+    };
+    let ((), mut t) = tokio::join!(to_the_query, other_worker);
+    t.add_we_signaled("go", vec![]);
+    tasks.send(next_task(&mut t)).unwrap();
+    let cached = run.drive(workflow).await;
+    drop(tasks);
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    assert!(cached.is_empty(), "{cached:?}");
+    let failed = run.failed.lock().clone();
+    let [(cause, message)] = &failed[..] else {
+        panic!("{failed:?}");
+    };
+    assert_ne!(
+        *cause,
+        WorkflowTaskFailedCause::NonDeterministicError,
+        "{failed:?}"
+    );
+    assert!(
+        message.contains("which this run didn't complete"),
+        "{failed:?}"
+    );
+}
+
 // A run can't push the commands of a task that has only an Update, until Workflow code accepts the
 // Update. Commands held then go live first, in command order, so a later command of the same Stream
 // can't reach the Store before them. Core never writes a completed Workflow Task with appends and

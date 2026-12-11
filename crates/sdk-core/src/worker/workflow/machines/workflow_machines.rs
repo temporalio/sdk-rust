@@ -134,6 +134,9 @@ pub(crate) struct WorkflowMachines {
     /// Legacy queries cannot produce commands, so catching up on their history must not cause any
     /// side effects, like dispatching LA requests.
     preparing_legacy_query: bool,
+    /// The started event id of a Workflow Task that this run missed while it had Stream work in
+    /// flight. A legacy query can't fail a Workflow Task, so the next Workflow Task fails.
+    missed_task_with_stream_work: Option<i64>,
     /// Rejection-only tasks can be discarded, so they must not release LAs waiting on replay.
     update_only_task: bool,
     /// Workflow identifier
@@ -352,6 +355,7 @@ impl WorkflowMachines {
             drive_me: DrivenWorkflow::default(),
             replaying,
             preparing_legacy_query: false,
+            missed_task_with_stream_work: None,
             update_only_task: false,
             metrics: basics.metrics,
             // In an ideal world one could say ..Default::default() here and it'd still work.
@@ -1149,12 +1153,16 @@ impl WorkflowMachines {
         // answers. Fail the Workflow Task, so that the run replays from History.
         let last_completed = self.last_history_from_server.previous_wft_started_id;
         if last_completed > last_handled_wft_started_id
-            && !self.preparing_legacy_query
             && (self.streams.outstanding() > 0 || self.streams.waiting_results() > 0)
         {
+            self.missed_task_with_stream_work = Some(last_completed);
+        }
+        if let Some(missed) = self.missed_task_with_stream_work
+            && !self.preparing_legacy_query
+        {
             return Err(fatal!(
-                "History has the Workflow Task started at event {last_completed}, which this run \
-                 didn't complete, and the run has Stream work in flight"
+                "History has the Workflow Task started at event {missed}, which this run didn't \
+                 complete, and the run has Stream work in flight"
             ));
         }
         self.release_held_local_activity_resolutions_if_idle()?;
