@@ -14,7 +14,9 @@ categories = ["development-tools"]
 
 [dependencies]
 enum-iterator = "2"
+futures-channel = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+parking_lot = "0.12"
 prost = { workspace = true }
 thiserror = "2"
 
@@ -24,7 +26,6 @@ version = "~1.4.0"
 default-features = false
 
 [dev-dependencies]
-parking_lot = "0.12"
 prost-types = { workspace = true }
 tokio = { version = "1.47", features = ["macros", "rt"] }
 

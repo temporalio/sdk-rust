@@ -48,3 +48,68 @@ message PatchedMarkerData {
   // Whether or not the patch is marked deprecated.
   bool deprecated = 2;
 }
+
+// The data of a `core_stream_flush` marker. Core stores it as a JSON payload in the marker's
+// `data` detail, as it does for `LocalActivityMarkerData`, so the Temporal UI can show it. A marker
+// has one of two uses.
+//
+// * The result of one `FlushStream` command. Replay delivers the result from the marker in the
+//   same activation.
+// * The flushes that Core made itself, with `seq` 0. A Workflow Task completion, also one at the
+//   Workflow Task heartbeat, records one such marker for each Stream with an append above the mark
+//   that History records. Its `appended_through` is the mark of the Stream. The Store answered
+//   every append to it up to that `seq`, written or refused. Its result is `flushed`, with the
+//   offset of the last Record that the run wrote to the Stream, and `refusals` has the refusals
+//   that no `FlushStream` result has delivered. Its activation fields are 0, and lang receives no
+//   job for it. Replay drops the appends up to the mark, also when it merges the Workflow Task
+//   into the next one.
+message StreamFlushMarkerData {
+  // The `seq` of the `FlushStream` command, or 0 for the flushes that Core made.
+  uint32 seq = 1;
+  string stream_id = 2;
+  // The Store name in the command's `stream`, empty if it named none. Replay checks it and
+  // `stream_id` against the command.
+  string store = 3;
+  // The index of the activation that delivers the result, counted from 0 within its Workflow
+  // Task. Replay delivers the result in the activation with this index.
+  uint64 activation_index = 4;
+  // The position of this result among the Stream flush results and Local Activity resolutions of
+  // its activation, counted from 0. Workflow code must receive the result at this position, live
+  // and on replay, so code that races a flush and a Local Activity sees a consistent order.
+  uint32 activation_sub_index = 5;
+  oneof result {
+    // The offset that the flush returned, empty if it returned none.
+    StreamFlushOffset flushed = 6;
+    StreamFailure failure = 7;
+  }
+  // The `seq` of the last `AppendToStream` to this Stream issued before the flush, 0 if none.
+  // The result is delivered only once the Store has answered every append to the Stream before
+  // the flush, so every append to the Stream up to this `seq` is settled. Replay drops those
+  // appends, and fails as nondeterministic if the commands have another last append.
+  uint32 appended_through = 8;
+  // In a marker with `seq` 0, the refusals that no `FlushStream` result has delivered, in the
+  // order of their appends. Replay restores them, so a later `FlushStream` reports each one and
+  // no Worker sends a refused append again.
+  repeated StreamRefusal refusals = 9;
+}
+
+// One refused append.
+message StreamRefusal {
+  // The `seq` of the refused `AppendToStream`.
+  uint32 seq = 1;
+  StreamFailure failure = 2;
+}
+
+message StreamFlushOffset {
+  bytes last_offset = 1;
+}
+
+// Why a Stream call failed. The failure Workflow code receives is built from these two fields
+// alone.
+message StreamFailure {
+  // The name of a `temporal.api.enums.v1.StreamErrorReason` value, such as
+  // `STREAM_ERROR_REASON_FENCED`. History keeps the name (i.e., the enum can't rename a value).
+  string reason = 1;
+  // Truncated to 4096 bytes.
+  string message = 2;
+}

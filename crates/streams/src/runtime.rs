@@ -1,5 +1,6 @@
 use crate::{
-    AnyReason, AppendError, CreateError, DescribeError, ReadError, StreamError, StreamStore,
+    AnyReason, AppendConsumer, AppendError, AppendQueue, CreateError, DescribeError, ReadError,
+    StreamAppender, StreamError, StreamStore, appender,
     ids::{MAX_OFFSET_BYTES, validate_offset, validate_stream_id},
     proto::{
         AppendRecordsRequest, AppendRecordsResponse, CreateStreamRequest, CreateStreamResponse,
@@ -59,9 +60,10 @@ impl StreamRuntime {
     }
 
     /// Appends one batch of at least one Record from one Producer. Every try of one append passes
-    /// the same `request_id`, so the Store writes the batch once while it remembers the id. If this
-    /// fails with [`AnyReason::StoreCorrupt`], the batch may still be in the Stream, because the
-    /// runtime can only check the response after the write.
+    /// the same `request_id`, and the Store remembers the request ids of the latest attempt of
+    /// each Producer, so it writes the batch once. If this fails with
+    /// [`AnyReason::StoreCorrupt`], the batch may still be in the Stream, because the runtime can
+    /// only check the response after the write.
     pub async fn append_records(
         &self,
         request: &AppendRecordsRequest,
@@ -84,6 +86,18 @@ impl StreamRuntime {
             ));
         }
         Ok(appended)
+    }
+
+    /// Opens an empty queue for the appends to one Stream. The caller pushes into the
+    /// [`StreamAppender`] and offers the [`AppendQueue`] to [`Self::consume_appends`]. The appender
+    /// checks each append against the limits of this runtime.
+    pub fn open_appender(&self) -> (StreamAppender, AppendQueue) {
+        appender::open(self.limits)
+    }
+
+    /// Offers `queue` to the Store, under the rules of [`StreamStore::consume_appends`].
+    pub fn consume_appends(&self, queue: AppendQueue) -> AppendConsumer<'_> {
+        self.store.consume_appends(queue)
     }
 
     /// Reads one page of Records after `after_offset`. A `max_records` or `max_bytes` of 0 leaves

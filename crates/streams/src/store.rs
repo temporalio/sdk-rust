@@ -1,5 +1,5 @@
 use crate::{
-    AppendError, CreateError, DescribeError, ReadError,
+    AppendConsumer, AppendError, AppendQueue, CreateError, DescribeError, ReadError,
     proto::{
         AppendRecordsRequest, AppendRecordsResponse, CreateStreamRequest, CreateStreamResponse,
         DescribeStreamRequest, DescribeStreamResponse, ReadRecordsRequest, ReadRecordsResponse,
@@ -38,9 +38,9 @@ use futures_util::future::BoxFuture;
 /// connection only after consuming its pending response.
 ///
 /// Return [`AnyReason::StoreUnavailable`](crate::AnyReason::StoreUnavailable) for an outage that
-/// a later try may resolve. Core retries Workflow appends and fails the Workflow Task if the
-/// Store is still unavailable at its heartbeat. A read outage at the read limit or final check
-/// also fails the task.
+/// a later try may resolve. For a Store that declines [`Self::consume_appends`], Core retries the
+/// appends of Workflow code. It fails the Workflow Task if an append is still in an outage at the
+/// heartbeat. A read outage at the read limit or final check also fails the Workflow Task.
 ///
 /// # Runtime checks
 ///
@@ -80,20 +80,34 @@ pub trait StreamStore: Send + Sync + 'static {
     ///
     /// 1. Return [`AppendReason::NotFound`](crate::AppendReason::NotFound) or
     ///    [`AppendReason::Expired`](crate::AppendReason::Expired) for a missing or expired Stream.
-    /// 2. If the Producer, attempt and nonempty `request_id` match a remembered batch, return its
-    ///    original offsets. Do not compare the Records or extend Retention.
+    /// 2. If the Producer, attempt and nonempty `request_id` match a batch that the Store
+    ///    remembers, return its original offsets. Do not compare the Records or extend Retention.
     /// 3. A Store that fences must reject an older attempt after a newer one wrote. Return
     ///    [`AppendReason::Fenced`](crate::AppendReason::Fenced).
     /// 4. Otherwise write the batch and restart Retention.
     ///
-    /// Keep a configurable window of recent batches per Stream and Producer. It should hold more
-    /// than one batch. A retry outside that window can write again. An empty request id always
+    /// Remember the request ids of the latest attempt of each Producer on each Stream, with their
+    /// offsets, until a later attempt of that Producer writes or the Store's retention of an idle
+    /// Producer ends. After one Worker replaced another, Core sends the appends of an attempt
+    /// again with their request ids, and it can be any of them. An empty request id always
     /// bypasses resend detection.
     fn append_records<'a>(
         &'a self,
         request: &'a AppendRecordsRequest,
         request_id: &'a str,
     ) -> BoxFuture<'a, Result<AppendRecordsResponse, AppendError>>;
+
+    /// Takes over the appends to one Stream, or gives `queue` back. A Store that takes it chooses
+    /// how to write the appends, for example several of one Producer in one request, and how to
+    /// retry. [`AppendQueue`] has the contract of a consumer, and [`AppendQueue::set_outage`] is
+    /// how the caller learns of an outage.
+    ///
+    /// The caller polls the returned future, so spawn nothing for it. The caller stops it by
+    /// dropping the future. The default gives the queue back, and the caller then writes the
+    /// appends with [`Self::append_records`].
+    fn consume_appends<'a>(&'a self, queue: AppendQueue) -> AppendConsumer<'a> {
+        AppendConsumer::Declined(queue)
+    }
 
     /// Read one page after `after_offset`. Return the Records in Stream order with the body and
     /// Producer of each append.

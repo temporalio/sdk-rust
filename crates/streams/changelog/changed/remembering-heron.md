@@ -1,0 +1,1 @@
+`StreamStore::append_records` asks a Store to remember the request ids of the latest attempt of each Producer on each Stream, in place of a window of recent batches, so an append that a later Worker sends again is written once.

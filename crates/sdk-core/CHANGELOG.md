@@ -36,6 +36,19 @@ relevant information.
 
 ## Unreleased
 
+### Added
+* [lang-internal] `AppendToStream` has no result, and Core pushes it into one ordered append queue
+  per Stream of `WorkerConfig::stream_runtimes`. The new `FlushStream` command returns the offset
+  of the last Record, or the first refusal, in a `ResolveStreamFlush` job that lang must handle. A
+  Workflow Task can fail with `StreamStoreUnavailable:` or `StreamAppendRefused:`.
+* [lang-internal] `StreamRuntimes::with_settings` sets the retry settings, try deadline and
+  request limit of Core's append consumer for every Store that has no settings of its own, and
+  `StreamRuntimes::with_store_settings` sets them for one Store. Each Store has its own request
+  limit, `max_concurrent_requests`, 100 by default. Build `StreamSettings` with its builder.
+* [lang-internal] `StreamStore::consume_appends` lets a Store take the append queue of a Stream,
+  to batch and retry the appends itself. By default a Store gives the queue back, and Core writes
+  each append with `append_records`.
+
 ### Changed
 * [lang-internal] `StreamStore` methods borrow their request and request id, so a bridge's Store
   clones whatever it keeps past the call. `StreamRuntime` takes the same Store requests by

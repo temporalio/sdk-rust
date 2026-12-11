@@ -283,9 +283,9 @@ pub struct WorkerConfig {
     #[builder(default)]
     pub storage_drivers: HashSet<StorageDriverInfo>,
 
-    /// Stream runtimes keyed by Store name, plus retry settings for Stream calls. A live call with
-    /// no Store name uses the runtime registered under `""`. If no runtime matches, the Workflow
-    /// Task fails.
+    /// Stream runtimes keyed by Store name, plus the settings for Core's writes to each Store. A
+    /// live command with no Store name uses the runtime registered under `""`. If no runtime
+    /// matches, the Workflow Task fails.
     ///
     /// Register each Store under a single name. Appends to a Stream are ordered per Store name, so
     /// a Store registered twice could receive appends to one Stream out of order.
@@ -294,9 +294,9 @@ pub struct WorkerConfig {
     #[builder(default)]
     pub stream_runtimes: StreamRuntimes,
 
-    /// True for a replay Worker, which doesn't start any Local Activity. The History that it
-    /// replays can end in a Workflow Task that never completes, and a replay must not run the local
-    /// work of that task.
+    /// True for a replay Worker, which doesn't start any Local Activity or push any Stream command.
+    /// The History that it replays can end in a Workflow Task that never completes, and a replay
+    /// must not run the local work of that Workflow Task.
     #[builder(skip)]
     pub(crate) replay_only: bool,
 

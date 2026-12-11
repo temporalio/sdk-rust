@@ -11,10 +11,15 @@
 //! of the same Producer. Attempt numbers can restart. Workflow Task attempts also use their
 //! started event id and time. Activity attempts use the time the server scheduled the attempt.
 //!
-//! A **batch** contains the Records of one append. A Store remembers recent batches by
-//! Producer, attempt and request id. **Retention** starts at create and restarts when an
+//! A **batch** contains the Records of one append. A Store remembers the batches of the latest
+//! attempt of each Producer by request id. **Retention** starts at create and restarts when an
 //! append writes a batch.
+//!
+//! An SDK pushes the appends to a Stream into a [`StreamAppender`], with flushes between them,
+//! and a consumer writes them from the [`AppendQueue`] in push order. A Store can take the queue
+//! with [`StreamStore::consume_appends`]. The answer of a flush reports the appends before it.
 
+mod appender;
 pub mod attempt;
 mod error;
 pub mod ids;
@@ -24,6 +29,10 @@ mod store;
 #[cfg(test)]
 mod test_store;
 
+pub use appender::{
+    AppendConsumer, AppendItem, AppendQueue, FlushAnswer, FlushDropped, Flushed, PendingFlush,
+    StreamAppender,
+};
 pub use error::{
     AnyError, AnyReason, AppendError, AppendReason, CreateError, CreateReason, DescribeError,
     DescribeReason, ReadError, ReadReason, StreamError, WireReason,

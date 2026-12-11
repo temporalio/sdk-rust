@@ -16,6 +16,7 @@ import "temporal/api/enums/v1/workflow.proto";
 import "temporal/api/failure/v1/message.proto";
 import "temporal/api/sdk/v1/user_metadata.proto";
 import "temporal/api/sdk/v1/event_group_marker.proto";
+import "temporal/api/sdk/v1/stream.proto";
 import "temporal/api/workflow/v1/message.proto";
 import "temporal/sdk/core/child_workflow/child_workflow.proto";
 import "temporal/sdk/core/nexus/nexus.proto";
@@ -55,6 +56,8 @@ message WorkflowCommand {
         UpdateResponse update_response = 20;
         ScheduleNexusOperation schedule_nexus_operation = 21;
         RequestCancelNexusOperation request_cancel_nexus_operation = 22;
+        AppendToStream append_to_stream = 23;
+        FlushStream flush_stream = 24;
     }
 }
 
@@ -422,4 +425,68 @@ message ScheduleNexusOperation {
 message RequestCancelNexusOperation {
     // Lang's incremental sequence number as passed to `ScheduleNexusOperation`
     uint32 seq = 1;
+}
+
+// Appends Records to a Stream. The command adds nothing to History, and lang receives no job for
+// it. Core pushes the append into the queue of its Stream, in command order with the
+// `FlushStream` commands of that Stream, and the Store writes the queue in that order. Only a
+// `FlushStream` tells Workflow code whether the appends before it were written.
+//
+// * Store: A `stream` with an empty Store name uses the Stream runtime the Worker registered under
+//   the empty name. If there is none, the Workflow Task fails.
+// * Workflow Task: Core reports a normal completion only once the Store has answered every
+//   append. At the Workflow Task heartbeat, as for a running Local Activity, Core completes the
+//   Workflow Task with a forced new one, which waits for the appends that are still unanswered.
+//   The Workflow Task fails instead in three cases, and the server retries it:
+//   * At the heartbeat, the Store is in an outage for an append of the run.
+//   * At the heartbeat, the command that ends the Workflow still waits for an append.
+//   * At a normal completion, the Store refused an append, and no `FlushStream` result has
+//     reported the refusal.
+// * Producer: The Records are written by the run's Workflow Producer, identified by the Workflow
+//   Task that issued the append. All attempts of that Workflow Task share one Producer, and a
+//   later attempt sorts after an earlier one. A retry writes the appends again as its own attempt,
+//   so readers can tell which attempt wrote a Record. A fencing Store refuses an earlier attempt
+//   once a later one has written.
+// * Resends: A try that the Store doesn't answer is resent with the same request id, so the Store
+//   can answer the resend without a second copy. A Store remembers the request ids of an attempt,
+//   so an append that a later Worker sends again is written once.
+// * Replay: Core never calls the Store. History records, per Stream, the `seq` up to which every
+//   append is settled, and a replayed append up to that `seq` is dropped. A replayed append above
+//   it is pushed once replay ends, as the attempt of the Workflow Task that issued it and with
+//   the same request id, so the Store can drop what an earlier Worker wrote. History also records
+//   each refusal that no `FlushStream` result has delivered, so no Worker sends a refused append
+//   again. An added or removed append is detected at the next `FlushStream` of its Stream. A live
+//   append with a `seq` that History already settles is a nondeterminism error.
+// * End of Workflow: The command that ends the Workflow waits for the appends before it, as the
+//   completion of any other Workflow Task does. If the heartbeat comes first, the Workflow Task
+//   fails, and the retry runs it again.
+message AppendToStream {
+    // Lang's incremental sequence number for appends, starting at 1. The Workflow Task fails if a
+    // `seq` isn't greater than the previous one. The `seq` is part of the request id, so two
+    // appends with the same `seq` would look like one append sent twice.
+    uint32 seq = 1;
+    temporal.api.sdk.v1.StreamRef stream = 2;
+    // One Record per body.
+    repeated temporal.api.common.v1.Payload bodies = 3;
+}
+
+// Waits until the Store has written or refused every `AppendToStream` of the Stream before this
+// command. The result comes in a `ResolveStreamFlush` job, in a later activation, and a
+// `core_stream_flush` marker records it, so replay delivers it with no Store call. After a
+// completion at the Workflow Task heartbeat, the result comes in a later Workflow Task.
+//
+// * Result: It fails with the first refusal among the appends to the Stream between the previous
+//   `FlushStream` of that Stream and this one. Otherwise it succeeds, also when it covers no
+//   append, with the offset of the last Record that the run wrote to the Stream, empty if it wrote
+//   none.
+// * Replay: The result is delivered in the same activation, at the same position, as in the
+//   original run. A `FlushStream` for another Stream or Store than History records, or with
+//   another last append to its Stream before it, is a nondeterminism error.
+// * End of Workflow: A result that isn't delivered when the Workflow ends is dropped. A refusal
+//   that it would have reported then fails the completion.
+message FlushStream {
+    // Lang's incremental sequence number for flushes, starting at 1. The Workflow Task fails if a
+    // `seq` isn't greater than the previous one.
+    uint32 seq = 1;
+    temporal.api.sdk.v1.StreamRef stream = 2;
 }
