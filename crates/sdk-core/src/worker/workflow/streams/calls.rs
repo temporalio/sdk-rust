@@ -1364,23 +1364,6 @@ mod tests {
         assert!(live.needs_next_task());
     }
 
-    // After a heartbeat, an append result is still delivered, but a read result waits. It arrived
-    // before anything in the next task, so it goes first there.
-    #[test]
-    fn a_read_result_that_waits_past_its_task_goes_first_in_the_next_one() {
-        let mut live = calls(3);
-        live.append(append(1, "s"), false).unwrap();
-        live.read(read(1, "t", b""), false).unwrap();
-        started(&mut live);
-        live.complete_task();
-        answer_read(&mut live, 1, page(1, "t", b"", records(b"", 1, 1)), 4);
-        finish(&mut live, 1, 5);
-        assert_eq!(jobs(&mut live, 2), ["append 1 at 5"]);
-        assert!(live.needs_next_task());
-        next_task(&mut live, 7);
-        assert_eq!(jobs(&mut live, 0), ["read 1 of 1 at 0"]);
-    }
-
     // A read issued after a heartbeat doesn't start, and a completion with it asks for the next
     // Workflow Task, which starts it.
     #[test]

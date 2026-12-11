@@ -1,33 +1,40 @@
 //! Workflow Stream reads against a dev server at the limits of a Workflow Task: Store failures that
-//! fail the task, the read time, the read budgets of a task, and a task that never completed.
+//! fail the task, the read time, the read budgets, the heartbeat, and a task that never completed.
 
 use super::{HEARTBEAT_TASK_TIMEOUT, STORE, append, complete, count_of, replay, store};
 use crate::common::CoreWfStarter;
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::Duration,
+};
 use temporalio_client::{UntypedSignal, UntypedWorkflow, WorkflowSignalOptions};
 use temporalio_common::{
     data_converters::RawValue,
     protos::{
-        constants::STREAM_READ_MARKER_NAME,
+        constants::{STREAM_APPEND_MARKER_NAME, STREAM_READ_MARKER_NAME},
         coresdk::{
-            FromJsonPayloadExt,
+            ActivityTaskCompletion, FromJsonPayloadExt,
+            activity_result::ActivityExecutionResult,
+            activity_task::activity_task,
             external_data::{StreamReadMarkerData, stream_read_result},
             workflow_activation::{
                 WorkflowActivation, remove_from_cache::EvictionReason, resolve_stream_read,
                 workflow_activation_job::Variant as Job,
             },
-            workflow_commands::{ReadStream, workflow_command::Variant as Command},
+            workflow_commands::{
+                ReadStream, ScheduleLocalActivity, workflow_command::Variant as Command,
+            },
             workflow_completion::WorkflowActivationCompletion,
         },
         temporal::api::{
-            common::v1::Payload,
+            common::v1::{Payload, RetryPolicy},
             enums::v1::{EventType, WorkflowTaskFailedCause},
             history::v1::{History, history_event::Attributes},
         },
     },
 };
 use temporalio_sdk_core::{
-    StreamSettings,
+    StreamSettings, prost_dur,
     test_help::stream_store::{MemoryStore, Op},
 };
 use temporalio_streams::{
@@ -547,4 +554,253 @@ async fn read_results_past_the_marker_bound_wait_for_the_next_activation() {
         .filter(|entry| matches!(entry.result, Some(stream_read_result::Result::Failure(_))))
         .count();
     assert_eq!(failures, READS);
+}
+
+/// Local Activity `seq` times out after 90% of [`HEARTBEAT_TASK_TIMEOUT`], between the heartbeat of
+/// its Workflow Task and the server's timeout of the task, and isn't retried. Core then sends lang
+/// its cancel, the only sign outside the run that the heartbeat fired.
+fn heartbeat_witness(seq: u32) -> Command {
+    ScheduleLocalActivity {
+        seq,
+        activity_id: seq.to_string(),
+        activity_type: "la".to_string(),
+        start_to_close_timeout: Some((HEARTBEAT_TASK_TIMEOUT * 9 / 10).try_into().unwrap()),
+        retry_policy: Some(RetryPolicy {
+            maximum_attempts: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+    .into()
+}
+
+// A Workflow Task that completes at its heartbeat with a read waiting for a Record, and with no
+// other event, gets one read marker with no results. Without it, a replay with chunking on would
+// merge the task into the next one. With a read time of 1 ns every read starts as a check, so
+// read 1 finds the Stream empty and waits for the next task, and Local Activity 1 holds the task
+// open to its heartbeat.
+#[tokio::test]
+async fn a_heartbeat_completion_with_a_waiting_read_has_one_empty_read_marker() {
+    let (_, runtimes) = store().await;
+    let runtimes = runtimes.with_read_time(Duration::from_nanos(1)).unwrap();
+    let mut starter = CoreWfStarter::new("a_heartbeat_completion_with_a_waiting_read");
+    starter.workflow_options.task_timeout = Some(HEARTBEAT_TASK_TIMEOUT);
+    let of_worker = runtimes.clone();
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = of_worker.clone());
+    let core = starter.get_core_worker().await;
+    let run_id = starter.start_wf().await;
+    let workflow = |activation: &WorkflowActivation| match activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![
+            heartbeat_witness(1),
+            read(1, "s", &[], Duration::from_secs(60)),
+        ],
+        _ => vec![complete()],
+    };
+    let respond = |commands: Vec<Command>| {
+        let completion = WorkflowActivationCompletion::from_cmds(run_id.clone(), commands);
+        core.complete_workflow_activation(completion)
+    };
+    let drive = async {
+        let init = core.poll_workflow_activation().await.unwrap();
+        respond(workflow(&init)).await.unwrap();
+        let witness = async {
+            let start = core.poll_activity_task().await.unwrap();
+            assert!(matches!(
+                start.variant,
+                Some(activity_task::Variant::Start(_))
+            ));
+            let cancel = core.poll_activity_task().await.unwrap();
+            assert!(matches!(
+                cancel.variant,
+                Some(activity_task::Variant::Cancel(_))
+            ));
+            let cancelled = ActivityTaskCompletion {
+                task_token: cancel.task_token,
+                result: Some(ActivityExecutionResult::cancel_from_details(None)),
+            };
+            core.complete_activity_task(cancelled).await.unwrap();
+        };
+        // Core completes a task at its heartbeat on its own, while lang polls for an activation.
+        let (resolved, ()) = tokio::join!(core.poll_workflow_activation(), witness);
+        let resolved = resolved.unwrap();
+        respond(workflow(&resolved)).await.unwrap();
+        [job_names(&init), job_names(&resolved)]
+    };
+    let live = tokio::time::timeout(Duration::from_secs(30), drive)
+        .await
+        .unwrap();
+    assert_eq!(live, [["InitializeWorkflow"], ["ResolveActivity"]]);
+    let history = starter.get_history().await;
+    let first = history
+        .events
+        .iter()
+        .find_map(|event| match &event.attributes {
+            Some(Attributes::WorkflowTaskCompletedEventAttributes(completed)) => {
+                Some((event.event_id, completed))
+            }
+            _ => None,
+        });
+    let (completed, attributes) = first.expect("A Workflow Task completed");
+    // Flag 5 is `DisableWorkflowTaskChunking`, which only some builds of Core adopt.
+    let chunking_off = attributes
+        .sdk_metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata.core_used_flags.contains(&5));
+    let markers: Vec<(i64, StreamReadMarkerData)> = read_markers(&history)
+        .into_iter()
+        .map(|(completion, _, marker)| (completion, marker))
+        .collect();
+    if chunking_off {
+        assert_eq!(markers, []);
+    } else {
+        assert_eq!(markers, [(completed, StreamReadMarkerData::default())]);
+    }
+    let (replayed, _) = replay(&history, Some(runtimes), workflow).await;
+    let replayed: Vec<Vec<String>> = replayed.iter().map(job_names).collect();
+    assert_eq!(replayed, live);
+}
+
+/// What reaches the run while Workflow code holds an activation across the heartbeat in
+/// [`a_read_after_the_heartbeat_waits_for_the_next_task`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AfterTheHeartbeat {
+    /// Workflow code issues read 1 in its completion of the activation.
+    ReadIssued,
+    /// Append 1's result and then read 1's page arrive while Workflow code holds the activation.
+    PageArrived,
+}
+
+// Once the heartbeat fires, no read starts or delivers its result until the next Workflow Task,
+// so a read doesn't hold up the completion. Workflow code holds the activation of Local Activity 1
+// across the heartbeat. A read that it issues in its completion starts only in the next task,
+// which the completion asks for. A page that arrived while it held the activation waits for the
+// next task too, while an append result is delivered at once. The page arrived before anything of
+// the next task, so it goes first there.
+#[rstest::rstest]
+#[case::read_issued(AfterTheHeartbeat::ReadIssued)]
+#[case::page_arrived(AfterTheHeartbeat::PageArrived)]
+#[tokio::test]
+async fn a_read_after_the_heartbeat_waits_for_the_next_task(#[case] after: AfterTheHeartbeat) {
+    let (store, runtimes) = store().await;
+    fill(&store, 1).await;
+    let create = CreateStreamRequest {
+        stream_id: "a".to_string(),
+        ..Default::default()
+    };
+    store.create_stream(&create, "a").await.unwrap();
+    store.hold_stream("s");
+    store.hold_stream("a");
+    let mut starter = CoreWfStarter::new("a_read_after_the_heartbeat");
+    starter.workflow_options.task_timeout = Some(HEARTBEAT_TASK_TIMEOUT);
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    let core = starter.get_core_worker().await;
+    let run_id = starter.start_wf().await;
+    let respond = |commands: Vec<Command>| {
+        let completion = WorkflowActivationCompletion::from_cmds(run_id.clone(), commands);
+        core.complete_workflow_activation(completion)
+    };
+    let drive = async {
+        let init = core.poll_workflow_activation().await.unwrap();
+        assert_eq!(job_names(&init), ["InitializeWorkflow"]);
+        let local = ScheduleLocalActivity {
+            seq: 1,
+            activity_id: "1".to_string(),
+            activity_type: "la".to_string(),
+            start_to_close_timeout: Some(prost_dur!(from_secs(60))),
+            ..Default::default()
+        };
+        let mut commands = vec![local.into(), heartbeat_witness(2)];
+        if after == AfterTheHeartbeat::PageArrived {
+            commands.extend([append(1, "a", STORE), read(1, "s", &[], Duration::ZERO)]);
+        }
+        respond(commands).await.unwrap();
+        let mut tokens = HashMap::new();
+        for _ in 0..2 {
+            let task = core.poll_activity_task().await.unwrap();
+            let Some(activity_task::Variant::Start(start)) = &task.variant else {
+                panic!("{task:?}");
+            };
+            tokens.insert(start.activity_id.clone(), task.task_token);
+        }
+        let done = ActivityTaskCompletion {
+            task_token: tokens["1"].clone(),
+            result: Some(ActivityExecutionResult::ok(vec![1].into())),
+        };
+        core.complete_activity_task(done).await.unwrap();
+        let held = core.poll_workflow_activation().await.unwrap();
+        assert_eq!(job_names(&held), ["ResolveActivity"]);
+        if after == AfterTheHeartbeat::PageArrived {
+            // Store calls run on this test's runtime, so each call hands over its answer in the
+            // poll in which it leaves the Store. The page then comes after the append result.
+            store.release_stream("a");
+            store.wait_until(|store| store.pending_calls() == 1).await;
+            store.release_stream("s");
+            store.wait_until(|store| store.pending_calls() == 0).await;
+        }
+        let cancel = core.poll_activity_task().await.unwrap();
+        assert_eq!(cancel.task_token, tokens["2"]);
+        assert!(matches!(
+            cancel.variant,
+            Some(activity_task::Variant::Cancel(_))
+        ));
+        let cancelled = ActivityTaskCompletion {
+            task_token: cancel.task_token,
+            result: Some(ActivityExecutionResult::cancel_from_details(None)),
+        };
+        core.complete_activity_task(cancelled).await.unwrap();
+        if after == AfterTheHeartbeat::ReadIssued {
+            store.release_stream("s");
+            respond(vec![read(1, "s", &[], Duration::ZERO)])
+                .await
+                .unwrap();
+        } else {
+            respond(vec![]).await.unwrap();
+        }
+        loop {
+            let activation = core.poll_workflow_activation().await.unwrap();
+            let read = job_names(&activation).contains(&"ResolveStreamRead".to_string());
+            respond(if read { vec![complete()] } else { vec![] })
+                .await
+                .unwrap();
+            if read {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), drive)
+        .await
+        .unwrap();
+    let history = starter.get_history().await;
+    let completions: Vec<i64> = history
+        .events
+        .iter()
+        .filter(|event| event.event_type() == EventType::WorkflowTaskCompleted)
+        .map(|event| event.event_id)
+        .collect();
+    let markers: Vec<(&str, i64)> = history
+        .events
+        .iter()
+        .filter_map(|event| match &event.attributes {
+            Some(Attributes::MarkerRecordedEventAttributes(marker)) => {
+                let name = match marker.marker_name.as_str() {
+                    STREAM_APPEND_MARKER_NAME => "append",
+                    STREAM_READ_MARKER_NAME => "read",
+                    _ => return None,
+                };
+                Some((name, marker.workflow_task_completed_event_id))
+            }
+            _ => None,
+        })
+        .collect();
+    let [first, second] = completions[..] else {
+        panic!("The Workflow didn't take two Workflow Tasks: {markers:?}");
+    };
+    match after {
+        AfterTheHeartbeat::ReadIssued => assert_eq!(markers, [("read", second)]),
+        AfterTheHeartbeat::PageArrived => {
+            assert_eq!(markers, [("append", first), ("read", second)]);
+            let (_, _, read) = &read_markers(&history)[0];
+            assert_eq!(read.reads[0].activation_sub_index, 0);
+        }
+    }
 }
