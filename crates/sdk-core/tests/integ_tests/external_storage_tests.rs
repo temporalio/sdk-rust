@@ -41,7 +41,7 @@ use temporalio_common::{
             common::ExternalStorageMetrics, workflow_completion::WorkflowActivationCompletion,
         },
         temporal::api::{
-            common::v1::{Payload, RetryPolicy},
+            common::v1::{Header, Payload, RetryPolicy},
             enums::v1::WorkflowTaskFailedCause,
             failure::v1::failure::FailureInfo,
             history::v1::history_event::Attributes,
@@ -50,10 +50,17 @@ use temporalio_common::{
 };
 use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::{
-    ActivityOptions, ChildWorkflowOptions, ContinueAsNewOptions, Runtime, SyncWorkflowContext,
-    WorkerOptions, WorkflowContext, WorkflowContextView, WorkflowResult,
+    ActivityOptions, ChildWorkflowOptions, ContinueAsNewOptions, LocalActivityOptions, Runtime,
+    SyncWorkflowContext, WorkerOptions, WorkflowContext, WorkflowContextView, WorkflowResult,
     activities::{ActivityContext, ActivityError},
     interceptors::WorkerInterceptor,
+    workflow_interceptors::{
+        CancellableWorkflowOutboundFuture, ContinueAsNewInput, ContinueAsNewResult,
+        ScheduleActivityInput, ScheduleActivityResult, ScheduleLocalActivityInput,
+        SignalWorkflowInput, SignalWorkflowResult, StartChildWorkflowInput,
+        StartChildWorkflowResult, SyncWorkflowInterceptorContext, WorkflowInterceptor,
+        WorkflowInterceptorConstructor, WorkflowInterceptorContext, WorkflowNext,
+    },
 };
 use temporalio_sdk_core::CoreRuntime;
 use tokio::sync::mpsc;
@@ -464,12 +471,16 @@ fn is_reference(payload: &Payload) -> bool {
     payload.metadata.get("messageType").map(Vec::as_slice) == Some(REFERENCE_MESSAGE_TYPE)
 }
 
-fn is_encoded_reference(payload: &Payload) -> bool {
+fn is_marked_reference(payload: &Payload) -> bool {
     payload
         .metadata
         .get("__temporal_external_storage_reference")
         .map(Vec::as_slice)
         == Some(b"true")
+}
+
+fn is_encoded_reference(payload: &Payload) -> bool {
+    is_marked_reference(payload)
         && payload.metadata.get("encoding").map(Vec::as_slice) == Some(WRAPPED_ENCODING)
 }
 
@@ -526,17 +537,17 @@ impl PayloadCodec for WrappingCodec {
 }
 
 /// A client whose converter applies [`WrappingCodec`], when `codec` is set, and offloads with
-/// `driver`, encoding the references it writes when `encode_references` is set.
+/// `driver`, writing plain references, as earlier releases did, when `plain_references` is set.
 fn client_with_encoded_storage(
     connection: temporalio_client::Connection,
     driver: Arc<dyn StorageDriver>,
     codec: bool,
-    encode_references: bool,
+    plain_references: bool,
 ) -> Client {
     let storage = ExternalStorage::new(driver)
         .unwrap()
         .with_payload_size_threshold(1024)
-        .with_encoded_references(encode_references);
+        .with_encoded_references(!plain_references);
     let data_converter = if codec {
         DataConverter::new(
             PayloadConverter::default(),
@@ -556,8 +567,8 @@ fn client_with_encoded_storage(
 async fn encoded_references_round_trip_and_read_where_writing_them_is_off() {
     let driver = Arc::new(InMemoryDriver::default());
     let connection = get_integ_connection(None).await;
-    let writer = client_with_encoded_storage(connection.clone(), driver.clone(), true, true);
-    let reader = client_with_encoded_storage(connection, driver.clone(), true, false);
+    let writer = client_with_encoded_storage(connection.clone(), driver.clone(), true, false);
+    let reader = client_with_encoded_storage(connection, driver.clone(), true, true);
 
     let mut starter =
         CoreWfStarter::new_with_overrides(LargePayloadWorkflow::name(), None, Some(writer.clone()));
@@ -615,11 +626,140 @@ async fn encoded_references_round_trip_and_read_where_writing_them_is_off() {
     }
 }
 
+/// Applies [`WrappingCodec`], counting every external storage reference it is handed.
+#[derive(Default)]
+struct ReferenceCountingCodec(Arc<AtomicUsize>);
+
+impl ReferenceCountingCodec {
+    fn count(&self, payloads: &[Payload]) {
+        let references = payloads
+            .iter()
+            .filter(|p| is_reference(p) || is_marked_reference(p))
+            .count();
+        self.0.fetch_add(references, Ordering::SeqCst);
+    }
+}
+
+impl PayloadCodec for ReferenceCountingCodec {
+    fn encode(
+        &self,
+        context: &SerializationContextData,
+        payloads: Vec<Payload>,
+    ) -> BoxFuture<'static, Result<Vec<Payload>, PayloadConversionError>> {
+        self.count(&payloads);
+        WrappingCodec.encode(context, payloads)
+    }
+
+    fn decode(
+        &self,
+        context: &SerializationContextData,
+        payloads: Vec<Payload>,
+    ) -> BoxFuture<'static, Result<Vec<Payload>, PayloadConversionError>> {
+        self.count(&payloads);
+        WrappingCodec.decode(context, payloads)
+    }
+}
+
+#[tokio::test]
+async fn plain_references_written_by_earlier_releases_are_read() {
+    let driver = Arc::new(InMemoryDriver::default());
+    let references_seen = Arc::new(AtomicUsize::new(0));
+    let converter = |plain_references: bool| {
+        let storage = ExternalStorage::new(driver.clone())
+            .unwrap()
+            .with_payload_size_threshold(1024)
+            .with_encoded_references(!plain_references);
+        DataConverter::new(
+            PayloadConverter::default(),
+            DefaultFailureConverter::default(),
+            ReferenceCountingCodec(references_seen.clone()),
+        )
+        .with_external_storage(storage)
+    };
+    let connection = get_integ_connection(None).await;
+    let writer = Client::new(
+        connection.clone(),
+        ClientOptions::new(integ_namespace())
+            .data_converter(converter(true))
+            .build(),
+    )
+    .unwrap();
+    let reader = Client::new(
+        connection,
+        ClientOptions::new(integ_namespace())
+            .data_converter(converter(false))
+            .build(),
+    )
+    .unwrap();
+
+    let mut starter =
+        CoreWfStarter::new_with_overrides(LargePayloadWorkflow::name(), None, Some(writer));
+    // Without a cache, every workflow task replays the references already in history.
+    starter.sdk_config.max_cached_workflows = 0_usize;
+    starter
+        .sdk_config
+        .register_activities(LargePayloadActivities);
+    starter
+        .sdk_config
+        .register_workflow::<LargePayloadWorkflow>()
+        .unwrap();
+    let workflow_id = starter.get_task_queue().to_owned();
+    let mut worker = starter.worker().await;
+
+    let input = "p".repeat(10_000);
+    worker
+        .submit_workflow(
+            LargePayloadWorkflow::run,
+            input.clone(),
+            WorkflowStartOptions::new(starter.get_task_queue(), workflow_id.clone()).build(),
+        )
+        .await
+        .unwrap();
+    worker.run_until_done().await.unwrap();
+
+    let result = reader
+        .get_workflow_handle::<LargePayloadWorkflow>(workflow_id)
+        .get_result(Default::default())
+        .await
+        .unwrap();
+    assert_eq!(result, input);
+
+    let history = starter.get_history().await;
+    let mut references = Vec::new();
+    for event in history.events {
+        match event.attributes {
+            Some(Attributes::WorkflowExecutionStartedEventAttributes(attrs)) => {
+                references.extend(attrs.input.map(|p| p.payloads[0].clone()));
+            }
+            Some(Attributes::ActivityTaskScheduledEventAttributes(attrs)) => {
+                references.extend(attrs.input.map(|p| p.payloads[0].clone()));
+            }
+            Some(Attributes::ActivityTaskCompletedEventAttributes(attrs)) => {
+                references.extend(attrs.result.map(|p| p.payloads[0].clone()));
+            }
+            Some(Attributes::WorkflowExecutionCompletedEventAttributes(attrs)) => {
+                references.extend(attrs.result.map(|p| p.payloads[0].clone()));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(references.len(), 4);
+    for reference in references {
+        assert!(is_reference(&reference), "{reference:?}");
+        assert!(!is_marked_reference(&reference), "{reference:?}");
+    }
+    assert_eq!(references_seen.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn encoded_signals_queries_and_memos_are_read() {
     let driver = Arc::new(InMemoryDriver::default());
-    let client =
-        client_with_encoded_storage(get_integ_connection(None).await, driver.clone(), true, true);
+    let client = client_with_encoded_storage(
+        get_integ_connection(None).await,
+        driver.clone(),
+        true,
+        false,
+    );
     let task_queue = format!("encoded_signal_{}", rand_6_chars());
     let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
     let worker_options = WorkerOptions::new(task_queue.clone())
@@ -702,7 +842,7 @@ async fn encoded_signals_queries_and_memos_are_read() {
 async fn an_encoded_reference_reaching_a_worker_without_its_codec_fails_the_workflow_task() {
     let driver = Arc::new(InMemoryDriver::default());
     let connection = get_integ_connection(None).await;
-    let client = client_with_encoded_storage(connection.clone(), driver.clone(), true, true);
+    let client = client_with_encoded_storage(connection.clone(), driver.clone(), true, false);
     let worker_client = client_with_encoded_storage(connection, driver, false, false);
     let task_queue = format!("encoded_without_codec_{}", rand_6_chars());
     let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
@@ -766,6 +906,465 @@ async fn an_encoded_reference_reaching_a_worker_without_its_codec_fails_the_work
         })
         .await
         .unwrap();
+}
+
+const CONTEXT_TAGGED_ENCODING: &[u8] = b"binary/context-tagged";
+
+fn context_name(context: &SerializationContextData) -> &'static str {
+    match context {
+        SerializationContextData::Workflow(_) => "workflow",
+        SerializationContextData::Activity(_) => "activity",
+        SerializationContextData::Nexus(_) => "nexus",
+        _ => "none",
+    }
+}
+
+#[derive(Debug)]
+enum ContextLogEntry {
+    /// A decoded reference, and what the codec knows of the stored payload it points at.
+    Reference {
+        content: String,
+        encoded_under: Option<String>,
+        decoded_under: &'static str,
+        payload_id: Option<String>,
+        payload_encoded_under: Option<String>,
+    },
+    /// A decoded payload this codec encoded.
+    Payload {
+        id: String,
+        decoded_under: &'static str,
+    },
+}
+
+/// Wraps every payload it encodes in one tagged with a unique id and the serialization context it
+/// was encoded under, and logs every payload it decodes. Reading the tags of the stored payload a
+/// reference points at lets the test compare the reference's contexts with that payload's.
+struct ContextLoggingCodec {
+    driver: Arc<InMemoryDriver>,
+    next_id: AtomicUsize,
+    log: Arc<Mutex<Vec<ContextLogEntry>>>,
+}
+
+impl ContextLoggingCodec {
+    fn unwrap(payload: Payload) -> (Payload, Option<String>, Option<String>) {
+        if payload.metadata.get("encoding").map(Vec::as_slice) != Some(CONTEXT_TAGGED_ENCODING) {
+            return (payload, None, None);
+        }
+        let tag = |key: &str| {
+            payload
+                .metadata
+                .get(key)
+                .map(|v| String::from_utf8_lossy(v).into_owned())
+        };
+        let (id, context) = (tag("id"), tag("context"));
+        (
+            Payload::decode(payload.data.as_slice()).unwrap(),
+            id,
+            context,
+        )
+    }
+}
+
+impl PayloadCodec for ContextLoggingCodec {
+    fn encode(
+        &self,
+        context: &SerializationContextData,
+        payloads: Vec<Payload>,
+    ) -> BoxFuture<'static, Result<Vec<Payload>, PayloadConversionError>> {
+        let encoded = payloads
+            .iter()
+            .map(|payload| Payload {
+                metadata: HashMap::from([
+                    ("encoding".to_owned(), CONTEXT_TAGGED_ENCODING.to_vec()),
+                    (
+                        "id".to_owned(),
+                        self.next_id
+                            .fetch_add(1, Ordering::SeqCst)
+                            .to_string()
+                            .into_bytes(),
+                    ),
+                    (
+                        "context".to_owned(),
+                        context_name(context).as_bytes().to_vec(),
+                    ),
+                ]),
+                data: payload.encode_to_vec(),
+                external_payloads: vec![],
+            })
+            .collect();
+        Box::pin(future::ready(Ok(encoded)))
+    }
+
+    fn decode(
+        &self,
+        context: &SerializationContextData,
+        payloads: Vec<Payload>,
+    ) -> BoxFuture<'static, Result<Vec<Payload>, PayloadConversionError>> {
+        let decoded_under = context_name(context);
+        let mut log = self.log.lock().unwrap();
+        let decoded = payloads
+            .into_iter()
+            .map(|payload| {
+                let (inner, id, encoded_under) = Self::unwrap(payload);
+                if is_reference(&inner) {
+                    let reference: serde_json::Value = serde_json::from_slice(&inner.data).unwrap();
+                    let key = reference["claimData"]["key"].as_str().unwrap();
+                    let stored = self.driver.stored.lock().unwrap()[key].clone();
+                    let (stored, payload_id, payload_encoded_under) = Self::unwrap(stored);
+                    log.push(ContextLogEntry::Reference {
+                        content: String::from_utf8_lossy(&stored.data).into_owned(),
+                        encoded_under,
+                        decoded_under,
+                        payload_id,
+                        payload_encoded_under,
+                    });
+                } else if let Some(id) = id {
+                    log.push(ContextLogEntry::Payload { id, decoded_under });
+                }
+                inner
+            })
+            .collect();
+        Box::pin(future::ready(Ok(decoded)))
+    }
+}
+
+fn labelled_payload(label: &str) -> Payload {
+    Payload {
+        metadata: HashMap::from([("encoding".to_owned(), b"json/plain".to_vec())]),
+        data: serde_json::to_vec(label).unwrap(),
+        external_payloads: vec![],
+    }
+}
+
+fn labelled_header(label: &str) -> Header {
+    Header {
+        fields: HashMap::from([("test".to_owned(), labelled_payload(label))]),
+    }
+}
+
+struct HeaderSettingInterceptor;
+
+#[allow(clippy::result_large_err)]
+impl WorkflowInterceptor for HeaderSettingInterceptor {
+    fn schedule_activity(
+        &self,
+        _ctx: WorkflowInterceptorContext,
+        mut input: ScheduleActivityInput,
+        next: WorkflowNext<
+            'static,
+            ScheduleActivityInput,
+            CancellableWorkflowOutboundFuture<ScheduleActivityResult>,
+        >,
+    ) -> CancellableWorkflowOutboundFuture<ScheduleActivityResult> {
+        input
+            .headers_mut()
+            .insert("test".to_owned(), labelled_payload("activity header"));
+        next.run(input)
+    }
+
+    fn schedule_local_activity(
+        &self,
+        _ctx: WorkflowInterceptorContext,
+        mut input: ScheduleLocalActivityInput,
+        next: WorkflowNext<
+            'static,
+            ScheduleLocalActivityInput,
+            CancellableWorkflowOutboundFuture<ScheduleActivityResult>,
+        >,
+    ) -> CancellableWorkflowOutboundFuture<ScheduleActivityResult> {
+        input
+            .headers_mut()
+            .insert("test".to_owned(), labelled_payload("local activity header"));
+        next.run(input)
+    }
+
+    fn start_child_workflow(
+        &self,
+        _ctx: WorkflowInterceptorContext,
+        mut input: StartChildWorkflowInput,
+        next: WorkflowNext<
+            'static,
+            StartChildWorkflowInput,
+            CancellableWorkflowOutboundFuture<StartChildWorkflowResult>,
+        >,
+    ) -> CancellableWorkflowOutboundFuture<StartChildWorkflowResult> {
+        input
+            .headers_mut()
+            .insert("test".to_owned(), labelled_payload("child header"));
+        next.run(input)
+    }
+
+    fn signal_workflow(
+        &self,
+        _ctx: WorkflowInterceptorContext,
+        mut input: SignalWorkflowInput,
+        next: WorkflowNext<
+            'static,
+            SignalWorkflowInput,
+            CancellableWorkflowOutboundFuture<SignalWorkflowResult>,
+        >,
+    ) -> CancellableWorkflowOutboundFuture<SignalWorkflowResult> {
+        input.headers_mut().insert(
+            "test".to_owned(),
+            labelled_payload("external signal header"),
+        );
+        next.run(input)
+    }
+
+    fn continue_as_new(
+        &self,
+        _ctx: SyncWorkflowInterceptorContext,
+        mut input: ContinueAsNewInput,
+        next: WorkflowNext<'static, ContinueAsNewInput, ContinueAsNewResult>,
+    ) -> ContinueAsNewResult {
+        input.headers_mut().insert(
+            "test".to_owned(),
+            labelled_payload("continue-as-new header"),
+        );
+        next.run(input)
+    }
+}
+
+#[workflow]
+#[derive(Default)]
+struct ContextsWorkflow {
+    signalled: bool,
+    updated: bool,
+}
+#[workflow_methods]
+impl ContextsWorkflow {
+    #[run]
+    async fn run(ctx: &mut WorkflowContext<Self>, input: TargetsInput) -> WorkflowResult<String> {
+        if input.continued {
+            return Ok(input.value);
+        }
+        ctx.wait_condition(|s| s.signalled && s.updated).await?;
+        ctx.execute_activity(
+            LargePayloadActivities::echo,
+            "activity input".to_owned(),
+            ActivityOptions::start_to_close_timeout(Duration::from_secs(5)),
+        )
+        .await?;
+        ctx.execute_local_activity(
+            LargePayloadActivities::echo,
+            "local activity input".to_owned(),
+            LocalActivityOptions::builder()
+                .start_to_close_timeout(Duration::from_secs(5))
+                .build(),
+        )
+        .await?;
+        let child = ctx
+            .start_child_workflow(
+                TargetsChildWorkflow::run,
+                "child input".to_owned(),
+                ChildWorkflowOptions::builder()
+                    .workflow_id(input.child_id.clone())
+                    .build(),
+            )
+            .await
+            .expect("child should start");
+        ctx.external_workflow(input.child_id.clone(), None)
+            .signal(
+                TargetsChildWorkflow::deliver,
+                "external signal input".to_owned(),
+                Default::default(),
+            )
+            .await
+            .expect("child should be signalled");
+        child.result().await?;
+        match ctx.continue_as_new(
+            TargetsInput {
+                continued: true,
+                ..input
+            },
+            ContinueAsNewOptions::default(),
+        )? {}
+    }
+
+    #[signal]
+    fn deliver(&mut self, _ctx: &mut SyncWorkflowContext<Self>, _value: String) {
+        self.signalled = true;
+    }
+
+    #[update]
+    fn echo(&mut self, _ctx: &mut SyncWorkflowContext<Self>, input: String) -> String {
+        self.updated = true;
+        input
+    }
+
+    #[query]
+    fn current(&self, _ctx: &WorkflowContextView) -> String {
+        "query result".to_owned()
+    }
+}
+
+#[tokio::test]
+async fn references_are_encoded_and_decoded_under_the_contexts_of_the_payloads_they_replace() {
+    let driver = Arc::new(InMemoryDriver::default());
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let storage = ExternalStorage::new(driver.clone())
+        .unwrap()
+        .with_payload_size_threshold(0);
+    let data_converter = DataConverter::new(
+        PayloadConverter::default(),
+        DefaultFailureConverter::default(),
+        ContextLoggingCodec {
+            driver,
+            next_id: AtomicUsize::new(0),
+            log: log.clone(),
+        },
+    )
+    .with_external_storage(storage);
+    let client = Client::new(
+        get_integ_connection(None).await,
+        ClientOptions::new(integ_namespace())
+            .data_converter(data_converter)
+            .build(),
+    )
+    .unwrap();
+    let task_queue = format!("reference_contexts_{}", rand_6_chars());
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+    let worker_options = WorkerOptions::new(task_queue.clone())
+        .register_workflow::<ContextsWorkflow>()
+        .unwrap()
+        .register_workflow::<TargetsChildWorkflow>()
+        .unwrap()
+        .register_activities(LargePayloadActivities)
+        .register_workflow_interceptors(vec![WorkflowInterceptorConstructor::new(|_| {
+            HeaderSettingInterceptor
+        })])
+        .build();
+    let worker = temporalio_sdk::Worker::new(&runtime, client.clone(), worker_options).unwrap();
+
+    worker
+        .run_until(async {
+            let handle = client
+                .start_workflow(
+                    ContextsWorkflow::run,
+                    TargetsInput {
+                        value: "workflow result".to_owned(),
+                        child_id: format!("{task_queue}-child"),
+                        continued: false,
+                    },
+                    WorkflowStartOptions::new(task_queue.clone(), task_queue.clone())
+                        .header(labelled_header("start header"))
+                        .build(),
+                )
+                .await
+                .unwrap();
+            handle
+                .query(
+                    ContextsWorkflow::current,
+                    (),
+                    WorkflowQueryOptions::builder()
+                        .header(labelled_header("query header"))
+                        .build(),
+                )
+                .await
+                .unwrap();
+            handle
+                .execute_update(
+                    ContextsWorkflow::echo,
+                    "update input".to_owned(),
+                    WorkflowExecuteUpdateOptions::builder()
+                        .header(labelled_header("update header"))
+                        .build(),
+                )
+                .await
+                .unwrap();
+            handle
+                .signal(
+                    ContextsWorkflow::deliver,
+                    "signal input".to_owned(),
+                    WorkflowSignalOptions::builder()
+                        .header(labelled_header("signal header"))
+                        .build(),
+                )
+                .await
+                .unwrap();
+            handle.get_result(Default::default()).await.unwrap();
+
+            let activity = client
+                .start_activity(
+                    LargePayloadActivities::echo,
+                    "standalone activity input".to_owned(),
+                    ActivityStartOptions::with_schedule_to_close_timeout(
+                        task_queue.clone(),
+                        format!("{task_queue}-activity"),
+                        Duration::from_secs(60),
+                    )
+                    .header(labelled_header("standalone activity header"))
+                    .build(),
+                )
+                .await
+                .unwrap();
+            activity.result().await.unwrap();
+        })
+        .await
+        .unwrap();
+
+    let log = log.lock().unwrap();
+    let mut mismatches = Vec::new();
+    let mut read = Vec::new();
+    for entry in log.iter() {
+        let ContextLogEntry::Reference {
+            content,
+            encoded_under,
+            decoded_under,
+            payload_id,
+            payload_encoded_under,
+        } = entry
+        else {
+            continue;
+        };
+        read.push(content.clone());
+        match payload_encoded_under {
+            Some(payload_encoded_under) => {
+                if encoded_under.as_ref() != Some(payload_encoded_under) {
+                    mismatches.push(format!(
+                        "reference to {content} encoded under {encoded_under:?}, the payload under {payload_encoded_under}"
+                    ));
+                }
+                let payload_decoded_alike = log.iter().any(|e| {
+                    matches!(e, ContextLogEntry::Payload { id, decoded_under: d }
+                        if Some(id) == payload_id.as_ref() && d == decoded_under)
+                });
+                if !payload_decoded_alike {
+                    mismatches.push(format!(
+                        "reference to {content} decoded under {decoded_under}, but the payload was not"
+                    ));
+                }
+            }
+            // A payload the codec never encoded, such as a client's header, has no context of its
+            // own to compare with, so its reference must be read under the context it was written.
+            None => {
+                if encoded_under.as_deref() != Some(*decoded_under) {
+                    mismatches.push(format!(
+                        "reference to {content} encoded under {encoded_under:?}, decoded under {decoded_under}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+    for label in [
+        "start header",
+        "query header",
+        "update header",
+        "signal header",
+        "standalone activity header",
+        "activity header",
+        "local activity header",
+        "child header",
+        "external signal header",
+        "continue-as-new header",
+    ] {
+        assert!(
+            read.iter()
+                .any(|content| content == &format!("\"{label}\"")),
+            "no reference to the {label} was read: {read:#?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1246,6 +1845,7 @@ impl PayloadCodec for FailFirstWorkflowDecode {
     ) -> BoxFuture<'static, Result<Vec<Payload>, PayloadConversionError>> {
         let fail = matches!(context, SerializationContextData::Workflow(_))
             && !payloads.is_empty()
+            && !payloads.iter().any(is_marked_reference)
             && !self.0.swap(true, Ordering::SeqCst);
         Box::pin(future::ready(if fail {
             Err(PayloadConversionError::EncodingError(
