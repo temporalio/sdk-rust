@@ -1477,26 +1477,24 @@ async fn a_new_worker_pushes_only_the_appends_that_history_does_not_settle(
 
 // One activation issues more appends to Stream "s" than the Store remembers batches for each
 // Producer, and a Local Activity that keeps Workflow Task 1 open. The Store writes all but the last
-// append and holds that one, so the Workflow Task completes at its heartbeat, and its marker with
-// `seq` 0 records the last answered append. A new Worker takes the run over and sends only the held
+// append and holds that one. An eviction completes the Workflow Task, and its marker with `seq` 0
+// records the last answered append. A new Worker takes the run over and sends only the held
 // append, with the request id of its first try, so the Store has each Record once.
 #[tokio::test]
 async fn a_new_worker_sends_only_the_appends_after_the_last_answer() {
     let appends = WINDOW + 2;
     let store = store(&["s"]).await;
     store.hold_from(appends);
-    let heartbeat = Arc::new(Notify::new());
+    let batching = Arc::new(BatchingStore::reading(store.clone(), 1));
     let mut opts = StartOpts::new(&store);
-    opts.configure = long_try_deadline;
-    let reported = heartbeat.clone();
-    opts.eager = Some(Box::new(move |completion, t| {
+    opts.runtimes = runtimes(batching.clone());
+    // The server holds Workflow Task 2 back for the new Worker.
+    opts.eager = Some(Box::new(|completion, t| {
         assert!(completion.force_create_new_workflow_task);
         t.add_workflow_task_scheduled_and_started();
-        reported.notify_one();
         None
     }));
-    let run = start(history(Duration::from_secs(1)), opts);
-    let run_id = run.history.lock().get_orig_run_id().to_string();
+    let run = start(history(Duration::from_secs(60)), opts);
     let workflow = move |activation: &WorkflowActivation| match &activation.jobs[0].variant {
         Some(Job::InitializeWorkflow(_)) => (1..=appends)
             .map(|seq| append(u32::try_from(seq).unwrap(), "s"))
@@ -1506,15 +1504,16 @@ async fn a_new_worker_sends_only_the_appends_after_the_last_answer() {
         _ => vec![],
     };
     // Nobody runs the Local Activity on the first Worker.
-    let leave = async {
-        heartbeat.notified().await;
-        run.worker.request_workflow_eviction(&run_id);
-        std::future::pending::<()>().await
-    };
-    tokio::select! {
-        _ = run.drive(workflow) => {}
-        () = leave => unreachable!(),
-    }
+    let init = run.worker.poll_workflow_activation().await.unwrap();
+    let completion = WorkflowActivationCompletion::from_cmds(init.run_id.clone(), workflow(&init));
+    run.worker
+        .complete_workflow_activation(completion)
+        .await
+        .unwrap();
+    // The answers and then the eviction request reach the run as local inputs, in that order.
+    batching.wait_for_answers(appends - 1).await;
+    run.worker.request_workflow_eviction(&init.run_id);
+    run.drive(workflow).await;
     run.worker.drain_pollers_and_shutdown_ref().await;
     let answered = store.records("s");
     let last = answered.last().unwrap().offset.clone();

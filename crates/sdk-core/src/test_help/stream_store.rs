@@ -345,6 +345,8 @@ impl StreamStore for MemoryStore {
 /// which keeps the Records and can hold or fail the requests. It doesn't retry an outage.
 pub struct BatchingStore {
     pub inner: Arc<MemoryStore>,
+    /// The most items that the Store reads from a queue at once.
+    chunk: usize,
     answered: AtomicUsize,
     /// Whether the Store waits before it reads its queues.
     reads_held: watch::Sender<bool>,
@@ -355,8 +357,15 @@ pub struct BatchingStore {
 
 impl BatchingStore {
     pub fn new(inner: Arc<MemoryStore>) -> Self {
+        Self::reading(inner, 64)
+    }
+
+    /// A Store that reads at most `chunk` items of a queue at once. With 1, it writes each append
+    /// in a call of its own and answers each flush on its own.
+    pub fn reading(inner: Arc<MemoryStore>, chunk: usize) -> Self {
         Self {
             inner,
+            chunk,
             answered: AtomicUsize::new(0),
             reads_held: watch::Sender::new(false),
             drops_a_flush: AtomicBool::new(false),
@@ -386,7 +395,7 @@ impl BatchingStore {
     async fn consume(&self, queue: AppendQueue) {
         // The offset and the refusal of the appends since the last answer.
         let (mut last_offset, mut refusal) = (None, None);
-        let mut chunks = queue.ready_chunks(64);
+        let mut chunks = queue.ready_chunks(self.chunk);
         let mut reads_held = self.reads_held.subscribe();
         loop {
             // The Store owns the sender, so the wait can't fail.
@@ -455,8 +464,8 @@ impl BatchingStore {
         if answered == 0 {
             return;
         }
-        // Core polls this consumer and the forwarder of its answers in one tokio task. On a
-        // current-thread runtime the yield lets the answers reach the run before a test sees them.
+        // Core polls the forwarder of the answers before this consumer, in one tokio task. So
+        // after the yield the answers are on their way to the run before a test sees the count.
         tokio::task::yield_now().await;
         self.answered.fetch_add(answered, Ordering::Release);
         self.inner.changes.send_modify(|changes| *changes += 1);

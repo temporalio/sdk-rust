@@ -109,12 +109,13 @@ impl StreamManager {
                     let _ = local_tx.send(LocalInput { input, span });
                 }
             };
-            // The consumer can answer its last flush and end in one poll, so the forwarder still
-            // forwards what is answered.
+            // The forwarder goes first, so an answer is on its way to the run before the consumer
+            // reads on. A consumer can answer its last flush and end in one poll.
             tokio::pin!(forward);
             tokio::select! {
-                () = consume => forward.await,
+                biased;
                 () = &mut forward => {}
+                () = consume => forward.await,
             }
         });
         RunAppender {
@@ -259,5 +260,97 @@ async fn tries(
         // Jitter keeps many runs from retrying in lockstep.
         let wait = jittered(waits.next().unwrap_or_default(), RETRY_RANDOMIZATION);
         tokio::time::sleep(wait).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_help::stream_store::MemoryStore;
+    use std::time::Duration;
+    use temporalio_common::protos::temporal::api::common::v1::Payload;
+    use temporalio_streams::{
+        AnyError, StreamStore,
+        proto::{
+            AppendRecord, CreateStreamRequest, Producer, WorkflowProducer, WorkflowTaskAttempt,
+            producer::Kind,
+        },
+        record::StoreLimits,
+    };
+
+    // A try that waits to retry gives its request slot back, so the appends of another queue of
+    // the same Store go on. On a paused clock the time moves only once every tokio task is idle, so
+    // the answer for Stream "b" arrives at once, while Stream "a" waits to retry.
+    #[tokio::test(start_paused = true)]
+    async fn a_try_that_waits_to_retry_gives_its_slot_back() {
+        let store = Arc::new(MemoryStore::default());
+        for id in ["a", "b"] {
+            let create = CreateStreamRequest {
+                stream_id: id.to_string(),
+                ..Default::default()
+            };
+            store.create_stream(&create, id).await.unwrap();
+        }
+        store.fail(AnyError::store_unavailable("down"), 1);
+        let runtime = Arc::new(StreamRuntime::new(store.clone(), StoreLimits::default()));
+        let settings = StreamSettings::builder()
+            .retry_initial_interval(Duration::from_secs(60))
+            .retry_max_interval(Duration::from_secs(60))
+            .max_concurrent_requests(1)
+            .build();
+        let runtimes = StreamRuntimes::new([(String::new(), runtime)])
+            .unwrap()
+            .with_settings(settings)
+            .unwrap();
+        let (local_tx, mut local_rx) = mpsc::unbounded_channel();
+        let manager = StreamManager::new(runtimes, local_tx);
+        let open = |id: &str, flush_id| {
+            let stream = StreamRef {
+                id: id.to_string(),
+                store: String::new(),
+            };
+            let appender = manager.open(id, &stream);
+            let producer = WorkflowProducer {
+                namespace: "n".to_string(),
+                workflow_id: id.to_string(),
+                run_id: id.to_string(),
+                workflow_task_id: 0,
+                attempt: Some(WorkflowTaskAttempt {
+                    started_event_id: 3,
+                    attempt: 1,
+                    started_time: Some(Default::default()),
+                }),
+            };
+            let request = AppendRecordsRequest {
+                stream_id: id.to_string(),
+                producer: Some(Producer {
+                    kind: Some(Kind::Workflow(producer)),
+                }),
+                records: vec![AppendRecord {
+                    body: Some(Payload::default()),
+                }],
+            };
+            appender.append(request, id.to_string()).unwrap();
+            appender.flush(flush_id, None);
+            appender
+        };
+        let start = tokio::time::Instant::now();
+        let (_a, _b) = (open("a", 1), open("b", 2));
+        let mut answered = vec![];
+        for _ in 0..2 {
+            let LocalInputs::LocalResolution(LocalResolutionMsg {
+                res: LocalResolution::Stream(resolution),
+                ..
+            }) = local_rx.recv().await.unwrap().input
+            else {
+                panic!("The manager sends only flush answers");
+            };
+            answered.push((resolution.flush_id, start.elapsed()));
+        }
+        assert_eq!(answered[0], (2, Duration::ZERO), "{answered:?}");
+        assert_eq!(answered[1].0, 1, "{answered:?}");
+        let requests = store.requests().into_iter();
+        let streams: Vec<String> = requests.map(|(request, _)| request.stream_id).collect();
+        assert_eq!(streams, ["a", "b", "a"]);
     }
 }

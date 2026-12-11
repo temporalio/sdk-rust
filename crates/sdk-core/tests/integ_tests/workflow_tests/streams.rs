@@ -1503,23 +1503,12 @@ async fn the_last_command_fails_its_task_at_the_heartbeat_while_its_appends_wait
     assert_eq!(evicted, EvictionReason::LangRequested);
 }
 
-/// What happens to append 1, which takes the only request slot of Store `slow`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum FirstAppend {
-    /// The Store holds it until the test releases it.
-    Held,
-    /// Its first try fails, and it waits to retry.
-    Retrying,
-}
-
 // Core's consumer of each queue writes one append at a time, and each Store has its own request
 // limit, so a slow Store holds up only its own appends. Store `slow` has one request slot, and
-// Store `fast` has the Worker's two. Both have the Streams `s` and `t`.
-#[rstest::rstest]
-#[case::held(FirstAppend::Held)]
-#[case::retrying(FirstAppend::Retrying)]
+// Store `fast` has the Worker's two. Both have the Streams `s` and `t`. Store `slow` holds append
+// 1, which takes its only slot, until the test releases it.
 #[tokio::test]
-async fn stores_keep_their_own_queues_and_request_limits(#[case] first: FirstAppend) {
+async fn stores_keep_their_own_queues_and_request_limits() {
     let (slow, fast) = (
         Arc::new(MemoryStore::default()),
         Arc::new(MemoryStore::default()),
@@ -1529,21 +1518,13 @@ async fn stores_keep_their_own_queues_and_request_limits(#[case] first: FirstApp
             create(store, id).await;
         }
     }
-    let retrying = first == FirstAppend::Retrying;
-    if retrying {
-        slow.fail(StreamError::store_unavailable("down"), 1);
-    } else {
-        slow.hold();
-    }
+    slow.hold();
     let runtime = |store: &Arc<MemoryStore>| {
         Arc::new(StreamRuntime::new(store.clone(), StoreLimits::default()))
     };
-    // Append 1 waits about 3 seconds to retry, long after append 2 is written and long before the
-    // heartbeat. No held call times out.
+    // No held call times out.
     let settings = |slots| {
         StreamSettings::builder()
-            .retry_initial_interval(Duration::from_secs(3))
-            .retry_max_interval(Duration::from_secs(3))
             .try_deadline(Duration::from_secs(600))
             .max_concurrent_requests(slots)
             .build()
@@ -1574,10 +1555,9 @@ async fn stores_keep_their_own_queues_and_request_limits(#[case] first: FirstApp
                     append(2, "t", "slow"),
                     flush(1, "t", "slow"),
                     flush(2, "s", "slow"),
+                    append(3, "s", "fast"),
+                    flush(3, "s", "fast"),
                 ];
-                if !retrying {
-                    commands.extend([append(3, "s", "fast"), flush(3, "s", "fast")]);
-                }
             }
             let seqs: Vec<u32> = flush_results(&activation)
                 .iter()
@@ -1590,22 +1570,14 @@ async fn stores_keep_their_own_queues_and_request_limits(#[case] first: FirstApp
                 })
                 .collect();
             resolved.extend(&seqs);
-            match first {
-                // Append 2 waits for the slot that append 1 holds, and append 3 to Stream `s` of
-                // `fast` doesn't wait for append 1 to Stream `s` of `slow`.
-                FirstAppend::Held if seqs.contains(&3) => {
-                    assert_eq!(slow.requests().len(), 1);
-                    assert_eq!(resolved, [3]);
-                    slow.release();
-                }
-                // Append 1 gave its slot back while it waits to retry, so append 2 was written.
-                FirstAppend::Retrying if seqs.contains(&1) => {
-                    assert_eq!(slow.requests().len(), 2);
-                    assert_eq!(resolved, [1]);
-                }
-                _ => {}
+            // Append 2 waits for the slot that append 1 holds, and append 3 to Stream `s` of
+            // `fast` doesn't wait for append 1 to Stream `s` of `slow`.
+            if seqs.contains(&3) {
+                assert_eq!(slow.requests().len(), 1);
+                assert_eq!(resolved, [3]);
+                slow.release();
             }
-            let done = resolved.len() == if retrying { 2 } else { 3 };
+            let done = resolved.len() == 3;
             if done {
                 commands.push(complete());
             }
@@ -1621,18 +1593,7 @@ async fn stores_keep_their_own_queues_and_request_limits(#[case] first: FirstApp
         .unwrap();
 
     let written = [bodies(&slow, "s"), bodies(&slow, "t"), bodies(&fast, "s")];
-    let fast_s = if retrying { vec![] } else { vec![3] };
-    assert_eq!(written, [vec![1], vec![2], fast_s]);
-    if retrying {
-        // The retry of append 1 comes after append 2 and resends the same request.
-        let requests = slow.requests();
-        let ids: Vec<_> = requests
-            .iter()
-            .map(|(append, _)| append.stream_id.as_str())
-            .collect();
-        assert_eq!(ids, ["s", "t", "s"]);
-        assert_eq!(requests[0], requests[2]);
-    }
+    assert_eq!(written, [[1], [2], [3]]);
     let history = starter.get_history().await;
     assert_eq!(count_of(&history, EventType::WorkflowTaskFailed), 0);
 }
