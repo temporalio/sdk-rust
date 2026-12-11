@@ -71,6 +71,11 @@ relevant information.
   Build-time opt-ins still apply, and replay honors flags already recorded in history.
 
 ### Fixed
+* The internal worker-command worker hides worker, poller, and Nexus task metrics by default.
+  Set `TEMPORAL_ENABLE_WORKER_COMMAND_METRICS=true` at startup to export them with
+  `task_queue=temporal-sys-worker-commands`. Poll and reply RPC metrics use `worker_commands=true`
+  instead of the per-worker control queue label. Poll and reply retry logs and terminal warnings
+  include the full control queue.
 * Task polls now measure the 60-second grace for non-retryable errors from the first such error,
   not from the start of the poll. An error ending a long poll no longer stops the worker at once.
 

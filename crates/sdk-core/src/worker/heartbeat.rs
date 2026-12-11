@@ -15,8 +15,9 @@ use std::{
     },
     time::Duration,
 };
-use temporalio_client::worker::{
-    NamespaceDescriptionSource, SharedNamespaceWorkerTrait, WorkerCallbacks,
+use temporalio_client::{
+    request_extensions::WORKER_COMMAND_REPLY,
+    worker::{NamespaceDescriptionSource, SharedNamespaceWorkerTrait, WorkerCallbacks},
 };
 use temporalio_common::{
     protos::{
@@ -36,6 +37,7 @@ use temporalio_common::{
 };
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 use uuid::Uuid;
 
 /// SharedNamespaceWorker is responsible for polling nexus-delivered worker commands and sending
@@ -148,7 +150,7 @@ impl SharedNamespaceWorker {
                         }
                         Err(PollError::ShutDown) => true,
                         Err(e) => {
-                            warn!(error=?e, "Error polling nexus task for worker commands");
+                            warn!(error=?e, control_task_queue=%worker.config.task_queue, "Error polling nexus task for worker commands");
                             false
                         }
                     }
@@ -169,12 +171,16 @@ impl SharedNamespaceWorker {
                         .nexus_task_poller_behavior(PollerBehavior::SimpleMaximum(1_usize))
                         .build()
                         .expect("internal shared namespace worker options are valid");
+                    let worker_telemetry = telemetry.filter(|_| {
+                        std::env::var("TEMPORAL_ENABLE_WORKER_COMMAND_METRICS")
+                            .is_ok_and(|value| value.eq_ignore_ascii_case("true"))
+                    });
                     match Worker::new_with_pollers(
                         config,
                         None,
                         client.clone(),
                         TaskPollers::Real,
-                        telemetry,
+                        worker_telemetry,
                         None,
                         true,
                     ) {
@@ -357,8 +363,17 @@ async fn handle_worker_command_task(
         )),
     };
 
-    if let Err(e) = worker.complete_nexus_task(completion).await {
-        warn!(error=?e, "Failed to complete worker command nexus task");
+    // The span must survive error-only filters to carry context for retry errors.
+    let span = tracing::error_span!(
+        "worker_command_reply",
+        control_task_queue = %worker.config.task_queue
+    );
+    if let Err(e) = WORKER_COMMAND_REPLY
+        .scope((), worker.complete_nexus_task(completion))
+        .instrument(span)
+        .await
+    {
+        warn!(error=?e, control_task_queue=%worker.config.task_queue, "Failed to complete worker command nexus task");
     }
 }
 
