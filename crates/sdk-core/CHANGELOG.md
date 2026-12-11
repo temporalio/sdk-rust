@@ -50,7 +50,6 @@ relevant information.
   request limit of Core's append consumer for every Store that has no settings of its own, and
   `StreamRuntimes::with_store_settings` sets them for one Store. Each Store has its own request
   limit, `max_concurrent_requests`, 100 by default. Build `StreamSettings` with its builder.
-  `consume_appends` runs that consumer on an append queue for a bridge.
 * [lang-internal] `StreamStore::consume_appends` lets a Store take the append queue of a Stream,
   to batch and retry the appends itself. By default a Store gives the queue back, and Core writes
   each append with `append_records`.

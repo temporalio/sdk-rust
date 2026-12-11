@@ -177,6 +177,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "coresdk.external_data.StreamFlushOffset.last_offset",
             "#[serde(with = \"sdk_helpers::base64_bytes\")]",
         )
+        .field_attribute(
+            "coresdk.external_data.StreamAppendProgress.last_offset",
+            "#[serde(with = \"sdk_helpers::base64_bytes\")]",
+        )
         .skip_debug(["temporal.api.common.v1.Payload"]);
 
     for prefix in SERDE_DERIVE_PREFIXES {

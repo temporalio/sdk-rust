@@ -454,7 +454,7 @@ message ResolveStreamFlush {
 }
 
 message StreamFlushed {
-    // The offset of the last Record written to the Stream before the flush, since Core last
-    // reported a Workflow Task completion with no unanswered append. Empty if there is none.
+    // The offset of the last Record that the run wrote to the Stream before the flush, empty if
+    // it wrote none.
     bytes last_offset = 1;
 }

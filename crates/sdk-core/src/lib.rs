@@ -49,7 +49,7 @@ pub use worker::{
     TunerHolder, TunerHolderOptions, TunerHolderOptionsBuilder, Worker, WorkerConfig,
     WorkerConfigBuilder, WorkerTuner, WorkerValidationError, WorkerVersioningStrategy,
     WorkflowErrorType, WorkflowSlotKind,
-    streams::{StreamRuntimes, StreamRuntimesError, StreamSettings, consume_appends},
+    streams::{StreamRuntimes, StreamRuntimesError, StreamSettings},
 };
 
 use crate::{

@@ -84,9 +84,9 @@ message StreamFlushOffset {
 
 // The data of a `core_stream_append` marker, at most one per Workflow Task completion. A
 // completion has one if the run has an append above the mark that History records for its
-// Stream, also a completion at the task heartbeat. It records how far the appends to each such
-// Stream are settled. It gives replay the appends to drop, also when replay merges the task into
-// the next one.
+// Stream, also a completion at the Workflow Task heartbeat. It records how far the appends to
+// each such Stream are settled, and the offset of the last Record written to it. It gives replay
+// the appends to drop, also when replay merges the Workflow Task into the next one.
 message StreamAppendMarkerData {
   repeated StreamAppendProgress streams = 1;
 }
@@ -99,6 +99,9 @@ message StreamAppendProgress {
   // Every append to the Stream with a `seq` up to this one is settled: the Store wrote it, or
   // refused it and a `FlushStream` result delivered that refusal.
   uint32 appended_through = 3;
+  // The offset of the last Record that the run wrote to the Stream, empty if it wrote none.
+  // Replay restores it, so a later `FlushStream` returns the same offset on any Worker.
+  bytes last_offset = 4;
 }
 
 // Why a Stream call failed. The failure Workflow code receives is built from these two fields

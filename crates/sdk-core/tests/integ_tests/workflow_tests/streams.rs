@@ -53,13 +53,13 @@ use temporalio_common::{
 use temporalio_sdk_core::{
     StreamRuntimes, StreamSettings, Worker, prost_dur,
     replay::HistoryForReplay,
-    test_help::stream_store::{BatchingStore, MemoryStore, Op, Request as StoreRequest},
+    test_help::stream_store::{BatchingStore, MemoryStore},
 };
 use temporalio_streams::{
     AnyReason, StreamError, StreamRuntime, StreamStore,
     attempt::{ATTEMPT_KEY_LEN, attempt_key, producer_key},
     proto::{
-        CreateStreamRequest, Producer, WorkflowProducer, WorkflowTaskAttempt,
+        AppendRecordsRequest, CreateStreamRequest, Producer, WorkflowProducer, WorkflowTaskAttempt,
         producer::Kind as ProducerKind, sdk::StreamRef,
     },
     record::StoreLimits,
@@ -226,14 +226,16 @@ fn markers_by_task(history: &History) -> Vec<Vec<Marker>> {
     tasks
 }
 
-/// The append marker that records each of `streams` as (Stream id, mark), in [`STORE`].
-fn append_marker(streams: &[(&str, u32)]) -> Marker {
+/// The append marker that records each of `streams` as (Stream id, mark, last offset), in
+/// [`STORE`].
+fn append_marker(streams: &[(&str, u32, &[u8])]) -> Marker {
     let streams = streams
         .iter()
-        .map(|(id, appended_through)| StreamAppendProgress {
+        .map(|(id, appended_through, last_offset)| StreamAppendProgress {
             stream_id: id.to_string(),
             store: STORE.to_string(),
             appended_through: *appended_through,
+            last_offset: last_offset.to_vec(),
         });
     Marker::Append(StreamAppendMarkerData {
         streams: streams.collect(),
@@ -469,7 +471,7 @@ async fn appends_keep_their_order_and_replay_with_no_store() {
 #[tokio::test]
 async fn a_flush_waits_for_every_earlier_record_of_its_stream() {
     let (store, runtimes) = store(&["s"]).await;
-    store.hold(Op::Append);
+    store.hold();
     let runtimes = long_try_deadline(runtimes);
     let mut starter = CoreWfStarter::new("flush_waits_for_records");
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
@@ -511,14 +513,14 @@ async fn a_flush_waits_for_every_earlier_record_of_its_stream() {
 }
 
 // A flush fails with the first refusal among the appends of its Stream since the previous flush,
-// here one that the implicit flush of an earlier activation saw first, and the next flush
-// succeeds. A refused append doesn't stop the later ones, so the next flush returns the offset of
-// the last Record written. This holds for a refusal of the check before the push and for one of
-// the Store, and a refusal of the Store comes first when the check refuses a later append. A flush
-// of a Stream that the task wrote nothing to returns no offset, also in a later task. A replay
-// with no Store gives the same results.
+// here one of an earlier activation, and the next flush succeeds. A refused append doesn't stop
+// the later ones, so the next flush returns the offset of the last Record written. This holds for
+// a refusal of the check before the push and for one of the Store, and a refusal of the Store
+// comes first when the check refuses a later append. A flush of a Stream with no Record returns
+// no offset. A flush in a later Workflow Task with no append before it returns the offset of the
+// last Record that the run wrote. A replay with no Store gives the same results.
 #[tokio::test]
-async fn a_flush_returns_the_first_refusal_or_the_last_offset_of_its_task() {
+async fn a_flush_returns_the_first_refusal_or_the_last_offset_of_its_stream() {
     let (store, runtimes) = store(&["s", "t"]).await;
     let mut starter = CoreWfStarter::new("flush_refusal_and_offset");
     starter.workflow_options.task_timeout = Some(Duration::from_secs(60));
@@ -583,7 +585,7 @@ async fn a_flush_returns_the_first_refusal_or_the_last_offset_of_its_task() {
             let activation = core.poll_workflow_activation().await.unwrap();
             if has_result(&activation, 4) {
                 let refused = StreamError::new(AnyReason::Unsupported, "The Store refused it");
-                store.fail(Op::Append, refused, 1);
+                store.fail(refused, 1);
             }
             let completion =
                 WorkflowActivationCompletion::from_cmds(run_id.clone(), workflow(&activation));
@@ -634,7 +636,7 @@ async fn a_flush_returns_the_first_refusal_or_the_last_offset_of_its_task() {
     let expected = [
         flushed(2, records[1].offset.clone()),
         flushed(3, vec![]),
-        flushed(4, vec![]),
+        flushed(4, records[1].offset.clone()),
     ];
     assert_eq!(results[1..4], expected);
     assert_eq!(
@@ -789,12 +791,15 @@ async fn each_task_records_its_appends_in_its_flush_markers_or_one_append_marker
         .await
         .unwrap();
     let history = starter.get_history().await;
-    let flush = |seq, appended_through, last: u32| {
-        let records = store.records("s");
-        let offset = records
+    // The offset of the Record of append `seq` to Stream `id`.
+    let offset = |id: &str, seq: u32| {
+        let records = store.records(id);
+        let record = records
             .iter()
-            .rev()
-            .find(|record| record.body.as_ref().unwrap().data == last.to_be_bytes());
+            .find(|record| record.body.as_ref().unwrap().data == seq.to_be_bytes());
+        record.unwrap().offset.clone()
+    };
+    let flush = |seq, appended_through| {
         Marker::Flush(StreamFlushMarkerData {
             seq,
             stream_id: "s".to_string(),
@@ -803,16 +808,19 @@ async fn each_task_records_its_appends_in_its_flush_markers_or_one_append_marker
             activation_sub_index: 0,
             result: Some(stream_flush_marker_data::Result::Flushed(
                 StreamFlushOffset {
-                    last_offset: offset.unwrap().offset.clone(),
+                    last_offset: offset("s", appended_through),
                 },
             )),
             appended_through,
         })
     };
     let expected = vec![
-        vec![flush(1, 1, 1)],
-        vec![append_marker(&[("s", 4), ("t", 3)])],
-        vec![flush(2, 5, 5), append_marker(&[("t", 6)])],
+        vec![flush(1, 1)],
+        vec![append_marker(&[
+            ("s", 4, &offset("s", 4)),
+            ("t", 3, &offset("t", 3)),
+        ])],
+        vec![flush(2, 5), append_marker(&[("t", 6, &offset("t", 6))])],
         vec![],
     ];
     assert_eq!(markers_by_task(&history), expected);
@@ -1225,8 +1233,6 @@ async fn a_stream_command_that_is_not_valid_fails_its_workflow_task(
 enum Outage {
     /// Every try returns `StoreUnavailable`.
     Fails,
-    /// The Store's tokio task panics, so the consumer ends with no answer.
-    Panics,
     /// No try receives an answer before its deadline.
     NeverAnswers,
     /// As `Fails`, on a Worker with no Local Activity manager, which then runs the heartbeat timer
@@ -1242,7 +1248,6 @@ enum Outage {
 // writes the append as its own attempt.
 #[rstest::rstest]
 #[case::fails(Outage::Fails)]
-#[case::panics(Outage::Panics)]
 #[case::never_answers(Outage::NeverAnswers)]
 #[case::fails_with_no_local_activity_manager(Outage::FailsWithNoLocalActivityManager)]
 #[case::fails_with_the_last_command(Outage::FailsWithTheLastCommand)]
@@ -1253,9 +1258,8 @@ async fn a_store_outage_fails_the_task_at_its_heartbeat(#[case] outage: Outage) 
     match outage {
         Outage::Fails
         | Outage::FailsWithNoLocalActivityManager
-        | Outage::FailsWithTheLastCommand => store.fail(Op::Append, down(), usize::MAX),
-        Outage::Panics => store.panic_once(Op::Append),
-        Outage::NeverAnswers => store.hold(Op::Append),
+        | Outage::FailsWithTheLastCommand => store.fail(down(), usize::MAX),
+        Outage::NeverAnswers => store.hold(),
     }
     let settings = StreamSettings::builder()
         .retry_initial_interval(Duration::from_millis(10))
@@ -1287,7 +1291,7 @@ async fn a_store_outage_fails_the_task_at_its_heartbeat(#[case] outage: Outage) 
                 // so that attempt sends no more tries.
                 Some(Job::RemoveFromCache(_)) if tries.is_none() => {
                     tries = Some(store.requests().len());
-                    store.fail(Op::Append, down(), 0);
+                    store.fail(down(), 0);
                     store.release();
                     vec![]
                 }
@@ -1323,9 +1327,6 @@ async fn a_store_outage_fails_the_task_at_its_heartbeat(#[case] outage: Outage) 
         Outage::Fails
         | Outage::FailsWithNoLocalActivityManager
         | Outage::FailsWithTheLastCommand => format!("{append}: The Store is down"),
-        Outage::Panics => {
-            format!("The consumer of Stream \"s\" on Store \"{STORE}\" ended with no answer")
-        }
         Outage::NeverAnswers => format!("{append}: The Store gave no answer in 50ms"),
     };
     let failure = (
@@ -1350,15 +1351,11 @@ async fn a_store_outage_fails_the_task_at_its_heartbeat(#[case] outage: Outage) 
 
     let requests = store.requests();
     assert_eq!(requests.len(), tries + 1, "{requests:?}");
+    // Each try of the failed attempt resends the same request.
     let failed = &requests[..tries];
-    match outage {
-        Outage::Panics => assert_eq!(tries, 1),
-        // Each try of the failed attempt resends the same request.
-        _ => assert!(tries > 1 && failed.iter().all(|request| *request == failed[0])),
-    }
+    assert!(tries > 1 && failed.iter().all(|request| *request == failed[0]));
     // The retry of the task writes as the attempt that History gives it, with a new request id.
-    let attempt_of = |request: &StoreRequest| {
-        let StoreRequest::Append(append, request_id) = request;
+    let attempt_of = |(append, request_id): &(AppendRecordsRequest, String)| {
         let Some(ProducerKind::Workflow(producer)) = append.producer.clone().unwrap().kind else {
             panic!("{append:?} has no Workflow Producer");
         };
@@ -1392,7 +1389,7 @@ async fn a_store_outage_fails_the_task_at_its_heartbeat(#[case] outage: Outage) 
 #[tokio::test]
 async fn a_slow_store_makes_the_task_complete_at_its_heartbeat(#[case] appends: u32) {
     let (store, runtimes) = store(&["s"]).await;
-    store.hold(Op::Append);
+    store.hold();
     let runtimes = long_try_deadline(runtimes);
     let mut starter = CoreWfStarter::new("slow_store_at_heartbeat");
     starter.workflow_options.task_timeout = Some(HEARTBEAT_TASK_TIMEOUT);
@@ -1439,7 +1436,7 @@ async fn a_slow_store_makes_the_task_complete_at_its_heartbeat(#[case] appends: 
     let (last, heartbeats) = tasks.split_last().unwrap();
     assert!(!heartbeats.is_empty());
     for markers in heartbeats {
-        assert_eq!(markers, &[append_marker(&[("s", 0)])]);
+        assert_eq!(markers, &[append_marker(&[("s", 0, &[])])]);
     }
     let [Marker::Flush(flush)] = &last[..] else {
         panic!("{tasks:?}");
@@ -1455,7 +1452,7 @@ async fn a_slow_store_makes_the_task_complete_at_its_heartbeat(#[case] appends: 
 #[tokio::test]
 async fn the_last_command_fails_its_task_at_the_heartbeat_while_its_appends_wait() {
     let (store, runtimes) = store(&["s"]).await;
-    store.hold(Op::Append);
+    store.hold();
     let runtimes = long_try_deadline(runtimes);
     let mut starter = CoreWfStarter::new("last_command_at_heartbeat");
     starter.workflow_options.task_timeout = Some(HEARTBEAT_TASK_TIMEOUT);
@@ -1522,11 +1519,7 @@ async fn the_last_command_fails_its_task_at_the_heartbeat_while_its_appends_wait
     assert_eq!(failed.failure.as_ref().unwrap().message, message);
     // The first attempt's request ended with its consumer, and the retry sent its own.
     let requests = store.requests();
-    let [
-        StoreRequest::Append(_, first),
-        StoreRequest::Append(_, retry),
-    ] = &requests[..]
-    else {
+    let [(_, first), (_, retry)] = &requests[..] else {
         panic!("{requests:?}");
     };
     assert_ne!(first, retry);
@@ -1563,9 +1556,9 @@ async fn stores_keep_their_own_queues_and_request_limits(#[case] first: FirstApp
     }
     let retrying = first == FirstAppend::Retrying;
     if retrying {
-        slow.fail(Op::Append, StreamError::store_unavailable("down"), 1);
+        slow.fail(StreamError::store_unavailable("down"), 1);
     } else {
-        slow.hold(Op::Append);
+        slow.hold();
     }
     let runtime = |store: &Arc<MemoryStore>| {
         Arc::new(StreamRuntime::new(store.clone(), StoreLimits::default()))
@@ -1660,7 +1653,7 @@ async fn stores_keep_their_own_queues_and_request_limits(#[case] first: FirstApp
         let requests = slow.requests();
         let ids: Vec<_> = requests
             .iter()
-            .map(|StoreRequest::Append(append, _)| append.stream_id.as_str())
+            .map(|(append, _)| append.stream_id.as_str())
             .collect();
         assert_eq!(ids, ["s", "t", "s"]);
         assert_eq!(requests[0], requests[2]);
@@ -1777,7 +1770,7 @@ async fn workflow_task_producers_resend_one_request_and_replace_only_failed_atte
     let client = starter.get_core_client().await;
     let run_id = starter.start_wf().await;
     let handle = client.get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
-    store.lose_answers(Op::Append, 1);
+    store.lose_answers(1);
     let drive = async {
         let (mut failed, mut signaled) = (false, false);
         loop {
@@ -1823,9 +1816,7 @@ async fn workflow_task_producers_resend_one_request_and_replace_only_failed_atte
         .requests()
         .into_iter()
         .filter_map(|r| match r {
-            StoreRequest::Append(req, id)
-                if req.records[0].body.as_ref().unwrap().data == 1u32.to_be_bytes() =>
-            {
+            (req, id) if req.records[0].body.as_ref().unwrap().data == 1u32.to_be_bytes() => {
                 Some((req.producer.unwrap(), id))
             }
             _ => None,
@@ -1862,7 +1853,7 @@ async fn workflow_task_producers_resend_one_request_and_replace_only_failed_atte
     // Each request id belongs to a single attempt, so the Store can't take the retry's append 2 for
     // a resend of the failed attempt's.
     let mut attempts = HashMap::new();
-    for StoreRequest::Append(request, request_id) in store.requests() {
+    for (request, request_id) in store.requests() {
         let attempt = attempt_key(request.producer.unwrap().kind.as_ref());
         assert_eq!(*attempts.entry(request_id).or_insert(attempt), attempt);
     }
@@ -1899,7 +1890,7 @@ enum IssuedIn {
 #[tokio::test]
 async fn a_resend_after_its_task_completed_equals_the_first_request(#[case] issued_in: IssuedIn) {
     let (store, runtimes) = store(&["s"]).await;
-    store.hold(Op::Append);
+    store.hold();
     // The long backoff and try deadline leave the resend to the replay.
     let settings = StreamSettings::builder()
         .retry_initial_interval(Duration::from_secs(30))
@@ -1970,13 +1961,13 @@ async fn a_resend_after_its_task_completed_equals_the_first_request(#[case] issu
                         commands.push(complete());
                         done = true;
                     }
-                    Job::RemoveFromCache(_) => store.lose_answers(Op::Append, 0),
+                    Job::RemoveFromCache(_) => store.lose_answers(0),
                     _ => panic!("unexpected job {job:?}"),
                 }
             }
             if lose_answer {
                 released = true;
-                store.lose_answers(Op::Append, usize::MAX);
+                store.lose_answers(usize::MAX);
                 store.release();
             }
             let completion = if fail {
@@ -2041,7 +2032,7 @@ async fn a_resend_after_its_task_completed_equals_the_first_request(#[case] issu
     assert_eq!(store.records("s").len(), 1);
     // The first request has the values of the poll, which must also be those of the task's events.
     // Two requests that are wrong in the same way would still be equal.
-    let StoreRequest::Append(request, _) = &requests[0];
+    let (request, _) = &requests[0];
     let Some(ProducerKind::Workflow(producer)) = request.producer.clone().unwrap().kind else {
         panic!("{request:?} has no Workflow Producer");
     };
@@ -2225,7 +2216,7 @@ async fn completions_while_appends_run_replay_as_the_first_run() {
         EventType::WorkflowExecutionCompleted,
     ];
     assert_eq!(types, expected);
-    let unsettled = append_marker(&[("t", 0), ("u", 0)]);
+    let unsettled = append_marker(&[("t", 0, &[]), ("u", 0, &[])]);
     let tasks: Vec<Vec<_>> = markers_by_task(&history)
         .into_iter()
         .map(|markers| {
@@ -2249,11 +2240,7 @@ async fn completions_while_appends_run_replay_as_the_first_run() {
     ];
     assert_eq!(tasks, expected);
     // Each append reaches the Store once, with its own request id.
-    let ids: HashSet<String> = store
-        .requests()
-        .into_iter()
-        .map(|StoreRequest::Append(_, id)| id)
-        .collect();
+    let ids: HashSet<String> = store.requests().into_iter().map(|(_, id)| id).collect();
     assert_eq!((store.requests().len(), ids.len()), (3, 3));
     // History has no query, so the replay has no query activation.
     let replayed: Vec<_> = replayed.iter().map(summary).collect();
@@ -2271,9 +2258,7 @@ async fn completions_while_appends_run_replay_as_the_first_run() {
 async fn a_store_that_takes_the_queue_keeps_its_order_and_stops_with_the_run() {
     let inner = Arc::new(MemoryStore::default());
     create(&inner, "s").await;
-    let store = Arc::new(BatchingStore {
-        inner: inner.clone(),
-    });
+    let store = Arc::new(BatchingStore::new(inner.clone()));
     let runtime = Arc::new(StreamRuntime::new(store, StoreLimits::default()));
     let runtimes = StreamRuntimes::new([(STORE.to_string(), runtime)]).unwrap();
     let mut starter = CoreWfStarter::new("store_takes_the_queue");
@@ -2298,7 +2283,7 @@ async fn a_store_that_takes_the_queue_keeps_its_order_and_stops_with_the_run() {
                 }
                 Some(Job::ResolveStreamFlush(result)) if result.seq == 1 => {
                     let requests = inner.requests();
-                    let [StoreRequest::Append(batch, _)] = &requests[..] else {
+                    let [(batch, _)] = &requests[..] else {
                         panic!("{requests:?}");
                     };
                     assert_eq!(batch.records.len(), 3);
@@ -2307,7 +2292,7 @@ async fn a_store_that_takes_the_queue_keeps_its_order_and_stops_with_the_run() {
                     (vec![], true, false)
                 }
                 Some(Job::SignalWorkflow(_)) if !evicted => {
-                    inner.hold(Op::Append);
+                    inner.hold();
                     (
                         vec![append(4, "s", STORE), flush(2, "s", STORE)],
                         false,

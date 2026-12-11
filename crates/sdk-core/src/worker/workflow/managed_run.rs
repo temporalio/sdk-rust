@@ -988,7 +988,6 @@ impl ManagedRun {
             return self._check_more_activations();
         }
         self.wfm.notify_of_local_result(res)?;
-        self.dispatch_store_requests();
         if self.activation.is_none() {
             self._check_more_activations()
         } else {
@@ -1442,7 +1441,6 @@ impl ManagedRun {
             // unanswered flush.
             if self.wfm.machines.streams().outstanding() == 0 {
                 self.stream_manager.close();
-                self.wfm.machines.streams_mut().queues_closed();
             }
             self.wfm.hold_local_resolutions_until_next_wft();
             let mut commands = committed.commands;
@@ -1560,12 +1558,8 @@ impl ManagedRun {
     }
 
     fn dispatch_store_requests(&mut self) {
-        let streams = self.wfm.machines.streams_mut();
-        if streams.is_abandoned() {
-            self.stream_manager.close();
-        } else {
-            self.stream_manager.push(streams.take_items());
-        }
+        let items = self.wfm.machines.streams_mut().take_items();
+        self.stream_manager.push(items);
     }
 
     fn reply_to_complete(

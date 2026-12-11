@@ -212,9 +212,13 @@ mod tests {
                         stream_id: "orders".to_string(),
                         store: "redis".to_string(),
                         appended_through: 7,
+                        last_offset: 43u64.to_be_bytes().to_vec(),
                     }],
                 }),
-                r#"{"streams":[{"stream_id":"orders","store":"redis","appended_through":7}]}"#,
+                concat!(
+                    r#"{"streams":[{"stream_id":"orders","store":"redis","appended_through":7,"#,
+                    r#""last_offset":"AAAAAAAAACs="}]}"#,
+                ),
             ),
         ];
         for (marker, json) in cases {

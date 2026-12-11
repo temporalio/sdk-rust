@@ -1,5 +1,5 @@
 //! Opens the append queues of a Worker's runs, and runs the consumer of each queue in its own
-//! tokio task. A Store that gives the queue back gets Core's consumer, [`consume_appends`].
+//! tokio task. A Store that gives the queue back has Core's consumer write it.
 //!
 //! # Outages
 //!
@@ -27,8 +27,8 @@
 
 use super::{StreamRuntimes, StreamSettings};
 use backon::{BackoffBuilder, ExponentialBuilder};
-use futures_util::{StreamExt, future};
-use std::{collections::HashMap, future::Future, sync::Arc};
+use futures_util::StreamExt;
+use std::{collections::HashMap, sync::Arc};
 use temporalio_client::jittered;
 use temporalio_common::protos::{
     coresdk::external_data::StreamFailure,
@@ -38,9 +38,9 @@ use temporalio_common::protos::{
     },
 };
 use temporalio_streams::{
-    AnyReason, AppendConsumer, AppendItem, AppendQueue, Flushed, PendingFlush, StreamAppender,
+    AppendConsumer, AppendError, AppendItem, AppendQueue, Flushed, PendingFlush, StreamAppender,
     StreamError, StreamRuntime,
-    proto::{AppendRecordsRequest, StreamErrorReason, sdk::StreamRef},
+    proto::{AppendRecordsRequest, AppendRecordsResponse, StreamErrorReason, sdk::StreamRef},
 };
 use tokio::{
     runtime::Handle,
@@ -110,22 +110,26 @@ impl StreamManager {
         let settings = self.runtimes.settings(store);
         let slots = self.slots[store].clone();
         let (appender, queue) = runtime.open_appender();
-        let (pending, mut flushes) = mpsc::unbounded_channel::<(u64, PendingFlush)>();
+        let (pending, mut flushes) = mpsc::unbounded_channel::<Pending>();
         let sink = self.sink.clone();
         let run_id = run_id.to_string();
         let task = self.handle.spawn(async move {
             let consume = consume_appends(queue, &runtime, settings, &slots);
             let forward = async {
-                while let Some((flush_id, pending)) = flushes.recv().await {
-                    // A flush with no answer means that the consumer ended, so no later flush of
-                    // the queue gets an answer either. The run fails the task at its heartbeat.
+                while let Some((flush_id, pending, refused)) = flushes.recv().await {
+                    // A dropped flush leaves its appends unknown, so no later answer is forwarded.
+                    // Ending the tokio task makes the run fail the Workflow Task at its heartbeat.
                     let Ok(flushed) = pending.await else {
                         break;
                     };
+                    let flushed = Flushed::new(flushed.last_offset, flushed.refusal.or(refused));
                     sink(run_id.clone(), StreamResolution { flush_id, flushed });
                 }
             };
-            future::join(consume, forward).await;
+            tokio::select! {
+                () = consume => {}
+                () = forward => {}
+            }
         });
         RunAppender {
             appender,
@@ -135,24 +139,33 @@ impl StreamManager {
     }
 }
 
+/// A pushed flush with its id, and the refusal of the check of the append before it, if any.
+type Pending = (u64, PendingFlush, Option<AppendError>);
+
 /// The caller's end of one append queue of a run, and the task that consumes the queue and
 /// forwards its answers. Dropping it ends the queue and stops the task.
 pub(super) struct RunAppender {
     appender: StreamAppender,
-    pending: mpsc::UnboundedSender<(u64, PendingFlush)>,
+    pending: mpsc::UnboundedSender<Pending>,
     task: AbortHandle,
 }
 
 impl RunAppender {
-    pub(super) fn append(&self, request: AppendRecordsRequest, request_id: String) {
-        self.appender.append(request, request_id);
+    pub(super) fn append(
+        &self,
+        request: AppendRecordsRequest,
+        request_id: String,
+    ) -> Result<(), AppendError> {
+        self.appender.append(request, request_id)
     }
 
-    pub(super) fn flush(&self, flush_id: u64) {
+    /// Pushes flush `flush_id`. Its answer reports `refused` unless the Store refused an append
+    /// first.
+    pub(super) fn flush(&self, flush_id: u64, refused: Option<AppendError>) {
         let pending = self.appender.flush();
         // The receiver lives as long as the task. Once the task has ended, the flush has no
         // answer, which is what the run sees at the heartbeat.
-        let _ = self.pending.send((flush_id, pending));
+        let _ = self.pending.send((flush_id, pending, refused));
     }
 
     /// The failure of the consumer's last try while it waits to retry, if it shows one.
@@ -160,7 +173,8 @@ impl RunAppender {
         self.appender.outage()
     }
 
-    /// Whether the task ended, as after a panic of the Store, so no flush gets an answer.
+    /// Whether the tokio task has ended, as after a panic of the Store or a dropped flush. Its
+    /// flushes then never receive an answer.
     pub(super) fn ended(&self) -> bool {
         self.task.is_finished()
     }
@@ -172,13 +186,13 @@ impl Drop for RunAppender {
     }
 }
 
-/// Consumes an append queue as Core does for a run. The Store takes the queue under the rules of
+/// Consumes an append queue. The Store takes the queue under the rules of
 /// [`StreamStore::consume_appends`](temporalio_streams::StreamStore::consume_appends), or gives it
 /// back to Core's consumer. That consumer writes one append at a time with
 /// [`StreamRuntime::append_records`], and resends an append while the Store is in an outage, under
 /// `settings`. `slots` limits the requests in flight to the Store, and the consumer ends once they
-/// are closed. Each answer carries the first refusal and the last offset since the previous one.
-pub async fn consume_appends(
+/// are closed.
+async fn consume_appends(
     queue: AppendQueue,
     runtime: &StreamRuntime,
     settings: StreamSettings,
@@ -203,8 +217,8 @@ async fn write_appends(
                 request,
                 request_id,
             } => {
-                let send = || runtime.append_records(&request, &request_id);
-                let Some(answer) = tries(settings, slots, &queue, send).await else {
+                let tried = tries(settings, slots, &queue, runtime, &request, &request_id);
+                let Some(answer) = tried.await else {
                     return;
                 };
                 match answer {
@@ -222,16 +236,14 @@ async fn write_appends(
 /// Sends the request, resending while the Store reports an outage or doesn't answer. There's no
 /// time limit, because the run fails its Workflow Task at the heartbeat instead. The request id
 /// lets the Store recognize a resend. Returns none once `slots` are closed.
-async fn tries<T, R, F>(
+async fn tries(
     settings: StreamSettings,
     slots: &Semaphore,
     queue: &AppendQueue,
-    mut send: impl FnMut() -> F,
-) -> Option<Result<T, StreamError<R>>>
-where
-    R: Copy + From<AnyReason> + Into<StreamErrorReason>,
-    F: Future<Output = Result<T, StreamError<R>>>,
-{
+    runtime: &StreamRuntime,
+    request: &AppendRecordsRequest,
+    request_id: &str,
+) -> Option<Result<AppendRecordsResponse, AppendError>> {
     let mut waits = ExponentialBuilder::new()
         .with_min_delay(settings.retry_initial_interval)
         .with_factor(2.0)
@@ -243,7 +255,8 @@ where
         let Ok(slot) = slots.acquire().await else {
             return None;
         };
-        let answer = tokio::time::timeout(settings.try_deadline, send()).await;
+        let send = runtime.append_records(request, request_id);
+        let answer = tokio::time::timeout(settings.try_deadline, send).await;
         drop(slot);
         let error = match answer {
             Ok(Err(error)) if is_outage(&error) => error,
@@ -328,7 +341,7 @@ pub(super) fn cut(text: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_help::stream_store::{MemoryStore, Op as StoreOp, Request as StoreRequest};
+    use crate::test_help::stream_store::MemoryStore;
     use prost::Message;
     use prost_types::Timestamp;
     use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -364,22 +377,6 @@ mod tests {
         }
     }
 
-    // A bridge can close its request slots at shutdown. Core's consumer then ends, and its flushes
-    // have no answer, as when the Store's task ends.
-    #[tokio::test]
-    async fn closed_slots_end_the_consumer() {
-        let store = Arc::new(MemoryStore::default());
-        let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
-        let (appender, queue) = runtime.open_appender();
-        appender.append(append("a"), "a1".to_string());
-        let flushed = appender.flush();
-        let slots = Semaphore::new(1);
-        slots.close();
-        consume_appends(queue, &runtime, StreamSettings::default(), &slots).await;
-        assert!(flushed.await.is_err());
-        assert_eq!(store.requests(), []);
-    }
-
     // A run that gives up on its Stream work drops its queues. Its consumers must stop, also while
     // they wait to retry, or they would write the appends that the retry of the task writes again.
     #[tokio::test(start_paused = true)]
@@ -402,13 +399,13 @@ mod tests {
             store: "mem".to_string(),
         };
         let down = || AnyError::store_unavailable("The Store is down");
-        store.fail(StoreOp::Append, down(), usize::MAX);
+        store.fail(down(), usize::MAX);
         let run_a = manager.open("a", &stream("a"));
         let run_b = manager.open("b", &stream("b"));
-        run_a.append(append("a"), "a1".to_string());
-        run_a.flush(1);
-        run_b.append(append("b"), "b1".to_string());
-        run_b.flush(2);
+        run_a.append(append("a"), "a1".to_string()).unwrap();
+        run_a.flush(1, None);
+        run_b.append(append("b"), "b1".to_string()).unwrap();
+        run_b.flush(2, None);
         tokio::time::sleep(Duration::from_millis(10)).await;
         let outage = run_a.outage();
         let reason = "stream_store_unavailable: The Store is down";
@@ -416,14 +413,12 @@ mod tests {
         drop(run_a);
         let tries_of_a = || {
             let requests = store.requests().into_iter();
-            requests
-                .filter(|StoreRequest::Append(_, id)| id == "a1")
-                .count()
+            requests.filter(|(_, id)| id == "a1").count()
         };
         let tries = tries_of_a();
         tokio::time::sleep(Duration::from_secs(10)).await;
         assert_eq!(tries_of_a(), tries);
-        store.fail(StoreOp::Append, AnyError::store_unavailable(""), 0);
+        store.fail(AnyError::store_unavailable(""), 0);
         let (run_id, resolution) = answers.recv().await.unwrap();
         assert_eq!((run_id.as_str(), resolution.flush_id), ("b", 2));
         assert_eq!(resolution.flushed.refusal, None);

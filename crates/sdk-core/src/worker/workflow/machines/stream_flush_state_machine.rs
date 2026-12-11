@@ -264,20 +264,11 @@ impl StreamFlushMachine {
         Ok(index)
     }
 
-    /// Takes the result of a pushed flush, at position `sub_index` in its activation. Returns
-    /// false if the flush isn't waiting for an answer.
-    pub(crate) fn resolve(
-        &mut self,
-        result: Result<Vec<u8>, StreamFailure>,
-        sub_index: u32,
-    ) -> bool {
-        if !matches!(self.state(), StreamFlushMachineState::Queued(_)) {
-            return false;
-        }
+    /// Takes the result of a pushed flush, at position `sub_index` in its activation.
+    pub(crate) fn resolve(&mut self, result: Result<Vec<u8>, StreamFailure>, sub_index: u32) {
         let answer = StoreAnswer { result, sub_index };
         self.on_event_mut(StreamFlushMachineEvents::StoreAnswer(answer))
             .expect("A queued flush takes its result");
-        true
     }
 
     /// The refusal that the result of the flush reports, if it has one and Workflow code hasn't

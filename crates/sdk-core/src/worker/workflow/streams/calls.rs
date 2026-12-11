@@ -8,13 +8,14 @@
 //!
 //! # Workflow Task
 //!
-//! After the commands of an activation, and after every 256 appends to one Stream within it, each
-//! Stream with an append after its last flush gets an implicit flush, which has no job and no
-//! marker. Each pushed flush counts as outstanding work until its answer arrives, as a running
-//! Local Activity does. So a normal completion waits until the Store has answered every append.
-//! At the task heartbeat the run completes the task with a forced new task, and the flushes that
-//! are still unanswered carry over to it. The task with the command that ends the Workflow fails
-//! at its heartbeat instead, since its completion would send that command first.
+//! Core pushes a flush after each append, so the answer of each append raises the mark of its
+//! Stream. Lang receives no job for such a flush, and History records no marker. Each pushed
+//! flush counts as outstanding work until its answer arrives, as a running Local Activity does.
+//! So a normal completion waits until the Store has answered every append. At the Workflow Task
+//! heartbeat the run completes the Workflow Task with a forced new one, and the flushes that are
+//! still unanswered keep that next Workflow Task open. The Workflow Task with the command that
+//! ends the Workflow fails at its heartbeat instead, since its completion would send that command
+//! first.
 //!
 //! # Marks
 //!
@@ -30,10 +31,11 @@
 //! # `FlushStream` results
 //!
 //! The answers of one queue arrive in queue order. Each Stream keeps the first refusal that no
-//! `FlushStream` answer took, and the offset of the last Record written since its queue opened.
-//! The answer of a `FlushStream` takes that refusal as its result, or else succeeds with that
-//! offset. A refusal that no delivered `FlushStream` result reports fails a normal completion. A
-//! completion at the heartbeat keeps it for a later `FlushStream`.
+//! `FlushStream` answer took, and the offset of the last Record that the run wrote to it. Replay
+//! restores that offset from the markers. The answer of a `FlushStream` takes that refusal as its
+//! result, or else succeeds with that offset. A refusal that no delivered `FlushStream` result
+//! reports fails a normal completion. A completion at the heartbeat keeps it for a later
+//! `FlushStream`.
 //!
 //! # Activation index
 //!
@@ -69,6 +71,7 @@ use temporalio_common::protos::{
     coresdk::{
         external_data::{
             StreamAppendMarkerData, StreamAppendProgress, StreamFailure, StreamFlushMarkerData,
+            stream_flush_marker_data,
         },
         workflow_activation::workflow_activation_job,
         workflow_commands::{AppendToStream, FlushStream},
@@ -87,10 +90,6 @@ use temporalio_streams::{
 /// A Stream, by Store name and Stream id.
 type StreamKey = (String, String);
 
-/// Appends to one Stream within one activation after which the run pushes an implicit flush, so
-/// a long activation moves the mark forward before the heartbeat.
-const APPENDS_PER_FLUSH: usize = 256;
-
 /// The id of the next flush. A flush id is unique within the process, so a late answer to an
 /// evicted run can't match a flush of the run that replaced it.
 static FLUSH_IDS: AtomicU64 = AtomicU64::new(0);
@@ -107,15 +106,15 @@ pub(in crate::worker::workflow) struct StreamJob {
 // Each item moves once into its queue, so a box would only add an allocation per append.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum StreamItem {
+    /// An append, and the id of the flush that Core pushes after it.
     Append {
         stream: StreamRef,
         request: AppendRecordsRequest,
         request_id: String,
-    },
-    Flush {
-        stream: StreamRef,
         flush_id: u64,
     },
+    /// The flush of a `FlushStream`.
+    Flush { stream: StreamRef, flush_id: u64 },
 }
 
 /// A command that waits for replay to end.
@@ -136,7 +135,7 @@ struct Unanswered {
     stream: StreamKey,
     /// The `seq` of the last append to the Stream pushed before the flush.
     covers: u32,
-    /// The `seq` of a `FlushStream`, or none for an implicit flush.
+    /// The `seq` of a `FlushStream`, or none for the flush after an append.
     command: Option<u32>,
 }
 
@@ -154,8 +153,6 @@ struct StreamProgress {
     issued: u32,
     /// The `seq` of the last append to the Stream that the run pushed.
     pushed: u32,
-    /// Appends pushed since the last flush of the Stream.
-    unflushed: usize,
     /// The `seq` of the last append that the answered flushes cover.
     answered: u32,
     /// The mark that History has, from a flush marker or an append marker. It includes the
@@ -165,7 +162,7 @@ struct StreamProgress {
     /// Maps each `FlushStream` whose answer took a refusal that Workflow code hasn't received to
     /// what the answered flushes covered before that refusal.
     taken: BTreeMap<u32, u32>,
-    /// The offset of the last Record written since the Stream's queue opened.
+    /// The offset of the last Record that the run wrote to the Stream.
     last_offset: Option<Vec<u8>>,
 }
 
@@ -310,7 +307,16 @@ impl WorkflowStreamState {
         let progress = self.streams.entry(key(&stream)).or_default();
         progress.issued = seq;
         if seq <= progress.recorded {
-            return Ok(());
+            if held {
+                return Ok(());
+            }
+            // Workflow code issued fewer appends to the Stream in the replayed Workflow Tasks
+            // than History settles.
+            return Err(WFMachinesError::Nondeterminism(format!(
+                "Stream append {seq} to Stream `{}` is live, and History settles the appends to \
+                 that Stream up to {}",
+                stream.id, progress.recorded
+            )));
         }
         if held {
             let task = self.history_task.ok_or_else(|| {
@@ -364,34 +370,17 @@ impl WorkflowStreamState {
             self.held.push(Held::Flush(seq));
         } else {
             self.live_task(&stream, || format!("Stream flush {seq}"))?;
-            self.push_flush(&stream, Some(seq));
+            self.push_flush(&stream, seq);
             let flush = StreamFlushMachine::executing(seq, stream, appended_through);
             self.flushes.insert(seq, flush);
         }
         Ok(())
     }
 
-    /// Pushes a flush for each Stream with an append after its last flush, so the mark of each
-    /// Stream moves forward without a `FlushStream`. Called after the commands of each activation.
-    pub(crate) fn flush_unflushed(&mut self) {
-        let unflushed: Vec<StreamRef> = self
-            .streams
-            .iter()
-            .filter(|(_, progress)| progress.unflushed > 0)
-            .map(|((store, id), _)| StreamRef {
-                id: id.clone(),
-                store: store.clone(),
-            })
-            .collect();
-        for stream in unflushed {
-            self.push_flush(&stream, None);
-        }
-    }
-
     /// Takes the answer to a pushed flush. A `FlushStream` takes its result, at position
-    /// `sub_index` among its activation's results. Returns false if the run pushed no flush with
-    /// this id, as for an answer to a run that was evicted and replaced.
-    pub(crate) fn answered(&mut self, resolution: StreamResolution, sub_index: u32) -> bool {
+    /// `sub_index` among its activation's results. An answer to a flush that the run didn't push,
+    /// as for a run that was evicted and replaced, does nothing.
+    pub(crate) fn answered(&mut self, resolution: StreamResolution, sub_index: u32) {
         let StreamResolution { flush_id, flushed } = resolution;
         let Some(Unanswered {
             stream,
@@ -399,7 +388,7 @@ impl WorkflowStreamState {
             command,
         }) = self.unanswered.remove(&flush_id)
         else {
-            return false;
+            return;
         };
         let progress = self.streams.entry(stream).or_default();
         if let Some(refused) = &flushed.refusal
@@ -416,19 +405,17 @@ impl WorkflowStreamState {
         let Some((seq, flush)) =
             command.and_then(|seq| self.flushes.get_mut(&seq).map(|flush| (seq, flush)))
         else {
-            return true;
+            return;
         };
         let result = match &progress.refusal {
             Some(refusal) => Err(refusal.failure.clone()),
             None => Ok(progress.last_offset.clone().unwrap_or_default()),
         };
-        if flush.resolve(result, sub_index) {
-            if let Some(refusal) = progress.refusal.take() {
-                progress.taken.insert(seq, refusal.after);
-            }
-            self.done.insert(seq);
+        flush.resolve(result, sub_index);
+        if let Some(refusal) = progress.refusal.take() {
+            progress.taken.insert(seq, refusal.after);
         }
-        true
+        self.done.insert(seq);
     }
 
     /// The number of live results waiting for the next activation.
@@ -462,9 +449,10 @@ impl WorkflowStreamState {
         jobs
     }
 
-    /// Takes a marker found during History lookahead and raises the mark that History records for
-    /// its Streams. A flush result goes to its flush, which can wait from an earlier Workflow
-    /// Task, or waits for the command if Workflow code hasn't issued it yet.
+    /// Takes a marker found during History lookahead, raises the mark that History records for its
+    /// Streams, and restores the last offset that the marker records. A flush result goes to its
+    /// flush, which can wait from an earlier Workflow Task, or waits for the command if Workflow
+    /// code hasn't issued it yet.
     pub(crate) fn peeked(&mut self, marker: PeekedMarker) -> Result<(), WFMachinesError> {
         let data = match marker {
             PeekedMarker::Append(data) => {
@@ -474,6 +462,9 @@ impl WorkflowStreamState {
                         .entry((settled.store, settled.stream_id))
                         .or_default();
                     progress.recorded = progress.recorded.max(settled.appended_through);
+                    if !settled.last_offset.is_empty() {
+                        progress.last_offset = Some(settled.last_offset);
+                    }
                 }
                 return Ok(());
             }
@@ -484,6 +475,11 @@ impl WorkflowStreamState {
             .entry((data.store.clone(), data.stream_id.clone()))
             .or_default();
         progress.recorded = progress.recorded.max(data.appended_through);
+        if let Some(stream_flush_marker_data::Result::Flushed(flushed)) = &data.result
+            && !flushed.last_offset.is_empty()
+        {
+            progress.last_offset = Some(flushed.last_offset.clone());
+        }
         let seq = data.seq;
         if let Some(flush) = self.flushes.get_mut(&seq) {
             let index = flush.peek(data)?;
@@ -501,7 +497,7 @@ impl WorkflowStreamState {
     }
 
     /// Once replay is over, pushes each held command that History doesn't settle, in command
-    /// order, and flushes their Streams.
+    /// order.
     pub(crate) fn start_unrecorded_operations(&mut self) -> Result<(), WFMachinesError> {
         for held in mem::take(&mut self.held) {
             match held {
@@ -529,11 +525,10 @@ impl WorkflowStreamState {
                     }
                     let stream = flush.stream().clone();
                     self.live_task(&stream, || format!("Stream flush {seq}"))?;
-                    self.push_flush(&stream, Some(seq));
+                    self.push_flush(&stream, seq);
                 }
             }
         }
-        self.flush_unflushed();
         Ok(())
     }
 
@@ -579,10 +574,6 @@ impl WorkflowStreamState {
         self.done.clear();
         self.replay = ReplayResults::default();
         self.markers.clear();
-    }
-
-    pub(crate) fn is_abandoned(&self) -> bool {
-        self.work == Work::Abandoned
     }
 
     /// The number of flushes without an answer, which keep the Workflow Task open as running
@@ -662,18 +653,11 @@ impl WorkflowStreamState {
                     stream_id: id.clone(),
                     store: store.clone(),
                     appended_through: progress.recorded,
+                    last_offset: progress.last_offset.clone().unwrap_or_default(),
                 });
             }
         }
         Some(StreamAppendMarkerData { streams })
-    }
-
-    /// Called when the run closes its queues, after a completion with no unanswered flush. A
-    /// `FlushStream` after that returns no offset until a Record is written again.
-    pub(crate) fn queues_closed(&mut self) {
-        for progress in self.streams.values_mut() {
-            progress.last_offset = None;
-        }
     }
 
     pub(crate) fn take_items(&mut self) -> Vec<StreamItem> {
@@ -707,29 +691,31 @@ impl WorkflowStreamState {
                 .map(|body| AppendRecord { body: Some(body) })
                 .collect(),
         };
-        let progress = self.streams.entry(key(&stream)).or_default();
-        progress.pushed = seq;
-        progress.unflushed += 1;
-        let flush = progress.unflushed >= APPENDS_PER_FLUSH;
+        let flush_id = FLUSH_IDS.fetch_add(1, Ordering::Relaxed);
+        let stream_key = key(&stream);
+        self.streams.entry(stream_key.clone()).or_default().pushed = seq;
+        let unanswered = Unanswered {
+            stream: stream_key,
+            covers: seq,
+            command: None,
+        };
+        self.unanswered.insert(flush_id, unanswered);
         self.items.push(StreamItem::Append {
-            stream: stream.clone(),
+            stream,
             request,
             request_id,
+            flush_id,
         });
-        if flush {
-            self.push_flush(&stream, None);
-        }
     }
 
-    fn push_flush(&mut self, stream: &StreamRef, command: Option<u32>) {
+    fn push_flush(&mut self, stream: &StreamRef, seq: u32) {
         let flush_id = FLUSH_IDS.fetch_add(1, Ordering::Relaxed);
         let stream_key = key(stream);
         let progress = self.streams.entry(stream_key.clone()).or_default();
-        progress.unflushed = 0;
         let unanswered = Unanswered {
             stream: stream_key,
             covers: progress.pushed,
-            command,
+            command: Some(seq),
         };
         self.unanswered.insert(flush_id, unanswered);
         self.items.push(StreamItem::Flush {
@@ -789,51 +775,4 @@ fn checked(
 
 fn key(stream: &StreamRef) -> StreamKey {
     (stream.store.clone(), stream.id.clone())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_help::stream_store::MemoryStore;
-    use std::sync::Arc;
-    use temporalio_common::protos::temporal::api::stream::v1::WorkflowTaskAttempt;
-    use temporalio_streams::{StreamRuntime, record::StoreLimits};
-
-    // A long activation pushes an implicit flush after every 256 appends to one Stream, so the
-    // answers move the mark forward before the activation ends.
-    #[test]
-    fn an_activation_flushes_a_stream_after_every_256_appends() {
-        let store = Arc::new(MemoryStore::default());
-        let runtime = Arc::new(StreamRuntime::new(store, StoreLimits::default()));
-        let runtimes = StreamRuntimes::new([(String::new(), runtime)]).unwrap();
-        let mut state = WorkflowStreamState::new("n", "w", "r", runtimes);
-        state.set_task(TaskState::Open(WorkflowTask {
-            workflow_task_id: 0,
-            attempt: WorkflowTaskAttempt {
-                started_event_id: 3,
-                attempt: 1,
-                started_time: None,
-            },
-        }));
-        for seq in 1..=600 {
-            let append = AppendToStream {
-                seq,
-                stream: Some(StreamRef {
-                    id: "s".to_string(),
-                    store: String::new(),
-                }),
-                bodies: vec![Payload::default()],
-            };
-            state.append(append, false).unwrap();
-        }
-        state.flush_unflushed();
-        let (mut appends, mut flushed_after) = (0, vec![]);
-        for item in state.take_items() {
-            match item {
-                StreamItem::Append { .. } => appends += 1,
-                StreamItem::Flush { .. } => flushed_after.push(appends),
-            }
-        }
-        assert_eq!(flushed_after, [256, 512, 600]);
-    }
 }

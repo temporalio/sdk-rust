@@ -13,7 +13,6 @@ pub(super) mod manager;
 pub(super) mod marker;
 
 pub(in crate::worker::workflow) use calls::{StreamItem, StreamJob, WorkflowStreamState};
-pub use manager::consume_appends;
 pub(crate) use manager::{StreamManager, StreamResolution};
 pub(crate) use marker::{PeekedMarker, is_stream_marker, peeked_marker};
 
@@ -216,11 +215,10 @@ impl StreamRuntimes {
     }
 }
 
-/// Settings for Core's consumer of the append queues of a Store, which [`consume_appends`] uses
-/// when the Store gives a queue back. They set how it retries an append and how many requests the
-/// Worker has in flight to that Store. [`StreamRuntimes::with_settings`] sets them for every Store
-/// that has no settings of its own, and [`StreamRuntimes::with_store_settings`] sets them for one
-/// Store.
+/// Settings for Core's consumer of the append queues of a Store, which writes a queue that the
+/// Store gives back. They set how it retries an append and how many requests the Worker has in
+/// flight to that Store. [`StreamRuntimes::with_settings`] sets them for every Store that has no
+/// settings of its own, and [`StreamRuntimes::with_store_settings`] sets them for one Store.
 ///
 /// An append is retried when the Store returns
 /// [`AnyReason::StoreUnavailable`](temporalio_streams::AnyReason::StoreUnavailable) or doesn't
@@ -358,8 +356,15 @@ impl RunStreams {
                     stream,
                     request,
                     request_id,
-                } => self.appender(&stream).append(request, request_id),
-                StreamItem::Flush { stream, flush_id } => self.appender(&stream).flush(flush_id),
+                    flush_id,
+                } => {
+                    let appender = self.appender(&stream);
+                    let refused = appender.append(request, request_id).err();
+                    appender.flush(flush_id, refused);
+                }
+                StreamItem::Flush { stream, flush_id } => {
+                    self.appender(&stream).flush(flush_id, None);
+                }
             }
         }
     }

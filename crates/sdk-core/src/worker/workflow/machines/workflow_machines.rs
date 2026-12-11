@@ -481,7 +481,7 @@ impl WorkflowMachines {
             }
             LocalResolution::Stream(resolution) => {
                 let sub_index = self.next_result_position();
-                result_important = self.streams.answered(resolution, sub_index);
+                self.streams.answered(resolution, sub_index);
             }
         }
         Ok(result_important)
@@ -858,7 +858,6 @@ impl WorkflowMachines {
             }
         }
         self.handle_driven_results(results)?;
-        self.streams.flush_unflushed();
         self.apply_local_activity_peeked_resolutions(false)?;
         self.release_held_local_activity_resolutions_if_idle()?;
         self.prepare_commands()?;
