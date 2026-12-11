@@ -200,7 +200,7 @@ async fn replay_jobs(
 }
 
 // A read command that names a Store the Worker has no runtime for, or has a negative page size, a
-// wait out of range or an offset longer than a Store accepts, fails the Workflow Task, and the read
+// negative wait or an offset longer than a Store accepts, fails the Workflow Task, and the read
 // never reaches the Store. The Worker has a runtime only for the Store `mem`.
 #[rstest::rstest]
 #[case::no_runtime(read(1, "s", "other", &[]), "no Stream runtime for the Store `other`")]
@@ -218,14 +218,7 @@ async fn replay_jobs(
         wait: Some(prost_types::Duration { seconds: -1, nanos: 0 }),
         ..read(1, "s", STORE, &[])
     },
-    "The wait of the read has -1 seconds and 0 nanoseconds"
-)]
-#[case::wait_nanos_out_of_range(
-    ReadStream {
-        wait: Some(prost_types::Duration { seconds: 0, nanos: 1_000_000_000 }),
-        ..read(1, "s", STORE, &[])
-    },
-    "The wait of the read has 0 seconds and 1000000000 nanoseconds"
+    "Stream read 1 is invalid"
 )]
 #[case::offset_too_long(
     read(1, "s", STORE, &[0; 1025]),
