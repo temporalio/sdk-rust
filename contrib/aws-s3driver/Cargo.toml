@@ -2,7 +2,7 @@
 name = "temporalio-aws-s3driver"
 version = "0.3.0"
 edition = "2024"
-rust-version = "1.88.0"
+rust-version = "1.91.1"
 authors = ["Temporal Technologies Inc. <sdk@temporal.io>"]
 license-file = { workspace = true }
 description = "Amazon S3 external storage driver for the Temporal Rust SDK"
