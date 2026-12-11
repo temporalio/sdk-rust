@@ -1036,56 +1036,6 @@ async fn a_replay_gives_the_jobs_of_the_first_run_in_both_chunking_modes() {
     assert!(chunked_after_no_command > 0);
 }
 
-// The server sends a long History in pages: the poll response holds the first page and the rest
-// are fetched, or on a cache miss all of them are fetched from the start. A marker in a later page
-// also holds only its count and digest, so the replay must read its Records.
-#[tokio::test]
-async fn a_replay_reads_the_records_of_a_marker_in_a_later_page_of_history() {
-    let store = store(&["s"]).await;
-    fill(&store, "s", 6).await;
-    // Each Workflow Task reads one Record, so each marker covers a one-Record page.
-    let (live, t, whole) = first_run_with_a_timer_at_each_page(&store, 1).await;
-    let first_run = [live, vec![vec![Job::FireTimer(FireTimer { seq: 1 })]]].concat();
-    let events = whole.history.clone().unwrap().events;
-    let markers = recorded_markers(&events).len();
-    // A History page ends before the completion of task 2 or task 4. The server writes a
-    // completion in a later batch than the task's started event, and a page holds whole batches.
-    let completions: Vec<usize> = events
-        .iter()
-        .enumerate()
-        .filter(|(_, event)| event.event_type() == EventType::WorkflowTaskCompleted)
-        .map(|(at, _)| at)
-        .collect();
-    let (at, later) = (completions[1], completions[3]);
-    assert!(recorded_markers(&events[later..]).len() >= 2);
-    let continued = |events: &[HistoryEvent]| GetWorkflowExecutionHistoryResponse {
-        next_page_token: vec![1],
-        ..page(events)
-    };
-    let mut polled = whole.clone();
-    polled.history = Some(History {
-        events: events[..at].to_vec(),
-    });
-    polled.next_page_token = vec![1];
-    let (sticky, _) = poll_for_last_task(&t, whole, Path::CacheMiss);
-    let fetched_from_the_start = vec![continued(&events[..later]), page(&events[later..])];
-    let fetched_after_the_poll = vec![continued(&events[at..later]), page(&events[later..])];
-    let layouts = [
-        ("two pages", sticky, fetched_from_the_start),
-        ("three pages", polled, fetched_after_the_poll),
-    ];
-    let workflow = read_with_a_timer_at_each_page(1);
-    for (label, task, pages) in layouts {
-        let before = store.reads().len();
-        let poll = (task, pages);
-        let replayed =
-            replay_with_bound(&store, &t, &poll, usize::MAX, label.to_string(), workflow).await;
-        assert_eq!(replayed.jobs, job_names(&first_run), "{label}");
-        // The replay read the Records of each marker from the Store once.
-        assert_eq!(store.reads().len() - before, markers, "{label}");
-    }
-}
-
 // The server reads a query's state and its History separately, so the History can include Workflow
 // Tasks newer than the snapshot. The replay for the query must read those tasks' markers too.
 #[rstest::rstest]

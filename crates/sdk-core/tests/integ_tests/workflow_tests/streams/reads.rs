@@ -202,6 +202,7 @@ async fn a_replay_of_a_paged_history_gives_each_page_of_the_first_run() {
     // The first run drains the Stream, and the run is evicted once it starts timer 1. Then a
     // Signal gives the Workflow a new Workflow Task, which replays the History.
     let (mut lives, mut evictions) = (vec![vec![]], vec![]);
+    let mut reads_before_the_replay = 0;
     let drive = async {
         loop {
             let activation = core.poll_workflow_activation().await.unwrap();
@@ -210,6 +211,7 @@ async fn a_replay_of_a_paged_history_gives_each_page_of_the_first_run() {
                 activation.jobs.first().and_then(|job| job.variant.as_ref())
             {
                 evictions.push(evict.message.clone());
+                reads_before_the_replay = store.reads().len();
                 lives.push(vec![]);
                 let evicted = WorkflowActivationCompletion::empty(run_id);
                 core.complete_workflow_activation(evicted).await.unwrap();
@@ -278,6 +280,9 @@ async fn a_replay_of_a_paged_history_gives_each_page_of_the_first_run() {
     );
     assert!(finished, "The Workflow didn't complete. {label}");
     assert_eq!(replayed, [first, vec![signaled]].concat(), "{label}");
+    // Each marker has one page, and the replay read its Records from the Store once.
+    let replay_reads = store.reads().len() - reads_before_the_replay;
+    assert_eq!(replay_reads, markers, "{label}");
 }
 
 // A read sent alongside a command doesn't hold its Workflow Task open. With no later event for the
