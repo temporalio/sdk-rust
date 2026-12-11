@@ -87,9 +87,9 @@ impl StreamRuntime {
         Ok(appended)
     }
 
-    /// Opens an empty queue for the appends of one Producer to one Stream. The caller pushes into
-    /// the [`StreamAppender`] and offers the [`AppendQueue`] to [`Self::consume_appends`]. The
-    /// appender checks each append against the limits of this runtime.
+    /// Opens an empty queue for the appends to one Stream. The caller pushes into the
+    /// [`StreamAppender`] and offers the [`AppendQueue`] to [`Self::consume_appends`]. The appender
+    /// checks each append against the limits of this runtime.
     pub fn open_appender(&self) -> (StreamAppender, AppendQueue) {
         appender::open(self.limits)
     }

@@ -1555,13 +1555,6 @@ pub(crate) enum LocalResolution {
     Stream(StreamResolution),
 }
 impl LocalResolution {
-    fn seq(&self) -> u32 {
-        match self {
-            LocalResolution::LocalActivity(lar) => lar.seq,
-            LocalResolution::Stream(resolution) => resolution.seq,
-        }
-    }
-
     fn is_la_cancel_confirmation(&self) -> bool {
         match self {
             LocalResolution::LocalActivity(lar) => {
@@ -1665,6 +1658,7 @@ enum WFCommandVariant {
     ScheduleNexusOperation(ScheduleNexusOperation),
     RequestCancelNexusOperation(RequestCancelNexusOperation),
     AppendToStream(AppendToStream),
+    FlushStream(FlushStream),
 }
 
 impl TryFrom<WorkflowCommand> for WFCommand {
@@ -1727,6 +1721,7 @@ impl TryFrom<WorkflowCommand> for WFCommand {
                 WFCommandVariant::RequestCancelNexusOperation(s)
             }
             workflow_command::Variant::AppendToStream(s) => WFCommandVariant::AppendToStream(s),
+            workflow_command::Variant::FlushStream(s) => WFCommandVariant::FlushStream(s),
         };
         Ok(Self {
             variant,
@@ -1781,8 +1776,8 @@ struct WorkflowStartedInfo {
 #[display("{variant}")]
 struct OutgoingJob {
     variant: workflow_activation_job::Variant,
-    /// Position of a Local Activity resolution or Stream result among those of its activation.
-    /// `None` for other jobs, and for a resolution whose marker has no position.
+    /// Position of a Local Activity resolution or Stream flush result among those of its
+    /// activation. `None` for other jobs, and for a resolution whose marker has no position.
     position: Option<u32>,
 }
 impl<WA: Into<workflow_activation_job::Variant>> From<WA> for OutgoingJob {
@@ -1794,8 +1789,8 @@ impl<WA: Into<workflow_activation_job::Variant>> From<WA> for OutgoingJob {
     }
 }
 impl OutgoingJob {
-    /// A Local Activity resolution or Stream result that goes at `position` in its activation. See
-    /// [`DrivenWorkflow::send_job`].
+    /// A Local Activity resolution or Stream flush result that goes at `position` in its
+    /// activation. See [`DrivenWorkflow::send_job`].
     fn at(position: Option<u32>, variant: impl Into<workflow_activation_job::Variant>) -> Self {
         Self {
             variant: variant.into(),
@@ -1803,12 +1798,12 @@ impl OutgoingJob {
         }
     }
 
-    /// Local Activity resolutions and Stream results share one slot of the job order, where they
-    /// keep the order they arrived in.
+    /// Local Activity resolutions and Stream flush results share one slot of the job order, where
+    /// they keep the order they arrived in.
     fn is_local_result(&self) -> bool {
         match &self.variant {
             workflow_activation_job::Variant::ResolveActivity(result) => result.is_local,
-            workflow_activation_job::Variant::ResolveStreamAppend(_) => true,
+            workflow_activation_job::Variant::ResolveStreamFlush(_) => true,
             _ => false,
         }
     }
@@ -1828,9 +1823,10 @@ pub(crate) enum WFMachinesError {
     Nondeterminism(String),
     #[error("Fatal error in workflow machines: {0}")]
     Fatal(String),
-    /// A Stream call this Worker can't serve, or a Store outage at the Workflow Task heartbeat.
-    /// The Workflow Task fails with this message unwrapped, so it still starts with a prefix such
-    /// as `StreamStoreUnavailable:`.
+    /// A Stream command this Worker can't serve, a Store outage at the Workflow Task heartbeat, an
+    /// append that the command ending the Workflow still waits for at the heartbeat, or a refusal
+    /// that no `FlushStream` result reported. The Workflow Task fails with this message unwrapped,
+    /// so it still starts with a prefix such as `StreamStoreUnavailable:`.
     #[error("{0}")]
     Stream(String),
 }
@@ -1985,7 +1981,7 @@ fn prepare_to_ship_activation(wfa: &mut WorkflowActivation) {
                 workflow_activation_job::Variant::SignalWorkflow(_) => 3,
                 workflow_activation_job::Variant::DoUpdate(_) => 3,
                 workflow_activation_job::Variant::ResolveActivity(ra) if ra.is_local => 5,
-                workflow_activation_job::Variant::ResolveStreamAppend(_) => 5,
+                workflow_activation_job::Variant::ResolveStreamFlush(_) => 5,
                 // In principle we should never actually need to sort these with the others, since
                 // queries always get their own activation, but, maintaining the semantic is
                 // reasonable.
@@ -2125,7 +2121,7 @@ mod tests {
         let mut act = WorkflowActivation {
             jobs: vec![
                 WorkflowActivationJob {
-                    variant: Some(workflow_activation_job::Variant::ResolveStreamAppend(
+                    variant: Some(workflow_activation_job::Variant::ResolveStreamFlush(
                         Default::default(),
                     )),
                 },
@@ -2189,7 +2185,7 @@ mod tests {
                 workflow_activation_job::Variant::SignalWorkflow(ref s2),
                 workflow_activation_job::Variant::FireTimer(_),
                 workflow_activation_job::Variant::ResolveActivity(_),
-                workflow_activation_job::Variant::ResolveStreamAppend(_),
+                workflow_activation_job::Variant::ResolveStreamFlush(_),
             ] if s1.signal_name == "1" && s2.signal_name == "2"
         )
     }

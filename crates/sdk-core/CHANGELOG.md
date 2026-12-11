@@ -37,14 +37,23 @@ relevant information.
 ## Unreleased
 
 ### Added
-* [lang-internal] Core runs `AppendToStream` commands through `WorkerConfig::stream_runtimes` and
-  records their results in `core_stream_append` markers, so replay makes no Store call. Lang must
-  handle the new `ResolveStreamAppend` activation job. A Store outage that lasts until the Workflow
-  Task heartbeat fails the task with a message that starts with `StreamStoreUnavailable:`.
+* [lang-internal] Core pushes `AppendToStream` and the new `FlushStream` commands into one ordered
+  append queue per Stream of `WorkerConfig::stream_runtimes`. An append has no result. Lang must
+  handle the new `ResolveStreamFlush` activation job, which `core_stream_flush` markers record, so
+  replay makes no Store call. Unanswered appends keep the Workflow Task open, as running Local
+  Activities do. At the task heartbeat Core completes the task with a forced new task and the
+  appends go on, unless a queue is in a Store outage or the command that ends the Workflow still
+  waits for an append. Either fails the task with a message that starts with
+  `StreamStoreUnavailable:`. A refusal that no `FlushStream` result reported fails a normal
+  completion with `StreamAppendRefused:`.
 * [lang-internal] `StreamRuntimes::with_settings` sets the retry settings, try deadline and
-  request limit for every Store that has no settings of its own, and
+  request limit of Core's append consumer for every Store that has no settings of its own, and
   `StreamRuntimes::with_store_settings` sets them for one Store. Each Store has its own request
   limit, `max_concurrent_requests`, 100 by default. Build `StreamSettings` with its builder.
+  `consume_appends` runs that consumer on an append queue for a bridge.
+* [lang-internal] `StreamStore::consume_appends` lets a Store take the append queue of a Stream,
+  to batch and retry the appends itself. By default a Store gives the queue back, and Core writes
+  each append with `append_records`.
 
 ### Changed
 * [lang-internal] `StreamStore` methods borrow their request and request id, so a bridge's Store

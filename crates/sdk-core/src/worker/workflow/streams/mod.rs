@@ -1,17 +1,21 @@
-//! Stream calls made by Workflow code. Like a Local Activity, a call runs against its Store while
-//! the Workflow Task is open, and its result returns to the run as a local input.
+//! The Stream commands of Workflow code. Core pushes appends and flushes into one append queue
+//! per Stream, and the Store, or Core's consumer, writes each queue in order. The answer of each
+//! flush returns to the run as a local input. Like a running Local Activity, unanswered appends
+//! keep the Workflow Task open, and carry over to the next task when it completes at its
+//! heartbeat.
 //!
-//! `calls` decides what runs and which activation delivers each result, `manager` makes the Store
-//! calls, and `marker` encodes the History marker that records the results.
+//! `calls` turns commands into queue items and decides which activation delivers each
+//! `FlushStream` result, `manager` runs the consumers of the queues, and `marker` encodes the
+//! History markers.
 
 mod calls;
 pub(super) mod manager;
 pub(super) mod marker;
 
-pub(in crate::worker::workflow) use calls::{StreamJob, WorkflowStreamState};
-pub(in crate::worker::workflow) use manager::Call as StreamCall;
-pub(crate) use manager::{RunCalls, StreamManager, StreamResolution};
-pub(crate) use marker::{PeekedMarker, is_stream_marker, marker_details, peeked_marker};
+pub(in crate::worker::workflow) use calls::{StreamItem, StreamJob, WorkflowStreamState};
+pub use manager::consume_appends;
+pub(crate) use manager::{StreamManager, StreamResolution};
+pub(crate) use marker::{PeekedMarker, is_stream_marker, peeked_marker};
 
 use crate::{
     WorkerConfig,
@@ -21,6 +25,7 @@ use crate::{
     },
 };
 use futures_util::future::{AbortRegistration, Abortable};
+use manager::RunAppender;
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -70,7 +75,7 @@ pub enum StreamRuntimesError {
     /// `try_deadline` is zero, which would time out every try immediately.
     #[error("The Stream setting `try_deadline` must be more than 0")]
     TryDeadline,
-    /// `max_concurrent_requests` is zero, which would stop every call, or above the most that a
+    /// `max_concurrent_requests` is zero, which would stop every append, or above the most that a
     /// semaphore can count.
     #[error(
         "The Stream setting `max_concurrent_requests` must be more than 0 and at most \
@@ -85,9 +90,9 @@ pub enum StreamRuntimesError {
     },
 }
 
-/// A Worker's Stream runtimes keyed by Store name, plus the settings for its Stream calls. A live
-/// call with no Store name uses the runtime registered under the empty name. Each Store uses its
-/// own settings if it has them, and the Worker's settings if not.
+/// A Worker's Stream runtimes keyed by Store name, plus the settings for Core's writes to each
+/// Store. A Stream command with no Store name uses the runtime registered under the empty name.
+/// Each Store uses its own settings if it has them, and the Worker's settings if not.
 ///
 /// Core checks each value when it's set, and nothing changes one later.
 #[derive(Clone, Debug, Default)]
@@ -184,8 +189,8 @@ impl StreamRuntimes {
         self.runtimes.get(store)
     }
 
-    /// The settings for the Stream calls of `store`, or the Worker's settings if `store` has none
-    /// of its own.
+    /// The settings for Core's writes to `store`, or the Worker's settings if `store` has none of
+    /// its own.
     pub fn settings(&self, store: &str) -> StreamSettings {
         self.store_settings
             .get(store)
@@ -201,7 +206,7 @@ impl StreamRuntimes {
             return Ok(());
         }
         let message = if store.is_empty() {
-            "A Stream call with no Store name needs a Stream runtime under the empty name"
+            "A Stream command with no Store name needs a Stream runtime under the empty name"
                 .to_string()
         } else {
             // Store names in commands aren't length-checked, so only the start goes in the message.
@@ -211,20 +216,26 @@ impl StreamRuntimes {
     }
 }
 
-/// Settings for how a Worker retries the Stream calls to a Store, and how many requests it has in
-/// flight to that Store. [`StreamRuntimes::with_settings`] sets them for every Store that has no
-/// settings of its own, and [`StreamRuntimes::with_store_settings`] sets them for one Store.
+/// Settings for Core's consumer of the append queues of a Store, which [`consume_appends`] uses
+/// when the Store gives a queue back. They set how it retries an append and how many requests the
+/// Worker has in flight to that Store. [`StreamRuntimes::with_settings`] sets them for every Store
+/// that has no settings of its own, and [`StreamRuntimes::with_store_settings`] sets them for one
+/// Store.
 ///
-/// A call is retried when the Store returns
+/// An append is retried when the Store returns
 /// [`AnyReason::StoreUnavailable`](temporalio_streams::AnyReason::StoreUnavailable) or doesn't
-/// respond within `try_deadline`. If a call is still retrying when its Workflow Task heartbeats,
-/// Core fails the task rather than completing it, since a forced new task would only add events
-/// to History while the Store is down. The server retries the failed task later.
+/// respond within `try_deadline`, and the queue reports the outage until a try has an answer. If
+/// any queue of the run reports an outage at the Workflow Task heartbeat, Core fails the task
+/// rather than completing it, since a completion would only force a new task and add events to
+/// History while the Store is down. The server retries the failed task later. A Store that is
+/// slow but answers makes the task complete at its heartbeat, and the appends go on in the next
+/// task. A task with the command that ends the Workflow fails at its heartbeat while its appends
+/// are unanswered, since its completion would send that command first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, bon::Builder)]
 #[non_exhaustive]
 pub struct StreamSettings {
     /// Wait after the first failed try, 100 ms by default, doubling after each further failure.
-    /// Each wait is randomized by up to 20% so calls that failed together don't retry together.
+    /// Each wait is randomized by up to 20% so appends that failed together don't retry together.
     /// Must be nonzero and at most `retry_max_interval`.
     #[builder(default = Duration::from_millis(100))]
     pub retry_initial_interval: Duration,
@@ -234,8 +245,8 @@ pub struct StreamSettings {
     /// How long each try waits for the Store, 5 s by default. Must be nonzero.
     #[builder(default = Duration::from_secs(5))]
     pub try_deadline: Duration,
-    /// The most requests that the Worker has in flight to one Store at once, 100 by default. A call
-    /// over the limit waits for a free slot, and a call that waits to retry gives its slot back.
+    /// The most requests that the Worker has in flight to one Store at once, 100 by default. A try
+    /// over the limit waits for a free slot, and a try that waits to retry gives its slot back.
     /// Must be nonzero and at most
     /// [`Semaphore::MAX_PERMITS`](tokio::sync::Semaphore::MAX_PERMITS).
     #[builder(default = 100)]
@@ -274,22 +285,17 @@ pub(crate) struct WorkflowTask {
     pub(super) attempt: WorkflowTaskAttempt,
 }
 
-/// Whether the run has a Workflow Task open, which gates its Stream calls.
+/// Whether the run has a Workflow Task open, which its live Stream commands write as.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum TaskState {
-    /// No call starts and no live result is delivered. Results from History are still delivered,
-    /// and calls that already run continue.
+    /// Nothing can be pushed.
     #[default]
     NoTask,
-    /// Calls start, and new calls write as this task's attempt.
+    /// New appends write as this task's attempt.
     Open(WorkflowTask),
 }
 
 impl TaskState {
-    fn is_open(&self) -> bool {
-        matches!(self, TaskState::Open(_))
-    }
-
     fn task(&self) -> Option<WorkflowTask> {
         match self {
             TaskState::Open(task) => Some(*task),
@@ -306,7 +312,7 @@ pub(super) struct Streams {
 }
 
 impl Streams {
-    /// Must be called on the Worker's tokio runtime, which then runs the Store calls.
+    /// Must be called on the Worker's tokio runtime, which then runs the consumers of the queues.
     pub(super) fn new(config: &WorkerConfig, local_tx: UnboundedSender<LocalInput>) -> Self {
         let results = local_tx.clone();
         let sink = move |run_id, resolution| {
@@ -324,11 +330,14 @@ impl Streams {
     }
 }
 
-/// A Worker's Stream manager, scoped to one run, and the run's Store calls.
+/// A Worker's Stream manager, scoped to one run, and the run's append queues.
 pub(super) struct RunStreams {
     streams: Arc<Streams>,
     run_id: String,
-    calls: RunCalls,
+    /// The run's queues, by Store name and Stream id. A queue lives from its first item until a
+    /// completion is reported with no unanswered flush, so it spans the Workflow Tasks of a
+    /// heartbeat chain. Each append in it writes as the Workflow Task that issued it.
+    appenders: HashMap<(String, String), RunAppender>,
 }
 
 impl RunStreams {
@@ -336,25 +345,58 @@ impl RunStreams {
         Self {
             streams,
             run_id: basics.run_id.clone(),
-            calls: RunCalls::default(),
+            appenders: HashMap::new(),
         }
     }
 
-    pub(super) fn dispatch(&mut self, calls: Vec<StreamCall>) {
-        if !calls.is_empty() {
-            self.calls
-                .dispatch(&self.streams.manager, &self.run_id, calls);
+    /// Pushes `items` into their queues, in order, and opens a queue at the first item of its
+    /// Stream.
+    pub(super) fn push(&mut self, items: Vec<StreamItem>) {
+        for item in items {
+            match item {
+                StreamItem::Append {
+                    stream,
+                    request,
+                    request_id,
+                } => self.appender(&stream).append(request, request_id),
+                StreamItem::Flush { stream, flush_id } => self.appender(&stream).flush(flush_id),
+            }
         }
     }
 
-    /// Stops the run's Store calls. The run's machines keep their state.
-    pub(super) fn cancel(&mut self) {
-        self.calls.cancel();
+    /// Ends the run's queues and stops their consumers. Items still queued are never written. The
+    /// run's machines keep their state.
+    pub(super) fn close(&mut self) {
+        self.appenders.clear();
     }
 
-    /// The failure of the run's call that is waiting to retry after an outage, if any.
+    /// The failure of the Workflow Task at its heartbeat, if a queue of the run reports an outage
+    /// or its consumer ended, so its flushes never receive an answer.
     pub(super) fn outage(&self) -> Option<String> {
-        self.calls.outage()
+        self.appenders.iter().find_map(|((store, id), appender)| {
+            if let Some(outage) = appender.outage() {
+                Some(format!(
+                    "StreamStoreUnavailable: append of Stream \"{id}\" on Store \"{store}\": \
+                     {outage}"
+                ))
+            } else {
+                appender.ended().then(|| {
+                    format!(
+                        "StreamStoreUnavailable: The consumer of Stream \"{id}\" on Store \
+                         \"{store}\" ended with no answer"
+                    )
+                })
+            }
+        })
+    }
+
+    fn appender(&mut self, stream: &StreamRef) -> &RunAppender {
+        let key = (stream.store.clone(), stream.id.clone());
+        let manager = &self.streams.manager;
+        let run_id = &self.run_id;
+        self.appenders
+            .entry(key)
+            .or_insert_with(|| manager.open(run_id, stream))
     }
 
     /// Sends the run a heartbeat timeout at `deadline`. Used for the timer when the Worker has no
@@ -370,20 +412,6 @@ impl RunStreams {
         };
         // The timer runs on the runs' thread, so a run that aborts it can't race its send.
         tokio::spawn(Abortable::new(timer, abort));
-    }
-}
-
-impl From<&WorkflowTaskInfo> for WorkflowTask {
-    fn from(info: &WorkflowTaskInfo) -> Self {
-        Self {
-            // An attempt that fails or times out doesn't change the last completed Workflow Task.
-            workflow_task_id: info.previous_started_event_id,
-            attempt: WorkflowTaskAttempt {
-                started_event_id: info.started_event_id,
-                attempt: i32::try_from(info.attempt).unwrap_or(i32::MAX),
-                started_time: info.started_time.map(Into::into),
-            },
-        }
     }
 }
 
@@ -404,6 +432,20 @@ impl WorkflowTask {
                 started_event_id,
                 attempt,
                 started_time: Some(started_time.into()),
+            },
+        }
+    }
+}
+
+impl From<&WorkflowTaskInfo> for WorkflowTask {
+    fn from(info: &WorkflowTaskInfo) -> Self {
+        Self {
+            // An attempt that fails or times out doesn't change the last completed Workflow Task.
+            workflow_task_id: info.previous_started_event_id,
+            attempt: WorkflowTaskAttempt {
+                started_event_id: info.started_event_id,
+                attempt: i32::try_from(info.attempt).unwrap_or(i32::MAX),
+                started_time: info.started_time.map(Into::into),
             },
         }
     }
@@ -433,7 +475,7 @@ mod tests {
                 .map_err(|error| error.to_string())
         };
         let no_default = Err(
-            "A Stream call with no Store name needs a Stream runtime under the empty name"
+            "A Stream command with no Store name needs a Stream runtime under the empty name"
                 .to_string(),
         );
         let missing = Err("This Worker has no Stream runtime for the Store `mem`".to_string());

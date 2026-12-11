@@ -1284,8 +1284,8 @@ pub mod coresdk {
                         workflow_activation_job::Variant::ResolveNexusOperation(_) => {
                             write!(f, "ResolveNexusOperation")
                         }
-                        workflow_activation_job::Variant::ResolveStreamAppend(r) => {
-                            write!(f, "ResolveStreamAppend({})", r.seq)
+                        workflow_activation_job::Variant::ResolveStreamFlush(r) => {
+                            write!(f, "ResolveStreamFlush({})", r.seq)
                         }
                     }
                 }
@@ -1658,6 +1658,12 @@ pub mod coresdk {
             impl Display for AppendToStream {
                 fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
                     write!(f, "AppendToStream({})", self.seq)
+                }
+            }
+
+            impl Display for FlushStream {
+                fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+                    write!(f, "FlushStream({})", self.seq)
                 }
             }
 

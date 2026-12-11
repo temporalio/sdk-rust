@@ -15,7 +15,7 @@ mod modify_workflow_properties_state_machine;
 mod nexus_operation_state_machine;
 mod patch_state_machine;
 mod signal_external_state_machine;
-pub(super) mod stream_append_state_machine;
+pub(super) mod stream_flush_state_machine;
 mod stream_marker_state_machine;
 mod timer_state_machine;
 mod update_state_machine;

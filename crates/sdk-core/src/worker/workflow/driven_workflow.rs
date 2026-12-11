@@ -48,7 +48,7 @@ impl DrivenWorkflow {
 
     /// Enqueue a new job to be sent to the driven workflow. A job with a position goes before the
     /// first queued job with a higher one, so an activation's Local Activity resolutions and Stream
-    /// results keep their recorded order.
+    /// flush results keep their recorded order.
     pub(super) fn send_job(&mut self, job: OutgoingJob) {
         let jobs = &mut self.outgoing_wf_activation_jobs;
         let at = job.position.and_then(|position| {
@@ -97,7 +97,7 @@ impl DrivenWorkflow {
 mod tests {
     use super::*;
     use temporalio_common::protos::coresdk::workflow_activation::{
-        ResolveActivity, ResolveStreamAppend, SignalWorkflow, workflow_activation_job::Variant,
+        ResolveActivity, ResolveStreamFlush, SignalWorkflow, workflow_activation_job::Variant,
     };
 
     fn local(seq: u32) -> ResolveActivity {
@@ -108,8 +108,8 @@ mod tests {
         }
     }
 
-    fn append(seq: u32) -> ResolveStreamAppend {
-        ResolveStreamAppend {
+    fn flush(seq: u32) -> ResolveStreamFlush {
+        ResolveStreamFlush {
             seq,
             ..Default::default()
         }
@@ -121,7 +121,7 @@ mod tests {
             .iter()
             .map(|job| match &job.variant {
                 Variant::ResolveActivity(result) => format!("local {}", result.seq),
-                Variant::ResolveStreamAppend(result) => format!("append {}", result.seq),
+                Variant::ResolveStreamFlush(result) => format!("flush {}", result.seq),
                 Variant::SignalWorkflow(signal) => signal.signal_name.clone(),
                 other => panic!("{other:?}"),
             })
@@ -139,12 +139,12 @@ mod tests {
         };
         workflow.send_job(signal.into());
         workflow.send_job(OutgoingJob::at(Some(3), local(4)));
-        workflow.send_job(OutgoingJob::at(Some(1), append(2)));
+        workflow.send_job(OutgoingJob::at(Some(1), flush(2)));
         workflow.send_job(OutgoingJob::at(Some(2), local(3)));
-        workflow.send_job(OutgoingJob::at(Some(0), append(1)));
+        workflow.send_job(OutgoingJob::at(Some(0), flush(1)));
         assert_eq!(
             names(&workflow),
-            ["signal", "append 1", "append 2", "local 3", "local 4"]
+            ["signal", "flush 1", "flush 2", "local 3", "local 4"]
         );
     }
 }

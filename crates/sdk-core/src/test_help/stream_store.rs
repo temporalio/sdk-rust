@@ -1,15 +1,16 @@
 //! An in-memory Stream Store for Core tests. Tests can make calls hang, fail, panic or lose their
 //! responses to exercise Core against a slow or broken Store.
 
-use futures_util::future::BoxFuture;
+use futures_util::{StreamExt, future::BoxFuture};
 use parking_lot::Mutex;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    sync::Arc,
     time::Duration,
 };
 use temporalio_streams::{
-    AnyError, AnyReason, AppendError, AppendReason, CreateError, DescribeError, ReadError,
-    StreamError, StreamStore,
+    AnyError, AnyReason, AppendConsumer, AppendError, AppendItem, AppendQueue, AppendReason,
+    CreateError, DescribeError, Flushed, ReadError, StreamError, StreamStore,
     attempt::{ATTEMPT_KEY_LEN, attempt_key, producer_key},
     proto::{
         AppendRecordsRequest, AppendRecordsResponse, CreateStreamRequest, CreateStreamResponse,
@@ -135,8 +136,8 @@ impl MemoryStore {
         self.state.lock().requests.clone()
     }
 
-    /// Waits until `done` holds for the Store, rechecking after every request and write. Panics
-    /// after 30 seconds so a stuck test fails instead of hanging.
+    /// Waits until `done` holds for the Store, rechecking after every request, write and end of a
+    /// call. Panics after 30 seconds so a stuck test fails instead of hanging.
     pub async fn wait_until(&self, mut done: impl FnMut(&Self) -> bool) {
         let mut changes = self.changes.subscribe();
         let wait = async {
@@ -171,6 +172,9 @@ impl MemoryStore {
     async fn arrive(&self, op: Op, request: Request) -> Result<(), AnyError> {
         let Request::Append(append, _) = &request;
         let id = append.stream_id.clone();
+        // Declared before the receiver, so it drops after it, and the recheck no longer counts
+        // this call.
+        let _leave = Leave(&self.changes);
         let mut released = self.released.subscribe();
         let held = {
             let mut state = self.state.lock();
@@ -206,6 +210,16 @@ impl MemoryStore {
             return Err(StreamError::store_unavailable("The test lost the answer"));
         }
         answer
+    }
+}
+
+/// Bumps the change count when a call leaves [`MemoryStore::arrive`], also when Core cancels it, so
+/// a wait on [`MemoryStore::pending_calls`] rechecks.
+struct Leave<'a>(&'a watch::Sender<u64>);
+
+impl Drop for Leave<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count += 1);
     }
 }
 
@@ -320,5 +334,98 @@ impl StreamStore for MemoryStore {
         _: &'a DescribeStreamRequest,
     ) -> BoxFuture<'a, Result<DescribeStreamResponse, DescribeError>> {
         unimplemented!("No test describes a Stream of this Store")
+    }
+}
+
+/// A Store that takes its append queues, for tests of a Store that consumes its own queues. It
+/// writes the appends that are ready together in one request to a [`MemoryStore`], which keeps
+/// the Records and can hold or fail the requests. It doesn't retry an outage.
+pub struct BatchingStore {
+    pub inner: Arc<MemoryStore>,
+}
+
+impl BatchingStore {
+    async fn consume(&self, queue: AppendQueue) {
+        let (mut last_offset, mut refusal) = (None, None);
+        let mut batches = queue.ready_chunks(64);
+        while let Some(items) = batches.next().await {
+            let mut batch: Option<(AppendRecordsRequest, Vec<String>)> = None;
+            for item in items {
+                match item {
+                    AppendItem::Append {
+                        request,
+                        request_id,
+                    } => match &mut batch {
+                        Some((written, ids)) if written.producer == request.producer => {
+                            written.records.extend(request.records);
+                            ids.push(request_id);
+                        }
+                        _ => {
+                            self.write(batch.take(), &mut last_offset, &mut refusal)
+                                .await;
+                            batch = Some((request, vec![request_id]));
+                        }
+                    },
+                    AppendItem::Flush(answer) => {
+                        self.write(batch.take(), &mut last_offset, &mut refusal)
+                            .await;
+                        answer.answer(Flushed::new(last_offset.take(), refusal.take()));
+                    }
+                }
+            }
+            self.write(batch.take(), &mut last_offset, &mut refusal)
+                .await;
+        }
+    }
+
+    async fn write(
+        &self,
+        batch: Option<(AppendRecordsRequest, Vec<String>)>,
+        last_offset: &mut Option<Vec<u8>>,
+        refusal: &mut Option<AppendError>,
+    ) {
+        let Some((request, ids)) = batch else {
+            return;
+        };
+        match self.inner.append_records(&request, &ids.join(",")).await {
+            Ok(appended) => *last_offset = Some(appended.last_offset),
+            Err(refused) => _ = refusal.get_or_insert(refused),
+        }
+    }
+}
+
+impl StreamStore for BatchingStore {
+    fn create_stream<'a>(
+        &'a self,
+        request: &'a CreateStreamRequest,
+        request_id: &'a str,
+    ) -> BoxFuture<'a, Result<CreateStreamResponse, CreateError>> {
+        self.inner.create_stream(request, request_id)
+    }
+
+    fn append_records<'a>(
+        &'a self,
+        request: &'a AppendRecordsRequest,
+        request_id: &'a str,
+    ) -> BoxFuture<'a, Result<AppendRecordsResponse, AppendError>> {
+        self.inner.append_records(request, request_id)
+    }
+
+    fn consume_appends<'a>(&'a self, queue: AppendQueue) -> AppendConsumer<'a> {
+        AppendConsumer::Taken(Box::pin(self.consume(queue)))
+    }
+
+    fn read_records<'a>(
+        &'a self,
+        request: &'a ReadRecordsRequest,
+    ) -> BoxFuture<'a, Result<ReadRecordsResponse, ReadError>> {
+        self.inner.read_records(request)
+    }
+
+    fn describe_stream<'a>(
+        &'a self,
+        request: &'a DescribeStreamRequest,
+    ) -> BoxFuture<'a, Result<DescribeStreamResponse, DescribeError>> {
+        self.inner.describe_stream(request)
     }
 }

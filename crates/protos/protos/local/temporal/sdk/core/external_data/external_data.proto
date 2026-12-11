@@ -49,22 +49,11 @@ message PatchedMarkerData {
   bool deprecated = 2;
 }
 
-// The data of a `core_stream_append` marker. Core stores it as a JSON payload in the marker's
-// `data` detail, as it does for `LocalActivityMarkerData`, so the Temporal UI can show it. Core
-// records one marker per activation that delivers append results, holding all of that
-// activation's results. Replay delivers the results from the marker in the same activation.
-//
-// A marker with no results is recorded when a Workflow Task completes while a live append is still
-// waiting for its result, unless the task already has a Stream marker. It gives the completion an
-// event, so a replay keeps the task apart from the next one.
-message StreamAppendMarkerData {
-  // The results this activation delivers to Workflow code.
-  repeated StreamAppendResult appends = 1;
-}
-
-// The result of one append, as given to Workflow code.
-message StreamAppendResult {
-  // The `seq` of the `AppendToStream` command.
+// The data of a `core_stream_flush` marker, one per `FlushStream` command. Core stores it as a
+// JSON payload in the marker's `data` detail, as it does for `LocalActivityMarkerData`, so the
+// Temporal UI can show it. Replay delivers the result from the marker in the same activation.
+message StreamFlushMarkerData {
+  // The `seq` of the `FlushStream` command.
   uint32 seq = 1;
   string stream_id = 2;
   // The Store name in the command's `stream`, empty if it named none. Replay checks it and
@@ -73,20 +62,43 @@ message StreamAppendResult {
   // The index of the activation that delivers the result, counted from 0 within its Workflow
   // Task. Replay delivers the result in the activation with this index.
   uint64 activation_index = 4;
+  // The position of this result among the Stream flush results and Local Activity resolutions of
+  // its activation, counted from 0. Workflow code must receive the result at this position, live
+  // and on replay, so code that races a flush and a Local Activity sees a consistent order.
+  uint32 activation_sub_index = 5;
   oneof result {
-    StreamAppendOffsets appended = 5;
-    StreamFailure failure = 6;
+    // The offset that the flush returned, empty if it returned none.
+    StreamFlushOffset flushed = 6;
+    StreamFailure failure = 7;
   }
-  // The position of this result among the Stream results and Local Activity resolutions of its
-  // activation, counted from 0. Workflow code must receive the result at this position, live and
-  // on replay, so code that races a Stream result and a Local Activity sees a consistent order.
-  uint32 activation_sub_index = 7;
+  // The `seq` of the last `AppendToStream` to this Stream issued before the flush, 0 if none.
+  // The result is delivered only once the Store has answered every append to the Stream before
+  // the flush, so every append to the Stream up to this `seq` is settled. Replay drops those
+  // appends, and fails as nondeterministic if the commands have another last append.
+  uint32 appended_through = 8;
 }
 
-// Offsets of the first and last Records written by an append.
-message StreamAppendOffsets {
-  bytes first_offset = 1;
-  bytes last_offset = 2;
+message StreamFlushOffset {
+  bytes last_offset = 1;
+}
+
+// The data of a `core_stream_append` marker, at most one per Workflow Task completion. A
+// completion has one if the run has an append above the mark that History records for its
+// Stream, also a completion at the task heartbeat. It records how far the appends to each such
+// Stream are settled. It gives replay the appends to drop, also when replay merges the task into
+// the next one.
+message StreamAppendMarkerData {
+  repeated StreamAppendProgress streams = 1;
+}
+
+// How far the appends to one Stream are settled.
+message StreamAppendProgress {
+  string stream_id = 1;
+  // The Store name in the commands' `stream`, empty if they named none.
+  string store = 2;
+  // Every append to the Stream with a `seq` up to this one is settled: the Store wrote it, or
+  // refused it and a `FlushStream` result delivered that refusal.
+  uint32 appended_through = 3;
 }
 
 // Why a Stream call failed. The failure Workflow code receives is built from these two fields

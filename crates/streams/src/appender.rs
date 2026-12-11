@@ -1,4 +1,5 @@
-//! The queue of the appends that one Producer makes to one Stream, with the flushes between them.
+//! The queue of the appends to one Stream, with the flushes between them. Each append names its
+//! Producer, and one queue can hold the appends of several, such as the Workflow Tasks of one run.
 //!
 //! The caller pushes into a [`StreamAppender`], and a consumer reads the [`AppendQueue`] in push
 //! order. [`StreamRuntime::open_appender`](crate::StreamRuntime::open_appender) opens the two
@@ -128,8 +129,9 @@ impl fmt::Debug for StreamAppender {
 /// A consumer:
 ///
 /// - writes the appends in queue order, also across its retries,
-/// - answers each flush once every append before it is written or refused, with the offset of the
-///   last Record written since its previous answer and the first refusal since then,
+/// - answers the flushes in queue order, each once every append before it is written or refused,
+///   with the offset of the last Record written since its previous answer and the first refusal
+///   since then,
 /// - goes on with the later appends after a refusal,
 /// - never answers a flush with an outage. It keeps trying, and it can show the failure to the
 ///   caller with [`Self::set_outage`] while it waits.
@@ -177,7 +179,11 @@ pub struct AppendQueue {
 }
 
 impl AppendQueue {
-    /// Shows `failure` to the caller while the consumer waits to retry a try that failed.
+    /// Shows `failure` to the caller while the consumer waits to retry a try that failed. Core
+    /// fails a Workflow Task whose queue shows an outage at the task heartbeat. A consumer that
+    /// never shows one makes its tasks complete at their heartbeats through an outage, and the
+    /// appends carry over to the next task. The task that ends the Workflow fails at its
+    /// heartbeat instead.
     pub fn set_outage(&self, failure: impl fmt::Display) {
         *self.shared.outage.lock() = Some(failure.to_string());
     }
@@ -428,14 +434,14 @@ mod tests {
     fn append_id(item: Option<AppendItem>) -> String {
         match item {
             Some(AppendItem::Append { request_id, .. }) => request_id,
-            other => panic!("expected an append, got {other:?}"),
+            other => panic!("expected an append, received {other:?}"),
         }
     }
 
     fn flush(item: Option<AppendItem>) -> FlushAnswer {
         match item {
             Some(AppendItem::Flush(answer)) => answer,
-            other => panic!("expected a flush, got {other:?}"),
+            other => panic!("expected a flush, received {other:?}"),
         }
     }
 

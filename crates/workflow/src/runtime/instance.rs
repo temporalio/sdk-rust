@@ -1141,7 +1141,7 @@ where
                     ActivationJobResult::None
                 }
                 Some(ActivationVariant::RemoveFromCache(_)) => ActivationJobResult::None,
-                Some(ActivationVariant::ResolveStreamAppend(_)) => {
+                Some(ActivationVariant::ResolveStreamFlush(_)) => {
                     return Err(Box::new(Failure {
                         message: "This SDK doesn't send any Stream command".to_string(),
                         ..Default::default()

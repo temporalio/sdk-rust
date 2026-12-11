@@ -1,28 +1,20 @@
 //! The state machine of one Stream marker command.
 //!
-//! One `core_stream_append` marker is recorded per activation with append results, holding all of
-//! them, each with the activation's index. For example, if Workflow code receives the results of
-//! appends 1 and 2 in one activation and of append 3 in the next, the completion has two markers:
-//! one for 1 and 2, and one for 3. Replay then delivers 1 and 2 together and 3 after them, as the
-//! first run did. Results that arrive together, from appends to several Streams, add one event to
-//! History.
-//!
-//! A marker with no results is also recorded when a Workflow Task completes while an append is
-//! still waiting for its result. See `WorkflowStreamState::take_completion_marker` for when and
-//! why.
+//! Each `FlushStream` gets one `core_stream_flush` marker, in the activation that delivers its
+//! result, with the index of that activation. A Workflow Task completion also gets one
+//! `core_stream_append` marker if the task pushed an append that no marker of the task covers.
 //!
 //! # Why a second machine
 //!
 //! Each command sent to the server has one machine, which receives the History event that answers
-//! it. An append sends no command, and one marker holds the results of several appends, or none,
-//! so no append machine can own the marker command. This machine owns it, and checks that History
-//! has the marker it sent. A Local Activity needs no second machine, because each one has its own
-//! marker.
+//! it. A flush machine lives only until Workflow code receives its result, and the append marker
+//! belongs to no command of Workflow code. This machine owns the marker command and checks that
+//! History has the marker it sent.
 //!
-//! Replay sends the same marker commands as the first run, built from the results that lookahead
-//! found, so its marker events match commands in the queue as any other command event does. The
-//! exception is a marker with no results: replay has no unfinished append to send one for, so
-//! `WorkflowMachines` applies that event without a command.
+//! Replay sends the same flush marker commands as the first run, built from the results that
+//! lookahead found, so its marker events match commands in the queue as any other command event
+//! does. Replay pushes nothing, so it sends no append marker, and `WorkflowMachines` applies that
+//! event without a command.
 
 use super::{
     EventInfo, HistEventData, NewMachineWithCommand, StateMachine, TransitionResult,
@@ -30,11 +22,10 @@ use super::{
 };
 use crate::worker::workflow::{
     WFMachinesError,
-    streams::{PeekedMarker, marker_details, peeked_marker},
+    streams::{PeekedMarker, peeked_marker},
 };
-use temporalio_common::protos::{
-    constants::STREAM_APPEND_MARKER_NAME,
-    temporal::api::{command::v1::RecordMarkerCommandAttributes, enums::v1::CommandType},
+use temporalio_common::protos::temporal::api::{
+    command::v1::RecordMarkerCommandAttributes, enums::v1::CommandType,
 };
 
 fsm! {
@@ -50,12 +41,9 @@ fsm! {
 
 /// The machine and command for a marker recording `data`.
 pub(super) fn stream_marker(data: PeekedMarker) -> NewMachineWithCommand {
-    let (name, details) = match &data {
-        PeekedMarker::Append(append) => (STREAM_APPEND_MARKER_NAME, marker_details(append)),
-    };
     let attrs = RecordMarkerCommandAttributes {
-        marker_name: name.to_owned(),
-        details,
+        marker_name: data.name().to_owned(),
+        details: data.details(),
         ..Default::default()
     };
     NewMachineWithCommand {
@@ -102,7 +90,7 @@ impl CommandIssued {
             "History has the Stream marker {:?}, and this run sent {sent:?}",
             recorded.data
         );
-        // A live run sends the results of its own Store calls, so only a cached run that another
+        // A live run sends the results of its own flushes, so only a cached run that another
         // attempt or Worker overtook can differ from History. Fail the Workflow Task and let the
         // run replay.
         TransitionResult::Err(if recorded.replaying {
@@ -158,7 +146,7 @@ mod tests {
     use super::{super::TemporalStateMachine, *};
     use temporalio_common::protos::{
         coresdk::external_data::{
-            StreamAppendMarkerData, StreamAppendOffsets, StreamAppendResult, stream_append_result,
+            StreamFlushMarkerData, StreamFlushOffset, stream_flush_marker_data,
         },
         temporal::api::{
             enums::v1::EventType,
@@ -171,21 +159,21 @@ mod tests {
     // the Workflow as nondeterministic.
     #[test]
     fn another_marker_in_history_fails_the_task() {
-        let marker = |activation_index| StreamAppendMarkerData {
-            appends: vec![StreamAppendResult {
+        let marker = |activation_index| {
+            PeekedMarker::Flush(StreamFlushMarkerData {
                 seq: 1,
                 activation_index,
-                result: Some(stream_append_result::Result::Appended(
-                    StreamAppendOffsets::default(),
+                result: Some(stream_flush_marker_data::Result::Flushed(
+                    StreamFlushOffset::default(),
                 )),
                 ..Default::default()
-            }],
+            })
         };
-        let mut machine = stream_marker(PeekedMarker::Append(marker(1))).machine;
+        let mut machine = stream_marker(marker(1)).machine;
         machine.handle_command(CommandType::RecordMarker).unwrap();
         let attrs = MarkerRecordedEventAttributes {
-            marker_name: STREAM_APPEND_MARKER_NAME.to_string(),
-            details: marker_details(&marker(2)),
+            marker_name: marker(2).name().to_string(),
+            details: marker(2).details(),
             ..Default::default()
         };
         let event = HistEventData {

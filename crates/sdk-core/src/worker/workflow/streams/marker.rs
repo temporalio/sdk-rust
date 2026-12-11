@@ -1,19 +1,18 @@
-//! The `core_stream_append` marker, which records the append results one activation delivers to
-//! Workflow code. A marker lives as long as the run's History, so later Core versions must still
-//! decode the JSON this one writes.
+//! The Stream markers. A `core_stream_flush` marker records the result of one `FlushStream`, and
+//! a `core_stream_append` marker records how far the appends to each Stream are settled when a
+//! Workflow Task completes. A marker lives as long as the run's History, so later Core versions
+//! must still decode the JSON this one writes.
 
 use super::manager::failure_of;
 use crate::worker::workflow::WFMachinesError;
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::HashMap;
 use temporalio_common::protos::{
-    constants::STREAM_APPEND_MARKER_NAME,
+    constants::{STREAM_APPEND_MARKER_NAME, STREAM_FLUSH_MARKER_NAME},
     coresdk::{
         AsJsonPayloadExt, FromJsonPayloadExt,
-        external_data::{
-            StreamAppendMarkerData, StreamAppendResult, StreamFailure, stream_append_result,
-        },
-        workflow_activation::{ResolveStreamAppend, StreamAppended, resolve_stream_append},
+        external_data::{StreamAppendMarkerData, StreamFlushMarkerData, stream_flush_marker_data},
+        workflow_activation::{ResolveStreamFlush, StreamFlushed, resolve_stream_flush},
     },
     temporal::api::{
         common::v1::Payloads,
@@ -28,25 +27,41 @@ const MARKER_DATA_KEY: &str = "data";
 /// Stream marker data, decoded from a marker event or built for a marker command.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum PeekedMarker {
+    Flush(StreamFlushMarkerData),
     Append(StreamAppendMarkerData),
 }
 
-/// Builds the job that delivers `entry` to Workflow code. Live runs and replays both build it from
-/// the marker entry, so Workflow code receives the same job either way.
-pub(crate) fn append_job(entry: &StreamAppendResult) -> ResolveStreamAppend {
-    let status = entry.result.as_ref().map(|result| match result {
-        stream_append_result::Result::Appended(offsets) => {
-            resolve_stream_append::Status::Appended(StreamAppended {
-                first_offset: offsets.first_offset.clone(),
-                last_offset: offsets.last_offset.clone(),
+impl PeekedMarker {
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            PeekedMarker::Flush(_) => STREAM_FLUSH_MARKER_NAME,
+            PeekedMarker::Append(_) => STREAM_APPEND_MARKER_NAME,
+        }
+    }
+
+    pub(crate) fn details(&self) -> HashMap<String, Payloads> {
+        match self {
+            PeekedMarker::Flush(data) => marker_details(data),
+            PeekedMarker::Append(data) => marker_details(data),
+        }
+    }
+}
+
+/// Builds the job that delivers the flush result of `data` to Workflow code. Live runs and replays
+/// both build it from the marker data, so Workflow code receives the same job either way.
+pub(crate) fn flush_job(data: &StreamFlushMarkerData) -> ResolveStreamFlush {
+    let status = data.result.as_ref().map(|result| match result {
+        stream_flush_marker_data::Result::Flushed(flushed) => {
+            resolve_stream_flush::Status::Flushed(StreamFlushed {
+                last_offset: flushed.last_offset.clone(),
             })
         }
-        stream_append_result::Result::Failure(failure) => {
-            resolve_stream_append::Status::Failed(failure_of(failure))
+        stream_flush_marker_data::Result::Failure(failure) => {
+            resolve_stream_flush::Status::Failed(failure_of(failure))
         }
     });
-    ResolveStreamAppend {
-        seq: entry.seq,
+    ResolveStreamFlush {
+        seq: data.seq,
         status,
     }
 }
@@ -63,16 +78,22 @@ pub(crate) fn is_stream_marker(event: &HistoryEvent) -> bool {
     marker_of(event).is_some()
 }
 
-/// Decodes a `core_stream_append` marker event. Returns `None` for any other event, and an error
-/// if the marker doesn't decode or holds a result this Worker can't deliver.
+/// Decodes a Stream marker event. Returns `None` for any other event, and an error if the marker
+/// doesn't decode or holds a result this Worker can't deliver.
 pub(crate) fn peeked_marker(event: &HistoryEvent) -> Option<Result<PeekedMarker, WFMachinesError>> {
-    marker_of(event).map(|marker| decode_append(marker).map(PeekedMarker::Append))
+    let marker = marker_of(event)?;
+    Some(if marker.marker_name == STREAM_FLUSH_MARKER_NAME {
+        decode_flush(marker).map(PeekedMarker::Flush)
+    } else {
+        data(marker).map(PeekedMarker::Append)
+    })
 }
 
 fn marker_of(event: &HistoryEvent) -> Option<&MarkerRecordedEventAttributes> {
     match event.attributes.as_ref()? {
         history_event::Attributes::MarkerRecordedEventAttributes(marker)
-            if marker.marker_name == STREAM_APPEND_MARKER_NAME =>
+            if [STREAM_FLUSH_MARKER_NAME, STREAM_APPEND_MARKER_NAME]
+                .contains(&marker.marker_name.as_str()) =>
         {
             Some(marker)
         }
@@ -93,63 +114,40 @@ fn data<T: DeserializeOwned>(marker: &MarkerRecordedEventAttributes) -> Result<T
     T::from_json_payload(payload).map_err(|error| bad(format!("doesn't decode: {error}")))
 }
 
-/// The parts of a marker entry that [`check`] validates.
-struct Entry<'a> {
-    kind: &'static str,
-    seq: u32,
-    has_result: bool,
-    failure: Option<&'a StreamFailure>,
-}
-
-fn decode_append(
+fn decode_flush(
     marker: &MarkerRecordedEventAttributes,
-) -> Result<StreamAppendMarkerData, WFMachinesError> {
-    let data: StreamAppendMarkerData = data(marker)?;
-    check(data.appends.iter().map(|append| Entry {
-        kind: "append",
-        seq: append.seq,
-        has_result: append.result.is_some(),
-        failure: match &append.result {
-            Some(stream_append_result::Result::Failure(failure)) => Some(failure),
-            _ => None,
-        },
-    }))?;
-    Ok(data)
-}
-
-fn check<'a>(entries: impl Iterator<Item = Entry<'a>> + Clone) -> Result<(), WFMachinesError> {
-    if let Some(entry) = entries.clone().find(|entry| !entry.has_result) {
-        return Err(bad(format!(
-            "has no result of {} {}",
-            entry.kind, entry.seq
-        )));
+) -> Result<StreamFlushMarkerData, WFMachinesError> {
+    let data: StreamFlushMarkerData = data(marker)?;
+    match &data.result {
+        None => Err(bad(format!("has no result of flush {}", data.seq))),
+        // A failure is built from its reason, and a later Core version may record a reason this
+        // one doesn't know.
+        Some(stream_flush_marker_data::Result::Failure(failure))
+            if StreamErrorReason::from_str_name(&failure.reason).is_none() =>
+        {
+            Err(bad(format!(
+                "has a failure with the reason `{}`, which this Worker doesn't know",
+                failure.reason
+            )))
+        }
+        Some(_) => Ok(data),
     }
-    // A call's failure is built from its reason, and a later Core version may record a reason
-    // this one doesn't know.
-    let mut failures = entries.filter_map(|entry| entry.failure);
-    if let Some(failure) =
-        failures.find(|failure| StreamErrorReason::from_str_name(&failure.reason).is_none())
-    {
-        return Err(bad(format!(
-            "has a failure with the reason `{}`, which this Worker doesn't know",
-            failure.reason
-        )));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::{super::manager::recorded, *};
     use serde_json::{Value, json};
-    use temporalio_common::protos::coresdk::external_data::StreamAppendOffsets;
+    use temporalio_common::protos::coresdk::external_data::{
+        StreamAppendProgress, StreamFlushOffset,
+    };
     use temporalio_streams::{AppendError, AppendReason};
 
-    fn event(details: HashMap<String, Payloads>) -> HistoryEvent {
+    fn event(name: &str, details: HashMap<String, Payloads>) -> HistoryEvent {
         HistoryEvent {
             attributes: Some(history_event::Attributes::MarkerRecordedEventAttributes(
                 MarkerRecordedEventAttributes {
-                    marker_name: STREAM_APPEND_MARKER_NAME.to_string(),
+                    marker_name: name.to_string(),
                     details,
                     ..Default::default()
                 },
@@ -158,52 +156,70 @@ mod tests {
         }
     }
 
+    /// The JSON of the one detail of `marker`, which must be under the `data` key.
+    fn json_of(marker: &PeekedMarker) -> String {
+        let details = marker.details();
+        let keys: Vec<&str> = details.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["data"]);
+        let [data] = &details["data"].payloads[..] else {
+            panic!("The data is one payload");
+        };
+        let encoding = HashMap::from([("encoding".to_string(), b"json/plain".to_vec())]);
+        assert_eq!(data.metadata, encoding);
+        let decoded = peeked_marker(&event(marker.name(), details.clone()));
+        assert_eq!(decoded.unwrap().unwrap(), *marker);
+        String::from_utf8(data.data.clone()).unwrap()
+    }
+
     // History holds markers from earlier releases, so the JSON and its detail key must never
     // change.
     #[test]
     fn the_details_of_a_known_marker_never_change() {
-        let offset = |at: u64| at.to_be_bytes().to_vec();
-        let appended = stream_append_result::Result::Appended(StreamAppendOffsets {
-            first_offset: offset(42),
-            last_offset: offset(43),
+        let flushed = stream_flush_marker_data::Result::Flushed(StreamFlushOffset {
+            last_offset: 43u64.to_be_bytes().to_vec(),
         });
         let fenced = AppendError::operation(AppendReason::Fenced, "A later attempt wrote");
-        let failed = stream_append_result::Result::Failure(recorded(&fenced));
-        let entry = |seq, stream_id: &str, result| StreamAppendResult {
+        let failed = stream_flush_marker_data::Result::Failure(recorded(&fenced));
+        let flush = |seq, stream_id: &str, result| StreamFlushMarkerData {
             seq,
             stream_id: stream_id.to_string(),
             store: "redis".to_string(),
             activation_index: 1,
-            activation_sub_index: 0,
+            activation_sub_index: 2,
             result: Some(result),
+            appended_through: 7,
         };
-        let mut first = entry(3, "orders", appended);
-        first.activation_sub_index = 2;
-        let marker = StreamAppendMarkerData {
-            appends: vec![first, entry(4, "audit", failed)],
-        };
-
-        let details = marker_details(&marker);
-        let keys: Vec<&str> = details.keys().map(String::as_str).collect();
-        assert_eq!(keys, ["data"]);
-        let encoding = |name: &str| HashMap::from([("encoding".to_string(), name.into())]);
-        let [data] = &details["data"].payloads[..] else {
-            panic!("The data is one payload");
-        };
-        assert_eq!(data.metadata, encoding("json/plain"));
-        let json = [
-            r#"{"appends":[{"seq":3,"stream_id":"orders","store":"redis","activation_index":1,"#,
-            r#""activation_sub_index":2,"#,
-            r#""result":{"appended":{"first_offset":"AAAAAAAAACo=","#,
-            r#""last_offset":"AAAAAAAAACs="}}},"#,
-            r#"{"seq":4,"stream_id":"audit","store":"redis","activation_index":1,"#,
-            r#""activation_sub_index":0,"#,
-            r#""result":{"failure":{"reason":"STREAM_ERROR_REASON_FENCED","#,
-            r#""message":"A later attempt wrote"}}}]}"#,
+        let cases = [
+            (
+                PeekedMarker::Flush(flush(3, "orders", flushed)),
+                concat!(
+                    r#"{"seq":3,"stream_id":"orders","store":"redis","activation_index":1,"#,
+                    r#""activation_sub_index":2,"appended_through":7,"result":{"flushed":{"#,
+                    r#""last_offset":"AAAAAAAAACs="}}}"#,
+                ),
+            ),
+            (
+                PeekedMarker::Flush(flush(4, "audit", failed)),
+                concat!(
+                    r#"{"seq":4,"stream_id":"audit","store":"redis","activation_index":1,"#,
+                    r#""activation_sub_index":2,"appended_through":7,"result":{"failure":{"#,
+                    r#""reason":"STREAM_ERROR_REASON_FENCED","message":"A later attempt wrote"}}}"#,
+                ),
+            ),
+            (
+                PeekedMarker::Append(StreamAppendMarkerData {
+                    streams: vec![StreamAppendProgress {
+                        stream_id: "orders".to_string(),
+                        store: "redis".to_string(),
+                        appended_through: 7,
+                    }],
+                }),
+                r#"{"streams":[{"stream_id":"orders","store":"redis","appended_through":7}]}"#,
+            ),
         ];
-        assert_eq!(std::str::from_utf8(&data.data).unwrap(), json.concat());
-        let decoded = peeked_marker(&event(details)).unwrap().unwrap();
-        assert_eq!(decoded, PeekedMarker::Append(marker));
+        for (marker, json) in cases {
+            assert_eq!(json_of(&marker), json);
+        }
     }
 
     // A later Core version may record a result this one can't deliver. That must fail the
@@ -211,12 +227,12 @@ mod tests {
     #[test]
     fn a_marker_that_this_core_cannot_deliver_fails_the_task() {
         let fatal = |result: Value| {
-            let entry = json!({
+            let data = json!({
                 "seq": 99, "stream_id": "s", "store": "mem", "activation_index": 0,
-                "activation_sub_index": 0, "result": result,
+                "activation_sub_index": 0, "result": result, "appended_through": 0,
             });
-            let details = marker_details(&json!({"appends": [entry]}));
-            match peeked_marker(&event(details)) {
+            let details = marker_details(&data);
+            match peeked_marker(&event(STREAM_FLUSH_MARKER_NAME, details)) {
                 Some(Err(WFMachinesError::Fatal(message))) => message,
                 other => panic!("expected a fatal marker error, got {other:?}"),
             }
@@ -224,7 +240,7 @@ mod tests {
         assert!(fatal(json!({"later": {}})).starts_with("The Stream marker doesn't decode:"));
         assert_eq!(
             fatal(Value::Null),
-            "The Stream marker has no result of append 99"
+            "The Stream marker has no result of flush 99"
         );
         assert_eq!(
             fatal(json!({"failure": {"reason": "FUTURE", "message": "unknown"}})),

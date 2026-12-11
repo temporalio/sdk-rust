@@ -15,10 +15,9 @@
 //! Producer, attempt and request id. **Retention** starts at create and restarts when an
 //! append writes a batch.
 //!
-//! An SDK pushes the appends of a Producer to a Stream into a [`StreamAppender`], with flushes
-//! between them, and a consumer writes them from the [`AppendQueue`] in push order. A Store can
-//! take the queue with [`StreamStore::consume_appends`]. The answer of a flush reports the
-//! appends before it.
+//! An SDK pushes the appends to a Stream into a [`StreamAppender`], with flushes between them,
+//! and a consumer writes them from the [`AppendQueue`] in push order. A Store can take the queue
+//! with [`StreamStore::consume_appends`]. The answer of a flush reports the appends before it.
 
 mod appender;
 pub mod attempt;

@@ -174,11 +174,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "#[serde(with = \"sdk_helpers::opt_duration\")]",
         )
         .field_attribute(
-            "coresdk.external_data.StreamAppendOffsets.first_offset",
-            "#[serde(with = \"sdk_helpers::base64_bytes\")]",
-        )
-        .field_attribute(
-            "coresdk.external_data.StreamAppendOffsets.last_offset",
+            "coresdk.external_data.StreamFlushOffset.last_offset",
             "#[serde(with = \"sdk_helpers::base64_bytes\")]",
         )
         .skip_debug(["temporal.api.common.v1.Payload"]);
@@ -189,7 +185,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Stream markers encode `oneof` cases in snake case. This must come after the serde derive
     // added by the loop above, or rustc warns.
     builder = builder.type_attribute(
-        "coresdk.external_data.StreamAppendResult.result",
+        "coresdk.external_data.StreamFlushMarkerData.result",
         "#[serde(rename_all = \"snake_case\")]",
     );
 
