@@ -14,7 +14,13 @@
 //! A **batch** contains the Records of one append. A Store remembers recent batches by
 //! Producer, attempt and request id. **Retention** starts at create and restarts when an
 //! append writes a batch.
+//!
+//! An SDK pushes the appends of a Producer to a Stream into a [`StreamAppender`], with flushes
+//! between them, and a consumer writes them from the [`AppendQueue`] in push order. A Store can
+//! take the queue with [`StreamStore::consume_appends`]. The answer of a flush reports the
+//! appends before it.
 
+mod appender;
 pub mod attempt;
 mod error;
 pub mod ids;
@@ -24,6 +30,10 @@ mod store;
 #[cfg(test)]
 mod test_store;
 
+pub use appender::{
+    AppendConsumer, AppendItem, AppendQueue, FlushAnswer, FlushDropped, Flushed, PendingFlush,
+    StreamAppender,
+};
 pub use error::{
     AnyError, AnyReason, AppendError, AppendReason, CreateError, CreateReason, DescribeError,
     DescribeReason, ReadError, ReadReason, StreamError, WireReason,

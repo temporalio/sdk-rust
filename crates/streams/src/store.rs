@@ -1,5 +1,5 @@
 use crate::{
-    AppendError, CreateError, DescribeError, ReadError,
+    AppendConsumer, AppendError, AppendQueue, CreateError, DescribeError, ReadError,
     proto::{
         AppendRecordsRequest, AppendRecordsResponse, CreateStreamRequest, CreateStreamResponse,
         DescribeStreamRequest, DescribeStreamResponse, ReadRecordsRequest, ReadRecordsResponse,
@@ -38,9 +38,9 @@ use futures_util::future::BoxFuture;
 /// connection only after consuming its pending response.
 ///
 /// Return [`AnyReason::StoreUnavailable`](crate::AnyReason::StoreUnavailable) for an outage that
-/// a later try may resolve. Core retries Workflow appends and fails the Workflow Task if the
-/// Store is still unavailable at its heartbeat. A read outage at the read limit or final check
-/// also fails the task.
+/// a later try may resolve. For a Store that declines [`Self::consume_appends`], Core retries the
+/// appends of Workflow code. It fails the Workflow Task if a flush is still unanswered at the
+/// task's heartbeat. A read outage at the read limit or final check also fails the task.
 ///
 /// # Runtime checks
 ///
@@ -94,6 +94,17 @@ pub trait StreamStore: Send + Sync + 'static {
         request: &'a AppendRecordsRequest,
         request_id: &'a str,
     ) -> BoxFuture<'a, Result<AppendRecordsResponse, AppendError>>;
+
+    /// Takes over the appends of one Producer to one Stream, or gives `queue` back. A Store that
+    /// takes it chooses how to write the appends, for example several in one request, and how to
+    /// retry. [`AppendQueue`] has the contract of a consumer.
+    ///
+    /// The returned future runs on the caller's task, so spawn nothing for it. The caller stops
+    /// it by dropping the future. The default gives the queue back, and the caller then writes the
+    /// appends with [`Self::append_records`].
+    fn consume_appends<'a>(&'a self, queue: AppendQueue) -> AppendConsumer<'a> {
+        AppendConsumer::Declined(queue)
+    }
 
     /// Read one page after `after_offset`. Return the Records in Stream order with the body and
     /// Producer of each append.

@@ -1,5 +1,6 @@
 use crate::{
-    AnyReason, AppendError, CreateError, DescribeError, ReadError, StreamError, StreamStore,
+    AnyReason, AppendConsumer, AppendError, AppendQueue, CreateError, DescribeError, ReadError,
+    StreamAppender, StreamError, StreamStore, appender,
     ids::{MAX_OFFSET_BYTES, validate_offset, validate_stream_id},
     proto::{
         AppendRecordsRequest, AppendRecordsResponse, CreateStreamRequest, CreateStreamResponse,
@@ -84,6 +85,18 @@ impl StreamRuntime {
             ));
         }
         Ok(appended)
+    }
+
+    /// Opens an empty queue for the appends of one Producer to one Stream. The caller pushes into
+    /// the [`StreamAppender`] and offers the [`AppendQueue`] to [`Self::consume_appends`]. The
+    /// appender checks each append against the limits of this runtime.
+    pub fn open_appender(&self) -> (StreamAppender, AppendQueue) {
+        appender::open(self.limits)
+    }
+
+    /// Offers `queue` to the Store, under the rules of [`StreamStore::consume_appends`].
+    pub fn consume_appends(&self, queue: AppendQueue) -> AppendConsumer<'_> {
+        self.store.consume_appends(queue)
     }
 
     /// Reads one page of Records after `after_offset`. A `max_records` or `max_bytes` of 0 leaves
