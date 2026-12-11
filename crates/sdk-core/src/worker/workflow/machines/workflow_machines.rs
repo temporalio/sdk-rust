@@ -28,8 +28,8 @@ use crate::{
         ExecutingLAId, LocalActRequest, LocalActivityExecutionResult, LocalActivityResolution,
         workflow::{
             CommandAnnotations, CommandID, DrivenWorkflow, HistoryUpdate, InternalFlagsRef,
-            LocalResolution, OutgoingJob, PollKind, ProtoCommandExt, RunBasics, WFCommand,
-            WFCommandVariant, WFMachinesError, WorkflowStartedInfo,
+            LocalResolution, OutgoingJob, ProtoCommandExt, RunBasics, WFCommand, WFCommandVariant,
+            WFMachinesError, WorkflowStartedInfo,
             activation_order::{ActivationOrder, LocalResultSlot},
             fatal,
             history_update::NextWFT,
@@ -44,7 +44,7 @@ use crate::{
                 upsert_search_attributes_state_machine::upsert_search_attrs_internal,
             },
             nondeterminism,
-            streams::{StreamJob, TaskState, WorkflowStreamState, WorkflowTask, peeked_marker},
+            streams::{StreamJob, WorkflowStreamState, WorkflowTask, peeked_marker},
         },
     },
 };
@@ -404,18 +404,8 @@ impl WorkflowMachines {
         &mut self,
         update: HistoryUpdate,
         protocol_messages: Vec<IncomingProtocolMessage>,
-        poll: PollKind<'_>,
+        preparing_legacy_query: bool,
     ) -> Result<()> {
-        let preparing_legacy_query = match poll {
-            PollKind::Task(task) => {
-                self.streams.set_task(TaskState::Open(task.into()));
-                false
-            }
-            PollKind::LegacyQuery => true,
-        };
-        if !update.is_real() {
-            return Ok(());
-        }
         if !self.protocol_msgs.is_empty() {
             dbg_panic!("There are unprocessed protocol messages while receiving new work");
         }
@@ -2203,13 +2193,11 @@ impl WFTResponsePreview<'_> {
                 .expect("A new Stream marker machine takes its command");
             self.me.commands.push_back(marker.prepared());
         }
-        let response = CommittedWFTResponse {
+        CommittedWFTResponse {
             commands: self.me.take_commands_for_report(),
             messages: self.me.message_outbox.drain(..).collect(),
             sdk_metadata: self.me.get_metadata_for_wft_complete(),
-        };
-        self.me.streams.set_task(TaskState::NoTask);
-        response
+        }
     }
 }
 

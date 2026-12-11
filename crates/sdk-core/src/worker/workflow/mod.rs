@@ -1124,16 +1124,6 @@ struct WorkflowTaskInfo {
     wf_id: String,
 }
 
-/// What kind of Workflow Task a poll delivers. A legacy query is a Workflow Task with no new
-/// History. The run can replay History for it, but it must not cause new commands or side effects.
-#[derive(Clone, Copy, Debug)]
-enum PollKind<'a> {
-    /// A Workflow Task that can do new work.
-    Task(&'a WorkflowTaskInfo),
-    /// A Workflow Task that only asks for the answer to a legacy query.
-    LegacyQuery,
-}
-
 /// Everything needed to tell the server a workflow task failed. Every path that fails a WFT
 /// must produce one of these via [FailedActivationWFTReport::new] and feed it to
 /// [Workflows::handle_activation_failed].

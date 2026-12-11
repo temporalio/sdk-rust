@@ -1746,10 +1746,12 @@ async fn a_refusal_from_history_goes_to_the_flush_that_covers_its_append() {
     t.add_we_signaled("go", vec![]);
     t.add_workflow_task_scheduled_and_started();
     let run = start(t, StartOpts::new(&store));
+    // Flush 1 can be answered before Workflow Task 2 has its first activation, so its result can
+    // come with the Signal.
     let workflow: Workflow = |activation| match &activation.jobs[0].variant {
         Some(Job::InitializeWorkflow(_)) => vec![append(1, "s"), flush(1, "s"), append(2, "s")],
-        Some(Job::ResolveStreamFlush(result)) if result.seq == 1 => vec![flush(2, "s")],
-        Some(Job::ResolveStreamFlush(_)) => vec![complete()],
+        _ if flushes(activation, 1) => vec![flush(2, "s")],
+        _ if flushes(activation, 2) => vec![complete()],
         _ => vec![],
     };
     let jobs = run.drive(workflow).await;

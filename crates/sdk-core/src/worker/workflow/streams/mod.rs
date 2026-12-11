@@ -59,7 +59,7 @@ pub use runtimes::{StreamRuntimes, StreamRuntimesError, StreamSettings};
 use crate::{
     WorkerConfig,
     worker::workflow::{
-        LocalResolution, LocalResolutionMsg, RunBasics, WFMachinesError, WorkflowTaskInfo,
+        LocalResolution, LocalResolutionMsg, RunBasics, WFMachinesError,
         workflow_stream::{LocalInput, LocalInputs},
     },
 };
@@ -256,9 +256,8 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     /// The run's Producer ids. Each append fills in the Workflow Task that issued it.
     producer: WorkflowProducer,
     runtimes: StreamRuntimes,
-    task: TaskState,
-    /// The Workflow Task whose activations the run is processing, read from History. It's the
-    /// Workflow Task of an append that Workflow code issues during replay.
+    /// The Workflow Task whose activations the run is processing, read from its started event in
+    /// History before its first activation. An append writes as this Workflow Task.
     history_task: Option<WorkflowTask>,
     work: Work,
     /// The `seq` of the last append command. A new append's `seq` must be greater.
@@ -296,7 +295,6 @@ impl WorkflowStreamState {
                 ..Default::default()
             },
             runtimes,
-            task: TaskState::NoTask,
             history_task: None,
             work: Work::Running,
             last_append: 0,
@@ -309,10 +307,6 @@ impl WorkflowStreamState {
             unmatched: HashMap::new(),
             markers: vec![],
         }
-    }
-
-    pub(crate) fn set_task(&mut self, state: TaskState) {
-        self.task = state;
     }
 
     /// Sets the Workflow Task whose activations come next, from its started event in History.
@@ -800,7 +794,7 @@ impl WorkflowStreamState {
         stream: &StreamRef,
         command: impl Fn() -> String,
     ) -> Result<WorkflowTask, WFMachinesError> {
-        let task = self.task.task().ok_or_else(|| {
+        let task = self.history_task.ok_or_else(|| {
             WFMachinesError::Fatal(format!("{} went live with no Workflow Task", command()))
         })?;
         self.runtimes.check_store(stream)?;
@@ -858,24 +852,6 @@ pub(crate) struct WorkflowTask {
     /// so they write as one Producer.
     pub(super) workflow_task_id: i64,
     pub(super) attempt: WorkflowTaskAttempt,
-}
-
-/// The open Workflow Task of the run, if any. A live append writes as its attempt.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) enum TaskState {
-    /// Nothing can be pushed.
-    #[default]
-    NoTask,
-    Open(WorkflowTask),
-}
-
-impl TaskState {
-    fn task(&self) -> Option<WorkflowTask> {
-        match self {
-            TaskState::Open(task) => Some(*task),
-            TaskState::NoTask => None,
-        }
-    }
 }
 
 /// A Worker's [`StreamManager`], plus the local input channel that it and the heartbeat timer send
@@ -997,10 +973,9 @@ impl RunStreams {
 }
 
 impl WorkflowTask {
-    /// The task attempt whose started event is `started_event_id`, at `started_time`, after the
-    /// last completed task started at `previous_started_event_id`. The server writes these events
-    /// with the values it gives in the poll of that attempt, so this equals the task built from
-    /// the poll.
+    /// The Workflow Task attempt whose started event is `started_event_id`, at `started_time`,
+    /// after the last completed Workflow Task started at `previous_started_event_id`. The server
+    /// writes these events with the values that it gives in the poll of that attempt.
     pub(crate) fn from_history(
         previous_started_event_id: i64,
         started_event_id: i64,
@@ -1013,20 +988,6 @@ impl WorkflowTask {
                 started_event_id,
                 attempt,
                 started_time: Some(started_time.into()),
-            },
-        }
-    }
-}
-
-impl From<&WorkflowTaskInfo> for WorkflowTask {
-    fn from(info: &WorkflowTaskInfo) -> Self {
-        Self {
-            // An attempt that fails or times out doesn't change the last completed Workflow Task.
-            workflow_task_id: info.previous_started_event_id,
-            attempt: WorkflowTaskAttempt {
-                started_event_id: info.started_event_id,
-                attempt: i32::try_from(info.attempt).unwrap_or(i32::MAX),
-                started_time: info.started_time.map(Into::into),
             },
         }
     }
