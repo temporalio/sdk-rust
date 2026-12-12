@@ -20,6 +20,12 @@ pub mod grpc;
 /// Interceptors for high-level client operations.
 pub mod interceptors;
 mod metrics;
+#[cfg(feature = "experimental")]
+pub mod nexus;
+#[cfg(feature = "experimental")]
+pub use nexus::{
+    NexusOperationCountOptions, NexusOperationListOptions, NexusOperationStartOptions,
+};
 mod options_structs;
 #[cfg(feature = "experimental")]
 /// Experimental APIs for configuring clients with reusable plugins.
@@ -33,6 +39,8 @@ mod rpc_options;
 pub mod schedules;
 #[cfg(test)]
 mod test_helpers;
+#[cfg(test)]
+mod tls_tests;
 pub mod worker;
 mod workflow_handle;
 mod workflow_status;
@@ -40,28 +48,102 @@ mod workflow_status;
 #[cfg(feature = "experimental")]
 #[doc(hidden)]
 pub mod __internal {
-    use crate::{Client, WorkflowClientTrait, WorkflowStartOptions, errors::WorkflowStartError};
-    use temporalio_common::{HasWorkflowDefinition, protos::temporal::api::common::v1::Link};
+    use crate::{Client, WorkflowStartOptions, errors::NexusRequestIdAlreadyUsed};
+    use parking_lot::Mutex;
+    use std::{
+        future::Future,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+    use temporalio_common::protos::temporal::api::common::v1::Link;
 
-    pub async fn start_nexus_workflow<W>(
-        client: &Client,
-        workflow: W,
-        input: W::Input,
-        options: WorkflowStartOptions,
-        request_id: &str,
-    ) -> Result<Option<Link>, WorkflowStartError>
-    where
-        W: HasWorkflowDefinition,
-        W::Input: Send,
-    {
-        client
-            .start_workflow_with_request_id(workflow, input, options, Some(request_id.to_owned()))
-            .await
-            .map(|(_, link)| link)
+    pub(super) struct NexusLinks {
+        request_id: String,
+        request_id_used: AtomicBool,
+        inbound: Vec<Link>,
+        outbound: Arc<Mutex<Vec<Link>>>,
+    }
+
+    pub async fn scope_nexus_links<T, F: Future<Output = T>>(
+        mut client: Client,
+        request_id: String,
+        inbound: Vec<Link>,
+        outbound: Arc<Mutex<Vec<Link>>>,
+        handler: impl FnOnce(Client) -> F,
+    ) -> T {
+        let links = Arc::new(NexusLinks {
+            request_id,
+            request_id_used: AtomicBool::new(false),
+            inbound,
+            outbound,
+        });
+        // Clones can send linked requests from spawned tasks without keeping the scope alive.
+        client.nexus_links = Arc::downgrade(&links);
+        let result = handler(client).await;
+        drop(links);
+        result
+    }
+
+    fn current_nexus_links(client: &impl crate::NamespacedClient) -> Option<Arc<NexusLinks>> {
+        client.__sdk_client()?.nexus_links.upgrade()
+    }
+
+    pub(crate) fn claim_nexus_request_id(
+        client: &impl crate::NamespacedClient,
+        request_id: &mut String,
+    ) -> Result<(), NexusRequestIdAlreadyUsed> {
+        if let Some(nexus) = current_nexus_links(client)
+            && !nexus.request_id.is_empty()
+        {
+            // Even if the RPC fails, it may have reached the server. Don't give another call the
+            // same deduplication key and risk having it silently dropped.
+            if nexus.request_id_used.swap(true, Ordering::Relaxed) {
+                return Err(NexusRequestIdAlreadyUsed);
+            }
+            request_id.clone_from(&nexus.request_id);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn forward_nexus_request_links(
+        client: &impl crate::NamespacedClient,
+        request_links: &mut Vec<Link>,
+    ) {
+        if let Some(nexus) = current_nexus_links(client) {
+            for link in &nexus.inbound {
+                if !request_links.contains(link) {
+                    request_links.push(link.clone());
+                }
+            }
+        }
+    }
+
+    pub(super) fn with_nexus_start_links(
+        client: &impl crate::NamespacedClient,
+        mut options: WorkflowStartOptions,
+    ) -> WorkflowStartOptions {
+        // The start request builder needs the links to configure UseExisting conflict handling.
+        forward_nexus_request_links(client, &mut options.links);
+        options
+    }
+
+    pub(crate) fn capture_nexus_response_link(
+        client: &impl crate::NamespacedClient,
+        response_link: Option<Link>,
+    ) {
+        if let Some(link) = response_link
+            && let Some(links) = current_nexus_links(client)
+        {
+            links.outbound.lock().push(link);
+        }
     }
 }
 
 pub use crate::{proxy::HttpConnectProxyOptions, request_extensions::PayloadErrorLimits};
+#[cfg(feature = "experimental")]
+use __internal::{capture_nexus_response_link, claim_nexus_request_id, with_nexus_start_links};
 pub use activity::*;
 pub use async_activity_handle::{
     ActivityHeartbeatResponse, ActivityIdentifier, AsyncActivityHandle,
@@ -145,6 +227,8 @@ use futures_util::{
 };
 use http::Uri;
 use parking_lot::RwLock;
+#[cfg(feature = "dynamic-tls")]
+use rustls::{ClientConfig, RootCertStore, crypto};
 use std::{
     collections::{HashMap, VecDeque},
     error::Error,
@@ -169,9 +253,7 @@ use temporalio_common::{
         proto_ts_to_system_time,
         temporal::api::{
             cloud::cloudservice::v1::cloud_service_client::CloudServiceClient,
-            common::v1::{
-                ActivityType, Link as ProtoLink, Memo as ProtoMemo, Payloads, WorkflowType,
-            },
+            common::v1::{ActivityType, Memo as ProtoMemo, Payloads, WorkflowType},
             enums::v1::{
                 ActivityIdConflictPolicy as ProtoActivityIdConflictPolicy,
                 ActivityIdReusePolicy as ProtoActivityIdReusePolicy, TaskQueueKind,
@@ -741,31 +823,9 @@ fn build_custom_rustls_config(
     tls_cfg: &TlsOptions,
     client_cert_resolver: Option<Arc<dyn tokio_rustls::rustls::client::ResolvesClientCert>>,
 ) -> Result<tokio_rustls::rustls::ClientConfig, ClientConnectError> {
-    use tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto};
-
-    // Get or install a crypto provider
     let provider = crypto::CryptoProvider::get_default()
         .cloned()
-        .or_else(|| {
-            // Try ring first, then aws-lc, matching tonic's behavior
-            #[cfg(feature = "tls-ring")]
-            {
-                return Some(Arc::new(crypto::ring::default_provider()));
-            }
-            #[cfg(feature = "tls-aws-lc")]
-            #[allow(unreachable_code)]
-            {
-                return Some(Arc::new(crypto::aws_lc_rs::default_provider()));
-            }
-            #[allow(unreachable_code)]
-            None
-        })
-        .ok_or_else(|| {
-            ClientConnectError::InvalidConfig(
-                "No TLS crypto provider available. Enable the `tls-ring` or `tls-aws-lc` feature."
-                    .to_owned(),
-            )
-        })?;
+        .unwrap_or_else(|| Arc::new(crypto::aws_lc_rs::default_provider()));
 
     let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -1115,6 +1175,8 @@ impl TemporalServiceClient {
 pub struct Client {
     connection: Connection,
     options: Arc<ClientOptions>,
+    #[cfg(feature = "experimental")]
+    nexus_links: std::sync::Weak<__internal::NexusLinks>,
 }
 
 impl Client {
@@ -1144,6 +1206,8 @@ impl Client {
         Ok(Client {
             connection,
             options: Arc::new(options),
+            #[cfg(feature = "experimental")]
+            nexus_links: std::sync::Weak::new(),
         })
     }
 
@@ -1418,6 +1482,11 @@ impl NamespacedClient for Client {
     fn client_interceptors(&self) -> &[Arc<dyn ClientInterceptor>] {
         &self.options.client_interceptors
     }
+
+    #[cfg(feature = "experimental")]
+    fn __sdk_client(&self) -> Option<&Client> {
+        Some(self)
+    }
 }
 
 /// Enum to help reference a namespace by either the namespace name or the namespace id
@@ -1439,25 +1508,6 @@ pub(crate) trait WorkflowClientTrait: NamespacedClient {
         input: W::Input,
         options: WorkflowStartOptions,
     ) -> impl Future<Output = Result<WorkflowHandle<Self, W>, WorkflowStartError>>
-    where
-        Self: Sized,
-        W: HasWorkflowDefinition,
-        W::Input: Send,
-    {
-        async {
-            self.start_workflow_with_request_id(workflow, input, options, None)
-                .await
-                .map(|(handle, _)| handle)
-        }
-    }
-
-    fn start_workflow_with_request_id<W>(
-        &self,
-        workflow: W,
-        input: W::Input,
-        options: WorkflowStartOptions,
-        request_id: Option<String>,
-    ) -> impl Future<Output = Result<(WorkflowHandle<Self, W>, Option<ProtoLink>), WorkflowStartError>>
     where
         Self: Sized,
         W: HasWorkflowDefinition,
@@ -1620,6 +1670,12 @@ pub trait NamespacedClient {
     /// normally retain the default empty chain unless they deliberately provide the same plumbing.
     fn client_interceptors(&self) -> &[Arc<dyn ClientInterceptor>] {
         &[]
+    }
+
+    #[cfg(feature = "experimental")]
+    #[doc(hidden)]
+    fn __sdk_client(&self) -> Option<&Client> {
+        None
     }
 }
 
@@ -1917,13 +1973,12 @@ impl<T> WorkflowClientTrait for T
 where
     T: WorkflowService + NamespacedClient + Clone + Send + Sync + 'static,
 {
-    async fn start_workflow_with_request_id<W>(
+    async fn start_workflow<W>(
         &self,
         workflow: W,
         input: W::Input,
         options: WorkflowStartOptions,
-        request_id: Option<String>,
-    ) -> Result<(WorkflowHandle<Self, W>, Option<ProtoLink>), WorkflowStartError>
+    ) -> Result<WorkflowHandle<Self, W>, WorkflowStartError>
     where
         W: HasWorkflowDefinition,
         W::Input: Send,
@@ -1942,11 +1997,10 @@ where
                     Box::pin(async move {
                         let (workflow_type, args, options, rpc_options) = input.into_parts();
                         let data_converter = client.data_converter().clone();
+                        let context_data =
+                            SerializationContextData::Workflow(WorkflowSerializationContext::new());
                         let unencoded_payloads = {
                             let payload_converter = data_converter.payload_converter();
-                            let context_data = SerializationContextData::Workflow(
-                                WorkflowSerializationContext::new(),
-                            );
                             let context =
                                 SerializationContext::new(&context_data, payload_converter);
                             args.serialize_payloads(&context)
@@ -1955,11 +2009,13 @@ where
 
                         let payloads = data_converter
                             .codec()
-                            .encode(&SerializationContextData::Workflow(WorkflowSerializationContext::new()), unencoded_payloads?)
+                            .encode(&context_data, unencoded_payloads?)
                             .await?;
                         let workflow_id = options.workflow_id.clone();
                         let memo = options.encoded_memo(&data_converter).await?;
                         let user_metadata = options.encoded_user_metadata(&data_converter).await?;
+                        #[cfg(feature = "experimental")]
+                        let options = with_nexus_start_links(&client, options);
                         let mut request = build_start_workflow_request(
                             &client,
                             workflow_type,
@@ -1968,10 +2024,6 @@ where
                             user_metadata,
                             options,
                         );
-                        // Nexus task redeliveries must reuse the caller's idempotency key.
-                        if let Some(request_id) = request_id {
-                            request.request_id = request_id;
-                        }
                         let target = StoreTarget::workflow(
                             &request.namespace,
                             &request.workflow_id,
@@ -1981,7 +2033,9 @@ where
                                 .as_ref()
                                 .map_or("", |workflow_type| workflow_type.name.as_str()),
                         );
-                        store_external_payloads(&mut request, &data_converter, &client.namespace(), Some(target)).await?;
+                        store_external_payloads(&mut request, &data_converter, &context_data, &client.namespace(), Some(target)).await?;
+                        #[cfg(feature = "experimental")]
+                        claim_nexus_request_id(&client, &mut request.request_id)?;
                         let mut request = request.into_request();
                         rpc_options.apply_to(&mut request);
                         let response = client
@@ -1990,9 +2044,9 @@ where
                             .map_err(WorkflowStartError::from_status)?
                             .into_inner();
 
-                        let mut output = StartWorkflowOutput::new(workflow_id, response.run_id);
-                        output.link = response.link;
-                        Ok(output)
+                        #[cfg(feature = "experimental")]
+                        capture_nexus_response_link(&client, response.link);
+                        Ok(StartWorkflowOutput::new(workflow_id, response.run_id))
                     })
                 }
             }),
@@ -2001,20 +2055,16 @@ where
         let StartWorkflowOutput {
             workflow_id,
             run_id,
-            link,
         } = interceptor_output;
 
-        Ok((
-            WorkflowHandle::new(
-                self.clone(),
-                WorkflowExecutionInfo {
-                    namespace,
-                    workflow_id,
-                    run_id: Some(run_id.clone()),
-                    first_execution_run_id: Some(run_id),
-                },
-            ),
-            link,
+        Ok(WorkflowHandle::new(
+            self.clone(),
+            WorkflowExecutionInfo {
+                namespace,
+                workflow_id,
+                run_id: Some(run_id.clone()),
+                first_execution_run_id: Some(run_id),
+            },
         ))
     }
 
@@ -2070,15 +2120,17 @@ where
                         drop(signal_args);
                         let workflow_payloads = data_converter
                             .codec()
-                            .encode(&SerializationContextData::Workflow(WorkflowSerializationContext::new()), workflow_payloads?)
+                            .encode(&context_data, workflow_payloads?)
                             .await?;
                         let signal_payloads = data_converter
                             .codec()
-                            .encode(&SerializationContextData::Workflow(WorkflowSerializationContext::new()), signal_payloads?)
+                            .encode(&context_data, signal_payloads?)
                             .await?;
                         let workflow_id = options.workflow_id.clone();
                         let memo = options.encoded_memo(&data_converter).await?;
                         let user_metadata = options.encoded_user_metadata(&data_converter).await?;
+                        #[cfg(feature = "experimental")]
+                        let options = with_nexus_start_links(&client, options);
                         let mut start_request = build_start_workflow_request(
                             &client,
                             workflow_type,
@@ -2129,17 +2181,20 @@ where
                                 .as_ref()
                                 .map_or("", |workflow_type| workflow_type.name.as_str()),
                         );
-                        store_external_payloads(&mut request, &data_converter, &client.namespace(), Some(target)).await?;
+                        store_external_payloads(&mut request, &data_converter, &context_data, &client.namespace(), Some(target)).await?;
+                        #[cfg(feature = "experimental")]
+                        claim_nexus_request_id(&client, &mut request.request_id)?;
                         let mut request = request.into_request();
                         rpc_options.apply_to(&mut request);
-                        let run_id = WorkflowService::signal_with_start_workflow_execution(
+                        let response = WorkflowService::signal_with_start_workflow_execution(
                             &mut client,
                             request,
                         )
                         .await?
-                        .into_inner()
-                        .run_id;
-                        Ok(StartWorkflowOutput::new(workflow_id, run_id))
+                        .into_inner();
+                        #[cfg(feature = "experimental")]
+                        capture_nexus_response_link(&client, response.signal_link);
+                        Ok(StartWorkflowOutput::new(workflow_id, response.run_id))
                     })
                 }
             }),
@@ -2148,7 +2203,6 @@ where
         let StartWorkflowOutput {
             workflow_id,
             run_id,
-            ..
         } = interceptor_output;
 
         Ok(WorkflowHandle::new(
@@ -2205,11 +2259,10 @@ where
                         let (start_options, update_id, update_header) = options.into_parts();
 
                         let data_converter = client.data_converter().clone();
+                        let context_data =
+                            SerializationContextData::Workflow(WorkflowSerializationContext::new());
                         let (unencoded_workflow_payloads, unencoded_update_payloads) = {
                             let payload_converter = data_converter.payload_converter();
-                            let context_data = SerializationContextData::Workflow(
-                                WorkflowSerializationContext::new(),
-                            );
                             let context =
                                 SerializationContext::new(&context_data, payload_converter);
                             (
@@ -2222,18 +2275,12 @@ where
                         // The codec may do expensive work per call (e.g. remote encryption), so
                         // encode both payload sets concurrently.
                         let (workflow_payloads, update_payloads) = try_join(
-                            data_converter.codec().encode(
-                                &SerializationContextData::Workflow(
-                                    WorkflowSerializationContext::new(),
-                                ),
-                                unencoded_workflow_payloads?,
-                            ),
-                            data_converter.codec().encode(
-                                &SerializationContextData::Workflow(
-                                    WorkflowSerializationContext::new(),
-                                ),
-                                unencoded_update_payloads?,
-                            ),
+                            data_converter
+                                .codec()
+                                .encode(&context_data, unencoded_workflow_payloads?),
+                            data_converter
+                                .codec()
+                                .encode(&context_data, unencoded_update_payloads?),
                         )
                         .await?;
 
@@ -2292,6 +2339,7 @@ where
                         store_external_payloads(
                             &mut request,
                             &data_converter,
+                            &context_data,
                             &client.namespace(),
                             Some(target),
                         )
@@ -2305,8 +2353,12 @@ where
                                     .await
                                     .map_err(WorkflowUpdateWithStartError::from_status)?
                                     .into_inner();
-                            retrieve_external_payloads(&mut response, client.data_converter())
-                                .await?;
+                            retrieve_external_payloads(
+                                &mut response,
+                                &data_converter,
+                                &context_data,
+                            )
+                            .await?;
 
                             let [start_response, update_response]: [_; 2] =
                                 response.responses.try_into().map_err(|_| {
@@ -2431,7 +2483,7 @@ where
 
         let stream = stream::unfold(
             initial_state,
-            move |(next_page_token, mut buffer, mut yielded, exhausted)| {
+            move |(mut next_page_token, mut buffer, mut yielded, mut exhausted)| {
                 let client = client.clone();
                 let namespace = namespace.clone();
                 let query = query.clone();
@@ -2444,101 +2496,103 @@ where
                         return None;
                     }
 
-                    if let Some(exec) = buffer.pop_front() {
-                        yielded += 1;
-                        return Some((Ok(exec), (next_page_token, buffer, yielded, exhausted)));
-                    }
-
-                    if exhausted {
-                        return None;
-                    }
-
-                    let response = interceptors::call_list_workflows_page(
-                        client.client_interceptors(),
-                        ListWorkflowsPageInput {
-                            query,
-                            next_page_token: next_page_token.clone(),
-                            rpc_options,
-                        },
-                        Next::new({
-                            let mut rpc_client = client.clone();
-                            move |input: ListWorkflowsPageInput| -> BoxFuture<
-                                '_,
-                                Result<ListWorkflowsPageOutput, ClientError>,
-                            > {
-                                Box::pin(async move {
-                                    let mut request = ListWorkflowExecutionsRequest {
-                                        namespace,
-                                        page_size: 0,
-                                        next_page_token: input.next_page_token,
-                                        query: input.query,
-                                    }
-                                    .into_request();
-                                    input.rpc_options.apply_to(&mut request);
-                                    let mut response = WorkflowService::list_workflow_executions(
-                                        &mut rpc_client,
-                                        request,
-                                    )
-                                    .await?
-                                    .into_inner();
-                                    retrieve_external_payloads(
-                                        &mut response,
-                                        rpc_client.data_converter(),
-                                    )
-                                    .await?;
-                                    Ok(ListWorkflowsPageOutput::new(
-                                        response.executions,
-                                        response.next_page_token,
-                                    ))
-                                })
-                            }
-                        }),
-                    )
-                    .await;
-
-                    match response {
-                        Ok(mut output) => {
-                            let new_exhausted = output.next_page_token.is_empty();
-                            let new_token = output.next_page_token;
-
-                            let data_converter = client.data_converter().clone();
-                            for execution in &mut output.executions {
-                                if let Some(memo) = execution.memo.as_mut()
-                                    && let Err(err) = decode_payloads(
-                                        memo,
-                                        data_converter.codec(),
-                                        &SerializationContextData::Workflow(
+                    while buffer.is_empty() && !exhausted {
+                        let namespace = namespace.clone();
+                        let response = interceptors::call_list_workflows_page(
+                            client.client_interceptors(),
+                            ListWorkflowsPageInput {
+                                query: query.clone(),
+                                next_page_token: next_page_token.clone(),
+                                rpc_options: rpc_options.clone(),
+                            },
+                            Next::new({
+                                let mut rpc_client = client.clone();
+                                move |input: ListWorkflowsPageInput| -> BoxFuture<
+                                    '_,
+                                    Result<ListWorkflowsPageOutput, ClientError>,
+                                > {
+                                    Box::pin(async move {
+                                        let mut request = ListWorkflowExecutionsRequest {
+                                            namespace,
+                                            page_size: 0,
+                                            next_page_token: input.next_page_token,
+                                            query: input.query,
+                                        }
+                                        .into_request();
+                                        input.rpc_options.apply_to(&mut request);
+                                        let mut response =
+                                            WorkflowService::list_workflow_executions(
+                                                &mut rpc_client,
+                                                request,
+                                            )
+                                            .await?
+                                            .into_inner();
+                                        let context_data = SerializationContextData::Workflow(
                                             WorkflowSerializationContext::new(),
-                                        ),
-                                    )
-                                    .await
-                                {
-                                    return Some((
-                                        Err(ClientError::from(err)),
-                                        (new_token, buffer, yielded, true),
-                                    ));
+                                        );
+                                        retrieve_external_payloads(
+                                            &mut response,
+                                            rpc_client.data_converter(),
+                                            &context_data,
+                                        )
+                                        .await?;
+                                        Ok(ListWorkflowsPageOutput::new(
+                                            response.executions,
+                                            response.next_page_token,
+                                        ))
+                                    })
                                 }
-                            }
-                            buffer = output
-                                .executions
-                                .into_iter()
-                                .map(|raw| {
-                                    WorkflowExecution::new_with_data_converter(
-                                        raw,
-                                        data_converter.clone(),
-                                    )
-                                })
-                                .collect();
+                            }),
+                        )
+                        .await;
 
-                            if let Some(exec) = buffer.pop_front() {
-                                yielded += 1;
-                                Some((Ok(exec), (new_token, buffer, yielded, new_exhausted)))
-                            } else {
-                                None
+                        match response {
+                            Ok(mut output) => {
+                                let new_exhausted = output.next_page_token.is_empty();
+                                let new_token = output.next_page_token;
+
+                                let data_converter = client.data_converter().clone();
+                                for execution in &mut output.executions {
+                                    if let Some(memo) = execution.memo.as_mut()
+                                        && let Err(err) = decode_payloads(
+                                            memo,
+                                            data_converter.codec(),
+                                            &SerializationContextData::Workflow(
+                                                WorkflowSerializationContext::new(),
+                                            ),
+                                        )
+                                        .await
+                                    {
+                                        return Some((
+                                            Err(ClientError::from(err)),
+                                            (new_token, buffer, yielded, true),
+                                        ));
+                                    }
+                                }
+                                buffer = output
+                                    .executions
+                                    .into_iter()
+                                    .map(|raw| {
+                                        WorkflowExecution::new_with_data_converter(
+                                            raw,
+                                            data_converter.clone(),
+                                        )
+                                    })
+                                    .collect();
+
+                                next_page_token = new_token;
+                                exhausted = new_exhausted;
+                            }
+                            Err(e) => {
+                                return Some((Err(e), (next_page_token, buffer, yielded, true)));
                             }
                         }
-                        Err(e) => Some((Err(e), (next_page_token, buffer, yielded, true))),
                     }
+
+                    buffer.pop_front().map(|exec| {
+                        yielded += 1;
+                        (Ok(exec), (next_page_token, buffer, yielded, exhausted))
+                    })
                 }
             },
         );
@@ -2669,7 +2723,7 @@ where
                 .as_ref()
                 .map_or("", |activity_type| activity_type.name.as_str()),
         );
-        store_external_payloads(&mut request, dc, &client.namespace(), Some(target)).await?;
+        store_external_payloads(&mut request, dc, sc, &client.namespace(), Some(target)).await?;
         let resp = client
             .start_activity_execution(request.into_request())
             .await?
@@ -2797,10 +2851,16 @@ where
 mod tests {
     use super::*;
     use crate::callback_based::CallbackBasedGrpcService;
+    #[cfg(feature = "experimental")]
+    use crate::callback_based::GrpcSuccessResponse;
+    #[cfg(feature = "experimental")]
+    use prost::Message;
     use std::{
         sync::atomic::{AtomicUsize, Ordering},
         time::Instant,
     };
+    #[cfg(feature = "experimental")]
+    use temporalio_common::data_converters::RawValue;
     use temporalio_common::search_attributes::SearchAttributeKey;
     use tonic::{Status, metadata::Ascii};
     use url::Url;
@@ -2828,6 +2888,138 @@ mod tests {
             .service_override(service_override)
             .dns_load_balancing(None)
             .build()
+    }
+
+    #[cfg(feature = "experimental")]
+    #[rstest::rstest]
+    #[case::start("StartWorkflowExecution")]
+    #[case::signal_with_start("SignalWithStartWorkflowExecution")]
+    #[tokio::test]
+    async fn nexus_start_claims_the_request_id_for_starts_and_signals(#[case] first_rpc: &str) {
+        let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut options = connection_options_for_system_info_test(CallbackBasedGrpcService {
+            callback: Arc::new({
+                let requests = requests.clone();
+                move |request| {
+                    let (request_id, proto) = match request.rpc.as_str() {
+                        "StartWorkflowExecution" => (
+                            StartWorkflowExecutionRequest::decode(request.proto)
+                                .unwrap()
+                                .request_id,
+                            StartWorkflowExecutionResponse {
+                                run_id: "run".to_owned(),
+                                ..Default::default()
+                            }
+                            .encode_to_vec(),
+                        ),
+                        "SignalWithStartWorkflowExecution" => (
+                            SignalWithStartWorkflowExecutionRequest::decode(request.proto)
+                                .unwrap()
+                                .request_id,
+                            SignalWithStartWorkflowExecutionResponse {
+                                run_id: "run".to_owned(),
+                                ..Default::default()
+                            }
+                            .encode_to_vec(),
+                        ),
+                        "SignalWorkflowExecution" => (
+                            SignalWorkflowExecutionRequest::decode(request.proto)
+                                .unwrap()
+                                .request_id,
+                            SignalWorkflowExecutionResponse::default().encode_to_vec(),
+                        ),
+                        rpc => panic!("unexpected RPC: {rpc}"),
+                    };
+                    requests.lock().push((request.rpc, request_id));
+                    Box::pin(async move {
+                        Ok(GrpcSuccessResponse {
+                            headers: Default::default(),
+                            proto,
+                        })
+                    })
+                }
+            }),
+        });
+        options.skip_get_system_info = true;
+        let client = Client::new(
+            Connection::connect(options).await.unwrap(),
+            ClientOptions::new("test").build(),
+        )
+        .unwrap();
+
+        __internal::scope_nexus_links(
+            client,
+            "nexus-request".to_owned(),
+            Vec::new(),
+            Arc::default(),
+            |client| async move {
+                let start = |options| {
+                    client.start_workflow(
+                        UntypedWorkflow::new("workflow"),
+                        RawValue::empty(),
+                        options,
+                    )
+                };
+                let signal_with_start = |options| {
+                    client.signal_with_start_workflow(
+                        UntypedWorkflow::new("workflow"),
+                        RawValue::empty(),
+                        UntypedSignal::new("signal"),
+                        RawValue::empty(),
+                        options,
+                    )
+                };
+                let opts = || WorkflowStartOptions::new("queue", "workflow-id").build();
+                if first_rpc == "StartWorkflowExecution" {
+                    start(opts()).await.unwrap();
+                } else {
+                    signal_with_start(opts()).await.unwrap();
+                }
+                assert!(matches!(
+                    start(opts()).await,
+                    Err(WorkflowStartError::NexusRequestIdAlreadyUsed(_))
+                ));
+                assert!(matches!(
+                    signal_with_start(opts()).await,
+                    Err(WorkflowStartError::NexusRequestIdAlreadyUsed(_))
+                ));
+                let handle = client
+                    .clone()
+                    .get_workflow_handle::<UntypedWorkflow>("workflow-id");
+                assert!(matches!(
+                    handle
+                        .signal(
+                            UntypedSignal::new("signal"),
+                            RawValue::empty(),
+                            Default::default()
+                        )
+                        .await,
+                    Err(WorkflowInteractionError::NexusRequestIdAlreadyUsed(_))
+                ));
+                handle
+                    .signal(
+                        UntypedSignal::new("signal"),
+                        RawValue::empty(),
+                        WorkflowSignalOptions::builder()
+                            .request_id("explicit-signal".to_owned())
+                            .build(),
+                    )
+                    .await
+                    .unwrap();
+            },
+        )
+        .await;
+        assert_eq!(
+            requests
+                .lock()
+                .iter()
+                .map(|(rpc, id)| (rpc.as_str(), id.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (first_rpc, "nexus-request"),
+                ("SignalWorkflowExecution", "explicit-signal"),
+            ]
+        );
     }
 
     #[test]
@@ -4899,6 +5091,7 @@ mod tests {
             call_count: Arc<AtomicUsize>,
             // Returns this many workflows per page
             page_size: usize,
+            empty_first_page: bool,
             // Total workflows available
             total_workflows: usize,
             data_converter: DataConverter,
@@ -4948,8 +5141,22 @@ mod tests {
                 '_,
                 Result<Response<ListWorkflowExecutionsResponse>, tonic::Status>,
             > {
-                self.call_count.fetch_add(1, Ordering::SeqCst);
+                let call = self.call_count.fetch_add(1, Ordering::SeqCst);
                 let req = request.into_inner();
+
+                if self.empty_first_page {
+                    if call == 0 {
+                        assert!(req.next_page_token.is_empty());
+                        return async {
+                            Ok(Response::new(ListWorkflowExecutionsResponse {
+                                executions: vec![],
+                                next_page_token: b"0".to_vec(),
+                            }))
+                        }
+                        .boxed();
+                    }
+                    assert_eq!(req.next_page_token, b"0");
+                }
 
                 // Determine offset from page token
                 let offset: usize = if req.next_page_token.is_empty() {
@@ -5005,6 +5212,7 @@ mod tests {
             let client = MockListWorkflowsClient {
                 call_count: call_count.clone(),
                 page_size: 3,
+                empty_first_page: false,
                 total_workflows: 10,
                 data_converter: DataConverter::default(),
                 memo_payload: None,
@@ -5028,11 +5236,33 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn list_workflows_continues_after_empty_page() {
+            let call_count = Arc::new(AtomicUsize::new(0));
+            let client = MockListWorkflowsClient {
+                call_count: call_count.clone(),
+                page_size: 2,
+                empty_first_page: true,
+                total_workflows: 2,
+                data_converter: DataConverter::default(),
+                memo_payload: None,
+                interceptors: Vec::new(),
+            };
+
+            let opts = WorkflowListOptions::builder().limit(1).build();
+            let mut stream = client.list_workflows("", opts);
+
+            assert_eq!(stream.next().await.unwrap().unwrap().id(), "wf-0");
+            assert!(stream.next().await.is_none());
+            assert_eq!(call_count.load(Ordering::SeqCst), 2);
+        }
+
+        #[tokio::test]
         async fn list_workflows_respects_limit() {
             let call_count = Arc::new(AtomicUsize::new(0));
             let client = MockListWorkflowsClient {
                 call_count: call_count.clone(),
                 page_size: 3,
+                empty_first_page: false,
                 total_workflows: 10,
                 data_converter: DataConverter::default(),
                 memo_payload: None,
@@ -5058,6 +5288,7 @@ mod tests {
             let client = MockListWorkflowsClient {
                 call_count: call_count.clone(),
                 page_size: 10,
+                empty_first_page: false,
                 total_workflows: 100,
                 data_converter: DataConverter::default(),
                 memo_payload: None,
@@ -5079,6 +5310,7 @@ mod tests {
             let client = MockListWorkflowsClient {
                 call_count: call_count.clone(),
                 page_size: 10,
+                empty_first_page: false,
                 total_workflows: 0,
                 data_converter: DataConverter::default(),
                 memo_payload: None,
@@ -5109,6 +5341,7 @@ mod tests {
             let client = MockListWorkflowsClient {
                 call_count: Arc::new(AtomicUsize::new(0)),
                 page_size: 1,
+                empty_first_page: false,
                 total_workflows: 1,
                 data_converter,
                 memo_payload: Some(memo_payload),
@@ -5133,6 +5366,7 @@ mod tests {
             let client = MockListWorkflowsClient {
                 call_count: Arc::new(AtomicUsize::new(0)),
                 page_size: 1,
+                empty_first_page: false,
                 total_workflows: 1,
                 data_converter: DataConverter::new(
                     PayloadConverter::default(),

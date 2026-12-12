@@ -314,6 +314,8 @@ impl TryFrom<activity_execution_result::Status> for LocalActivityExecutionResult
 #[derive(Debug, Clone)]
 #[cfg_attr(test, derive(Default))]
 pub(crate) struct ValidScheduleLA {
+    pub(crate) local_activity_origin:
+        Option<temporalio_common::protos::coresdk::common::LocalActivityOrigin>,
     pub(crate) seq: u32,
     pub(crate) activity_id: String,
     pub(crate) activity_type: String,
@@ -425,6 +427,7 @@ impl ValidScheduleLA {
         let cancellation_type = ActivityCancellationType::try_from(v.cancellation_type)
             .unwrap_or(ActivityCancellationType::WaitCancellationCompleted);
         Ok(ValidScheduleLA {
+            local_activity_origin: v.local_activity_origin,
             seq: v.seq,
             activity_id: v.activity_id,
             activity_type: v.activity_type,

@@ -8,7 +8,7 @@ use prost::Message;
 use std::{
     collections::{HashMap, HashSet},
     num::NonZero,
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 use temporalio_common::protos::{
@@ -548,13 +548,41 @@ pub struct ResourceBasedTunerOptions {
     pub target_cpu_usage: f64,
 }
 
-#[derive(Clone)]
 pub struct Worker {
     // Clones of this must be dropped before waking lang: finalize_shutdown() takes sole ownership
     // via Arc::try_unwrap, which fails if this clone is still alive when the woken thread calls it.
     // (notify-after-release)
-    worker: Option<Arc<temporalio_sdk_core::Worker>>,
+    // Lang may still call in after finalize_shutdown takes this, e.g. when a local activity that
+    // Core stopped tracking on eviction finishes late. Every extern fn here is non-unwinding, so
+    // such a call must fail softly rather than panic and abort the whole process.
+    worker: Mutex<Option<Arc<temporalio_sdk_core::Worker>>>,
     runtime: Runtime,
+}
+
+impl Worker {
+    fn new(worker: temporalio_sdk_core::Worker, runtime: Runtime) -> Self {
+        Self {
+            worker: Mutex::new(Some(Arc::new(worker))),
+            runtime,
+        }
+    }
+
+    fn lock_core_worker(&self) -> MutexGuard<'_, Option<Arc<temporalio_sdk_core::Worker>>> {
+        // A poisoned lock only means a panic elsewhere; the Option itself is never left torn.
+        self.worker.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn core_worker(&self) -> Option<Arc<temporalio_sdk_core::Worker>> {
+        self.lock_core_worker().clone()
+    }
+
+    fn finalized_error(&self) -> *const ByteArray {
+        self.runtime
+            .clone()
+            .alloc_utf8("Worker has already been finalized")
+            .into_raw()
+            .cast_const()
+    }
 }
 
 /// Only runtime or fail will be non-null. Whichever is must be freed when done.
@@ -627,10 +655,7 @@ pub extern "C" fn temporal_core_worker_new(
                         .cast_const(),
                 ),
                 Ok(worker) => (
-                    Box::into_raw(Box::new(Worker {
-                        worker: Some(Arc::new(worker)),
-                        runtime: connection.runtime.clone(),
-                    })),
+                    Box::into_raw(Box::new(Worker::new(worker, connection.runtime.clone()))),
                     std::ptr::null(),
                 ),
             }
@@ -661,7 +686,12 @@ pub extern "C" fn temporal_core_worker_validate(
 ) {
     let worker = unsafe { &*worker };
     let user_data = UserDataHandle(user_data);
-    let core_worker = worker.worker.as_ref().unwrap().clone();
+    let Some(core_worker) = worker.core_worker() else {
+        unsafe {
+            callback(user_data.into(), worker.finalized_error());
+        }
+        return;
+    };
     worker.runtime.core.tokio_handle().spawn(async move {
         let fail = match core_worker.validate().await {
             Ok(_) => std::ptr::null(),
@@ -686,7 +716,9 @@ pub extern "C" fn temporal_core_worker_replace_client(
 ) -> *const ByteArray {
     let worker = unsafe { &*worker };
     enter_sync!(worker.runtime);
-    let core_worker = worker.worker.as_ref().expect("missing worker").clone();
+    let Some(core_worker) = worker.core_worker() else {
+        return worker.finalized_error();
+    };
     let client = unsafe { &*new_connection };
 
     match core_worker.replace_client(client.core.clone()) {
@@ -716,7 +748,12 @@ pub extern "C" fn temporal_core_worker_poll_workflow_activation(
 ) {
     let worker = unsafe { &*worker };
     let user_data = UserDataHandle(user_data);
-    let core_worker = worker.worker.as_ref().unwrap().clone();
+    let Some(core_worker) = worker.core_worker() else {
+        unsafe {
+            callback(user_data.into(), std::ptr::null(), std::ptr::null());
+        }
+        return;
+    };
     worker.runtime.core.tokio_handle().spawn(async move {
         let (success, fail) = match core_worker.poll_workflow_activation().await {
             Ok(act) => (
@@ -751,7 +788,12 @@ pub extern "C" fn temporal_core_worker_poll_activity_task(
 ) {
     let worker = unsafe { &*worker };
     let user_data = UserDataHandle(user_data);
-    let core_worker = worker.worker.as_ref().unwrap().clone();
+    let Some(core_worker) = worker.core_worker() else {
+        unsafe {
+            callback(user_data.into(), std::ptr::null(), std::ptr::null());
+        }
+        return;
+    };
     worker.runtime.core.tokio_handle().spawn(async move {
         let (success, fail) = match core_worker.poll_activity_task().await {
             Ok(act) => (
@@ -786,7 +828,12 @@ pub extern "C" fn temporal_core_worker_poll_nexus_task(
 ) {
     let worker = unsafe { &*worker };
     let user_data = UserDataHandle(user_data);
-    let core_worker = worker.worker.as_ref().unwrap().clone();
+    let Some(core_worker) = worker.core_worker() else {
+        unsafe {
+            callback(user_data.into(), std::ptr::null(), std::ptr::null());
+        }
+        return;
+    };
     worker.runtime.core.tokio_handle().spawn(async move {
         let (success, fail) = match core_worker.poll_nexus_task().await {
             Ok(task) => (
@@ -844,7 +891,12 @@ pub extern "C" fn temporal_core_worker_complete_workflow_activation(
         }
     };
     let user_data = UserDataHandle(user_data);
-    let core_worker = worker.worker.as_ref().unwrap().clone();
+    let Some(core_worker) = worker.core_worker() else {
+        unsafe {
+            callback(user_data.into(), worker.finalized_error());
+        }
+        return;
+    };
     worker.runtime.core.tokio_handle().spawn(async move {
         let fail = match core_worker.complete_workflow_activation(completion).await {
             Ok(_) => std::ptr::null(),
@@ -887,7 +939,12 @@ pub extern "C" fn temporal_core_worker_complete_activity_task(
         }
     };
     let user_data = UserDataHandle(user_data);
-    let core_worker = worker.worker.as_ref().unwrap().clone();
+    let Some(core_worker) = worker.core_worker() else {
+        unsafe {
+            callback(user_data.into(), worker.finalized_error());
+        }
+        return;
+    };
     worker.runtime.core.tokio_handle().spawn(async move {
         let fail = match core_worker.complete_activity_task(completion).await {
             Ok(_) => std::ptr::null(),
@@ -930,7 +987,12 @@ pub extern "C" fn temporal_core_worker_complete_nexus_task(
         }
     };
     let user_data = UserDataHandle(user_data);
-    let core_worker = worker.worker.as_ref().unwrap().clone();
+    let Some(core_worker) = worker.core_worker() else {
+        unsafe {
+            callback(user_data.into(), worker.finalized_error());
+        }
+        return;
+    };
     worker.runtime.core.tokio_handle().spawn(async move {
         let fail = match core_worker.complete_nexus_task(completion).await {
             Ok(_) => std::ptr::null(),
@@ -957,14 +1019,13 @@ pub extern "C" fn temporal_core_worker_record_activity_heartbeat(
     let worker = unsafe { &*worker };
     enter_sync!(worker.runtime);
     match ActivityHeartbeat::decode(heartbeat.to_slice()) {
-        Ok(heartbeat) => {
-            worker
-                .worker
-                .as_ref()
-                .unwrap()
-                .record_activity_heartbeat(heartbeat);
-            std::ptr::null()
-        }
+        Ok(heartbeat) => match worker.core_worker() {
+            Some(core_worker) => {
+                core_worker.record_activity_heartbeat(heartbeat);
+                std::ptr::null()
+            }
+            None => worker.finalized_error(),
+        },
         Err(err) => worker
             .runtime
             .clone()
@@ -980,18 +1041,18 @@ pub extern "C" fn temporal_core_worker_request_workflow_eviction(
 ) {
     let worker = unsafe { &*worker };
     enter_sync!(worker.runtime);
-    worker
-        .worker
-        .as_ref()
-        .unwrap()
-        .request_workflow_eviction(run_id.to_str());
+    if let Some(core_worker) = worker.core_worker() {
+        core_worker.request_workflow_eviction(run_id.to_str());
+    }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn temporal_core_worker_initiate_shutdown(worker: *mut Worker) {
     let worker = unsafe { &*worker };
     enter_sync!(worker.runtime);
-    worker.worker.as_ref().unwrap().initiate_shutdown();
+    if let Some(core_worker) = worker.core_worker() {
+        core_worker.initiate_shutdown();
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1000,28 +1061,40 @@ pub extern "C" fn temporal_core_worker_finalize_shutdown(
     user_data: *mut libc::c_void,
     callback: WorkerCallback,
 ) {
-    let worker = unsafe { &mut *worker };
+    let worker = unsafe { &*worker };
     let user_data = UserDataHandle(user_data);
     worker.runtime.core.tokio_handle().spawn(async move {
-        // Take the worker out of the option and leave None. This should be the
-        // only reference remaining to the worker so try_unwrap will work.
-        let core_worker = match Arc::try_unwrap(worker.worker.take().unwrap()) {
-            Ok(core_worker) => core_worker,
-            Err(arc) => {
+        // This should be the only reference remaining to the worker so try_unwrap will work.
+        let core_worker = {
+            let mut guard = worker.lock_core_worker();
+            let Some(arc) = guard.take() else {
+                drop(guard);
                 unsafe {
-                    callback(
-                        user_data.into(),
-                        worker
-                            .runtime
-                            .clone()
-                            .alloc_utf8(&format!(
-                                "Cannot finalize, expected 1 reference, got {}",
-                                Arc::strong_count(&arc)
-                            ))
-                            .into_raw(),
-                    );
+                    callback(user_data.into(), worker.finalized_error());
                 }
                 return;
+            };
+            match Arc::try_unwrap(arc) {
+                Ok(core_worker) => core_worker,
+                Err(arc) => {
+                    let refs = Arc::strong_count(&arc);
+                    // Put it back so lang calls still in flight keep reaching a live worker.
+                    *guard = Some(arc);
+                    drop(guard);
+                    unsafe {
+                        callback(
+                            user_data.into(),
+                            worker
+                                .runtime
+                                .clone()
+                                .alloc_utf8(&format!(
+                                    "Cannot finalize, expected 1 reference, got {refs}"
+                                ))
+                                .into_raw(),
+                        );
+                    }
+                    return;
+                }
             }
         };
         core_worker.finalize_shutdown().await;
@@ -1064,10 +1137,7 @@ pub extern "C" fn temporal_core_worker_replayer_new(
                         .cast_const(),
                 ),
                 Ok(worker) => (
-                    Box::into_raw(Box::new(Worker {
-                        worker: Some(Arc::new(worker)),
-                        runtime: runtime.clone(),
-                    })),
+                    Box::into_raw(Box::new(Worker::new(worker, runtime.clone()))),
                     Box::into_raw(Box::new(WorkerReplayPusher { tx })),
                     std::ptr::null(),
                 ),
@@ -1568,5 +1638,197 @@ mod tests {
             None,
             "default_versioning_behavior should be None after converting from i32 value 0"
         );
+    }
+
+    struct CallbackWaiter {
+        runtime: *mut Runtime,
+        tx: std::sync::mpsc::Sender<CallbackOutcome>,
+    }
+
+    #[derive(Debug)]
+    struct CallbackOutcome {
+        success: bool,
+        fail: Option<String>,
+    }
+
+    fn take_byte_array_string(runtime: *mut Runtime, bytes: *const ByteArray) -> Option<String> {
+        if bytes.is_null() {
+            return None;
+        }
+        let s = unsafe {
+            String::from_utf8_lossy(std::slice::from_raw_parts((*bytes).data, (*bytes).size))
+                .into_owned()
+        };
+        crate::runtime::temporal_core_byte_array_free(runtime, bytes);
+        Some(s)
+    }
+
+    unsafe extern "C" fn worker_callback(user_data: *mut libc::c_void, fail: *const ByteArray) {
+        let waiter = unsafe { Box::from_raw(user_data as *mut CallbackWaiter) };
+        let fail = take_byte_array_string(waiter.runtime, fail);
+        let _ = waiter.tx.send(CallbackOutcome {
+            success: false,
+            fail,
+        });
+    }
+
+    unsafe extern "C" fn poll_callback(
+        user_data: *mut libc::c_void,
+        success: *const ByteArray,
+        fail: *const ByteArray,
+    ) {
+        let waiter = unsafe { Box::from_raw(user_data as *mut CallbackWaiter) };
+        let success = take_byte_array_string(waiter.runtime, success).is_some();
+        let fail = take_byte_array_string(waiter.runtime, fail);
+        let _ = waiter.tx.send(CallbackOutcome { success, fail });
+    }
+
+    fn call_and_wait(
+        runtime: *mut Runtime,
+        call: impl FnOnce(*mut libc::c_void),
+    ) -> CallbackOutcome {
+        let (tx, rx) = std::sync::mpsc::channel();
+        call(Box::into_raw(Box::new(CallbackWaiter { runtime, tx })) as *mut libc::c_void);
+        rx.recv_timeout(Duration::from_secs(30))
+            .expect("callback was not invoked")
+    }
+
+    fn finalize(runtime: *mut Runtime, worker: *mut Worker) -> Option<String> {
+        call_and_wait(runtime, |ud| {
+            temporal_core_worker_finalize_shutdown(worker, ud, worker_callback)
+        })
+        .fail
+    }
+
+    fn poll_activity(runtime: *mut Runtime, worker: *mut Worker) -> CallbackOutcome {
+        call_and_wait(runtime, |ud| {
+            temporal_core_worker_poll_activity_task(worker, ud, poll_callback)
+        })
+    }
+
+    fn poll_workflow(runtime: *mut Runtime, worker: *mut Worker) -> CallbackOutcome {
+        call_and_wait(runtime, |ud| {
+            temporal_core_worker_poll_workflow_activation(worker, ud, poll_callback)
+        })
+    }
+
+    // Lang can legitimately call into a worker after finalizing it (e.g. a local activity that
+    // Core stopped tracking on eviction completes late). These calls are non-unwinding extern fns,
+    // so any panic there aborts the host process instead of surfacing as an error.
+    #[test]
+    fn worker_calls_after_finalize_fail_instead_of_aborting() {
+        // Frees through the FFI on drop so a failed assertion doesn't leak the runtime (and its
+        // tokio threads) for the rest of the test binary. Declaration order makes the worker drop
+        // before the runtime it was created from.
+        struct FreeOnDrop<T>(*mut T, extern "C" fn(*mut T));
+        impl<T> Drop for FreeOnDrop<T> {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    (self.1)(self.0);
+                }
+            }
+        }
+
+        let crate::runtime::RuntimeOrFail { runtime, fail } =
+            crate::runtime::temporal_core_runtime_new(&crate::runtime::RuntimeOptions {
+                telemetry: std::ptr::null(),
+                worker_heartbeat_interval_millis: 0,
+                runtime_info: crate::runtime::RuntimeInfoArray {
+                    data: std::ptr::null(),
+                    size: 0,
+                },
+                disable_environment_info: false,
+            });
+        let _runtime_guard = FreeOnDrop(runtime, crate::runtime::temporal_core_runtime_free);
+        assert_eq!(take_byte_array_string(runtime, fail), None);
+
+        let mut opts = base_worker_options(
+            "default",
+            "finalize-test-queue",
+            WorkerVersioningStrategy::None(WorkerVersioningNone {
+                build_id: "test".into(),
+            }),
+        );
+        opts.task_types.enable_remote_activities = false;
+        opts.task_types.enable_local_activities = false;
+        let WorkerReplayerOrFail {
+            worker,
+            worker_replay_pusher,
+            fail,
+        } = temporal_core_worker_replayer_new(runtime, &opts);
+        let _worker_guard = FreeOnDrop(worker, temporal_core_worker_free);
+        let pusher_guard = FreeOnDrop(
+            worker_replay_pusher,
+            temporal_core_worker_replay_pusher_free,
+        );
+        assert_eq!(take_byte_array_string(runtime, fail), None);
+
+        // Closing the history stream lets the replayer's workflow poll reach shutdown, which
+        // finalize requires before it can complete.
+        drop(pusher_guard);
+        temporal_core_worker_initiate_shutdown(worker);
+        let shutdown_poll = poll_workflow(runtime, worker);
+        assert!(!shutdown_poll.success && shutdown_poll.fail.is_none());
+
+        // A reference still held elsewhere must fail finalize without leaving the worker gone.
+        let extra_ref = unsafe { &*worker }.core_worker().expect("worker present");
+        let fail = finalize(runtime, worker).expect("finalize should fail with an extra ref");
+        assert!(fail.contains("expected 1 reference"), "{fail}");
+        assert!(unsafe { &*worker }.core_worker().is_some());
+        drop(extra_ref);
+
+        assert_eq!(finalize(runtime, worker), None);
+        assert!(unsafe { &*worker }.core_worker().is_none());
+
+        let completion = ActivityTaskCompletion {
+            task_token: b"late-task-token".to_vec(),
+            result: None,
+        }
+        .encode_to_vec();
+        let outcome = call_and_wait(runtime, |ud| {
+            temporal_core_worker_complete_activity_task(
+                worker,
+                (&completion).into(),
+                ud,
+                worker_callback,
+            )
+        });
+        assert!(
+            outcome
+                .fail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("already been finalized"),
+            "{outcome:?}"
+        );
+
+        let heartbeat = ActivityHeartbeat {
+            task_token: b"late-task-token".to_vec(),
+            details: vec![],
+        }
+        .encode_to_vec();
+        let fail = take_byte_array_string(
+            runtime,
+            temporal_core_worker_record_activity_heartbeat(worker, (&heartbeat).into()),
+        );
+        assert!(
+            fail.as_deref()
+                .unwrap_or_default()
+                .contains("already been finalized"),
+            "{fail:?}"
+        );
+
+        for outcome in [
+            poll_activity(runtime, worker),
+            poll_workflow(runtime, worker),
+        ] {
+            assert!(!outcome.success && outcome.fail.is_none(), "{outcome:?}");
+        }
+
+        temporal_core_worker_request_workflow_eviction(worker, "some-run".into());
+        temporal_core_worker_initiate_shutdown(worker);
+
+        let fail = finalize(runtime, worker).expect("second finalize should fail");
+        assert!(fail.contains("already been finalized"), "{fail}");
     }
 }

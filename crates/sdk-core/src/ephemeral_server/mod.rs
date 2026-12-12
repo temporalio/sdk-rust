@@ -509,8 +509,6 @@ impl EphemeralExe {
                     }
                     EphemeralExeVersion::Fixed(version) => version,
                 };
-                // The download client resolves its rustls provider from the process default.
-                temporalio_common::telemetry::ensure_default_crypto_provider();
                 let client = reqwest::Client::new();
                 let request = client
                     .get(format!(
@@ -1298,7 +1296,6 @@ mod tests {
     }
 
     fn download_client() -> reqwest::Client {
-        temporalio_common::telemetry::ensure_default_crypto_provider();
         reqwest::Client::new()
     }
 

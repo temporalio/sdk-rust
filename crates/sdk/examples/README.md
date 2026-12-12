@@ -1,6 +1,6 @@
 # Temporal Rust SDK Examples
 
-These examples demonstrate common Temporal patterns using the Rust SDK. Each example is a self-contained directory with its own README, workflow definitions, a worker, and a starter.
+These examples demonstrate common Temporal patterns using the Rust SDK. Each example has its own README with setup and run instructions.
 
 ## Prerequisites
 
@@ -15,7 +15,7 @@ Override with `TEMPORAL_SERVICE_ADDRESS` and `TEMPORAL_NAMESPACE` environment va
 
 ## Running an Example
 
-From the `crates/sdk/` directory, each example has a worker and a starter. Run the worker first, then the starter in a separate terminal:
+Most examples have a worker and a starter. From the `crates/sdk/` directory, run the worker first, then the starter in a separate terminal:
 
 ```bash
 # Terminal 1: start the worker
@@ -30,6 +30,8 @@ See each example's README for details and expected output.
 ## Examples
 
 - [Hello World](hello_world/) — Basic workflow that calls a single activity
+- [Hello Nexus](hello_nexus/) — Call synchronous and workflow-backed Nexus operations across namespaces
+- [Standalone Nexus Operations](standalone_nexus/) — Run Nexus operations directly from a client, then list and count them
 - [Activity Heartbeating](activity_heartbeating/) — Long-running activity with heartbeating and resume-on-retry
 - [Activity Inbound Interceptor](activity_interceptor/) — Wrapping inbound activity execution and inspecting typed inputs/outputs
 - [Standalone Activities](standalone_activities/) — Activities started directly from a client, without a workflow
@@ -46,5 +48,5 @@ See each example's README for details and expected output.
 - [Cancellation](cancellation/) — Workflow and activity cancellation with cleanup
 - [Encryption](encryption/) — Custom `PayloadCodec` for payload encryption
 - [Schedules](schedules/) — Creating and managing scheduled workflows
-- [External Storage](../../aws-s3driver/examples/external_storage/) — Offloading large payloads to S3 with a compression codec and a mock S3 server
+- [External Storage](../../../contrib/aws-s3driver/examples/external_storage/) — Offloading large payloads to S3 with a compression codec and a mock S3 server
 - [WASM Workflows](wasm_workflows/) — Component workflow used by WASM workflow integration tests

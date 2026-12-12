@@ -4,6 +4,7 @@ package coresdk.external_data;
 option ruby_package = "Temporalio::Internal::Bridge::Api::ExternalData";
 
 import "google/protobuf/duration.proto";
+import "temporal/sdk/core/common/common.proto";
 import "google/protobuf/timestamp.proto";
 
 // This file defines data that Core might write externally. The first motivating case being
@@ -32,6 +33,13 @@ message LocalActivityMarkerData {
   // Replay must deliver resolutions in the same activations because workflow code can branch on
   // which handles are ready. Absent in markers written by Core versions that predate this field.
   optional uint64 activation_index = 8;
+  // Replay of a backoff must give the retry its original scheduling identity.
+  coresdk.common.LocalActivityOrigin local_activity_origin = 9;
+  // The position of this resolution among the Stream results and Local Activity resolutions of
+  // its activation, counted from 0. A replay delivers the resolution at this position.
+  // In a Workflow Task without any Stream marker, a replay ignores it and queues the resolutions
+  // in marker order.
+  optional uint32 activation_sub_index = 10;
 }
 
 message PatchedMarkerData {

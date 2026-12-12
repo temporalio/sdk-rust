@@ -17,9 +17,9 @@ use opentelemetry::{
     self, Key, KeyValue,
     metrics::{Meter, MeterProvider as MeterProviderT},
 };
-#[cfg(any(feature = "tls-ring", feature = "tls-aws-lc"))]
-use opentelemetry_otlp::tonic_types::transport::ClientTlsConfig;
-use opentelemetry_otlp::{WithExportConfig, WithHttpConfig, WithTonicConfig};
+use opentelemetry_otlp::{
+    WithExportConfig, WithHttpConfig, WithTonicConfig, tonic_types::transport::ClientTlsConfig,
+};
 use opentelemetry_sdk::{
     Resource,
     error::OTelSdkResult,
@@ -162,8 +162,6 @@ pub(super) fn augment_meter_provider_with_defaults(
 pub fn build_otlp_metric_exporter(
     opts: OtelCollectorOptions,
 ) -> Result<CoreOtelMeter, anyhow::Error> {
-    // The HTTP exporter's reqwest client resolves its rustls provider from the process default.
-    super::ensure_default_crypto_provider();
     let exporter = match opts.protocol {
         OtlpProtocol::Grpc => {
             let exporter = opentelemetry_otlp::MetricExporter::builder()
@@ -173,7 +171,6 @@ pub fn build_otlp_metric_exporter(
                 Some(timeout) => exporter.with_timeout(timeout),
                 None => exporter,
             };
-            #[cfg(any(feature = "tls-ring", feature = "tls-aws-lc"))]
             let exporter = if opts.url.scheme() == "https" || opts.url.scheme() == "grpcs" {
                 exporter.with_tls_config(ClientTlsConfig::new().with_native_roots())
             } else {

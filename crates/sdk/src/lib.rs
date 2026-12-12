@@ -423,13 +423,13 @@ impl<S: worker_options_builder::State> WorkerOptionsBuilder<S> {
         Ok(self)
     }
 
-    /// Observe experimental Nexus handler requests and outcomes.
+    /// Intercept experimental Nexus start and cancel requests.
     #[cfg(feature = "experimental")]
-    pub fn nexus_handler_interceptor(
+    pub fn nexus_operation_inbound_interceptor<I: nexus::NexusOperationInboundInterceptor>(
         mut self,
-        interceptor: Arc<dyn nexus::NexusHandlerInterceptor>,
+        interceptor: I,
     ) -> Self {
-        self.nexus_services.interceptor(interceptor);
+        self.nexus_services.interceptor(Arc::new(interceptor));
         self
     }
 
@@ -612,13 +612,13 @@ impl WorkerOptions {
         self.nexus_services.register(handler)
     }
 
-    /// Observe experimental Nexus handler requests and outcomes.
+    /// Intercept experimental Nexus start and cancel requests.
     #[cfg(feature = "experimental")]
-    pub fn nexus_handler_interceptor(
+    pub fn nexus_operation_inbound_interceptor<I: nexus::NexusOperationInboundInterceptor>(
         &mut self,
-        interceptor: Arc<dyn nexus::NexusHandlerInterceptor>,
+        interceptor: I,
     ) -> &mut Self {
-        self.nexus_services.interceptor(interceptor);
+        self.nexus_services.interceptor(Arc::new(interceptor));
         self
     }
 
@@ -852,6 +852,7 @@ impl WorkerOptions {
             .plugins(plugin_info)
             .storage_drivers(storage_drivers)
             .disable_payload_error_limit(disable_payload_error_limit)
+            .nonsticky_to_sticky_poll_ratio(self.nonsticky_to_sticky_poll_ratio)
             .build()
     }
 }
@@ -1063,26 +1064,30 @@ async fn encode_workflow_completion(
 ) {
     let run_id = completion.run_id.clone();
     let mut uploads = Vec::new();
+    let context = SerializationContextData::Workflow(WorkflowSerializationContext::new());
     let encoded = async {
-        encode_payloads(
-            completion,
-            data_converter.codec(),
-            &SerializationContextData::Workflow(WorkflowSerializationContext::new()),
-        )
-        .await?;
+        encode_payloads(completion, data_converter.codec(), &context).await?;
         match &mut completion.status {
             Some(workflow_activation_completion::Status::Successful(success)) => {
                 for command in &mut success.commands {
                     let target = run.and_then(|run| run.for_command(command));
                     uploads.push(
-                        store_external_payloads(command, data_converter, namespace, target).await?,
+                        store_external_payloads(
+                            command,
+                            data_converter,
+                            &context,
+                            namespace,
+                            target,
+                        )
+                        .await?,
                     );
                 }
             }
             Some(workflow_activation_completion::Status::Failed(failed)) => {
                 let target = run.map(RunStoreTargets::current);
                 uploads.push(
-                    store_external_payloads(failed, data_converter, namespace, target).await?,
+                    store_external_payloads(failed, data_converter, &context, namespace, target)
+                        .await?,
                 );
             }
             None => {}
@@ -1144,14 +1149,10 @@ async fn encode_activity_completion(
     namespace: &str,
     target: Option<StoreTarget>,
 ) {
+    let context = SerializationContextData::Activity(ActivitySerializationContext::new());
     let encoded = async {
-        encode_payloads(
-            completion,
-            data_converter.codec(),
-            &SerializationContextData::Activity(ActivitySerializationContext::new()),
-        )
-        .await?;
-        store_external_payloads(completion, data_converter, namespace, target).await?;
+        encode_payloads(completion, data_converter.codec(), &context).await?;
+        store_external_payloads(completion, data_converter, &context, namespace, target).await?;
         Ok::<_, PayloadConversionError>(())
     }
     .await;
@@ -1487,16 +1488,20 @@ impl Worker {
                                     })?,
                                 };
                             let mut download = None;
+                            let context = SerializationContextData::Workflow(
+                                WorkflowSerializationContext::new(),
+                            );
                             let decoded = async {
                                 download = retrieve_external_payloads(
                                     &mut activation,
                                     &common.data_converter,
+                                    &context,
                                 )
                                 .await?;
                                 decode_payloads(
                                     &mut activation,
                                     common.data_converter.codec(),
-                                    &SerializationContextData::Workflow(WorkflowSerializationContext::new()),
+                                    &context,
                                 )
                                 .await?;
                                 Ok::<_, PayloadConversionError>(())
@@ -1610,17 +1615,17 @@ impl Worker {
                             }
                             _ => None,
                         };
+                        let context =
+                            SerializationContextData::Activity(ActivitySerializationContext::new());
                         let decoded = async {
-                            retrieve_external_payloads(&mut activity, &common.data_converter)
-                                .await?;
-                            decode_payloads(
+                            retrieve_external_payloads(
                                 &mut activity,
-                                common.data_converter.codec(),
-                                &SerializationContextData::Activity(
-                                    ActivitySerializationContext::new(),
-                                ),
+                                &common.data_converter,
+                                &context,
                             )
                             .await?;
+                            decode_payloads(&mut activity, common.data_converter.codec(), &context)
+                                .await?;
                             Ok::<_, PayloadConversionError>(())
                         }
                         .await;
@@ -2707,6 +2712,17 @@ mod tests {
             .to_core_options("ns".into(), String::new(), &DataConverter::default())
             .unwrap();
         assert_eq!(config.max_eager_activity_reservations_per_workflow_task, 7);
+    }
+
+    #[test]
+    fn nonsticky_to_sticky_poll_ratio_propagates() {
+        let config = WorkerOptions::new("task_q")
+            .register_activities(MyActivities {})
+            .nonsticky_to_sticky_poll_ratio(0.5)
+            .build()
+            .to_core_options("ns".into(), String::new(), &DataConverter::default())
+            .unwrap();
+        assert_eq!(config.nonsticky_to_sticky_poll_ratio, 0.5);
     }
 
     #[cfg(feature = "experimental")]

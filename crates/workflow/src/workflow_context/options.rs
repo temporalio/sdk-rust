@@ -453,6 +453,7 @@ impl LocalActivityOptions {
         let event_group_markers = Vec::new();
         command_with_metadata(
             workflow_command::Variant::ScheduleLocalActivity(ScheduleLocalActivity {
+                local_activity_origin: None,
                 seq,
                 activity_type,
                 activity_id: self.activity_id.unwrap_or_else(|| seq.to_string()),

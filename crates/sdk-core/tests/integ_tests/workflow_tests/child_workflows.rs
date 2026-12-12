@@ -33,8 +33,9 @@ use temporalio_common::{
 use temporalio_macros::{workflow, workflow_methods};
 use temporalio_sdk::{
     ApplicationFailure, CancellableFuture, ChildWorkflowCancellationType,
-    ChildWorkflowExecutionError, ChildWorkflowOptions, ChildWorkflowStartError, ParentClosePolicy,
-    SyncWorkflowContext, WorkflowContext, WorkflowResult, WorkflowSignalError, WorkflowTermination,
+    ChildWorkflowExecutionError, ChildWorkflowOptions, ChildWorkflowStartError,
+    ContinueAsNewOptions, ParentClosePolicy, SyncWorkflowContext, WorkflowContext, WorkflowResult,
+    WorkflowSignalError, WorkflowTermination,
 };
 use temporalio_sdk_core::{
     replay::{DEFAULT_WORKFLOW_TYPE, TestHistoryBuilder, canned_histories},
@@ -558,6 +559,99 @@ async fn cancel_child_workflow_runtime_shape() {
         .await
         .unwrap();
     worker.run_until_done().await.unwrap();
+}
+
+#[workflow]
+#[derive(Default)]
+struct ContinuedChild;
+
+#[workflow_methods]
+impl ContinuedChild {
+    #[run(name = "continued_child")]
+    async fn run(ctx: &mut WorkflowContext<Self>, parent_id: String) -> WorkflowResult<()> {
+        if ctx.info().continued_from_run_id().is_none() {
+            ctx.continue_as_new(parent_id.clone(), ContinueAsNewOptions::default())?;
+        }
+        ctx.external_workflow(parent_id, None)
+            .signal(
+                ParentCancelsContinuedChild::child_continued,
+                (),
+                Default::default(),
+            )
+            .await
+            .expect("parent should accept the signal");
+        ctx.cancelled().await;
+        Err(WorkflowTermination::cancelled())
+    }
+}
+
+#[workflow]
+#[derive(Default)]
+struct ParentCancelsContinuedChild {
+    child_continued: bool,
+}
+
+#[workflow_methods]
+impl ParentCancelsContinuedChild {
+    #[run(name = "parent_cancels_continued_child")]
+    async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<bool> {
+        let parent_id = ctx.info().workflow_id().to_owned();
+        let started = ctx
+            .start_child_workflow(
+                ContinuedChild::run,
+                parent_id,
+                ChildWorkflowOptions::builder()
+                    .workflow_id(format!("{}-continued-child", ctx.task_queue()))
+                    .cancel_type(ChildWorkflowCancellationType::WaitCancellationCompleted)
+                    // Bounds the test if the cancel request never reaches the latest run
+                    .run_timeout(Duration::from_secs(10))
+                    .build(),
+            )
+            .await
+            .expect("child should start");
+        ctx.wait_condition(|s| s.child_continued).await?;
+        started.cancel("child cancel".to_string());
+        // Returned rather than asserted here: a panic would only retry the workflow task forever
+        let result = started.result().await;
+        Ok(matches!(
+            result,
+            Err(ChildWorkflowExecutionError::Failed(failure)) if failure.as_cancelled().is_some()
+        ))
+    }
+
+    #[signal]
+    fn child_continued(&mut self, _ctx: &mut SyncWorkflowContext<Self>) {
+        self.child_continued = true;
+    }
+}
+
+#[tokio::test]
+async fn cancel_child_workflow_after_continue_as_new() {
+    let mut starter = CoreWfStarter::new("cancel-child-workflow-after-continue-as-new");
+    starter
+        .sdk_config
+        .register_workflow::<ParentCancelsContinuedChild>()
+        .unwrap();
+    starter
+        .sdk_config
+        .register_workflow::<ContinuedChild>()
+        .unwrap();
+    let mut worker = starter.worker().await;
+
+    let task_queue = starter.get_task_queue().to_owned();
+    let handle = worker
+        .submit_workflow(
+            ParentCancelsContinuedChild::run,
+            (),
+            WorkflowStartOptions::new(task_queue.clone(), task_queue).build(),
+        )
+        .await
+        .unwrap();
+    worker.run_until_done().await.unwrap();
+
+    let child_cancelled = handle.get_result(Default::default()).await.unwrap();
+    assert!(child_cancelled, "the continued run should be cancelled");
+    handle.fetch_history_and_replay(&mut worker).await.unwrap();
 }
 
 #[workflow]

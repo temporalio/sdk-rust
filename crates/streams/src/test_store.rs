@@ -37,36 +37,36 @@ pub(crate) struct Scripted {
 }
 
 impl StreamStore for Scripted {
-    fn create_stream(
-        &self,
-        _request: CreateStreamRequest,
-        _request_id: String,
-    ) -> BoxFuture<'_, Result<CreateStreamResponse, CreateError>> {
+    fn create_stream<'a>(
+        &'a self,
+        _request: &'a CreateStreamRequest,
+        _request_id: &'a str,
+    ) -> BoxFuture<'a, Result<CreateStreamResponse, CreateError>> {
         self.received.lock().push(Received::Create);
         Box::pin(async move { Ok(self.answers.lock().created) })
     }
 
-    fn append_records(
-        &self,
-        _request: AppendRecordsRequest,
-        _request_id: String,
-    ) -> BoxFuture<'_, Result<AppendRecordsResponse, AppendError>> {
+    fn append_records<'a>(
+        &'a self,
+        _request: &'a AppendRecordsRequest,
+        _request_id: &'a str,
+    ) -> BoxFuture<'a, Result<AppendRecordsResponse, AppendError>> {
         self.received.lock().push(Received::Append);
         Box::pin(async move { Ok(self.answers.lock().appended.clone()) })
     }
 
-    fn read_records(
-        &self,
-        request: ReadRecordsRequest,
-    ) -> BoxFuture<'_, Result<ReadRecordsResponse, ReadError>> {
-        self.received.lock().push(Received::Read(request));
+    fn read_records<'a>(
+        &'a self,
+        request: &'a ReadRecordsRequest,
+    ) -> BoxFuture<'a, Result<ReadRecordsResponse, ReadError>> {
+        self.received.lock().push(Received::Read(request.clone()));
         Box::pin(async move { Ok(self.answers.lock().page.clone()) })
     }
 
-    fn describe_stream(
-        &self,
-        _request: DescribeStreamRequest,
-    ) -> BoxFuture<'_, Result<DescribeStreamResponse, DescribeError>> {
+    fn describe_stream<'a>(
+        &'a self,
+        _request: &'a DescribeStreamRequest,
+    ) -> BoxFuture<'a, Result<DescribeStreamResponse, DescribeError>> {
         self.received.lock().push(Received::Describe);
         Box::pin(async move { Ok(self.answers.lock().described.clone()) })
     }
@@ -126,13 +126,9 @@ pub(crate) fn workflow(workflow_task_id: i64, attempt: Option<WorkflowTaskAttemp
     }))
 }
 
-pub(crate) fn local_activity(
-    workflow_task_id: i64,
-    task: WorkflowTaskAttempt,
-    attempt_number: i32,
-) -> Producer {
+pub(crate) fn local_activity(seq: u32, task: WorkflowTaskAttempt, attempt_number: i32) -> Producer {
     producer(Kind::LocalActivity(LocalActivityProducer {
-        workflow_task_id,
+        seq,
         attempt: Some(LocalActivityAttempt {
             task: Some(task),
             attempt: attempt_number,

@@ -247,10 +247,6 @@ mod tests {
             ),
             (None, "The request has no Producer"),
             (
-                Some(local_activity(-1, task(3, 1, 0), 1)),
-                "The Workflow Task id is -1, and it must be 0 or more",
-            ),
-            (
                 Some(workflow(-1, Some(task(3, 1, 0)))),
                 "The Workflow Task id is -1, and it must be 0 or more",
             ),

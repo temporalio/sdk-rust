@@ -5,6 +5,15 @@ option ruby_package = "Temporalio::Internal::Bridge::Api::Common";
 
 import "google/protobuf/duration.proto";
 
+// Identifies one local activity in its workflow run, over all its attempts. A timer-backed backoff
+// schedules the next attempt as a new local activity, but that attempt keeps this origin.
+message LocalActivityOrigin {
+    // The `seq` of the command that scheduled the first attempt.
+    uint32 seq = 1;
+    // The activity id of the first attempt.
+    string activity_id = 2;
+}
+
 // Identifying information about a particular workflow execution, including namespace
 message NamespacedWorkflowExecution {
     // Namespace the workflow run is located in

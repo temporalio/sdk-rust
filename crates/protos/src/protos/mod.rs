@@ -42,6 +42,7 @@ pub mod coresdk {
 
         use crate::protos::{
             ENCODING_PAYLOAD_KEY, JSON_ENCODING_VAL,
+            task_token::scheduled_event_id,
             temporal::api::{
                 common::v1::{Payload, Payloads, RetryPolicy, WorkflowExecution},
                 enums::v1::{
@@ -320,6 +321,11 @@ pub mod coresdk {
 
         impl ActivityTask {
             pub fn start_from_poll_resp(r: PollActivityTaskQueueResponse) -> Self {
+                let scheduled_event_id = if r.activity_run_id.is_empty() {
+                    scheduled_event_id(&r.task_token)
+                } else {
+                    0
+                };
                 let (workflow_id, run_id) = r
                     .workflow_execution
                     .map(|we| (we.workflow_id, we.run_id))
@@ -328,6 +334,7 @@ pub mod coresdk {
                     task_token: r.task_token,
                     variant: Some(activity_task::activity_task::Variant::Start(
                         activity_task::Start {
+                            local_activity_origin: None,
                             workflow_namespace: r.workflow_namespace,
                             workflow_type: r
                                 .workflow_type
@@ -357,6 +364,7 @@ pub mod coresdk {
                             propagated_nexus_serialization_context: r
                                 .propagated_nexus_serialization_context,
                             workflow_task: None,
+                            scheduled_event_id,
                         },
                     )),
                 }
@@ -2709,7 +2717,9 @@ pub mod temporal {
                         temporal::api::{
                             common::{
                                 self,
-                                v1::link::{WorkflowEvent, workflow_event},
+                                v1::link::{
+                                    NexusOperation, Variant, WorkflowEvent, workflow_event,
+                                },
                             },
                             enums::v1::EventType,
                             failure,
@@ -2718,7 +2728,6 @@ pub mod temporal {
                     use anyhow::{anyhow, bail};
                     use http::Uri;
                     use percent_encoding::percent_decode_str;
-                    #[cfg(feature = "serde_serialize")]
                     use prost::Name;
                     #[cfg(feature = "serde_serialize")]
                     use std::collections::HashMap;
@@ -2763,6 +2772,55 @@ pub mod temporal {
 
                     static SCHEME_PREFIX: &str = "temporal://";
 
+                    fn decode_link_segment(segment: &str) -> Result<String, anyhow::Error> {
+                        percent_decode_str(segment)
+                            .decode_utf8()
+                            .map(|decoded| decoded.into_owned())
+                            .map_err(|err| anyhow!("Invalid UTF-8 in nexus link path: {err}"))
+                    }
+
+                    /// Attempt to parse a Nexus link into a standalone Nexus operation link.
+                    pub fn nexus_operation_link_from_nexus(
+                        link: &Link,
+                    ) -> Result<common::v1::Link, anyhow::Error> {
+                        let path = link.url.strip_prefix(SCHEME_PREFIX).ok_or_else(|| {
+                            anyhow!("Invalid scheme for nexus link: {:?}", link.url)
+                        })?;
+                        let uri = Uri::try_from(path)?;
+                        let segments = uri.path().split('/').collect::<Vec<_>>();
+                        let [
+                            "",
+                            "namespaces",
+                            namespace,
+                            "nexus-operations",
+                            operation_id,
+                            run_id,
+                            "details",
+                        ] = segments.as_slice()
+                        else {
+                            bail!(
+                                "Invalid path for standalone Nexus operation link: {:?}",
+                                link
+                            );
+                        };
+                        if [namespace, operation_id, run_id]
+                            .iter()
+                            .any(|s| s.is_empty())
+                        {
+                            bail!(
+                                "Missing execution identity in standalone Nexus operation link: {:?}",
+                                link
+                            );
+                        }
+                        Ok(common::v1::Link {
+                            variant: Some(Variant::NexusOperation(NexusOperation {
+                                namespace: decode_link_segment(namespace)?,
+                                operation_id: decode_link_segment(operation_id)?,
+                                run_id: decode_link_segment(run_id)?,
+                            })),
+                        })
+                    }
+
                     /// Attempt to parse a Nexus link into a workflow event link.
                     pub fn workflow_event_link_from_nexus(
                         l: &Link,
@@ -2797,58 +2855,84 @@ pub mod temporal {
                         if path_parts.get(6) != Some(&"history") {
                             bail!("Invalid path for nexus link, no history segment: {:?}", l);
                         }
-                        // Decode after splitting so an encoded slash remains part of its ID.
-                        let decode_segment = |segment| {
-                            percent_decode_str(segment)
-                                .decode_utf8()
-                                .map(|decoded| decoded.into_owned())
-                                .map_err(|err| anyhow!("Invalid UTF-8 in nexus link path: {err}"))
-                        };
                         let reference = if let Some(query) = path.query() {
-                            let mut eventref = workflow_event::EventReference::default();
-                            let query_parts = query.split('&').collect::<Vec<_>>();
-                            for qp in query_parts {
-                                let mut kv = qp.split('=');
-                                let key = kv.next().ok_or_else(|| {
-                                    anyhow!("Failed to parse nexus link query parameter: {:?}", l)
-                                })?;
-                                let val = kv.next().ok_or_else(|| {
+                            let mut event_id = None;
+                            let mut request_id = None;
+                            let mut event_type = EventType::default();
+                            let mut reference_type = None;
+                            for param in query.split('&') {
+                                let (key, val) = param.split_once('=').ok_or_else(|| {
                                     anyhow!("Failed to parse nexus link query parameter: {:?}", l)
                                 })?;
                                 match key {
-                                    "eventID" => {
-                                        eventref.event_id = val.parse().map_err(|_| {
-                                            anyhow!("Failed to parse nexus link event id: {:?}", l)
-                                        })?;
-                                    }
+                                    "eventID" => event_id = Some(val),
+                                    "requestID" => request_id = Some(val),
+                                    "referenceType" => reference_type = Some(val),
                                     "eventType" => {
-                                        eventref.event_type = EventType::from_str_name(val)
-                                            .unwrap_or_else(|| {
+                                        event_type =
+                                            EventType::from_str_name(val).unwrap_or_else(|| {
                                                 EventType::from_str_name(
                                                     &("EVENT_TYPE_".to_string()
                                                         + &camel_case_to_screaming_snake(val)),
                                                 )
                                                 .unwrap_or_default()
-                                            })
-                                            .into()
+                                            });
                                     }
                                     _ => continue,
                                 }
                             }
-                            Some(workflow_event::Reference::EventRef(eventref))
+                            Some(match (reference_type, request_id) {
+                                // Older event links omit referenceType.
+                                (None | Some(workflow_event::EventReference::NAME), None) => {
+                                    let event_id = event_id
+                                        .map(str::parse)
+                                        .transpose()
+                                        .map_err(|_| {
+                                            anyhow!("Failed to parse nexus link event id: {:?}", l)
+                                        })?
+                                        .unwrap_or_default();
+                                    workflow_event::Reference::EventRef(
+                                        workflow_event::EventReference {
+                                            event_id,
+                                            event_type: event_type.into(),
+                                        },
+                                    )
+                                }
+                                (
+                                    Some(workflow_event::RequestIdReference::NAME),
+                                    Some(request_id),
+                                ) if event_id.is_none() && !request_id.is_empty() => {
+                                    let request_id =
+                                        percent_decode_str(&request_id.replace('+', " "))
+                                            .decode_utf8()
+                                            .map_err(|err| {
+                                                anyhow!(
+                                                    "Invalid UTF-8 in nexus link request id: {err}"
+                                                )
+                                            })?
+                                            .into_owned();
+                                    workflow_event::Reference::RequestIdRef(
+                                        workflow_event::RequestIdReference {
+                                            request_id,
+                                            event_type: event_type.into(),
+                                        },
+                                    )
+                                }
+                                _ => {
+                                    bail!("Invalid workflow event reference for nexus link: {l:?}")
+                                }
+                            })
                         } else {
                             None
                         };
 
                         Ok(common::v1::Link {
-                            variant: Some(common::v1::link::Variant::WorkflowEvent(
-                                WorkflowEvent {
-                                    namespace: decode_segment(namespace)?,
-                                    workflow_id: decode_segment(workflow_id)?,
-                                    run_id: decode_segment(run_id)?,
-                                    reference,
-                                },
-                            )),
+                            variant: Some(Variant::WorkflowEvent(WorkflowEvent {
+                                namespace: decode_link_segment(namespace)?,
+                                workflow_id: decode_link_segment(workflow_id)?,
+                                run_id: decode_link_segment(run_id)?,
+                                reference,
+                            })),
                         })
                     }
 
@@ -3077,7 +3161,7 @@ mod sdk_helpers {
         #[test]
         fn start_from_poll_resp_standalone_activity_populates_run_id() {
             let resp = PollActivityTaskQueueResponse {
-                task_token: vec![1, 2, 3],
+                task_token: vec![0x20, 5],
                 activity_run_id: "test-run-id-123".to_string(),
                 activity_id: "my-activity".to_string(),
                 ..Default::default()
@@ -3088,6 +3172,7 @@ mod sdk_helpers {
                 _ => panic!("expected Start variant"),
             };
             assert_eq!(start.run_id, "test-run-id-123");
+            assert_eq!(start.scheduled_event_id, 0);
             assert!(!start.is_local);
         }
 
@@ -3095,13 +3180,12 @@ mod sdk_helpers {
         fn start_from_poll_resp_workflow_activity_has_empty_run_id() {
             use crate::protos::temporal::api::common::v1::WorkflowExecution;
             let resp = PollActivityTaskQueueResponse {
-                task_token: vec![4, 5, 6],
+                task_token: vec![0x20, 5],
                 activity_id: "my-workflow-activity".to_string(),
                 workflow_execution: Some(WorkflowExecution {
                     workflow_id: "wf-123".to_string(),
                     run_id: "wf-run-456".to_string(),
                 }),
-                // activity_run_id intentionally absent — this is a workflow-scheduled activity
                 ..Default::default()
             };
             let task = ActivityTask::start_from_poll_resp(resp);
@@ -3110,7 +3194,7 @@ mod sdk_helpers {
                 _ => panic!("expected Start variant"),
             };
             assert!(start.run_id.is_empty());
-            // workflow_execution is preserved and distinct from run_id
+            assert_eq!(start.scheduled_event_id, 5);
             assert_eq!(start.workflow_execution.unwrap().run_id, "wf-run-456");
         }
 

@@ -2,11 +2,13 @@
 //! lion's share of the complexity in Core). See the `ARCHITECTURE.md` file in the repo root for
 //! a diagram of the internals.
 
+mod activation_order;
 mod driven_workflow;
 mod history_update;
 mod machines;
 mod managed_run;
 mod run_cache;
+pub(crate) mod streams;
 mod wft_extraction;
 pub(crate) mod wft_poller;
 mod workflow_stream;
@@ -1168,6 +1170,16 @@ enum WftFailureKind {
     RetryableLegacyQuery,
 }
 
+impl WftFailureKind {
+    fn for_history_fetch(is_legacy_query: bool) -> Self {
+        if is_legacy_query {
+            Self::RetryableLegacyQuery
+        } else {
+            Self::Task
+        }
+    }
+}
+
 /// Identifies a WFT whose failure must be reported outside the normal activation completion path,
 /// because the run it belongs to was never stored or is being torn down.
 #[derive(Debug, Clone)]
@@ -1176,6 +1188,7 @@ struct UnstoredWftFailInfo {
     workflow_id: String,
     attempt: u32,
     workflow_type: String,
+    kind: WftFailureKind,
 }
 
 struct ServerCommandsWithWorkflowInfo {
@@ -1753,6 +1766,14 @@ struct OutgoingJob {
 impl<WA: Into<workflow_activation_job::Variant>> From<WA> for OutgoingJob {
     fn from(wa: WA) -> Self {
         Self { variant: wa.into() }
+    }
+}
+impl OutgoingJob {
+    fn is_local_result(&self) -> bool {
+        matches!(
+            &self.variant,
+            workflow_activation_job::Variant::ResolveActivity(result) if result.is_local
+        )
     }
 }
 impl From<OutgoingJob> for WorkflowActivationJob {

@@ -1,6 +1,6 @@
 [package]
 name = "temporalio-client"
-version = "1.3.0"
+version = "1.4.0"
 edition = "2024"
 rust-version = "1.88.0"
 authors = ["Temporal Technologies Inc. <sdk@temporal.io>"]
@@ -16,10 +16,10 @@ readme = "README.md"
 features = ["experimental"]
 
 [features]
-default = ["envconfig", "tls-ring"]
-experimental = ["temporalio-common/experimental"]
-tls-ring = ["tonic/tls-ring"]
-tls-aws-lc = ["tonic/tls-aws-lc"]
+default = ["envconfig"]
+# Preserve existing feature selections now that AWS-LC is unconditional.
+tls-aws-lc = []
+experimental = ["dep:nexus-rpc", "temporalio-common/experimental"]
 telemetry = ["dep:opentelemetry"]
 core-based-sdk = []
 envconfig = ["temporalio-common/envconfig"]
@@ -41,8 +41,10 @@ http = "1.3"
 http-body-util = "0.1"
 hyper = { version = "1.7.0" }
 hyper-util = "0.1.16"
+nexus-rpc = { workspace = true, optional = true }
 opentelemetry = { workspace = true, features = ["metrics"], optional = true }
 parking_lot = "0.12"
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs"] }
 thiserror = { workspace = true }
 tokio = { version = "1.47", default-features = false, features = [
   "io-util",
@@ -52,6 +54,7 @@ tokio = { version = "1.47", default-features = false, features = [
   "time",
 ] }
 tonic = { workspace = true, default-features = false, features = [
+  "tls-aws-lc",
   "tls-native-roots",
   "channel",
   "gzip",
@@ -67,27 +70,29 @@ serde_json = { workspace = true }
 
 [dependencies.temporalio-common]
 path = "../common"
-version = "~1.3.0"
+version = "~1.4.0"
 default-features = false
 features = ["serde_serialize"]
 
 [dev-dependencies]
 assert_matches = "1"
-hyper = { version = "1.7.0", features = ["http1", "server"] }
-hyper-util = { version = "0.1.16", features = ["http1", "server", "tokio"] }
+hyper = { version = "1.7.0", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1.16", features = ["http1", "http2", "server", "tokio"] }
 mockall = "0.14"
 prost = "0.14"
 prost-types = { workspace = true }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 rstest = "0.28"
 tempfile = "3"
-temporalio-macros = { path = "../macros", version = "~1.3.0" }
-temporalio-workflow = { path = "../workflow", version = "~1.3.0" }
+temporalio-macros = { path = "../macros", version = "~1.4.0" }
+temporalio-workflow = { path = "../workflow", version = "~1.4.0" }
 tokio = { version = "1.47", default-features = false, features = [
   "io-util",
   "macros",
   "net",
   "rt",
   "sync",
+  "test-util",
   "time",
 ] }
 tokio-stream = { version = "0.1", default-features = false, features = ["net"] }

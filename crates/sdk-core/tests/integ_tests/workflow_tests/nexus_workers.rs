@@ -4,14 +4,22 @@ use crate::{
 };
 use nexus_rpc::service;
 use std::time::Duration;
-use temporalio_client::WorkflowStartOptions;
+use temporalio_client::{
+    NexusOperationStartOptions, WorkflowIdConflictPolicy, WorkflowStartOptions,
+};
+use temporalio_common::protos::temporal::api::{
+    common::v1::{Link, link, link::workflow_event},
+    enums::v1::EventType,
+    history::v1::history_event::Attributes,
+};
 use temporalio_macros::{workflow, workflow_methods};
 use temporalio_sdk::{
-    Runtime, Worker, WorkerOptions, WorkflowContext, WorkflowContextView, WorkflowResult,
-    WorkflowTermination,
+    Runtime, SyncWorkflowContext, Worker, WorkerOptions, WorkflowContext, WorkflowContextView,
+    WorkflowResult, WorkflowTermination,
     nexus::{
-        NexusContext, NexusOperationOptions, NexusServiceClientOptions, TemporalNexusClient,
-        TemporalOperationError, TemporalOperationResult, temporal_nexus_service_handler,
+        NexusContext, NexusOperationOptions, NexusServiceClientOptions, NexusServiceHandler,
+        TemporalNexusClient, TemporalOperationError, TemporalOperationResult,
+        temporal_nexus_service_handler,
     },
     workflow_replayer::{WorkflowReplayer, WorkflowReplayerOptions},
 };
@@ -49,7 +57,10 @@ impl PaymentHandlers {
         _client: TemporalNexusClient,
         input: ChargeInput,
     ) -> Result<TemporalOperationResult<ChargeOutput>, TemporalOperationError> {
-        assert!(!ctx.info().request_id.is_empty());
+        let info = ctx.info();
+        assert!(!info.request_id.is_empty());
+        assert_eq!(info.namespace, integ_namespace());
+        assert_eq!(info.task_queue, self.task_queue);
         Ok(TemporalOperationResult::Sync(ChargeOutput {
             receipt: format!("quote-{}", input.amount),
         }))
@@ -66,11 +77,9 @@ impl PaymentHandlers {
             .start_workflow(
                 ChargeWorkflow::run,
                 input,
-                WorkflowStartOptions::new(
-                    self.task_queue.clone(),
-                    format!("charge-{}", ctx.info().request_id),
-                )
-                .build(),
+                client
+                    .workflow_start_options(format!("charge-{}", ctx.info().request_id))
+                    .build(),
             )
             .await
     }
@@ -208,4 +217,288 @@ async fn nexus_worker(#[values(Outcome::Sync, Outcome::Async, Outcome::Cancel)] 
     )
     .unwrap();
     replayer.replay_workflow(history).await.unwrap();
+}
+
+#[workflow]
+struct SignalTarget {
+    received: bool,
+}
+
+#[workflow_methods]
+impl SignalTarget {
+    #[init]
+    fn new(_ctx: &WorkflowContextView, received: bool) -> Self {
+        Self { received }
+    }
+
+    #[run]
+    async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
+        ctx.wait_condition(|wf| wf.received).await?;
+        Ok(())
+    }
+
+    #[signal]
+    fn finish(&mut self, _ctx: &mut SyncWorkflowContext<Self>) {
+        self.received = true;
+    }
+}
+
+#[temporalio_macros::cloud_test_exclusion(
+    crate::CloudTestExclusionReason::RequiresCloudProvisioning,
+    "Creates a Nexus endpoint through the Operator Service, unavailable to isolated Cloud namespace credentials."
+)]
+#[tokio::test]
+async fn nexus_worker_signal_links() {
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+    let client = get_integ_client(integ_namespace(), None).await;
+    let task_queue = format!("nexus-signal-{}", rand_6_chars());
+    let caller_id = format!("{task_queue}-caller");
+    let target_id = format!("{task_queue}-target");
+    let target = client
+        .start_workflow(
+            SignalTarget::run,
+            false,
+            WorkflowStartOptions::new(task_queue.clone(), target_id.clone())
+                .execution_timeout(Duration::from_secs(60))
+                .build(),
+        )
+        .await
+        .unwrap();
+    let service = NexusServiceHandler::new(PaymentService)
+        .operation(PaymentService::quote, move |_, client, input| {
+            let target = client
+                .client()
+                .get_workflow_handle::<signal_target::Run>(&target_id);
+            async move {
+                tokio::spawn(async move {
+                    target
+                        .signal(SignalTarget::finish, (), Default::default())
+                        .await
+                })
+                .await
+                .unwrap()?;
+                Ok(TemporalOperationResult::Sync(ChargeOutput {
+                    receipt: format!("quote-{}", input.amount),
+                }))
+            }
+        })
+        .unwrap();
+    let options = WorkerOptions::new(task_queue.clone())
+        .register_workflow::<PaymentCaller>()
+        .unwrap()
+        .register_workflow::<SignalTarget>()
+        .unwrap()
+        .register_nexus_service(service)
+        .unwrap()
+        .build();
+    let endpoint = mk_nexus_endpoint_for_client(&client, &task_queue).await;
+    let worker = Worker::new(&runtime, client.clone(), options).unwrap();
+    let caller = client
+        .start_workflow(
+            PaymentCaller::run,
+            (endpoint, Outcome::Sync),
+            WorkflowStartOptions::new(task_queue, caller_id.clone())
+                .execution_timeout(Duration::from_secs(60))
+                .build(),
+        )
+        .await
+        .unwrap();
+    worker
+        .run_until(async {
+            caller.get_result(Default::default()).await.unwrap();
+            target.get_result(Default::default()).await.unwrap();
+        })
+        .await
+        .unwrap();
+
+    let history = target
+        .fetch_history(Default::default())
+        .into_events()
+        .await
+        .unwrap();
+    let signal = history
+        .iter()
+        .find(|event| event.event_type() == EventType::WorkflowExecutionSignaled)
+        .unwrap();
+    let [signal_link] = signal.links.as_slice() else {
+        panic!("expected one caller link, got {:?}", signal.links);
+    };
+    let Some(link::Variant::WorkflowEvent(event)) = &signal_link.variant else {
+        panic!("expected a link to the calling workflow");
+    };
+    assert_eq!(event.workflow_id, caller_id);
+    let Some(link::workflow_event::Reference::EventRef(reference)) = &event.reference else {
+        panic!("expected a link to the Nexus scheduled event");
+    };
+    assert_eq!(reference.event_type(), EventType::NexusOperationScheduled);
+}
+
+#[derive(Clone, Copy)]
+enum LinkedAction {
+    Signal,
+    Start,
+    SignalWithStart,
+}
+
+#[temporalio_macros::cloud_test_exclusion(
+    crate::CloudTestExclusionReason::RequiresCloudProvisioning,
+    "Creates a Nexus endpoint through the Operator Service, unavailable to isolated Cloud namespace credentials."
+)]
+#[rstest::rstest]
+#[case::signal(LinkedAction::Signal, true)]
+#[case::start(LinkedAction::Start, false)]
+#[case::start_use_existing(LinkedAction::Start, true)]
+#[case::signal_with_start_new(LinkedAction::SignalWithStart, false)]
+#[case::signal_with_start_existing(LinkedAction::SignalWithStart, true)]
+#[tokio::test]
+async fn standalone_nexus_worker_workflow_links(
+    #[case] action: LinkedAction,
+    #[case] existing_target: bool,
+) {
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+    let namespace = integ_namespace();
+    let client = get_integ_client(namespace.clone(), None).await;
+    let task_queue = format!("standalone-nexus-links-{}", rand_6_chars());
+    let operation_id = format!("{task_queue}/operation");
+    let workflow_id = format!("{task_queue}/target");
+    let start_options = WorkflowStartOptions::new(task_queue.clone(), workflow_id.clone())
+        .execution_timeout(Duration::from_secs(60))
+        .build();
+    let target = if existing_target {
+        client
+            .start_workflow(SignalTarget::run, false, start_options.clone())
+            .await
+            .unwrap()
+    } else {
+        client.get_workflow_handle::<signal_target::Run>(&workflow_id)
+    };
+    let service = NexusServiceHandler::new(PaymentService)
+        .operation(PaymentService::quote, move |_, client, input| {
+            let mut options = start_options.clone();
+            async move {
+                let client = client.client();
+                match action {
+                    LinkedAction::Signal => {
+                        client
+                            .get_workflow_handle::<signal_target::Run>(&options.workflow_id)
+                            .signal(SignalTarget::finish, (), Default::default())
+                            .await?;
+                    }
+                    LinkedAction::Start => {
+                        if existing_target {
+                            options.id_conflict_policy = WorkflowIdConflictPolicy::UseExisting;
+                        }
+                        client
+                            .start_workflow(SignalTarget::run, true, options)
+                            .await?;
+                    }
+                    LinkedAction::SignalWithStart => {
+                        client
+                            .signal_with_start_workflow(
+                                SignalTarget::run,
+                                false,
+                                SignalTarget::finish,
+                                (),
+                                options,
+                            )
+                            .await?;
+                    }
+                }
+                Ok(TemporalOperationResult::Sync(ChargeOutput {
+                    receipt: format!("quote-{}", input.amount),
+                }))
+            }
+        })
+        .unwrap();
+    let options = WorkerOptions::new(task_queue.clone())
+        .register_workflow::<SignalTarget>()
+        .unwrap()
+        .register_nexus_service(service)
+        .unwrap()
+        .build();
+    let endpoint = mk_nexus_endpoint_for_client(&client, &task_queue).await;
+    let worker = Worker::new(&runtime, client.clone(), options).unwrap();
+    let handle = client
+        .nexus_client(PaymentService, endpoint)
+        .start(
+            PaymentService::quote,
+            ChargeInput {
+                amount: 123,
+                wait_for_cancel: false,
+            },
+            NexusOperationStartOptions::new(operation_id.clone())
+                .schedule_to_close_timeout(Duration::from_secs(30))
+                .build(),
+        )
+        .await
+        .unwrap();
+    worker
+        .run_until(async {
+            assert_eq!(handle.result().await.unwrap().receipt, "quote-123");
+            if existing_target && matches!(action, LinkedAction::Start) {
+                target
+                    .signal(SignalTarget::finish, (), Default::default())
+                    .await
+                    .unwrap();
+            }
+            target.get_result(Default::default()).await.unwrap();
+        })
+        .await
+        .unwrap();
+
+    let description = handle.describe().await.unwrap();
+    let info = description.raw().info.as_ref().unwrap();
+    assert!(!info.request_id.is_empty());
+    let history = target
+        .fetch_history(Default::default())
+        .into_events()
+        .await
+        .unwrap();
+    let started = &history[0];
+    let Some(Attributes::WorkflowExecutionStartedEventAttributes(attrs)) = &started.attributes
+    else {
+        panic!("expected a workflow started event");
+    };
+    let event_type = match (action, existing_target) {
+        (LinkedAction::Start, false) => EventType::WorkflowExecutionStarted,
+        (LinkedAction::Start, true) => EventType::WorkflowExecutionOptionsUpdated,
+        _ => EventType::WorkflowExecutionSignaled,
+    };
+    let linked_event = history
+        .iter()
+        .find(|event| event.event_type() == event_type)
+        .unwrap();
+    let reference = if event_type == EventType::WorkflowExecutionStarted {
+        workflow_event::Reference::EventRef(workflow_event::EventReference {
+            event_id: linked_event.event_id,
+            event_type: event_type.into(),
+        })
+    } else {
+        workflow_event::Reference::RequestIdRef(workflow_event::RequestIdReference {
+            request_id: info.request_id.clone(),
+            event_type: event_type.into(),
+        })
+    };
+    assert_eq!(
+        info.links,
+        [Link {
+            variant: Some(link::Variant::WorkflowEvent(link::WorkflowEvent {
+                namespace: namespace.clone(),
+                workflow_id,
+                run_id: attrs.original_execution_run_id.clone(),
+                reference: Some(reference),
+            })),
+        }],
+    );
+
+    assert_eq!(
+        linked_event.links,
+        [Link {
+            variant: Some(link::Variant::NexusOperation(link::NexusOperation {
+                namespace,
+                operation_id,
+                run_id: handle.run_id().unwrap().to_owned(),
+            })),
+        }],
+    );
 }

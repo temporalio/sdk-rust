@@ -21,6 +21,66 @@ This file contains completed Rust SDK releases only.
 
 # Changelog
 
+## [1.4.0] - 2026-12-07
+
+### Added
+
+- Experimental external storage (requires the `experimental` feature) can now read references that were encoded with the configured payload codec and marked with `__temporal_external_storage_reference` metadata.
+
+- Added a Hello Nexus example that calls synchronous and workflow-backed Nexus operations across namespaces.
+
+- Experimental AWS Lambda support is available through `temporalio-aws-lambda-worker`, with per-invocation Workers, pinned deployment versioning by default, deadline-aware shutdown, and optional OpenTelemetry metrics and tracing.
+- OpenTelemetry metric exporters support an explicit request timeout and flushing buffered metrics without shutting down the provider.
+
+- Nexus operation handlers and interceptors can read the serving worker's namespace and task queue from `NexusInfo`.
+
+- Workers can serve typed Nexus service operations with experimental `temporal_nexus_service_handler` handlers, including synchronous results and workflow-backed asynchronous operations with cancellation. Nested failure causes honor the configured payload converter, and Nexus handling preserves application/RPC retry policies and safely reports converter, codec, and storage failures.
+
+- Nexus handlers can use `TemporalNexusClient::workflow_start_options` to build workflow start options that default to the task queue of the worker serving the request.
+
+- Clients can start typed Nexus operations outside workflows with the experimental `nexus_client` API, then wait for results, describe, cancel, or terminate them. The main client can reconnect to existing operations and list or count operations by visibility query. Workflow-backed operations link to the workflow they start, and the workflow links back to the operation.
+
+### Changed
+
+- The error logged when worker shutdown times out waiting for slots to be released now names the task queue and how many workflow, activity, and local activity slots were still held.
+
+- TLS now uses AWS-LC and prefers hybrid post-quantum key exchange (`X25519MLKEM768`), retaining classical fallback for compatibility. Building from source requires a native C/C++ toolchain; see the AWS-LC build prerequisites for your target.
+
+### :boom: Breaking Changes
+
+- Configuration loading errors now require thread-safe source errors (`Send + Sync`), allowing `ConfigError` to cross async task and Lambda runtime boundaries.
+
+- Removed the `tls-ring` Cargo feature; AWS-LC is now always enabled for TLS, including builds with default features disabled. The `tls-aws-lc` feature remains accepted as a compatibility no-op.
+- Removed `temporalio_common::telemetry::ensure_default_crypto_provider`; SDK TLS clients now select AWS-LC without process-wide initialization.
+
+- Breaking change to experimental WASM workflows: upgraded the workflow runtime from Wasmtime 48 to 50.0.2, which requires Rust 1.97 or newer when enabling `wasm-workflows`.
+
+### Fixed
+
+- Cancelling a child workflow after it has continued-as-new now cancels the child's current run instead of silently doing nothing.
+
+- Workflows configured to fail on nondeterminism now report the failure without waiting for the remaining history pages.
+
+- Workers stop sending invalid Workflow Task failures when a legacy query cannot fetch its History.
+
+- Workflow and schedule listings now continue through empty pages when the server indicates that more results are available.
+
+- With `WorkflowErrorType::Nondeterminism` in `workflow_failure_errors`, a nondeterminism error during replay now fails the workflow once, with that error. Before, the workflow could fail with another error, or stay open after the server refused the completion.
+
+- A non-retryable error that ends a long task poll no longer stops the Worker at once. The 60-second grace for such errors now starts at the first one, not when the poll started.
+
+- Workflow cancellation can proceed normally when an outstanding Signal to another Workflow has already failed to reach its target.
+
+- Replaying a Workflow now preserves the timeout cause of a failed Local Activity.
+
+- `WorkflowReplayer` now accepts WebAssembly workflow components without requiring a native workflow registration.
+
+- Workers skip queued task polls that have not started when shutdown is initiated.
+
+- Canceling an already terminated Child Workflow now leaves the parent Workflow running normally.
+
+- Fixed building `temporalio-sdk` from crates.io with the `wasm-workflows` feature, which failed because the published package did not include the WIT files.
+
 ## [1.3.0] - 2026-11-23
 
 ### Added
