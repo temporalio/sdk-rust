@@ -62,8 +62,8 @@ pub(crate) fn format_task_token(tt: &[u8]) -> String {
     BASE64_STANDARD.encode(tt)
 }
 
-// The poll response has no scheduling event ID, so Core reads the Server's private token format.
-// TODO(moe) replace this decode when `PollActivityTaskQueueResponse` exposes `scheduled_event_id`.
+// A Server that doesn't set `scheduled_event_id` in the poll response keeps the ID only inside
+// the task token, so Core decodes the token's private format to read it.
 #[derive(Clone, PartialEq, Message)]
 struct ServerActivityToken {
     #[prost(int64, tag = "4")]
