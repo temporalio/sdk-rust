@@ -116,6 +116,11 @@ path = "examples/hello_nexus/caller.rs"
 required-features = ["examples", "experimental"]
 
 [[example]]
+name = "standalone-nexus-starter"
+path = "examples/standalone_nexus/starter.rs"
+required-features = ["examples", "experimental"]
+
+[[example]]
 name = "activity-heartbeating-worker"
 path = "examples/activity_heartbeating/worker.rs"
 required-features = ["examples"]

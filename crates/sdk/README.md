@@ -426,6 +426,9 @@ uses the task queue of the worker serving the Nexus request. To start on a diffe
 build the options with `WorkflowStartOptions::new(task_queue, workflow_id)` instead.
 Nexus polling is enabled only when services are registered.
 
+To wrap start and cancel requests across services, register a `NexusOperationInboundInterceptor`
+with `WorkerOptions::nexus_operation_inbound_interceptor`.
+
 Return `nexus_rpc::OperationError::failed(...)` or `OperationError::canceled(...)` through
 `TemporalOperationError` for terminal operation outcomes. Both support `with_source` to preserve an
 application cause and its details. `nexus_rpc::HandlerError` retains its error type, optional cause,

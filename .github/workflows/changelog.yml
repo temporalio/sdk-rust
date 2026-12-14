@@ -19,33 +19,56 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: Require SDK fragments unless only Core has an entry
+      - uses: ./.github/actions/setup-release-tools
+      - name: Select changelog checks
         id: select
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          set -euo pipefail
-          core=false
-          sdk=true
-          if ! git diff --quiet "$BASE_SHA" HEAD -- crates/sdk-core/CHANGELOG.md; then
-            core=true
-            if git diff --quiet "$BASE_SHA" HEAD -- changelog; then
-              sdk=false
-            fi
-          fi
-          echo "core=$core" >> "$GITHUB_OUTPUT"
-          echo "sdk=$sdk" >> "$GITHUB_OUTPUT"
+        run: cargo run --locked --quiet -p changelog-release-notes --bin changelog-tool -- select-checks --base "$BASE_SHA" >> "$GITHUB_OUTPUT"
 
   changelog-check:
     name: Changelog checkpoint
     needs: select-checks
     if: needs.select-checks.outputs.check-sdk == 'true'
-    uses: temporalio/.github/.github/workflows/changelog-fragments.yml@b87e4183c4b74b7f6d4a2a7f3e77150da55cf733
-    with:
-      sdk-rust-path: '.'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check current override label
+        id: override
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh api "repos/$REPO/pulls/$PR_NUMBER" \
+            --jq '"skip=\(any(.labels[]; .name == "skip-changelog"))"' >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.override.outputs.skip != 'true'
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-release-tools
+        if: steps.override.outputs.skip != 'true'
+      - name: Require and validate category fragments
+        if: steps.override.outputs.skip != 'true'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: cargo run --locked --quiet -p changelog-release-notes --bin changelog-tool -- check --base "$BASE_SHA" --require-new
 
   core-changelog-check:
     name: Core changelog
     needs: select-checks
     if: needs.select-checks.outputs.check-core == 'true'
     uses: temporalio/.github/.github/workflows/changelog.yml@d8129c755fbd1d3f18c5a7a5420d5754acc63e3f
+
+  independent-changelog-check:
+    name: Independent crate changelogs
+    if: "!contains(github.event.pull_request.labels.*.name, 'skip-changelog')"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-release-tools
+      - name: Validate independent crate notes and require fragments for changed crates
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: cargo run --locked --quiet -p changelog-release-notes --bin changelog-tool -- check-independent --base "$BASE_SHA"

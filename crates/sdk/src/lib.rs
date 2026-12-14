@@ -423,13 +423,13 @@ impl<S: worker_options_builder::State> WorkerOptionsBuilder<S> {
         Ok(self)
     }
 
-    /// Observe experimental Nexus handler requests and outcomes.
+    /// Intercept experimental Nexus start and cancel requests.
     #[cfg(feature = "experimental")]
-    pub fn nexus_handler_interceptor(
+    pub fn nexus_operation_inbound_interceptor<I: nexus::NexusOperationInboundInterceptor>(
         mut self,
-        interceptor: Arc<dyn nexus::NexusHandlerInterceptor>,
+        interceptor: I,
     ) -> Self {
-        self.nexus_services.interceptor(interceptor);
+        self.nexus_services.interceptor(Arc::new(interceptor));
         self
     }
 
@@ -612,13 +612,13 @@ impl WorkerOptions {
         self.nexus_services.register(handler)
     }
 
-    /// Observe experimental Nexus handler requests and outcomes.
+    /// Intercept experimental Nexus start and cancel requests.
     #[cfg(feature = "experimental")]
-    pub fn nexus_handler_interceptor(
+    pub fn nexus_operation_inbound_interceptor<I: nexus::NexusOperationInboundInterceptor>(
         &mut self,
-        interceptor: Arc<dyn nexus::NexusHandlerInterceptor>,
+        interceptor: I,
     ) -> &mut Self {
-        self.nexus_services.interceptor(interceptor);
+        self.nexus_services.interceptor(Arc::new(interceptor));
         self
     }
 
@@ -852,6 +852,7 @@ impl WorkerOptions {
             .plugins(plugin_info)
             .storage_drivers(storage_drivers)
             .disable_payload_error_limit(disable_payload_error_limit)
+            .nonsticky_to_sticky_poll_ratio(self.nonsticky_to_sticky_poll_ratio)
             .build()
     }
 }
@@ -2711,6 +2712,17 @@ mod tests {
             .to_core_options("ns".into(), String::new(), &DataConverter::default())
             .unwrap();
         assert_eq!(config.max_eager_activity_reservations_per_workflow_task, 7);
+    }
+
+    #[test]
+    fn nonsticky_to_sticky_poll_ratio_propagates() {
+        let config = WorkerOptions::new("task_q")
+            .register_activities(MyActivities {})
+            .nonsticky_to_sticky_poll_ratio(0.5)
+            .build()
+            .to_core_options("ns".into(), String::new(), &DataConverter::default())
+            .unwrap();
+        assert_eq!(config.nonsticky_to_sticky_poll_ratio, 0.5);
     }
 
     #[cfg(feature = "experimental")]

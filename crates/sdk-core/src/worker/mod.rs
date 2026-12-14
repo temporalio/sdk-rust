@@ -41,6 +41,7 @@ pub(crate) use activities::{
 
 #[allow(unreachable_pub)] // re-exported in test_help::integ_helpers
 pub use workflow::LEGACY_QUERY_ID;
+pub(crate) use workflow::streams::{self, StreamRuntimes};
 
 use crate::{
     ActivityHeartbeat,
@@ -282,12 +283,36 @@ pub struct WorkerConfig {
     #[builder(default)]
     pub storage_drivers: HashSet<StorageDriverInfo>,
 
+    /// Stream runtimes keyed by Store name, plus retry settings for Stream calls. A live call with
+    /// no Store name uses the runtime registered under `""`. If no runtime matches, the Workflow
+    /// Task fails.
+    ///
+    /// Register each Store under a single name. Appends to a Stream are ordered per Store name, so
+    /// a Store registered twice could receive appends to one Stream out of order.
+    ///
+    /// Experimental.
+    #[builder(default)]
+    pub stream_runtimes: StreamRuntimes,
+
+    /// True for a replay Worker, which doesn't start any Local Activity. The History that it
+    /// replays can end in a Workflow Task that never completes, and a replay must not run the local
+    /// work of that task.
+    #[builder(skip)]
+    pub(crate) replay_only: bool,
+
     /// If set, the worker won't enforce server payload/memo error limits on outbound completions —
     /// oversized payloads are still warned about, and the server still rejects them. When unset, an
     /// oversized completion is proactively failed as a WFT/activity rather than sent.
     /// NOTE: Experimental
     #[builder(default = false)]
     pub disable_payload_error_limit: bool,
+
+    /// If set, after shutdown starts, core requests an eviction of each cached workflow run when
+    /// that run has no pending work. These evictions have the `WorkerShutdown` reason. Shutdown
+    /// does not complete until lang completes each eviction. Lang can then tear down its cached
+    /// workflow instances before the worker stops.
+    #[builder(default = false)]
+    pub evict_cached_workflows_on_shutdown: bool,
 }
 
 impl WorkerConfig {

@@ -2,18 +2,18 @@ use crate::{
     AnyReason, AppendError, CreateError, DescribeError, ReadError, StreamError, StreamStore,
     ids::{MAX_OFFSET_BYTES, validate_offset, validate_stream_id},
     proto::{
-        AppendRecordsRequest, AppendRecordsResponse, CreateStreamRequest, DescribeStreamRequest,
-        DescribeStreamResponse, ReadRecordsRequest, ReadRecordsResponse, StreamIdConflictPolicy,
-        sdk,
+        AppendRecordsRequest, AppendRecordsResponse, CreateStreamRequest, CreateStreamResponse,
+        DescribeStreamRequest, DescribeStreamResponse, ReadRecordsRequest, ReadRecordsResponse,
+        StreamIdConflictPolicy,
     },
     record::{StoreLimits, field_len, producer_len, stored_len},
 };
 use prost::Message;
 use std::{fmt, sync::Arc};
 
-/// Adapts SDK requests to [`StreamStore`]. The Store receives the Stream id from the ref.
-/// The runtime validates requests and individual responses against the Store contract and
-/// the caller's [`StoreLimits`]. Set a deadline at the call site if needed.
+/// Validates requests to a [`StreamStore`] and its individual responses against the Store
+/// contract and the caller's [`StoreLimits`]. An SDK picks the runtime by the Store name of a
+/// Stream ref and passes the Stream id. Set a deadline at the call site if needed.
 ///
 /// An SDK uses the limits from its Stream config. A Store can wrap itself in a runtime with
 /// [`StoreLimits::UNBOUNDED`] to validate requests independently of the caller's config.
@@ -37,37 +37,25 @@ impl StreamRuntime {
     }
 
     /// Create a Stream under the Store's [conflict and retry rules](StreamStore::create_stream).
-    /// The response contains the caller's original ref, including its Store name.
     pub async fn create_stream(
         &self,
-        request: sdk::CreateStreamRequest,
-        request_id: String,
-    ) -> Result<sdk::CreateStreamResponse, CreateError> {
-        let sdk::CreateStreamRequest {
-            new_stream_ref,
-            id_conflict_policy: policy,
-        } = request;
-        let stream_ref = new_stream_ref.unwrap_or_default();
-        validate_stream_id(&stream_ref.id)?;
+        request: &CreateStreamRequest,
+        request_id: &str,
+    ) -> Result<CreateStreamResponse, CreateError> {
+        validate_stream_id(&request.stream_id)?;
+        let policy = request.id_conflict_policy;
         if StreamIdConflictPolicy::try_from(policy).is_err() {
             return Err(StreamError::invalid_argument(format!(
                 "The conflict policy {policy} is unknown"
             )));
         }
-        let request = CreateStreamRequest {
-            stream_id: stream_ref.id.clone(),
-            id_conflict_policy: policy,
-        };
-        let created = self.store.create_stream(request, request_id).await?.created;
-        if !created && policy != StreamIdConflictPolicy::UseExisting as i32 {
+        let created = self.store.create_stream(request, request_id).await?;
+        if !created.created && policy != StreamIdConflictPolicy::UseExisting as i32 {
             return Err(StreamError::store_corrupt(
                 "The Store returned an existing Stream without the UseExisting policy",
             ));
         }
-        Ok(sdk::CreateStreamResponse {
-            stream_ref: Some(stream_ref),
-            created,
-        })
+        Ok(created)
     }
 
     /// Appends one batch of at least one Record from one Producer. Every try of one append passes
@@ -76,20 +64,10 @@ impl StreamRuntime {
     /// runtime can only check the response after the write.
     pub async fn append_records(
         &self,
-        request: sdk::AppendRecordsRequest,
-        request_id: String,
+        request: &AppendRecordsRequest,
+        request_id: &str,
     ) -> Result<AppendRecordsResponse, AppendError> {
-        let sdk::AppendRecordsRequest {
-            stream_ref,
-            producer,
-            records,
-        } = request;
-        let request = AppendRecordsRequest {
-            stream_id: stream_id(stream_ref),
-            producer,
-            records,
-        };
-        self.limits.validate_append(&request)?;
+        self.limits.validate_append(request)?;
         let appended = self.store.append_records(request, request_id).await?;
         for offset in [&appended.first_offset, &appended.last_offset] {
             if offset.is_empty() {
@@ -116,7 +94,7 @@ impl StreamRuntime {
     /// that it keeps.
     pub async fn read_records(
         &self,
-        request: sdk::ReadRecordsRequest,
+        request: &ReadRecordsRequest,
     ) -> Result<ReadRecordsResponse, ReadError> {
         let page = self.read(request, false).await?;
         Ok(page.response)
@@ -127,30 +105,16 @@ impl StreamRuntime {
     /// Use [`Self::read_records`] when the caller does not need this information.
     pub async fn read_records_with_more(
         &self,
-        request: sdk::ReadRecordsRequest,
+        request: &ReadRecordsRequest,
     ) -> Result<ReadPage, ReadError> {
         self.read(request, true).await
     }
 
     async fn read(
         &self,
-        request: sdk::ReadRecordsRequest,
+        request: &ReadRecordsRequest,
         one_more: bool,
     ) -> Result<ReadPage, ReadError> {
-        let sdk::ReadRecordsRequest {
-            stream_ref,
-            after_offset,
-            max_records,
-            max_bytes,
-            wait,
-        } = request;
-        let request = ReadRecordsRequest {
-            stream_id: stream_id(stream_ref),
-            after_offset,
-            max_records,
-            max_bytes,
-            wait,
-        };
         validate_stream_id(&request.stream_id)?;
         validate_offset(
             &request.after_offset,
@@ -183,23 +147,22 @@ impl StreamRuntime {
             0 => usize::MAX,
             max => usize::try_from(max).unwrap_or(usize::MAX),
         };
-        let after_offset = request.after_offset.clone();
         let max_record_bytes = self.limits.max_record_bytes;
-        let request = match one_more {
-            true => ReadRecordsRequest {
-                max_records: match request.max_records {
-                    0 => 0,
-                    max => max.saturating_add(1),
-                },
-                max_bytes: one_more_record_bytes(request.max_bytes, max_record_bytes),
-                ..request
+        let lookahead = one_more.then(|| ReadRecordsRequest {
+            max_records: match request.max_records {
+                0 => 0,
+                max => max.saturating_add(1),
             },
-            false => request,
-        };
-        let page = self.store.read_records(request).await?;
+            max_bytes: one_more_record_bytes(request.max_bytes, max_record_bytes),
+            ..request.clone()
+        });
+        let page = self
+            .store
+            .read_records(lookahead.as_ref().unwrap_or(request))
+            .await?;
         fit_page(
             page,
-            &after_offset,
+            &request.after_offset,
             max_records,
             max_bytes,
             max_record_bytes,
@@ -209,12 +172,8 @@ impl StreamRuntime {
     /// Returns the offset of the newest Record of a Stream as `last_offset`.
     pub async fn describe_stream(
         &self,
-        request: sdk::DescribeStreamRequest,
+        request: &DescribeStreamRequest,
     ) -> Result<DescribeStreamResponse, DescribeError> {
-        let sdk::DescribeStreamRequest { stream_ref } = request;
-        let request = DescribeStreamRequest {
-            stream_id: stream_id(stream_ref),
-        };
         validate_stream_id(&request.stream_id)?;
         let described = self.store.describe_stream(request).await?;
         validate_offset(
@@ -224,12 +183,6 @@ impl StreamRuntime {
         )?;
         Ok(described)
     }
-}
-
-fn stream_id(stream_ref: Option<sdk::StreamRef>) -> String {
-    stream_ref
-        .map(|stream_ref| stream_ref.id)
-        .unwrap_or_default()
 }
 
 /// A page of Records that a read gives its caller.
@@ -326,7 +279,7 @@ mod tests {
     use super::*;
     use crate::{
         AnyError, AppendReason,
-        proto::{AppendRecord, CreateStreamResponse, StreamRecord},
+        proto::{AppendRecord, StreamRecord},
         record::DEFAULT_MAX_RECORD_BYTES,
         test_store::{Received, Scripted, client, runtime, task, workflow},
     };
@@ -339,38 +292,31 @@ mod tests {
         }
     }
 
-    fn stream_ref(id: &str, store: &str) -> Option<sdk::StreamRef> {
-        Some(sdk::StreamRef {
-            id: id.to_string(),
-            store: store.to_string(),
-        })
-    }
-
-    fn valid_create() -> sdk::CreateStreamRequest {
-        sdk::CreateStreamRequest {
-            new_stream_ref: stream_ref("s", "x"),
+    fn valid_create() -> CreateStreamRequest {
+        CreateStreamRequest {
+            stream_id: "s".to_string(),
             id_conflict_policy: StreamIdConflictPolicy::UseExisting as i32,
         }
     }
 
-    fn valid_append() -> sdk::AppendRecordsRequest {
-        sdk::AppendRecordsRequest {
-            stream_ref: stream_ref("s", "x"),
+    fn valid_append() -> AppendRecordsRequest {
+        AppendRecordsRequest {
+            stream_id: "s".to_string(),
             producer: Some(workflow(0, Some(task(3, 1, 0)))),
             records: vec![record(); 2],
         }
     }
 
-    fn valid_read() -> sdk::ReadRecordsRequest {
-        sdk::ReadRecordsRequest {
-            stream_ref: stream_ref("s", "x"),
+    fn valid_read() -> ReadRecordsRequest {
+        ReadRecordsRequest {
+            stream_id: "s".to_string(),
             ..Default::default()
         }
     }
 
-    fn valid_describe() -> sdk::DescribeStreamRequest {
-        sdk::DescribeStreamRequest {
-            stream_ref: stream_ref("s", "x"),
+    fn valid_describe() -> DescribeStreamRequest {
+        DescribeStreamRequest {
+            stream_id: "s".to_string(),
         }
     }
 
@@ -405,38 +351,38 @@ mod tests {
         let store = Arc::new(Scripted::default());
         let limits = StoreLimits::default().with_max_batch_records(2);
         let runtime = StreamRuntime::new(store.clone(), limits.unwrap());
-        let create = async |change: fn(&mut sdk::CreateStreamRequest)| {
+        let create = async |change: fn(&mut CreateStreamRequest)| {
             let mut request = valid_create();
             change(&mut request);
             runtime
-                .create_stream(request, "r".to_string())
+                .create_stream(&request, "r")
                 .await
                 .map(drop)
                 .map_err(|e| e.to_string())
         };
-        let append = async |change: fn(&mut sdk::AppendRecordsRequest)| {
+        let append = async |change: fn(&mut AppendRecordsRequest)| {
             let mut request = valid_append();
             change(&mut request);
             runtime
-                .append_records(request, "r".to_string())
+                .append_records(&request, "r")
                 .await
                 .map(drop)
                 .map_err(|e| e.to_string())
         };
-        let read = async |change: fn(&mut sdk::ReadRecordsRequest)| {
+        let read = async |change: fn(&mut ReadRecordsRequest)| {
             let mut request = valid_read();
             change(&mut request);
             runtime
-                .read_records(request)
+                .read_records(&request)
                 .await
                 .map(drop)
                 .map_err(|e| e.to_string())
         };
-        let describe = async |change: fn(&mut sdk::DescribeStreamRequest)| {
+        let describe = async |change: fn(&mut DescribeStreamRequest)| {
             let mut request = valid_describe();
             change(&mut request);
             runtime
-                .describe_stream(request)
+                .describe_stream(&request)
                 .await
                 .map(drop)
                 .map_err(|e| e.to_string())
@@ -444,12 +390,12 @@ mod tests {
         let invalid = |message: &str| AnyError::invalid_argument(message).to_string();
         let no_id = || invalid("The Stream id is empty");
         let cases = [
-            (create(|r| r.new_stream_ref = None).await, no_id()),
+            (create(|r| r.stream_id.clear()).await, no_id()),
             (
                 create(|r| r.id_conflict_policy = 99).await,
                 invalid("The conflict policy 99 is unknown"),
             ),
-            (append(|r| r.stream_ref = None).await, no_id()),
+            (append(|r| r.stream_id.clear()).await, no_id()),
             (
                 append(|r| r.producer = None).await,
                 invalid("The request has no Producer"),
@@ -474,7 +420,7 @@ mod tests {
                 )
                 .to_string(),
             ),
-            (read(|r| r.stream_ref = None).await, no_id()),
+            (read(|r| r.stream_id.clear()).await, no_id()),
             (
                 read(|r| r.after_offset = vec![0; 1025]).await,
                 invalid("The after_offset of the read has 1025 bytes, more than 1024"),
@@ -505,21 +451,21 @@ mod tests {
                 read(|r| r.wait = seconds(315_576_000_001)).await,
                 invalid("wait exceeds the protobuf Duration range"),
             ),
-            (describe(|r| r.stream_ref = None).await, no_id()),
+            (describe(|r| r.stream_id.clear()).await, no_id()),
         ];
         for (result, error) in cases {
             assert_eq!(result, Err(error));
         }
         assert!(store.received.lock().is_empty());
 
-        let longest_wait = sdk::ReadRecordsRequest {
+        let longest_wait = ReadRecordsRequest {
             wait: Some(prost_types::Duration {
                 seconds: 315_576_000_000,
                 nanos: 999_999_999,
             }),
             ..valid_read()
         };
-        runtime.read_records(longest_wait).await.unwrap();
+        runtime.read_records(&longest_wait).await.unwrap();
     }
 
     #[tokio::test]
@@ -534,19 +480,13 @@ mod tests {
             (StreamIdConflictPolicy::UseExisting, false, true),
         ] {
             store.answers.lock().created = CreateStreamResponse { created };
-            let request = sdk::CreateStreamRequest {
+            let request = CreateStreamRequest {
                 id_conflict_policy: policy.into(),
                 ..valid_create()
             };
-            let result = runtime.create_stream(request, "r".into()).await;
+            let result = runtime.create_stream(&request, "r").await;
             if valid {
-                assert_eq!(
-                    result.unwrap(),
-                    sdk::CreateStreamResponse {
-                        stream_ref: stream_ref("s", "x"),
-                        created,
-                    }
-                );
+                assert_eq!(result.unwrap(), CreateStreamResponse { created });
             } else {
                 assert_eq!(result.unwrap_err().reason, AnyReason::StoreCorrupt.into());
             }
@@ -567,12 +507,12 @@ mod tests {
             (&runtime, i32::MAX - 1, i64::MAX - 1, i32::MAX, i64::MAX),
             (&runtime, i32::MAX, i64::MAX, i32::MAX, i64::MAX),
         ] {
-            let read = sdk::ReadRecordsRequest {
+            let read = ReadRecordsRequest {
                 max_records,
                 max_bytes,
                 ..valid_read()
             };
-            runtime.read_records_with_more(read).await.unwrap();
+            runtime.read_records_with_more(&read).await.unwrap();
             let Some(Received::Read(sent)) = store.received.lock().pop() else {
                 panic!("expected a Store read");
             };
@@ -602,7 +542,7 @@ mod tests {
             (3, bytes + 1, 2, true),
             (1, bytes, 1, true),
         ] {
-            let read = sdk::ReadRecordsRequest {
+            let read = ReadRecordsRequest {
                 max_records,
                 max_bytes,
                 ..valid_read()
@@ -610,18 +550,15 @@ mod tests {
             let response = ReadRecordsResponse {
                 records: answer.records[..count].to_vec(),
             };
+            assert_eq!(runtime.read_records(&read).await, Ok(response.clone()));
             assert_eq!(
-                runtime.read_records(read.clone()).await,
-                Ok(response.clone())
-            );
-            assert_eq!(
-                runtime.read_records_with_more(read).await,
+                runtime.read_records_with_more(&read).await,
                 Ok(ReadPage { response, more })
             );
         }
 
         store.answers.lock().page = page(&[]);
-        let empty = runtime.read_records_with_more(valid_read()).await.unwrap();
+        let empty = runtime.read_records_with_more(&valid_read()).await.unwrap();
         assert_eq!(
             empty,
             ReadPage {
@@ -634,7 +571,7 @@ mod tests {
     #[tokio::test]
     async fn a_discarded_record_cannot_fail_a_read() {
         let (store, runtime) = runtime();
-        let read = sdk::ReadRecordsRequest {
+        let read = ReadRecordsRequest {
             max_records: 1,
             ..valid_read()
         };
@@ -649,18 +586,15 @@ mod tests {
             answer.records[1].body = body;
             store.answers.lock().page = answer;
             let response = page(&["a"]);
+            assert_eq!(runtime.read_records(&read).await, Ok(response.clone()));
             assert_eq!(
-                runtime.read_records(read.clone()).await,
-                Ok(response.clone())
-            );
-            assert_eq!(
-                runtime.read_records_with_more(read.clone()).await,
+                runtime.read_records_with_more(&read).await,
                 Ok(ReadPage {
                     response,
                     more: true
                 })
             );
-            assert!(runtime.read_records_with_more(valid_read()).await.is_err());
+            assert!(runtime.read_records_with_more(&valid_read()).await.is_err());
         }
     }
 
@@ -711,11 +645,11 @@ mod tests {
         ];
         for (after_offset, answer, corrupt) in reads {
             store.answers.lock().page = answer.clone();
-            let read = sdk::ReadRecordsRequest {
+            let read = ReadRecordsRequest {
                 after_offset: after_offset.as_bytes().to_vec(),
                 ..valid_read()
             };
-            expect(runtime.read_records(read).await, answer, corrupt);
+            expect(runtime.read_records(&read).await, answer, corrupt);
         }
         // The Record size is the limit of the runtime, so a Record over the default is one that
         // this runtime can't take, and a larger limit takes it.
@@ -724,10 +658,10 @@ mod tests {
             "The Store gave Record 1 with {size} bytes, and this runtime takes at most 1572864"
         );
         let refused = StreamError::new(AnyReason::Unsupported, too_large);
-        assert_eq!(runtime.read_records(valid_read()).await, Err(refused));
+        assert_eq!(runtime.read_records(&valid_read()).await, Err(refused));
         let larger = StoreLimits::default().with_max_record_bytes(size).unwrap();
         let larger = StreamRuntime::new(store.clone(), larger);
-        assert_eq!(larger.read_records(valid_read()).await, Ok(large));
+        assert_eq!(larger.read_records(&valid_read()).await, Ok(large));
         let no_offset = "The Store answered an append with no offset";
         let reversed =
             "The Store answered an append with a first offset that is higher than its last offset";
@@ -747,9 +681,7 @@ mod tests {
             };
             store.answers.lock().appended = answer.clone();
             expect(
-                runtime
-                    .append_records(valid_append(), "r".to_string())
-                    .await,
+                runtime.append_records(&valid_append(), "r").await,
                 answer,
                 corrupt,
             );
@@ -765,7 +697,7 @@ mod tests {
             };
             store.answers.lock().described = answer.clone();
             expect(
-                runtime.describe_stream(valid_describe()).await,
+                runtime.describe_stream(&valid_describe()).await,
                 answer,
                 corrupt,
             );

@@ -34,7 +34,7 @@ use temporalio_common::{
             ActivityTaskCompletion,
             activity_result::ActivityExecutionResult,
             nexus::{NexusOperationErrorState, NexusTaskCompletion, nexus_task_completion},
-            workflow_activation::workflow_activation_job,
+            workflow_activation::{remove_from_cache::EvictionReason, workflow_activation_job},
             workflow_commands::{CompleteWorkflowExecution, StartTimer, workflow_command},
             workflow_completion::WorkflowActivationCompletion,
         },
@@ -451,6 +451,63 @@ async fn shutdown_waits_for_eviction_completion() {
         .await
         .unwrap();
     shutdown.await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn shutdown_evicts_cached_runs_only_when_enabled(
+    #[values(true, false)] enabled: bool,
+    #[values(true, false)] activation_outstanding: bool,
+) {
+    let t = canned_histories::single_timer("1");
+    let mut mh = build_mock_pollers(MockPollCfg::from_resp_batches(
+        "fakeid",
+        t,
+        [1],
+        mock_worker_client(),
+    ));
+    mh.make_wft_stream_interminable();
+    mh.worker_cfg(|w| {
+        w.max_cached_workflows = 1;
+        w.evict_cached_workflows_on_shutdown = enabled;
+    });
+    let core = mock_worker(mh);
+
+    let res = core.poll_workflow_activation().await.unwrap();
+    let timer_completion = WorkflowActivationCompletion::from_cmd(
+        res.run_id.clone(),
+        start_timer_cmd(1, Duration::from_secs(1)),
+    );
+    if !activation_outstanding {
+        core.complete_workflow_activation(timer_completion.clone())
+            .await
+            .unwrap();
+    }
+    tokio::join!(core.shutdown(), async {
+        if activation_outstanding {
+            // A run that is busy when shutdown starts must finish its workflow task before it
+            // is evicted.
+            core.complete_workflow_activation(timer_completion)
+                .await
+                .unwrap();
+        }
+        if enabled {
+            let eviction = core.poll_workflow_activation().await.unwrap();
+            assert_eq!(eviction.run_id, res.run_id);
+            assert_matches!(
+                &eviction.jobs[0].variant,
+                Some(workflow_activation_job::Variant::RemoveFromCache(rfc))
+                    if rfc.reason() == EvictionReason::WorkerShutdown
+            );
+            core.complete_workflow_activation(WorkflowActivationCompletion::empty(eviction.run_id))
+                .await
+                .unwrap();
+        }
+        assert_matches!(
+            core.poll_workflow_activation().await.unwrap_err(),
+            PollError::ShutDown
+        );
+    });
 }
 
 #[tokio::test]

@@ -1311,6 +1311,8 @@ pub(crate) fn integ_dev_server_config(
             "--dynamic-config-value".to_owned(),
             "nexusoperation.enableStandalone=true".to_owned(),
             "--dynamic-config-value".to_owned(),
+            "history.enableCHASMSignalBacklinks=true".to_owned(),
+            "--dynamic-config-value".to_owned(),
             "frontend.WorkerHeartbeatsEnabled=true".to_owned(),
             "--dynamic-config-value".to_owned(),
             "frontend.ListWorkersEnabled=true".to_owned(),

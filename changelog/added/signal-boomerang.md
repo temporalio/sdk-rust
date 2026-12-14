@@ -1,0 +1,1 @@
+When a Nexus handler signals a workflow using its Temporal client, the signal links back to the calling workflow event or standalone Nexus operation. On servers that support signal backlinks, the caller also links to the signal event. The handler’s Nexus request ID is used by default so a retried operation does not deliver the same signal twice.

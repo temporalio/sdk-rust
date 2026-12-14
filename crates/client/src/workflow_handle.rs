@@ -1,3 +1,7 @@
+#[cfg(feature = "experimental")]
+use crate::__internal::{
+    capture_nexus_response_link, claim_nexus_request_id, forward_nexus_request_links,
+};
 use crate::{
     CancelWorkflowInput, DescribeWorkflowInput, DescribeWorkflowOutput,
     FetchWorkflowHistoryPageInput, FetchWorkflowHistoryPageOutput, HistoryEventFilterType,
@@ -792,6 +796,8 @@ where
                             .codec()
                             .encode(&context_data, unencoded_payloads?)
                             .await?;
+                        #[cfg(feature = "experimental")]
+                        let use_nexus_request_id = options.request_id.is_none();
                         let mut request = SignalWorkflowExecutionRequest {
                             namespace: client.namespace(),
                             workflow_execution: Some(ProtoWorkflowExecution {
@@ -801,12 +807,12 @@ where
                             signal_name,
                             input: Some(Payloads { payloads }),
                             identity: client.identity(),
-                            request_id: options
-                                .request_id
-                                .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                            request_id: options.request_id.unwrap_or_else(|| Uuid::new_v4().to_string()),
                             header: options.header,
                             ..Default::default()
                         };
+                        #[cfg(feature = "experimental")]
+                        forward_nexus_request_links(&client, &mut request.links);
                         let target = request.workflow_execution.as_ref().map(|execution| {
                             StoreTarget::workflow(
                                 &request.namespace,
@@ -816,11 +822,19 @@ where
                             )
                         });
                         store_external_payloads(&mut request, &data_converter, &context_data, &client.namespace(), target).await?;
+                        #[cfg(feature = "experimental")]
+                        if use_nexus_request_id {
+                            claim_nexus_request_id(&client, &mut request.request_id)?;
+                        }
                         let mut request = request.into_request();
                         options.rpc_options.apply_to(&mut request);
-                        WorkflowService::signal_workflow_execution(&mut client, request)
+                        let response = WorkflowService::signal_workflow_execution(&mut client, request)
                             .await
                             .map_err(WorkflowInteractionError::from_status)?;
+                        #[cfg(feature = "experimental")]
+                        capture_nexus_response_link(&client, response.into_inner().link);
+                        #[cfg(not(feature = "experimental"))]
+                        let _ = response;
                         Ok(())
                     })
                 }
