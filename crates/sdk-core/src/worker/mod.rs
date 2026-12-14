@@ -758,11 +758,7 @@ impl Worker {
             (
                 MetricsContext::top_level_with_meter(
                     config.namespace.clone(),
-                    if shared_namespace_worker {
-                        "temporal-sys-worker-commands".to_owned()
-                    } else {
-                        config.task_queue.clone()
-                    },
+                    config.task_queue.clone(),
                     wt.temporal_metric_meter.clone(),
                 ),
                 wt.temporal_metric_meter.clone(),

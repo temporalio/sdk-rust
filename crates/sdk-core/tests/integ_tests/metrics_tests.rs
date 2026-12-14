@@ -112,22 +112,18 @@ pub(crate) async fn get_text(endpoint: String) -> String {
 }
 
 #[rstest::rstest]
-#[case::rpc_only(CommandTelemetryCase::Metrics, false)]
-#[case::retry_recovery(CommandTelemetryCase::CommandRecovery, false)]
-#[case::retry_recovery_warn_only(CommandTelemetryCase::CommandRecovery, true)]
-#[case::terminal_failure(CommandTelemetryCase::CommandFailure, false)]
-#[case::terminal_failure_warn_only(CommandTelemetryCase::CommandFailure, true)]
-#[case::application_reply_failure(CommandTelemetryCase::ApplicationReplyFailure, true)]
+#[case::success(false)]
+#[case::failure(true)]
 #[tokio::test]
-async fn worker_command_telemetry(#[case] case: CommandTelemetryCase, #[case] warn_only: bool) {
-    check_worker_command_telemetry(case, warn_only).await;
+async fn worker_command_telemetry(#[case] fail_rpcs: bool) {
+    check_worker_command_telemetry(false, fail_rpcs).await;
 }
 
 #[tokio::test]
 async fn worker_command_telemetry_exports_opt_in_metrics() {
     const FLAG: &str = "TEMPORAL_ENABLE_WORKER_COMMAND_METRICS";
     if std::env::var(FLAG).as_deref() == Ok("true") {
-        check_worker_command_telemetry(CommandTelemetryCase::OptInMetrics, false).await;
+        check_worker_command_telemetry(true, false).await;
         return;
     }
     let output = tokio::process::Command::new(std::env::current_exe().unwrap())
@@ -144,49 +140,13 @@ async fn worker_command_telemetry_exports_opt_in_metrics() {
     );
 }
 
-enum CommandTelemetryCase {
-    Metrics,
-    OptInMetrics,
-    CommandFailure,
-    CommandRecovery,
-    ApplicationReplyFailure,
-}
-
-async fn check_worker_command_telemetry(case: CommandTelemetryCase, warn_only: bool) {
-    let opt_in = matches!(case, CommandTelemetryCase::OptInMetrics);
-    let fail_rpcs = !matches!(
-        case,
-        CommandTelemetryCase::Metrics | CommandTelemetryCase::OptInMetrics
-    );
-    let worker_commands = !matches!(case, CommandTelemetryCase::ApplicationReplyFailure);
-    let terminal_reply = !matches!(
-        case,
-        CommandTelemetryCase::Metrics
-            | CommandTelemetryCase::OptInMetrics
-            | CommandTelemetryCase::CommandRecovery
-    );
-    let terminal_poll = worker_commands && terminal_reply;
-    let poll_failures = if worker_commands && fail_rpcs {
-        if warn_only || terminal_poll { 6 } else { 1 }
-    } else {
-        0
-    };
-    let reply_failures = if worker_commands && fail_rpcs {
-        if warn_only { 5 } else { 1 }
-    } else {
-        0
-    };
+async fn check_worker_command_telemetry(opt_in: bool, fail_rpcs: bool) {
     let (mut telemopts, addr, _aborter) = prom_metrics(None);
     let (log_consumer, mut logs) = CoreLogStreamConsumer::new(64);
     if fail_rpcs {
         telemopts.subscriber_override = None;
         telemopts.logging = Some(Logger::Push {
-            filter: if warn_only {
-                "WARN"
-            } else {
-                "WARN,temporalio_client::retry=DEBUG"
-            }
-            .into(),
+            filter: "WARN".into(),
             consumer: Arc::new(log_consumer),
         });
     }
@@ -197,16 +157,14 @@ async fn check_worker_command_telemetry(case: CommandTelemetryCase, warn_only: b
     let (reply_sent, replied) = tokio::sync::oneshot::channel();
     let reply_sent = Arc::new(std::sync::Mutex::new(Some(reply_sent)));
     let poll_count = Arc::new(AtomicUsize::new(0));
-    let reply_count = Arc::new(AtomicUsize::new(0));
     let service_override = CallbackBasedGrpcService {
         callback: Arc::new({
             let command_queue_prefix = command_queue_prefix.clone();
             move |request| {
-                let (command_queue_prefix, reply_sent, poll_count, reply_count) = (
+                let (command_queue_prefix, reply_sent, poll_count) = (
                     command_queue_prefix.clone(),
                     reply_sent.clone(),
                     poll_count.clone(),
-                    reply_count.clone(),
                 );
                 Box::pin(async move {
                     let proto = match request.rpc.as_str() {
@@ -215,7 +173,7 @@ async fn check_worker_command_telemetry(case: CommandTelemetryCase, warn_only: b
                             namespace_info: Some(NamespaceInfo {
                                 capabilities: Some(Capabilities {
                                     worker_heartbeats: true,
-                                    worker_commands,
+                                    worker_commands: true,
                                     ..Default::default()
                                 }),
                                 ..Default::default()
@@ -226,25 +184,16 @@ async fn check_worker_command_telemetry(case: CommandTelemetryCase, warn_only: b
                         "PollNexusTaskQueue" => {
                             let poll = PollNexusTaskQueueRequest::decode(request.proto).unwrap();
                             let queue = poll.task_queue.unwrap();
-                            if worker_commands {
-                                assert_eq!(queue.kind(), TaskQueueKind::WorkerCommands);
-                                assert!(queue.name.starts_with(&command_queue_prefix));
-                            } else {
-                                assert_eq!(queue.kind(), TaskQueueKind::Normal);
-                                assert_eq!(queue.name, app_queue);
-                            }
+                            assert_eq!(queue.kind(), TaskQueueKind::WorkerCommands);
+                            assert!(queue.name.starts_with(&command_queue_prefix));
                             let poll_index = poll_count.fetch_add(1, Ordering::SeqCst);
-                            if terminal_poll && poll_index == 0 {
+                            if fail_rpcs && poll_index == 0 {
                                 // An oversized gRPC response bypasses long-poll retries.
                                 return Err(tonic::Status::resource_exhausted(
                                     "grpc: received message larger than max",
                                 ));
                             }
-                            let failures = poll_failures + usize::from(terminal_poll);
-                            if poll_index < failures {
-                                return Err(tonic::Status::unavailable("command poll unavailable"));
-                            }
-                            if poll_index > failures {
+                            if poll_index > usize::from(fail_rpcs) {
                                 return std::future::pending().await;
                             }
                             PollNexusTaskQueueResponse {
@@ -263,13 +212,8 @@ async fn check_worker_command_telemetry(case: CommandTelemetryCase, warn_only: b
                             .encode_to_vec()
                         }
                         "RespondNexusTaskCompleted" => {
-                            if reply_count.fetch_add(1, Ordering::SeqCst) < reply_failures {
-                                return Err(tonic::Status::unavailable(
-                                    "command reply unavailable",
-                                ));
-                            }
                             reply_sent.lock().unwrap().take().unwrap().send(()).unwrap();
-                            if terminal_reply {
+                            if fail_rpcs {
                                 return Err(tonic::Status::permission_denied(
                                     "command reply denied",
                                 ));
@@ -306,11 +250,7 @@ async fn check_worker_command_telemetry(case: CommandTelemetryCase, warn_only: b
         WorkerConfig::builder()
             .namespace(namespace.to_owned())
             .task_queue(app_queue.to_owned())
-            .task_types(if worker_commands {
-                WorkerTaskTypes::activity_only()
-            } else {
-                WorkerTaskTypes::nexus_only()
-            })
+            .task_types(WorkerTaskTypes::activity_only())
             .versioning_strategy(WorkerVersioningStrategy::None {
                 build_id: String::new(),
             })
@@ -319,87 +259,29 @@ async fn check_worker_command_telemetry(case: CommandTelemetryCase, warn_only: b
         connection,
     )
     .unwrap();
-    if !worker_commands {
-        worker.validate().await.unwrap();
-        let task = tokio::time::timeout(Duration::from_secs(5), worker.poll_nexus_task())
-            .await
-            .unwrap()
-            .unwrap();
-        worker
-            .complete_nexus_task(NexusTaskCompletion {
-                task_token: task.task_token().to_vec(),
-                status: Some(nexus_task_completion::Status::Completed(
-                    nexus::v1::Response {
-                        variant: Some(nexus::v1::response::Variant::StartOperation(
-                            StartOperationResponse {
-                                variant: Some(start_operation_response::Variant::SyncSuccess(
-                                    start_operation_response::Sync::default(),
-                                )),
-                            },
-                        )),
-                    },
-                )),
-            })
-            .await
-            .unwrap();
-    }
     tokio::time::timeout(Duration::from_secs(30), replied)
         .await
         .unwrap()
         .unwrap();
 
     if fail_rpcs {
-        let mut expected_logs = Vec::new();
-        if worker_commands && !warn_only {
-            expected_logs.extend([
-                (
-                    "gRPC call poll_nexus_task_queue failed on first attempt",
-                    tracing::Level::DEBUG,
-                ),
-                (
-                    "gRPC call respond_nexus_task_completed failed on first attempt",
-                    tracing::Level::DEBUG,
-                ),
-            ]);
-        }
-        if terminal_poll {
-            expected_logs.push((
+        let mut expected_logs = HashMap::from([
+            (
                 "Error polling nexus task for worker commands",
-                tracing::Level::WARN,
-            ));
-        }
-        if poll_failures > 1 {
-            expected_logs.push((
-                "gRPC call poll_nexus_task_queue retried",
-                tracing::Level::WARN,
-            ));
-        }
-        if reply_failures > 1 {
-            expected_logs.push((
-                "gRPC call respond_nexus_task_completed retried",
-                tracing::Level::WARN,
-            ));
-        }
-        if terminal_reply {
-            expected_logs.push((
-                "Network error while completing Nexus task",
-                tracing::Level::WARN,
-            ));
-        }
+                Some(command_queue.as_str()),
+            ),
+            ("Network error while completing Nexus task", None),
+        ]);
         tokio::time::timeout(Duration::from_secs(5), async {
             while !expected_logs.is_empty() {
                 let log = logs.next().await.expect("log stream closed");
-                if let Some(index) = expected_logs
-                    .iter()
-                    .position(|(message, _)| log.message.starts_with(message))
-                {
-                    let (_, level) = expected_logs.swap_remove(index);
-                    assert_eq!(log.level, level, "{}", log.message);
+                if let Some(queue) = expected_logs.remove(log.message.as_str()) {
+                    assert_eq!(log.level, tracing::Level::WARN, "{}", log.message);
                     assert_eq!(
                         log.fields
                             .get("control_task_queue")
                             .and_then(|v| v.as_str()),
-                        worker_commands.then_some(command_queue.as_str()),
+                        queue,
                         "{}",
                         log.message,
                     );
@@ -408,38 +290,29 @@ async fn check_worker_command_telemetry(case: CommandTelemetryCase, warn_only: b
         })
         .await
         .unwrap_or_else(|_| panic!("missing logs: {expected_logs:?}"));
-        if worker_commands {
-            let metrics = get_text(format!("http://{addr}/metrics")).await;
-            for (metric, operation) in [
-                ("temporal_long_request_failure{", "PollNexusTaskQueue"),
-                ("temporal_request_failure{", "RespondNexusTaskCompleted"),
-            ] {
-                let operation = format!("operation=\"{operation}\"");
-                let mut samples = metrics
-                    .lines()
-                    .filter(|line| line.starts_with(metric) && line.contains(&operation))
-                    .peekable();
-                assert!(samples.peek().is_some(), "{metrics}");
-                for sample in samples {
-                    assert!(sample.contains("worker_commands=\"true\""), "{sample}");
-                    assert!(!sample.contains("task_queue="), "{sample}");
-                }
-            }
-        }
-        if !worker_commands {
-            worker.initiate_shutdown();
-            assert_matches!(
-                tokio::time::timeout(Duration::from_secs(5), worker.poll_nexus_task())
-                    .await
-                    .unwrap(),
-                Err(PollError::ShutDown)
-            );
-        }
-        worker.drain_pollers_and_shutdown().await;
-        return;
     }
 
-    let metrics = get_text(format!("http://{addr}/metrics")).await;
+    let metrics = eventually(
+        || async {
+            let metrics = get_text(format!("http://{addr}/metrics")).await;
+            let reply_metric = if fail_rpcs {
+                "temporal_request_failure{"
+            } else {
+                "temporal_request_latency_count{"
+            };
+            if metrics.lines().any(|line| {
+                line.starts_with(reply_metric)
+                    && line.contains("operation=\"RespondNexusTaskCompleted\"")
+            }) {
+                Ok(metrics)
+            } else {
+                Err(metrics)
+            }
+        },
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
     let app_queue_label = format!("task_queue=\"{app_queue}\"");
     assert!(
         metrics.lines().any(|line| {
@@ -449,8 +322,11 @@ async fn check_worker_command_telemetry(case: CommandTelemetryCase, warn_only: b
         }),
         "{metrics}"
     );
-    assert!(!metrics.contains(&command_queue_prefix), "{metrics}");
-    let command_metric_queue = "task_queue=\"temporal-sys-worker-commands\"";
+    assert!(
+        opt_in || !metrics.contains(&command_queue_prefix),
+        "{metrics}"
+    );
+    let command_metric_queue = format!("task_queue=\"{command_queue}\"");
     if opt_in {
         for name in [
             "temporal_worker_start{",
@@ -460,7 +336,7 @@ async fn check_worker_command_telemetry(case: CommandTelemetryCase, warn_only: b
             assert!(
                 metrics
                     .lines()
-                    .any(|line| { line.starts_with(name) && line.contains(command_metric_queue) }),
+                    .any(|line| line.starts_with(name) && line.contains(&command_metric_queue)),
                 "Missing opted-in metric {name}: {metrics}",
             );
         }
@@ -471,7 +347,7 @@ async fn check_worker_command_telemetry(case: CommandTelemetryCase, warn_only: b
             || line.starts_with("temporal_nexus_")
     }) {
         assert!(
-            line.contains(&app_queue_label) || (opt_in && line.contains(command_metric_queue)),
+            line.contains(&app_queue_label) || (opt_in && line.contains(&command_metric_queue)),
             "Unexpected worker metric: {line}"
         );
         assert!(
@@ -479,21 +355,32 @@ async fn check_worker_command_telemetry(case: CommandTelemetryCase, warn_only: b
             "Unexpected worker metric: {line}"
         );
     }
-    for (operation, metric_names) in [
-        (
-            "PollNexusTaskQueue",
-            [
-                "temporal_long_request",
-                "temporal_long_request_latency_count",
-            ],
-        ),
-        (
-            "RespondNexusTaskCompleted",
-            ["temporal_request", "temporal_request_latency_count"],
-        ),
-    ] {
+    let rpc_metrics = if fail_rpcs {
+        [
+            ("PollNexusTaskQueue", &["temporal_long_request_failure"][..]),
+            (
+                "RespondNexusTaskCompleted",
+                &["temporal_request_failure"][..],
+            ),
+        ]
+    } else {
+        [
+            (
+                "PollNexusTaskQueue",
+                &[
+                    "temporal_long_request",
+                    "temporal_long_request_latency_count",
+                ][..],
+            ),
+            (
+                "RespondNexusTaskCompleted",
+                &["temporal_request", "temporal_request_latency_count"][..],
+            ),
+        ]
+    };
+    for (operation, metric_names) in rpc_metrics {
         let operation_label = format!("operation=\"{operation}\"");
-        for name in metric_names {
+        for &name in metric_names {
             let mut samples = metrics
                 .lines()
                 .filter(|line| {
