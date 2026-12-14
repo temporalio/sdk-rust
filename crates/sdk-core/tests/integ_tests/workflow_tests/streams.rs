@@ -224,6 +224,7 @@ fn core_flush_marker(id: &str, appended_through: u32, last_offset: &[u8]) -> Str
         )),
         appended_through,
         refusals: vec![],
+        counts_earlier_tasks: false,
     }
 }
 
@@ -727,6 +728,7 @@ async fn each_task_records_how_far_each_stream_is_settled_in_flush_markers() {
         )),
         appended_through,
         refusals: vec![],
+        counts_earlier_tasks: false,
     };
     let expected = vec![
         vec![flush(1, 1)],
@@ -1039,6 +1041,7 @@ async fn an_update_handlers_flush_replays_as_its_first_run() {
         )),
         appended_through: 1,
         refusals: vec![],
+        counts_earlier_tasks: false,
     };
     assert_eq!(flush_markers(&history), [marker]);
     let mut replayed: Vec<_> = replayed.iter().map(jobs).collect();

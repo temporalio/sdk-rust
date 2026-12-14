@@ -8,6 +8,11 @@
 //! result, the marker of that result records the index. A replay holds each result until the
 //! activation with that index.
 //!
+//! With chunking on, a Worker with no cached run applies Workflow Tasks that have no command and
+//! the next Workflow Task as one batch, and counts from the start of that batch. A Stream marker
+//! records whether its Worker counted that way. If it didn't, a replay of such a batch holds every
+//! result until the jobs of the earlier Workflow Tasks are delivered, and then restarts the count.
+//!
 //! When no job needs an activation, a replay looks at the results that it still holds. If the
 //! Workflow Task has a Stream marker or the History has chunking off, the replay raises the index
 //! to the next held result, so Workflow code receives the same results together as in the first
@@ -26,6 +31,11 @@
 //! so it ignores positions and queues Local Activity results in marker order. Markers from older
 //! Core versions have no position either.
 
+use temporalio_common::protos::{
+    coresdk::external_data::StreamFlushMarkerData,
+    temporal::api::{enums::v1::EventType, history::v1::HistoryEvent},
+};
+
 /// Counts the activations of the current Workflow Task. See the module docs.
 #[derive(Default)]
 pub(super) struct ActivationOrder {
@@ -37,18 +47,45 @@ pub(super) struct ActivationOrder {
     /// Lowest recorded activation index among the Local Activity results queued for the next
     /// activation.
     local_result: Option<u64>,
+    /// Set if the current batch of events has Workflow Tasks before its last one.
+    earlier_tasks: bool,
+    /// Set while a replay holds every result for the last Workflow Task of the batch.
+    holds_results: bool,
 }
 
 impl ActivationOrder {
-    pub(super) fn start_task(&mut self) {
+    /// Restarts the count for a batch of events.
+    pub(super) fn start_task(&mut self, events: &[HistoryEvent]) {
         // `local_result` stays, because queued Local Activity results keep their recorded index
         // until they're delivered.
         self.index = 0;
         self.has_stream_marker = false;
+        self.holds_results = false;
+        // A Workflow Task that completes inside the batch isn't the last one.
+        self.earlier_tasks = events.windows(2).any(|pair| {
+            pair[0].event_type() == EventType::WorkflowTaskStarted
+                && pair[1].event_type() == EventType::WorkflowTaskCompleted
+        });
     }
 
-    pub(super) fn observe_stream_marker(&mut self) {
+    /// Restarts the count for the last Workflow Task of a batch, when no job of the earlier
+    /// Workflow Tasks is left.
+    pub(super) fn start_last_task(&mut self) {
+        if std::mem::take(&mut self.holds_results) {
+            self.index = 0;
+        }
+    }
+
+    pub(super) fn observe_stream_marker(&mut self, marker: &StreamFlushMarkerData) {
         self.has_stream_marker = true;
+        // A cached run delivered the results of this Workflow Task after the jobs of the earlier
+        // Workflow Tasks. A Worker that applied the same batch delivered them at their indexes.
+        self.holds_results = self.earlier_tasks && !marker.counts_earlier_tasks;
+    }
+
+    /// True if the indexes that this Workflow Task records count earlier Workflow Tasks too.
+    pub(super) fn counts_earlier_tasks(&self) -> bool {
+        self.earlier_tasks
     }
 
     pub(super) fn has_stream_marker(&self) -> bool {
@@ -77,21 +114,25 @@ impl ActivationOrder {
     }
 
     /// Index of the activation that delivers the next results. Results recorded for a later
-    /// activation keep waiting.
+    /// activation keep waiting. `None` if every result waits for the last Workflow Task.
     pub(super) fn result_activation(
         &self,
         next_local_marker: Option<u64>,
         ready_stream: Option<u64>,
-    ) -> u64 {
+    ) -> Option<u64> {
         if !self.has_stream_marker {
-            return self.index;
+            return Some(self.index);
+        }
+        if self.holds_results {
+            return None;
         }
         // One chunk of History can raise the index past several recorded activations. Only the
         // earliest one's results go in this activation.
-        [next_local_marker, ready_stream, self.local_result]
+        let earliest = [next_local_marker, ready_stream, self.local_result]
             .into_iter()
             .flatten()
-            .fold(self.index, u64::min)
+            .fold(self.index, u64::min);
+        Some(earliest)
     }
 
     pub(super) fn queue_local_result(&mut self, index: Option<u64>) {

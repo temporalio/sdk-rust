@@ -60,9 +60,9 @@ message PatchedMarkerData {
 //   that History records. Its `appended_through` is the mark of the Stream. The Store answered
 //   every append to it up to that `seq`, written or refused. Its result is `flushed`, with the
 //   last offset that the Store returned for an append of the run to the Stream, and `refusals`
-//   has the refusals that the next `FlushStream` results report. Its activation fields are 0, and
-//   lang receives no job for it. Replay drops the appends up to the mark, also when it merges the
-//   Workflow Task into the next one.
+//   has the refusals that the next `FlushStream` results report. Its `activation_index` and
+//   `activation_sub_index` are 0, and lang receives no job for it. Replay drops the appends up to
+//   the mark, also when it merges the Workflow Task into the next one.
 message StreamFlushMarkerData {
   // The `seq` of the `FlushStream` command, or 0 for the flushes that Core made.
   uint32 seq = 1;
@@ -92,6 +92,10 @@ message StreamFlushMarkerData {
   // appends. Replay restores them, so a later `FlushStream` reports each one and no Worker sends
   // a refused append again.
   repeated StreamRefusal refusals = 9;
+  // True if the Worker applied this Workflow Task in one batch with earlier Workflow Tasks that
+  // have no command, as a Worker with no cached run does when chunking is on. The activation
+  // indexes in the markers of this Workflow Task then count from 0 at the start of that batch.
+  bool counts_earlier_tasks = 10;
 }
 
 // One refused append.

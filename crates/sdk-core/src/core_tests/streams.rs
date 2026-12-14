@@ -374,6 +374,7 @@ fn flush_marker(
         )),
         appended_through: appended,
         refusals: vec![],
+        counts_earlier_tasks: false,
     }
 }
 
@@ -627,6 +628,18 @@ fn local_activity(seq: u32) -> Command {
         ..Default::default()
     };
     local_activity.into()
+}
+
+/// Returns an Activity that Workflow code cancels when it schedules it. The Activity leaves no
+/// event, and its result arrives in an activation of its own.
+fn cancelled(seq: u32) -> [Command; 2] {
+    let activity = ScheduleActivity {
+        seq,
+        activity_id: seq.to_string(),
+        cancellation_type: ActivityCancellationType::TryCancel as i32,
+        ..default_act_sched()
+    };
+    [activity.into(), RequestCancelActivity { seq }.into()]
 }
 
 fn timer(seq: u32) -> Command {
@@ -908,16 +921,6 @@ async fn no_completion_records_an_outage_refusal(#[case] end: CompletedBy) {
     opts.served = None;
     opts.fails = usize::from(!evicted);
     let run = start(t, opts);
-    // An Activity that Workflow code cancels when it schedules it resolves in the next activation.
-    let cancelled = |seq: u32| -> [Command; 2] {
-        let activity = ScheduleActivity {
-            seq,
-            activity_id: seq.to_string(),
-            cancellation_type: ActivityCancellationType::TryCancel as i32,
-            ..default_act_sched()
-        };
-        [activity.into(), RequestCancelActivity { seq }.into()]
-    };
     let workflow = |activation: &WorkflowActivation| match &activation.jobs[0].variant {
         Some(Job::InitializeWorkflow(_)) => {
             let mut commands = vec![append(1, "s")];
@@ -2102,6 +2105,119 @@ async fn a_task_that_completes_at_its_heartbeat_replays_its_appends_once(#[case]
     );
 }
 
+// Workflow Task 1 completes at its heartbeat with no command, so a chunked replay applies it
+// together with Workflow Task 2. The replay gives each result the activation of the first run.
+#[tokio::test]
+async fn a_chunked_replay_keeps_the_activation_of_a_flush_after_a_task_with_no_command() {
+    let store = store(&["s"]).await;
+    store.hold_stream("s");
+    let mut opts = StartOpts::new(&store);
+    let heartbeat = Arc::new(Notify::new());
+    let reported = heartbeat.clone();
+    opts.eager = Some(Box::new(move |completion, t| {
+        let forced = completion.force_create_new_workflow_task;
+        forced.then(|| {
+            reported.notify_one();
+            next_task(t)
+        })
+    }));
+    let run = start(history(Duration::from_millis(200)), opts);
+    // The Store answers the flush only after the cancelled Activity resolved, so the first run
+    // delivers the two results in two activations.
+    let workflow = |activation: &WorkflowActivation| match &activation.jobs[0].variant {
+        _ if flushes(activation, 1) => vec![complete()],
+        Some(Job::InitializeWorkflow(_)) => vec![local_activity(1)],
+        Some(Job::ResolveActivity(result)) if result.is_local => {
+            let [activity, cancel] = cancelled(1);
+            vec![append(1, "s"), flush(1, "s"), activity, cancel]
+        }
+        Some(Job::ResolveActivity(_)) => {
+            store.release_stream("s");
+            vec![]
+        }
+        _ => vec![],
+    };
+    // The Local Activity completes in Workflow Task 2.
+    let complete_local_activity = async {
+        heartbeat.notified().await;
+        complete_local_activities(&run.worker, &mut StdRng::seed_from_u64(0)).await
+    };
+    let first = tokio::select! {
+        jobs = run.drive(&workflow) => jobs,
+        () = complete_local_activity => unreachable!(),
+    };
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    assert_eq!(command_types(&run.sent()[0]), []);
+    let replayed = run.replay(&workflow).await;
+    assert_eq!(with_events(&replayed), with_events(&first));
+}
+
+// The first Worker leaves after Workflow Task 1 completes with no command. The new Worker applies
+// both Workflow Tasks as one batch, so a live result arrives with a job of Workflow Task 1.
+#[tokio::test]
+async fn a_replay_keeps_the_activations_of_a_worker_that_starts_after_a_task_with_no_command() {
+    let store = store(&["s"]).await;
+    let reported = Arc::new(Notify::new());
+    let report = reported.clone();
+    let mut opts = StartOpts::new(&store);
+    // The mock server keeps Workflow Task 2 for the new Worker.
+    opts.eager = Some(Box::new(move |_, t| {
+        t.add_workflow_task_scheduled_and_started();
+        report.notify_one();
+        None
+    }));
+    let run = start(history(Duration::from_millis(200)), opts);
+    let run_id = run.history.lock().get_orig_run_id().to_string();
+    let workflow: Workflow = |activation| {
+        let commands = activation.jobs.iter().flat_map(|job| match &job.variant {
+            Some(Job::InitializeWorkflow(_)) => {
+                let [activity, cancel] = cancelled(1);
+                vec![local_activity(1), activity, cancel]
+            }
+            Some(Job::ResolveActivity(result)) if result.is_local => {
+                vec![append(1, "s"), flush(1, "s")]
+            }
+            Some(Job::ResolveActivity(result)) if result.seq == 1 => cancelled(2).to_vec(),
+            Some(Job::ResolveStreamFlush(_)) => vec![complete()],
+            _ => vec![],
+        });
+        commands.collect()
+    };
+    // No one runs the Local Activity on the first Worker.
+    let leave = async {
+        reported.notified().await;
+        run.worker.request_workflow_eviction(&run_id);
+        std::future::pending::<()>().await
+    };
+    tokio::select! {
+        _ = run.drive(workflow) => {}
+        () = leave => unreachable!(),
+    }
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    assert_eq!(command_types(&run.sent()[0]), []);
+
+    let t = run.history.lock().clone();
+    let taken_over = start(t, StartOpts::new(&store));
+    let worker = &taken_over.worker;
+    let init = worker.poll_workflow_activation().await.unwrap();
+    respond(worker, &init, workflow).await;
+    let cancelled_1 = worker.poll_workflow_activation().await.unwrap();
+    // The Local Activity completes while Workflow code holds this activation.
+    let task = worker.poll_activity_task().await.unwrap();
+    let done = ActivityTaskCompletion {
+        task_token: task.task_token,
+        result: Some(ActivityExecutionResult::ok(vec![1].into())),
+    };
+    worker.complete_activity_task(done).await.unwrap();
+    respond(worker, &cancelled_1, workflow).await;
+    let mut first = vec![variants(&init), variants(&cancelled_1)];
+    first.extend(taken_over.drive(workflow).await);
+    worker.drain_pollers_and_shutdown_ref().await;
+    assert_eq!(with_events(&first)[2], ["activity 2 cancelled", "local 1"]);
+    let replayed = taken_over.replay(workflow).await;
+    assert_eq!(with_events(&replayed), with_events(&first));
+}
+
 /// Generates Workflow code as the commands for each activation that has a job other than a query
 /// or an Update, in order. The last step completes the Workflow.
 fn script(rng: &mut StdRng) -> Vec<Vec<Command>> {
@@ -2130,17 +2246,8 @@ fn script(rng: &mut StdRng) -> Vec<Vec<Command>> {
                         commands.push(timer(timers));
                     }
                     _ => {
-                        // An Activity cancelled before its command is sent leaves no event, and
-                        // its result arrives in an activation of its own.
                         activities += 1;
-                        let activity = ScheduleActivity {
-                            seq: activities,
-                            activity_id: format!("a{activities}"),
-                            cancellation_type: ActivityCancellationType::TryCancel as i32,
-                            ..default_act_sched()
-                        };
-                        commands.push(activity.into());
-                        commands.push(RequestCancelActivity { seq: activities }.into());
+                        commands.extend(cancelled(activities));
                     }
                 }
             }

@@ -659,7 +659,12 @@ impl WorkflowMachines {
     /// The job list may be empty, in which case it is expected the caller handles what to do in a
     /// "no work" situation. Possibly, it may know about some work the machines don't, like queries.
     pub(crate) fn get_wf_activation(&mut self) -> WorkflowActivation {
-        for data in self.streams.take_results(self.result_activation()) {
+        let due = self.result_activation();
+        let counts_earlier_tasks = self.activation_order.counts_earlier_tasks();
+        let results = due.map_or(vec![], |at| {
+            self.streams.take_results(at, counts_earlier_tasks)
+        });
+        for data in results {
             let job = OutgoingJob::at(Some(data.activation_sub_index), flush_job(&data));
             self.drive_me.send_job(job);
             // As a Local Activity marker does, a flush marker command goes before the commands
@@ -727,7 +732,7 @@ impl WorkflowMachines {
         }
     }
 
-    fn result_activation(&self) -> u64 {
+    fn result_activation(&self) -> Option<u64> {
         let local = self
             .local_activity_data
             .next_resolution()
@@ -746,7 +751,9 @@ impl WorkflowMachines {
                     job.variant,
                     workflow_activation_job::Variant::NotifyHasPatch(_)
                 )
-        }) || self.streams.has_jobs(self.result_activation())
+        }) || self
+            .result_activation()
+            .is_some_and(|at| self.streams.has_jobs(at))
     }
 
     fn has_non_update_jobs(jobs: &[OutgoingJob]) -> bool {
@@ -895,7 +902,7 @@ impl WorkflowMachines {
         };
         let num_events_to_process = events.len();
         if num_events_to_process > 0 {
-            self.activation_order.start_task();
+            self.activation_order.start_task(&events);
         }
 
         // Process any WFT completed events in the next sequence, as well as peek ahead to the
@@ -1102,8 +1109,9 @@ impl WorkflowMachines {
                     return Err(fatal!("Local activity marker was unparsable: {e:?}"));
                 }
             } else if let Some(data) = peeked_marker(e) {
-                self.activation_order.observe_stream_marker();
-                delayed_actions.push(DelayedAction::StreamMarker(data?));
+                let data = data?;
+                self.activation_order.observe_stream_marker(&data);
+                delayed_actions.push(DelayedAction::StreamMarker(data));
             } else if let Some(
                 history_event::Attributes::WorkflowExecutionUpdateAcceptedEventAttributes(ref atts),
             ) = e.attributes
@@ -2087,6 +2095,7 @@ impl WorkflowMachines {
             if self.last_history_from_server.chunking_disabled
                 || self.activation_order.has_stream_marker()
             {
+                self.activation_order.start_last_task();
                 // Advance to the next marker's activation index without sending an empty activation.
                 // Stop there so resolutions recorded in later activations remain separate.
                 if let Some(next) = self.local_activity_data.next_resolution()
@@ -2122,7 +2131,7 @@ impl WorkflowMachines {
         while let Some(marker) = self.local_activity_data.next_resolution() {
             let held = marker
                 .activation_index
-                .is_some_and(|index| index > activation);
+                .is_some_and(|index| activation.is_none_or(|due| index > due));
             if held && !include_held {
                 break;
             }
@@ -2193,7 +2202,12 @@ impl WFTResponsePreview<'_> {
     pub(crate) fn commit(self) -> CommittedWFTResponse {
         // `prepare_commands` runs after every activation, even when the task stays open. Only a
         // completion that will be sent to the server needs these markers.
-        for data in self.me.streams.take_completion_markers() {
+        let counts_earlier_tasks = self.me.activation_order.counts_earlier_tasks();
+        for data in self
+            .me
+            .streams
+            .take_completion_markers(counts_earlier_tasks)
+        {
             let marker = self
                 .me
                 .add_new_command_machine(stream_marker(data), Default::default());

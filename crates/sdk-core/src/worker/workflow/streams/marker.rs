@@ -155,6 +155,7 @@ mod tests {
             result: Some(result),
             appended_through: 7,
             refusals: vec![],
+            counts_earlier_tasks: false,
         };
         let made_by_core = StreamFlushMarkerData {
             activation_index: 0,
@@ -163,6 +164,7 @@ mod tests {
                 seq: 5,
                 failure: Some(recorded(&fenced)),
             }],
+            counts_earlier_tasks: true,
             ..flush(0, "orders", flushed.clone())
         };
         let cases = [
@@ -188,8 +190,8 @@ mod tests {
                     r#"{"seq":0,"stream_id":"orders","store":"redis","activation_index":0,"#,
                     r#""activation_sub_index":0,"appended_through":7,"refusals":[{"seq":5,"#,
                     r#""failure":{"reason":"STREAM_ERROR_REASON_FENCED","#,
-                    r#""message":"A later attempt wrote"}}],"result":{"flushed":{"#,
-                    r#""last_offset":"AAAAAAAAACs="}}}"#,
+                    r#""message":"A later attempt wrote"}}],"counts_earlier_tasks":true,"#,
+                    r#""result":{"flushed":{"last_offset":"AAAAAAAAACs="}}}"#,
                 ),
             ),
         ];
