@@ -49,7 +49,7 @@ use temporalio_streams::{
 use tokio::sync::Notify;
 
 /// Appends `count` Records to Stream `id` as a client, each with its index as its body.
-pub(super) async fn fill(store: &MemoryStore, id: &str, count: usize) {
+pub(crate) async fn fill(store: &MemoryStore, id: &str, count: usize) {
     let producer = Producer {
         kind: Some(Kind::Client(ClientProducer {
             namespace: "default".to_string(),

@@ -1,0 +1,1 @@
+`StreamRuntime::append_records_with_start` and `StreamRuntime::read_records_observed` call back when a request reaches the Store, and with the number of Records the Store returned, so a caller can count Store traffic.
