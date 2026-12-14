@@ -143,21 +143,10 @@ impl WFStream {
                                 None // completions can return more than one activation
                             }
                             LocalInputs::FetchedPageCompletion { paginator, update } => {
-                                match update {
-                                    Ok(update) => {
-                                        activations.extend(state.process_completion(
-                                            NewOrFetchedComplete::Fetched(
-                                                update,
-                                                Box::new(paginator),
-                                            ),
-                                        ));
-                                        None // completions can return more than one activation
-                                    }
-                                    Err(err) => state
-                                        .runs
-                                        .get_mut(&paginator.run_id)
-                                        .and_then(|run| run.failed_page_completion(paginator, err)),
-                                }
+                                activations.extend(state.process_completion(
+                                    NewOrFetchedComplete::Fetched(update, Box::new(paginator)),
+                                ));
+                                None // completions can return more than one activation
                             }
                             LocalInputs::PostActivation(report) => {
                                 state.process_post_activation(*report)
@@ -761,7 +750,7 @@ pub(super) enum LocalInputs {
     Completion(WFActCompleteMsg),
     FetchedPageCompletion {
         paginator: HistoryPaginator,
-        update: Result<HistoryUpdate, tonic::Status>,
+        update: HistoryUpdate,
     },
     LocalResolution(LocalResolutionMsg),
     PostActivation(Box<PostActivationMsg>),
@@ -796,7 +785,7 @@ enum ExternalPollerInputs {
     FetchedUpdate(PermittedWFT),
     NextPage {
         paginator: HistoryPaginator,
-        update: Result<HistoryUpdate, tonic::Status>,
+        update: HistoryUpdate,
         span: Span,
     },
     FailedFetch {
