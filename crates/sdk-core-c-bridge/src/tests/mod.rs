@@ -1,5 +1,5 @@
 use crate::{
-    ByteArrayRef, ByteArrayRefArray, catch_panic,
+    ByteArray, ByteArrayRef, ByteArrayRefArray, catch_panic,
     client::{
         ClientGrpcOverrideRequest, ClientGrpcOverrideResponse, RpcService,
         temporal_core_client_grpc_override_request_headers,
@@ -447,15 +447,22 @@ fn test_callback_override_with_headers() {
 // carries a &str. Lang only sees what reaches the callback, so both must survive as text.
 #[test]
 fn catch_panic_returns_the_panic_message() {
-    let formatted =
-        catch_panic::<()>(async { panic!("still held: {} workflow slots", 1) }).now_or_never();
+    let fail_message = |result: Option<Result<(), *const ByteArray>>| {
+        let fail = *unsafe { Box::from_raw(result.unwrap().unwrap_err().cast_mut()) };
+        fail.as_ref().to_string()
+    };
+
+    let formatted = catch_panic("Polling", async {
+        panic!("still held: {} workflow slots", 1)
+    })
+    .now_or_never();
     assert_eq!(
-        formatted,
-        Some(Err("still held: 1 workflow slots".to_owned()))
+        fail_message(formatted),
+        "Polling panicked: still held: 1 workflow slots"
     );
 
-    let literal = catch_panic::<()>(async { panic!("literal message") }).now_or_never();
-    assert_eq!(literal, Some(Err("literal message".to_owned())));
+    let literal = catch_panic("Polling", async { panic!("literal message") }).now_or_never();
+    assert_eq!(fail_message(literal), "Polling panicked: literal message");
 }
 
 fn assert_ascii_header_value(headers: &HashMap<String, Vec<u8>>, key: &str, expected_value: &str) {

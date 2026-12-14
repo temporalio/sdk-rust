@@ -82,7 +82,7 @@ pub extern "C" fn temporal_core_ephemeral_server_start_dev_server(
     // Spawn async call
     let user_data = UserDataHandle(user_data);
     runtime.core.tokio_handle().spawn(async move {
-        let (owned_server, target, fail) = catch_panic(async {
+        let (owned_server, target, fail) = catch_panic("Server start", async {
             match config.start_server().await {
                 Ok(server) => {
                     let target = runtime.alloc_utf8(&server.target).into_raw();
@@ -103,16 +103,7 @@ pub extern "C" fn temporal_core_ephemeral_server_start_dev_server(
             }
         })
         .await
-        .unwrap_or_else(|panic| {
-            (
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                runtime
-                    .alloc_utf8(&format!("Server start panicked: {panic}"))
-                    .into_raw()
-                    .cast_const(),
-            )
-        });
+        .unwrap_or_else(|fail| (std::ptr::null_mut(), std::ptr::null(), fail));
         unsafe {
             callback(user_data.into(), owned_server, target, fail);
         }
@@ -150,7 +141,7 @@ pub extern "C" fn temporal_core_ephemeral_server_start_test_server(
     // Spawn async call
     let user_data = UserDataHandle(user_data);
     runtime.core.tokio_handle().spawn(async move {
-        let (owned_server, target, fail) = catch_panic(async {
+        let (owned_server, target, fail) = catch_panic("Server start", async {
             match config.start_server().await {
                 Ok(server) => {
                     let target = runtime.alloc_utf8(&server.target).into_raw();
@@ -171,16 +162,7 @@ pub extern "C" fn temporal_core_ephemeral_server_start_test_server(
             }
         })
         .await
-        .unwrap_or_else(|panic| {
-            (
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                runtime
-                    .alloc_utf8(&format!("Server start panicked: {panic}"))
-                    .into_raw()
-                    .cast_const(),
-            )
-        });
+        .unwrap_or_else(|fail| (std::ptr::null_mut(), std::ptr::null(), fail));
         unsafe {
             callback(user_data.into(), owned_server, target, fail);
         }
@@ -207,7 +189,7 @@ pub extern "C" fn temporal_core_ephemeral_server_shutdown(
     let eph_server = server.server.take();
     let user_data = UserDataHandle(user_data);
     server.runtime.core.tokio_handle().spawn(async move {
-        let fail = catch_panic(async {
+        let fail = catch_panic("Server shutdown", async {
             if let Some(mut eph_server) = eph_server {
                 if let Err(err) = eph_server.shutdown().await {
                     server
@@ -222,12 +204,7 @@ pub extern "C" fn temporal_core_ephemeral_server_shutdown(
             }
         })
         .await
-        .unwrap_or_else(|panic| {
-            server
-                .runtime
-                .alloc_utf8(&format!("Server shutdown panicked: {panic}"))
-                .into_raw()
-        });
+        .unwrap_or_else(|fail| fail.cast_mut());
         unsafe {
             callback(user_data.into(), fail);
         }

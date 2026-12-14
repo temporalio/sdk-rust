@@ -693,7 +693,7 @@ pub extern "C" fn temporal_core_worker_validate(
         return;
     };
     worker.runtime.core.tokio_handle().spawn(async move {
-        let fail = catch_panic(async {
+        let fail = catch_panic("Worker validation", async {
             match core_worker.validate().await {
                 Ok(_) => std::ptr::null(),
                 Err(err) => worker
@@ -705,14 +705,7 @@ pub extern "C" fn temporal_core_worker_validate(
             }
         })
         .await
-        .unwrap_or_else(|panic| {
-            worker
-                .runtime
-                .clone()
-                .alloc_utf8(&format!("Worker validation panicked: {panic}"))
-                .into_raw()
-                .cast_const()
-        });
+        .unwrap_or_else(|fail| fail);
         drop(core_worker);
         unsafe {
             callback(user_data.into(), fail);
@@ -766,7 +759,7 @@ pub extern "C" fn temporal_core_worker_poll_workflow_activation(
         return;
     };
     worker.runtime.core.tokio_handle().spawn(async move {
-        let (success, fail) = catch_panic(async {
+        let (success, fail) = catch_panic("Workflow polling", async {
             match core_worker.poll_workflow_activation().await {
                 Ok(act) => (
                     ByteArray::from_vec(act.encode_to_vec())
@@ -787,17 +780,7 @@ pub extern "C" fn temporal_core_worker_poll_workflow_activation(
             }
         })
         .await
-        .unwrap_or_else(|panic| {
-            (
-                std::ptr::null(),
-                worker
-                    .runtime
-                    .clone()
-                    .alloc_utf8(&format!("Workflow polling panicked: {panic}"))
-                    .into_raw()
-                    .cast_const(),
-            )
-        });
+        .unwrap_or_else(|fail| (std::ptr::null(), fail));
         drop(core_worker);
         unsafe {
             callback(user_data.into(), success, fail);
@@ -820,7 +803,7 @@ pub extern "C" fn temporal_core_worker_poll_activity_task(
         return;
     };
     worker.runtime.core.tokio_handle().spawn(async move {
-        let (success, fail) = catch_panic(async {
+        let (success, fail) = catch_panic("Activity polling", async {
             match core_worker.poll_activity_task().await {
                 Ok(act) => (
                     ByteArray::from_vec(act.encode_to_vec())
@@ -841,17 +824,7 @@ pub extern "C" fn temporal_core_worker_poll_activity_task(
             }
         })
         .await
-        .unwrap_or_else(|panic| {
-            (
-                std::ptr::null(),
-                worker
-                    .runtime
-                    .clone()
-                    .alloc_utf8(&format!("Activity polling panicked: {panic}"))
-                    .into_raw()
-                    .cast_const(),
-            )
-        });
+        .unwrap_or_else(|fail| (std::ptr::null(), fail));
         drop(core_worker);
         unsafe {
             callback(user_data.into(), success, fail);
@@ -874,7 +847,7 @@ pub extern "C" fn temporal_core_worker_poll_nexus_task(
         return;
     };
     worker.runtime.core.tokio_handle().spawn(async move {
-        let (success, fail) = catch_panic(async {
+        let (success, fail) = catch_panic("Nexus polling", async {
             match core_worker.poll_nexus_task().await {
                 Ok(task) => (
                     ByteArray::from_vec(task.encode_to_vec())
@@ -895,17 +868,7 @@ pub extern "C" fn temporal_core_worker_poll_nexus_task(
             }
         })
         .await
-        .unwrap_or_else(|panic| {
-            (
-                std::ptr::null(),
-                worker
-                    .runtime
-                    .clone()
-                    .alloc_utf8(&format!("Nexus polling panicked: {panic}"))
-                    .into_raw()
-                    .cast_const(),
-            )
-        });
+        .unwrap_or_else(|fail| (std::ptr::null(), fail));
         drop(core_worker);
         unsafe {
             callback(user_data.into(), success, fail);
@@ -951,7 +914,7 @@ pub extern "C" fn temporal_core_worker_complete_workflow_activation(
         return;
     };
     worker.runtime.core.tokio_handle().spawn(async move {
-        let fail = catch_panic(async {
+        let fail = catch_panic("Workflow completion", async {
             match core_worker.complete_workflow_activation(completion).await {
                 Ok(_) => std::ptr::null(),
                 Err(err) => worker
@@ -963,14 +926,7 @@ pub extern "C" fn temporal_core_worker_complete_workflow_activation(
             }
         })
         .await
-        .unwrap_or_else(|panic| {
-            worker
-                .runtime
-                .clone()
-                .alloc_utf8(&format!("Workflow completion panicked: {panic}"))
-                .into_raw()
-                .cast_const()
-        });
+        .unwrap_or_else(|fail| fail);
         drop(core_worker);
         unsafe {
             callback(user_data.into(), fail);
@@ -1010,7 +966,7 @@ pub extern "C" fn temporal_core_worker_complete_activity_task(
         return;
     };
     worker.runtime.core.tokio_handle().spawn(async move {
-        let fail = catch_panic(async {
+        let fail = catch_panic("Activity completion", async {
             match core_worker.complete_activity_task(completion).await {
                 Ok(_) => std::ptr::null(),
                 Err(err) => worker
@@ -1022,14 +978,7 @@ pub extern "C" fn temporal_core_worker_complete_activity_task(
             }
         })
         .await
-        .unwrap_or_else(|panic| {
-            worker
-                .runtime
-                .clone()
-                .alloc_utf8(&format!("Activity completion panicked: {panic}"))
-                .into_raw()
-                .cast_const()
-        });
+        .unwrap_or_else(|fail| fail);
         drop(core_worker);
         unsafe {
             callback(user_data.into(), fail);
@@ -1069,7 +1018,7 @@ pub extern "C" fn temporal_core_worker_complete_nexus_task(
         return;
     };
     worker.runtime.core.tokio_handle().spawn(async move {
-        let fail = catch_panic(async {
+        let fail = catch_panic("Nexus completion", async {
             match core_worker.complete_nexus_task(completion).await {
                 Ok(_) => std::ptr::null(),
                 Err(err) => worker
@@ -1081,14 +1030,7 @@ pub extern "C" fn temporal_core_worker_complete_nexus_task(
             }
         })
         .await
-        .unwrap_or_else(|panic| {
-            worker
-                .runtime
-                .clone()
-                .alloc_utf8(&format!("Nexus completion panicked: {panic}"))
-                .into_raw()
-                .cast_const()
-        });
+        .unwrap_or_else(|fail| fail);
         drop(core_worker);
         unsafe {
             callback(user_data.into(), fail);
@@ -1183,19 +1125,12 @@ pub extern "C" fn temporal_core_worker_finalize_shutdown(
                 }
             }
         };
-        let fail = catch_panic(async {
+        let fail = catch_panic("Worker finalization", async {
             core_worker.finalize_shutdown().await;
             std::ptr::null()
         })
         .await
-        .unwrap_or_else(|panic| {
-            worker
-                .runtime
-                .clone()
-                .alloc_utf8(&format!("Worker finalization panicked: {panic}"))
-                .into_raw()
-                .cast_const()
-        });
+        .unwrap_or_else(|fail| fail);
         unsafe {
             callback(user_data.into(), fail);
         }
