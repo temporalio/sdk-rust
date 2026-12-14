@@ -42,6 +42,12 @@ relevant information.
   reference, with the Stream id in place of the SDK request's Stream ref, and `create_stream`
   returns the Store's response.
 
+### Fixed
+* The internal worker-command worker hides worker, poller, and Nexus task metrics by default.
+  Set `TEMPORAL_ENABLE_WORKER_COMMAND_METRICS=true` at startup to export them with the full
+  control queue as the `task_queue` label. Command poll and reply RPC metrics use
+  `worker_commands=true` instead of the control queue label.
+
 ## [0.13.0] - 2026-12-07
 
 ### Added
@@ -73,7 +79,6 @@ relevant information.
 ### Fixed
 * Task polls now measure the 60-second grace for non-retryable errors from the first such error,
   not from the start of the poll. An error ending a long poll no longer stops the worker at once.
-
 * A failed History fetch for an uncached legacy query no longer sends its token to the Workflow
   Task failure RPC, which the server rejects.
 * Avoid an extra task poll when shutdown races with a task slot becoming available.
