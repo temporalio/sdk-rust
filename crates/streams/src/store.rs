@@ -76,12 +76,12 @@ pub trait StreamStore: Send + Sync + 'static {
         request_id: &'a str,
     ) -> BoxFuture<'a, Result<CreateStreamResponse, CreateError>>;
 
-    /// Append one batch from one Producer. Return the offsets of its first and last Records.
+    /// Append one batch from one Producer. Return its last Record's offset, or leave it empty.
     ///
     /// 1. Return [`AppendReason::NotFound`](crate::AppendReason::NotFound) or
     ///    [`AppendReason::Expired`](crate::AppendReason::Expired) for a missing or expired Stream.
-    /// 2. If the Producer, attempt and nonempty `request_id` match a remembered batch, return its
-    ///    original offsets. Do not compare the Records or extend Retention.
+    /// 2. If the Producer, attempt and nonempty `request_id` match a batch that the Store
+    ///    remembers, return its original response. Do not compare the Records or extend Retention.
     /// 3. A Store that fences must reject an older attempt after a newer one wrote. Return
     ///    [`AppendReason::Fenced`](crate::AppendReason::Fenced).
     /// 4. Otherwise write the batch and restart Retention.

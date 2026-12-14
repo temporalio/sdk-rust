@@ -30,12 +30,12 @@ pub enum Request {
     Append(AppendRecordsRequest, String),
 }
 
-/// A written batch. A resend with the same attempt key and request id gets these offsets back
+/// A written batch. A resend with the same attempt key and request id gets this offset back
 /// instead of writing the batch again.
 struct Written {
     key: [u8; ATTEMPT_KEY_LEN],
     request_id: String,
-    offsets: (Vec<u8>, Vec<u8>),
+    last_offset: Vec<u8>,
 }
 
 struct Stream {
@@ -69,7 +69,7 @@ struct State {
 const WINDOW: usize = 4;
 
 /// In-memory Store that detects resends and fences. On each Stream, a resend of one of a
-/// Producer's last `WINDOW` batches gets that batch's offsets back, even from an earlier attempt.
+/// Producer's last `WINDOW` batches gets that batch's offset back, even from an earlier attempt.
 /// Any other write from an earlier attempt, after a later attempt has written, is FENCED.
 #[derive(Default)]
 pub struct MemoryStore {
@@ -120,7 +120,7 @@ impl MemoryStore {
     }
 
     /// Performs the next `times` calls of `op` but returns `StoreUnavailable`, as if the response
-    /// were lost. Core then resends, so tests can check that the resend gets the original offsets.
+    /// were lost. Core then resends, so tests can check that the resend gets the original offset.
     pub fn lose_answers(&self, op: Op, times: usize) {
         self.state.lock().lost_answers.insert(op, times);
     }
@@ -205,17 +205,14 @@ impl State {
                 key == batch.key && !request_id.is_empty() && request_id == batch.request_id
             });
             if let Some(batch) = resent {
-                let (first_offset, last_offset) = batch.offsets.clone();
                 return Ok(AppendRecordsResponse {
-                    first_offset,
-                    last_offset,
+                    last_offset: batch.last_offset.clone(),
                 });
             }
             if batches.back().is_some_and(|last| key < last.key) {
                 return Err(AppendError::operation(AppendReason::Fenced, FENCED));
             }
         }
-        let first = stream.records.len();
         for record in &request.records {
             let offset = stream.offset(stream.records.len());
             stream.records.push(StreamRecord {
@@ -224,24 +221,18 @@ impl State {
                 offset,
             });
         }
-        let offsets = (
-            stream.offset(first),
-            stream.offset(stream.records.len() - 1),
-        );
+        let last_offset = stream.offset(stream.records.len() - 1);
         let written = Written {
             key,
             request_id: request_id.to_string(),
-            offsets: offsets.clone(),
+            last_offset: last_offset.clone(),
         };
         let batches = stream.producers.entry(id).or_default();
         batches.push_back(written);
         if batches.len() > WINDOW {
             batches.pop_front();
         }
-        Ok(AppendRecordsResponse {
-            first_offset: offsets.0,
-            last_offset: offsets.1,
-        })
+        Ok(AppendRecordsResponse { last_offset })
     }
 }
 
