@@ -40,6 +40,9 @@ relevant information.
 * [lang-internal] The `evict_cached_workflows_on_shutdown` worker option makes Core evict each cached workflow run after shutdown starts, when that run has no pending work. These evictions have the new `WORKER_SHUTDOWN` reason, and shutdown waits until lang completes them.
 
 ### Changed
+* [lang-internal] Core takes the Activity task `Start.scheduled_event_id` from the poll response,
+  and from the task token when the Server doesn't set it there. Core reports zero when neither
+  place has a valid event ID.
 * [lang-internal] `StreamStore` methods borrow their request and request id, so a bridge's Store
   clones whatever it keeps past the call. `StreamRuntime` takes the same Store requests by
   reference, with the Stream id in place of the SDK request's Stream ref, and `create_stream`
@@ -57,9 +60,8 @@ relevant information.
 * [lang-internal] The experimental `temporalio-streams` crate provides the `StreamStore` trait,
   a validating `StreamRuntime` and `StoreLimits` for checking batches before dispatch.
 * [lang-internal] Activity task `Start.scheduled_event_id` identifies the Workflow's
-  `ActivityTaskScheduled` event. Core takes it from the poll response, or from the task token
-  when the Server doesn't set it there. Core reports zero for Local and standalone
-  Activities, and for a Workflow Activity when neither place has a valid event ID.
+  `ActivityTaskScheduled` event. Local and standalone Activities report zero, as does a
+  Workflow Activity whose task token has no valid event ID.
 
 ### Changed
 * TLS now uses AWS-LC and prefers `X25519MLKEM768` hybrid post-quantum key exchange, with
