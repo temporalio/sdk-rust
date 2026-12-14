@@ -818,11 +818,16 @@ pub(super) mod tests {
         if let Op::Read(read) = &mut call.op {
             read.stop_after = Duration::from_secs(2);
         }
+        let (buffer, metrics) = metric_buffer();
+        let of_store = |store: &str| metrics.with_new_attrs([stream_store(store.to_string())]);
         let mut run = RunCalls::default();
         let started = Instant::now();
-        run.dispatch(&manager, "r", vec![call], no_metrics);
+        run.dispatch(&manager, "r", vec![call], of_store);
         let (_, resolution) = results.recv().await.unwrap();
         assert_eq!(started.elapsed(), Duration::from_secs(seconds));
+        // Every read that reached the Store counts, also the one at the end of the read time.
+        let sent = totals(&buffer).remove(&("stream_read_total".to_string(), String::new()));
+        assert_eq!(sent, Some(store.reads().len() as u64));
         let Outcome::Read(done) = resolution.outcome else {
             panic!("A read gives the result of a read");
         };
