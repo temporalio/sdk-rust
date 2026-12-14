@@ -1,4 +1,5 @@
 use crate::{
+    abstractions::dbg_panic,
     internal_flags::CoreInternalFlags,
     protosext::ValidPollWFTQResponse,
     worker::{
@@ -631,6 +632,12 @@ impl HistoryUpdate {
                 if self.has_last_wft || ix + 1 < self.get_events().len() =>
             {
                 self.build_next_wft(ix)
+            }
+            // Paginated updates always end on a task boundary. If one doesn't, fetching still
+            // recovers, because the next page extends these events instead of replacing them.
+            NextWFTSeqEndIndex::Incomplete(_) if !self.get_events().is_empty() => {
+                dbg_panic!("HistoryUpdate was created with an incomplete WFT. This is an SDK bug.");
+                NextWFT::NeedFetch
             }
             _ => NextWFT::NeedFetch,
         }
