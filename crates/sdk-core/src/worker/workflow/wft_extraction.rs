@@ -28,7 +28,7 @@ pub(super) enum WFTExtractorOutput {
     ),
     NextPage {
         paginator: HistoryPaginator,
-        update: Result<HistoryUpdate, tonic::Status>,
+        update: HistoryUpdate,
         span: Span,
         rc: Arc<HistfetchRC>,
     },
@@ -142,12 +142,18 @@ impl WFTExtractor {
                             }
                         }
                         HistoryFetchReq::NextPage(mut req, rc) => {
-                            let update = req.paginator.extract_next_update().await;
-                            WFTExtractorOutput::NextPage {
-                                paginator: req.paginator,
-                                update,
-                                span: req.span,
-                                rc,
+                            match req.paginator.extract_next_update().await {
+                                Ok(update) => WFTExtractorOutput::NextPage {
+                                    paginator: req.paginator,
+                                    update,
+                                    span: req.span,
+                                    rc,
+                                },
+                                Err(err) => WFTExtractorOutput::FailedFetch {
+                                    run_id: req.paginator.run_id,
+                                    err,
+                                    auto_reply_fail: None,
+                                },
                             }
                         }
                     })

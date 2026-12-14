@@ -75,12 +75,19 @@ impl HistoryUpdate {
         self.events.as_slice()
     }
 
-    pub(super) fn take_events(&mut self) -> vec::IntoIter<HistoryEvent> {
-        mem::take(&mut self.events)
-    }
-
-    pub(super) fn restore_events(&mut self, events: Vec<HistoryEvent>) {
+    /// Continues this update with the next update extracted by the same paginator. Events not yet
+    /// taken, such as a final sequence held back as lookahead, stay ahead of the new events.
+    pub(crate) fn extend_with_next_page(&mut self, next: HistoryUpdate) {
+        let mut events: Vec<_> = mem::take(&mut self.events).collect();
+        events.extend(next.events);
         self.events = events.into_iter();
+        self.previous_wft_started_id = next.previous_wft_started_id;
+        self.wft_started_id = next.wft_started_id;
+        self.has_last_wft = next.has_last_wft;
+        self.wft_count = next.wft_count;
+        self.chunking_disabled |= next.chunking_disabled;
+        #[cfg(debug_assertions)]
+        self.assert_contiguous();
     }
 }
 
@@ -102,8 +109,6 @@ pub(crate) struct HistoryPaginator {
 
     client: Arc<dyn WorkerClient>,
     event_queue: VecDeque<HistoryEvent>,
-    // The original unread events precede any new events and must be recoverable until install.
-    unread_prefix_len: usize,
     next_page_token: NextPageToken,
     /// These are events that should be returned once pagination has finished. This only happens
     /// during cache misses, where we got a partial task but need to fetch history from the start.
@@ -198,7 +203,6 @@ impl HistoryPaginator {
                 .id_of_last_event_in_last_extracted_update,
             client,
             event_queue: Default::default(),
-            unread_prefix_len: 0,
             next_page_token: NextPageToken::FetchFromStart,
             final_events: req.original_wft.work.update.events.collect(),
             chunking_disabled: false,
@@ -228,7 +232,6 @@ impl HistoryPaginator {
         Self {
             client,
             event_queue,
-            unread_prefix_len: 0,
             wf_id,
             run_id,
             next_page_token,
@@ -237,42 +240,6 @@ impl HistoryPaginator {
             wft_started_event_id,
             id_of_last_event_in_last_extracted_update: None,
             chunking_disabled: false,
-        }
-    }
-
-    fn prepend_events(&mut self, events: vec::IntoIter<HistoryEvent>) {
-        for event in events.rev() {
-            self.event_queue.push_front(event);
-        }
-    }
-
-    pub(super) fn buffer_unread_history(&mut self, history: &mut HistoryUpdate) {
-        let unread = history.take_events();
-        self.unread_prefix_len = unread.len();
-        self.prepend_events(unread);
-    }
-
-    pub(super) fn restore_unread_history(
-        &mut self,
-        history: &mut HistoryUpdate,
-        fetched: Option<HistoryUpdate>,
-    ) {
-        let len = mem::take(&mut self.unread_prefix_len);
-        // Whether extraction succeeded or failed determines where the original prefix lives.
-        let unread = match fetched {
-            Some(mut update) => update.take_events().take(len).collect(),
-            None => self.event_queue.drain(..len).collect(),
-        };
-        history.restore_events(unread);
-    }
-
-    pub(super) fn finish_history_fetch(&mut self, update: &HistoryUpdate) {
-        let len = mem::take(&mut self.unread_prefix_len);
-        let update_len = update.get_events().len();
-        if update_len < len {
-            crate::abstractions::dbg_panic!(
-                "Fetched history update has {update_len} events, expected at least {len} unread events"
-            );
         }
     }
 
@@ -334,7 +301,6 @@ impl HistoryPaginator {
                     seen_enough_events,
                     "We expected to be able to fetch more events but server says there are none"
                 );
-                self.event_queue = current_events;
                 return Err(EMPTY_FETCH_ERR.clone());
             }
             let first_event_id = current_events.front().unwrap().event_id;
@@ -1124,8 +1090,8 @@ mod tests {
             );
             let mut from_id = 0;
             let mut boundaries = vec![];
+            let mut update = paginator.extract_next_update().await.unwrap();
             loop {
-                let mut update = paginator.extract_next_update().await.unwrap();
                 loop {
                     match update.take_next_wft_sequence(from_id) {
                         NextWFT::WFT(events, _) => {
@@ -1139,7 +1105,8 @@ mod tests {
                 if from_id == last_started_id {
                     break;
                 }
-                paginator.prepend_events(update.take_events());
+                let next = paginator.extract_next_update().await.unwrap();
+                update.extend_with_next_page(next);
             }
             assert_eq!(boundaries, expected, "page size {page_size}");
         }
@@ -1316,8 +1283,8 @@ mod tests {
                 match update.take_next_wft_sequence(last_started_id) {
                     NextWFT::WFT(seq, _) => seq,
                     NextWFT::NeedFetch => {
-                        paginator.prepend_events(update.take_events());
-                        update = paginator.extract_next_update().await.unwrap();
+                        let next = paginator.extract_next_update().await.unwrap();
+                        update.extend_with_next_page(next);
                         update
                             .take_next_wft_sequence(last_started_id)
                             .unwrap_events()
@@ -1420,8 +1387,8 @@ mod tests {
                     }
                 }
                 NextWFT::NeedFetch => {
-                    paginator.prepend_events(update.take_events());
-                    update = paginator.extract_next_update().await.unwrap();
+                    let next = paginator.extract_next_update().await.unwrap();
+                    update.extend_with_next_page(next);
                 }
                 NextWFT::ReplayOver => break,
             }
