@@ -72,14 +72,17 @@ message LocalActivityProducer {
     string workflow_id = 2;
     // Required.
     string run_id = 3;
-    // Retries retain the original scheduling task's id, including after a Workflow timer.
-    // Zero identifies a Local Activity first scheduled in the run's first Workflow Task.
-    int64 workflow_task_id = 4;
-    // Required. The SDK keeps this id across retries so they share one Producer.
-    // The id must distinguish Local Activities first scheduled in the same Workflow Task.
+    // Required. The Activity id of the first schedule. It is part of the Producer identity,
+    // so the SDK keeps it across retries.
     string activity_id = 5;
     // Required.
     LocalActivityAttempt attempt = 6;
+    // The sequence number of the command that first scheduled the Local Activity. It identifies
+    // the Local Activity in its Workflow run. Retries retain it, including after a Workflow timer.
+    //
+    // (-- api-linter: core::0141::forbidden-types=disabled
+    //     aip.dev/not-precedent: Sequence numbers are never negative. --)
+    uint32 seq = 7;
 }
 
 // Experimental. Might change in the future.
@@ -124,7 +127,8 @@ message ClientProducer {
 
 // Experimental. Might change in the future.
 // The kind and ids identify a Producer. The attempt does not.
-// With fencing enabled, a write fails with `FENCED` after a later attempt of that Producer writes.
+// A Store can reject an older attempt with `FENCED` after a later attempt of that Producer writes.
+// A remembered resend still returns its original offsets.
 // Records retain their Producer and attempt so that readers can apply their own retry policy.
 // Attempts of different Producers have no order. A reset run cannot fence its base run.
 message Producer {

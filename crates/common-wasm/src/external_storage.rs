@@ -310,7 +310,8 @@ pub trait StorageDriverSelector: Send + Sync {
 /// A payload at or above [`Self::payload_size_threshold`] is handed to a [`StorageDriver`] and
 /// replaced on the wire by a small reference to what the driver stored. Workers and clients swap
 /// references back for the payloads they point at when they read them, except that a workflow's
-/// fetched history is returned as stored, references included. Configure it with
+/// fetched history is returned as stored, references included. References are encoded with the
+/// payload codec, like any other payload. Configure it with
 /// [`DataConverter::with_external_storage`](crate::data_converters::DataConverter::with_external_storage).
 /// Drivers are called by the worker and the client, never from workflow code.
 ///
@@ -323,9 +324,6 @@ pub trait StorageDriverSelector: Send + Sync {
 ///
 /// - Up to 8 of a message's payload fields are stored or retrieved at once. Storage requests are not
 ///   otherwise limited.
-/// - References are not passed through the payload codec, so the
-///   [`claim_data`](StorageDriverClaim::claim_data) they carry is written to history unencrypted,
-///   and a reference that another SDK encoded with a codec is not recognized.
 /// - Replaying a workflow stores its payloads again.
 #[derive(Clone)]
 pub struct ExternalStorage {
@@ -333,6 +331,7 @@ pub struct ExternalStorage {
     driver_selector: Arc<dyn StorageDriverSelector>,
     payload_size_threshold: usize,
     concurrency: ExternalStorageConcurrency,
+    encode_references: bool,
 }
 
 impl fmt::Debug for ExternalStorage {
@@ -389,6 +388,7 @@ impl ExternalStorage {
             driver_selector,
             payload_size_threshold: DEFAULT_PAYLOAD_SIZE_THRESHOLD,
             concurrency: ExternalStorageConcurrency::default(),
+            encode_references: true,
         })
     }
 
@@ -407,6 +407,26 @@ impl ExternalStorage {
     pub(crate) fn with_concurrency(mut self, concurrency: ExternalStorageConcurrency) -> Self {
         self.concurrency = concurrency;
         self
+    }
+
+    /// Set whether the references that replace offloaded payloads are encoded with the payload
+    /// codec. Defaults to on. SDK releases that predate encoded references cannot read them: Rust
+    /// before v1.4.0, Go before v1.53.0, Java before v1.42.0, Python before 1.38.0, TypeScript
+    /// before v1.28.0, .NET before 1.23.0 and Ruby before v1.13.0.
+    ///
+    /// For testing only, and may be removed without notice. Turning it off writes the plain,
+    /// unmarked references that histories written by earlier releases hold.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_encoded_references(mut self, encode_references: bool) -> Self {
+        self.encode_references = encode_references;
+        self
+    }
+
+    /// Whether the references that replace offloaded payloads are encoded with the payload codec.
+    #[doc(hidden)]
+    pub fn encodes_references(&self) -> bool {
+        self.encode_references
     }
 
     /// The limits on how many storage requests may be in flight at once.

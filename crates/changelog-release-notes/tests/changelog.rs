@@ -1,8 +1,4 @@
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::{fs, path::Path, process::Command};
 
 use changelog_release_notes::{
     ReleaseOptions, assemble_release, check_fragments, collect_fragments, core_notes, git, notes,
@@ -12,40 +8,21 @@ use changelog_release_notes::{
 use chrono::NaiveDate;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use tempfile::TempDir;
 
-struct Repo {
-    _temp: TempDir,
-    root: PathBuf,
-}
-
-impl Repo {
-    fn new() -> Self {
-        let temp = TempDir::new().unwrap();
-        let root = temp.path().to_path_buf();
-        git(&root, &["init", "-q"]).unwrap();
-        git(&root, &["config", "user.email", "test@example.com"]).unwrap();
-        git(&root, &["config", "user.name", "Test"]).unwrap();
-        Self { _temp: temp, root }
-    }
-    fn write(&self, path: &str, text: &str) {
-        let path = self.root.join(path);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, text).unwrap();
-    }
-    fn commit(&self) -> String {
-        git(&self.root, &["add", "."]).unwrap();
-        git(&self.root, &["commit", "-qm", "Test change"]).unwrap();
-        git(&self.root, &["rev-parse", "HEAD"])
-            .unwrap()
-            .trim()
-            .into()
-    }
-}
+mod support;
+use support::Repo;
 
 #[test]
 fn publishing_notes_use_completed_release_and_keep_late_fragments_pending() {
     let repo = Repo::new();
+    let release_check = || {
+        Command::new(env!("CARGO_BIN_EXE_changelog-tool"))
+            .args(["check", "--require-no-fragments", "--repo"])
+            .arg(&repo.root)
+            .output()
+            .unwrap()
+    };
+    repo.write("changelog/README.md", "Fragment instructions.\n");
     repo.write(
         "CHANGELOG.md",
         "# Changelog\n\n## [1.0.0] - 2026-01-01\n\nOld.\n",
@@ -64,8 +41,12 @@ fn publishing_notes_use_completed_release_and_keep_late_fragments_pending() {
     )
     .unwrap();
     repo.commit();
+    assert!(release_check().status.success());
     repo.write("changelog/fixed/dancing-duck.md", "A later fix.\n");
     repo.commit();
+    let blocked = release_check();
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("changelog/fixed/dancing-duck.md"));
     let notes =
         published_changelog_release_notes(&repo.root, Path::new("CHANGELOG.md"), "1.1.0", None)
             .unwrap();

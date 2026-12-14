@@ -37,18 +37,68 @@ relevant information.
 ## Unreleased
 
 ### Added
-* [lang-internal] The experimental `temporalio-streams` crate provides the `StreamStore` trait,
-  a validating `StreamRuntime` and `StoreLimits` for checking batches before dispatch.
+* [lang-internal] The `evict_cached_workflows_on_shutdown` worker option makes Core evict each cached workflow run after shutdown starts, when that run has no pending work. These evictions have the new `WORKER_SHUTDOWN` reason, and shutdown waits until lang completes them.
 
 ### Changed
-* The error logged when worker shutdown times out waiting for slots to be released now names the
-  task queue and how many workflow, activity, and local activity slots were still held.
+* [lang-internal] `StreamStore` methods borrow their request and request id, so a bridge's Store
+  clones whatever it keeps past the call. `StreamRuntime` takes the same Store requests by
+  reference, with the Stream id in place of the SDK request's Stream ref, and `create_stream`
+  returns the Store's response.
 
 ### Fixed
+* The internal worker-command worker hides worker, poller, and Nexus task metrics by default.
+  Set `TEMPORAL_ENABLE_WORKER_COMMAND_METRICS=true` at startup to export them with the full
+  control queue as the `task_queue` label. Command poll and reply RPC metrics use
+  `worker_commands=true` instead of the control queue label.
+* A panic inside Core during an asynchronous bridge call, such as polling, completing a task,
+  finalizing worker shutdown, or an RPC call, now fails that call with the panic message instead
+  of leaving it waiting forever.
+* Fix replay failures on paginated cache-miss reloads when history has advanced beyond the polled
+  Workflow Task. Replay preserves patch markers, continues through tasks with no activation jobs,
+  and delivers activity cancellation activations before advancing past their task. Ignore history
+  reloads for expired workflow tasks when a newer task has already taken over, preventing stale
+  fetch errors from evicting the cached workflow.
+
+## [0.13.0] - 2026-12-07
+
+### Added
+* [lang-internal] The experimental `temporalio-streams` crate provides the `StreamStore` trait,
+  a validating `StreamRuntime` and `StoreLimits` for checking batches before dispatch.
+* [lang-internal] Activity task `Start.scheduled_event_id` identifies the Workflow's
+  `ActivityTaskScheduled` event. Local and standalone Activities report zero, as does a
+  Workflow Activity whose task token has no valid event ID.
+
+### Changed
+* TLS now uses AWS-LC and prefers `X25519MLKEM768` hybrid post-quantum key exchange, with
+  classical fallback for compatibility. Building an SDK's native bridge from source requires a
+  native C/C++ toolchain; prebuilt SDK packages do not require these build tools.
+* [lang-internal] Removed the `tls-ring` Cargo feature. AWS-LC is always enabled, including builds
+  without default features; `tls-aws-lc` remains accepted as a compatibility no-op.
+* [lang-internal] Removed `temporalio_common::telemetry::ensure_default_crypto_provider`;
+  SDK TLS clients no longer need process-wide provider initialization.
+* The error logged when worker shutdown times out waiting for slots to be released now names the
+  task queue and how many workflow, activity, and local activity slots were still held.
+* [lang-internal] A Local Activity's `DoBackoff` resolution has a `local_activity_origin`. When
+  lang schedules the attempt after the backoff timer, it must pass that origin as
+  `ScheduleLocalActivity.local_activity_origin`, so every attempt keeps the origin of the first
+  one. Activity tasks report it in `Start.local_activity_origin`.
+* New Core workflow compatibility flags become eligible for automatic adoption at their target
+  Core release, normally the next minor release after introduction. Patch releases do not advance
+  eligibility. New flags are recorded only when a workflow adopts the behavior they control.
+  Build-time opt-ins still apply, and replay honors flags already recorded in history.
+
+### Fixed
+* Task polls now measure the 60-second grace for non-retryable errors from the first such error,
+  not from the start of the poll. An error ending a long poll no longer stops the worker at once.
 * A failed History fetch for an uncached legacy query no longer sends its token to the Workflow
   Task failure RPC, which the server rejects.
+* Avoid an extra task poll when shutdown races with a task slot becoming available.
+
 * Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,
   matching live execution.
+* A cancellation request for an already terminated Child Workflow no longer fails the parent Workflow Task.
+* Canceling an external Workflow Signal whose delivery has already failed no longer fails the
+  sending Workflow Task.
 
 * With `WorkflowErrorType::Nondeterminism` in `workflow_failure_errors`, a workflow that lang fails
   for nondeterminism during replay now fails once, with lang's failure, and the completion has only
@@ -63,11 +113,10 @@ relevant information.
 
 * Calling into a worker after its shutdown has been finalized, such as completing or heartbeating an
   activity that finishes late, now returns an error instead of aborting the process.
-* Fix replay failures on paginated cache-miss reloads when history has advanced beyond the polled
-  Workflow Task. Replay preserves patch markers, continues through tasks with no activation jobs,
-  and delivers activity cancellation activations before advancing past their task. Ignore history
-  reloads for expired workflow tasks when a newer task has already taken over, preventing stale
-  fetch errors from evicting the cached workflow.
+* Workflow task heartbeats sent while a Local Activity runs now report the Workflow's versioning
+  behavior instead of the worker's default. Previously, a Pinned Workflow on a worker defaulting to
+  Auto-Upgrade could be moved to a new Worker Deployment Version and fail with a nondeterminism
+  error.
 
 ## [0.12.0] - 2026-11-23
 
@@ -137,6 +186,10 @@ relevant information.
   name the run's last completed workflow task, and `failed_tasks`, the started event ids of the
   run's last 100 failed or timed out workflow tasks. Retries that Core runs locally keep the
   value. Core leaves it unset for other activities.
+
+### Fixed
+* Cancelling a child workflow after it has continued-as-new now requests cancellation of the child's
+  latest run rather than the original run, so the cancellation takes effect.
 
 ### Security
 * Ephemeral server downloads now use `zip` 9.0 for ZIP extraction, replacing the 8.x dependency

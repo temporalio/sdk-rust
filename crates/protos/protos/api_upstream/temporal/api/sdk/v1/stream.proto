@@ -32,8 +32,10 @@ message StreamRef {
 // (-- api-linter: core::0133=disabled
 //     aip.dev/not-precedent: The request identifies a Stream by its ref. --)
 message CreateStreamRequest {
-  // Required. The Stream to create. Its `id` must not be empty.
-  StreamRef stream_ref = 1;
+  // Required. The Stream to create. Its `id` must not be empty. Its name differs from the
+  // `stream_ref` of the response, so that generated code takes the created Stream from the
+  // response, with the Store that the SDK selected.
+  StreamRef new_stream_ref = 1;
   temporal.api.enums.v1.StreamIdConflictPolicy id_conflict_policy = 2;
 }
 
@@ -41,7 +43,7 @@ message CreateStreamRequest {
 // The reference includes the Store selected by the SDK.
 message CreateStreamResponse {
   // The SDK fills the Store name so that another caller can route the reference.
-  StreamRef ref = 1;
+  StreamRef stream_ref = 1;
   // False when `USE_EXISTING` returned a Stream that already existed.
   bool created = 2;
 }
@@ -50,7 +52,7 @@ message CreateStreamResponse {
 // Uses the Store request contract, with a `StreamRef` for SDK routing.
 message AppendRecordsRequest {
   // Required.
-  StreamRef ref = 1;
+  StreamRef stream_ref = 1;
   temporal.api.stream.v1.Producer producer = 2;
   repeated temporal.api.stream.v1.AppendRecord records = 3;
 }
@@ -59,7 +61,7 @@ message AppendRecordsRequest {
 // Uses the Store request contract, with a `StreamRef` for SDK routing.
 message ReadRecordsRequest {
   // Required.
-  StreamRef ref = 1;
+  StreamRef stream_ref = 1;
   // (-- api-linter: core::0140::prepositions=disabled
   //     aip.dev/not-precedent: "after" marks an exclusive read boundary. --)
   bytes after_offset = 2;
@@ -74,5 +76,5 @@ message ReadRecordsRequest {
 // Uses the Store request contract, with a `StreamRef` for SDK routing.
 message DescribeStreamRequest {
   // Required.
-  StreamRef ref = 1;
+  StreamRef stream_ref = 1;
 }

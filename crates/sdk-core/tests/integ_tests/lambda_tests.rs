@@ -25,6 +25,9 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use temporalio_aws_lambda_worker::{
+    LambdaInvocationError, LambdaWorker, otel::LambdaOpenTelemetryOptions,
+};
 use temporalio_client::{
     Client, ClientOptions, NamespacedClient, PluginError, WorkflowStartOptions,
     grpc::WorkflowService, worker::ClientWorkerSet,
@@ -48,9 +51,6 @@ use temporalio_sdk::{
     interceptors::WorkerInterceptor,
     opentelemetry::{OpenTelemetryPlugin, WorkflowIdGenerator, WorkflowSpanProcessor},
     workflow_replayer::{WorkflowReplayer, WorkflowReplayerOptions},
-};
-use temporalio_sdk_aws_lambda::{
-    LambdaInvocationError, LambdaWorker, otel::LambdaOpenTelemetryOptions,
 };
 use tokio::{
     net::TcpListener,

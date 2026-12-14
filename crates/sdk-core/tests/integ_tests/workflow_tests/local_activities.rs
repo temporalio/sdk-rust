@@ -329,7 +329,7 @@ impl LocalActRetryTimerBackoff {
                             // We want two local backoffs that are short. Third backoff will use timer
                             backoff_coefficient: 1_000.,
                             maximum_interval: Some(prost_dur!(from_millis(1500))),
-                            maximum_attempts: 4,
+                            maximum_attempts: 5,
                             non_retryable_error_types: vec![],
                         }
                         .into(),
@@ -347,6 +347,7 @@ impl LocalActRetryTimerBackoff {
 async fn local_act_retry_timer_backoff() {
     let wf_name = "local_act_retry_timer_backoff";
     let mut starter = CoreWfStarter::new(wf_name);
+    starter.set_core_cfg_mutator(|config| config.max_cached_workflows = 0);
     starter.sdk_config.register_activities(StdActivities);
     starter
         .sdk_config
@@ -364,6 +365,29 @@ async fn local_act_retry_timer_backoff() {
         .await
         .unwrap();
     worker.run_until_done().await.unwrap();
+    let events = handle
+        .fetch_history(Default::default())
+        .into_events()
+        .await
+        .unwrap();
+    let backoffs: Vec<_> = events
+        .iter()
+        .filter_map(|event| {
+            let Some(MarkerRecordedEventAttributes(marker)) = &event.attributes else {
+                return None;
+            };
+            let data = extract_local_activity_marker_data(&marker.details)?;
+            data.backoff.is_some().then_some(data)
+        })
+        .collect();
+    assert_eq!(backoffs.len(), 2);
+    // Each retry after a timer is a new command, and it keeps the seq of the first schedule.
+    let first = backoffs[0].local_activity_origin.as_ref().unwrap();
+    assert_eq!(first.seq, backoffs[0].seq);
+    assert_eq!(first.activity_id, backoffs[0].activity_id);
+    assert_ne!(backoffs[0].seq, backoffs[1].seq);
+    assert_ne!(backoffs[0].activity_id, backoffs[1].activity_id);
+    assert_eq!(backoffs[1].local_activity_origin.as_ref(), Some(first));
     handle.fetch_history_and_replay(&mut worker).await.unwrap();
 }
 
@@ -2578,6 +2602,78 @@ async fn attached_query_on_heartbeat_task_forces_replacement() {
     run.shut_down().await;
 }
 
+fn local_activity_origin(
+    task: &ActivityTask,
+) -> temporalio_common::protos::coresdk::common::LocalActivityOrigin {
+    let Some(act_task::Variant::Start(start)) = &task.variant else {
+        panic!("Expected a local activity start, got {task:?}");
+    };
+    start
+        .local_activity_origin
+        .clone()
+        .expect("missing local activity origin")
+}
+
+/// A task can complete at its heartbeat while a local activity that it scheduled still runs. A
+/// worker that takes over the run replays that task and runs the local activity again. It must
+/// give the local activity the origin of the live run.
+#[temporalio_macros::cloud_test_exclusion(crate::CloudTestExclusionReason::DoesNotUseServer)]
+#[tokio::test]
+async fn replay_after_heartbeat_keeps_local_activity_origin() {
+    let mut history = TestHistoryBuilder::default();
+    history.add_wfe_started_with_wft_timeout(Duration::from_millis(200));
+    history.add_workflow_task_scheduled_and_started();
+    let mut run = LiveRun::new(history, SignalAfterLocalActivitiesWf::new(1), 1);
+    let activation = run.next_activation().await;
+    run.complete(&activation).await;
+    run.next_completion().await;
+    run.history
+        .add_timer_fired(run.history.current_event_id(), "1".to_owned());
+    run.history.add_workflow_task_scheduled_and_started();
+    run.send_task(&[]);
+    let activation = run.next_activation().await;
+    run.complete(&activation).await;
+    let live_origin = local_activity_origin(&run.poll_local_activity().await);
+
+    // Core reports the heartbeat while lang polls. This worker gets no task after it.
+    let LiveRun {
+        core,
+        completions,
+        history,
+        ..
+    } = &mut run;
+    let heartbeat = within("waiting for the heartbeat", async {
+        select! {
+            completion = completions.recv() => completion.unwrap(),
+            activation = core.poll_workflow_activation() => {
+                panic!("Expected only the heartbeat, got {activation:?}")
+            }
+        }
+    })
+    .await;
+    assert!(heartbeat.force_create_new_workflow_task);
+    assert!(heartbeat.commands.is_empty());
+    let mut taken_over = history.clone();
+    record_completion(&mut taken_over, &heartbeat);
+    taken_over.add_workflow_task_scheduled_and_started();
+
+    let mut replay = LiveRun::new(taken_over, SignalAfterLocalActivitiesWf::new(1), 1);
+    let LiveRun { core, workflow, .. } = &mut replay;
+    let task = within("waiting for the local activity again", async {
+        loop {
+            select! {
+                task = core.poll_activity_task() => break task.unwrap(),
+                activation = core.poll_workflow_activation() => {
+                    let completion = workflow.activate(&activation.unwrap());
+                    core.complete_workflow_activation(completion).await.unwrap();
+                }
+            }
+        }
+    })
+    .await;
+    assert_eq!(local_activity_origin(&task), live_origin);
+}
+
 #[rstest::rstest]
 #[case::both_held_without_cache(0, &["q1", "q2"], false)]
 #[case::second_finishes_after_first_activation(1, &["q"], true)]
@@ -4568,6 +4664,8 @@ async fn eviction_with_buffered_la_marker_replays_only_completed_la() {
             panic!("Expected LA start, got {task:?}");
         };
         assert!(start.is_local);
+        let origin = start.local_activity_origin.as_ref().unwrap();
+        assert_eq!(origin.activity_id, start.activity_id);
         *execution_counts
             .entry(start.activity_id.clone())
             .or_insert(0) += 1;
@@ -4672,6 +4770,9 @@ async fn eviction_with_buffered_la_marker_replays_only_completed_la() {
     let Some(act_task::Variant::Start(start)) = &task.variant else {
         panic!("Expected replacement LA start, got {task:?}");
     };
+    // The run that replaced the evicted one gives the Local Activity the same origin.
+    let origin = start.local_activity_origin.as_ref().unwrap();
+    assert_eq!((origin.seq, origin.activity_id.as_str()), (2, "2"));
     assert!(start.is_local);
     assert_eq!(start.activity_id, "2");
     *execution_counts

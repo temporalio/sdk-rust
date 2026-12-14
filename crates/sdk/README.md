@@ -140,7 +140,7 @@ graph can disable defaults and opt back into the integrations they use.
 - `experimental`: Rust SDK, client, and Workflow APIs that are still under development and may change or be removed. |
 - `testing`: The `testing` module, direct activity test support, and local Temporal CLI dev-server lifecycle management. |
 - `dynamic-tls`: Dynamic mTLS client-certificate resolution for transparent certificate rotation. |
-- `wasm-workflows`: Experimental support for WebAssembly workflow components through Wasmtime for workers and workflow replay. Requires Rust 1.95 or later; the SDK otherwise supports Rust 1.92. |
+- `wasm-workflows`: Experimental support for WebAssembly workflow components through Wasmtime for workers and workflow replay. Requires Rust 1.97 or later; the SDK otherwise supports Rust 1.92. |
 
 ### OpenTelemetry tracing
 
@@ -425,6 +425,9 @@ to attach the Nexus completion callback to a typed workflow. `client.workflow_st
 uses the task queue of the worker serving the Nexus request. To start on a different queue,
 build the options with `WorkflowStartOptions::new(task_queue, workflow_id)` instead.
 Nexus polling is enabled only when services are registered.
+
+To wrap start and cancel requests across services, register a `NexusOperationInboundInterceptor`
+with `WorkerOptions::nexus_operation_inbound_interceptor`.
 
 Return `nexus_rpc::OperationError::failed(...)` or `OperationError::canceled(...)` through
 `TemporalOperationError` for terminal operation outcomes. Both support `with_source` to preserve an

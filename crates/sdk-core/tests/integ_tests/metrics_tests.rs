@@ -8,6 +8,8 @@ use crate::{
 };
 use anyhow::{anyhow, bail};
 use assert_matches::assert_matches;
+use futures::StreamExt;
+use prost::Message;
 use std::{
     collections::HashMap,
     env,
@@ -19,9 +21,11 @@ use std::{
     time::Duration,
 };
 use temporalio_client::{
-    Connection, MESSAGE_TOO_LARGE_KEY, NamespacedClient, REQUEST_LATENCY_HISTOGRAM_NAME,
-    UntypedQuery, UntypedWorkflow, WorkflowExecutionInfo, WorkflowIdConflictPolicy,
-    WorkflowIdReusePolicy, WorkflowQueryOptions, WorkflowStartOptions, grpc::WorkflowService,
+    Connection, ConnectionOptions, MESSAGE_TOO_LARGE_KEY, NamespacedClient,
+    REQUEST_LATENCY_HISTOGRAM_NAME, UntypedQuery, UntypedWorkflow, WorkflowExecutionInfo,
+    WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowQueryOptions, WorkflowStartOptions,
+    callback_based::{CallbackBasedGrpcService, GrpcSuccessResponse},
+    grpc::WorkflowService,
 };
 use temporalio_common::{
     data_converters::RawValue,
@@ -42,26 +46,33 @@ use temporalio_common::{
             workflow_completion::WorkflowActivationCompletion,
         },
         temporal::api::{
-            common::v1::RetryPolicy,
+            common::v1::{Payload, RetryPolicy},
             enums::v1::{
-                ActivityTaskFailedCause, NexusHandlerErrorRetryBehavior, WorkflowTaskFailedCause,
+                ActivityTaskFailedCause, NexusHandlerErrorRetryBehavior, TaskQueueKind,
+                WorkflowTaskFailedCause,
             },
             failure::v1::Failure,
+            namespace::v1::{NamespaceInfo, namespace_info::Capabilities},
             nexus::{
                 self,
                 v1::{
-                    HandlerError, StartOperationResponse, UnsuccessfulOperationError,
-                    request::Variant, start_operation_response,
+                    HandlerError, Request, StartOperationRequest, StartOperationResponse,
+                    UnsuccessfulOperationError, request, request::Variant,
+                    start_operation_response,
                 },
             },
             workflowservice::v1::{
-                DescribeNamespaceRequest, ListNamespacesRequest, PollActivityTaskQueueResponse,
+                DescribeNamespaceRequest, DescribeNamespaceResponse, GetSystemInfoResponse,
+                ListNamespacesRequest, PollActivityTaskQueueResponse, PollNexusTaskQueueRequest,
+                PollNexusTaskQueueResponse, RecordWorkerHeartbeatResponse,
+                RespondNexusTaskCompletedResponse, ShutdownWorkerResponse,
             },
         },
     },
     telemetry::{
-        HistogramBucketOverrides, OtelCollectorOptions, OtlpProtocol, PrometheusExporterOptions,
-        TaskQueueLabelStrategy, TelemetryOptions, build_otlp_metric_exporter,
+        CoreLogStreamConsumer, HistogramBucketOverrides, Logger, OtelCollectorOptions,
+        OtlpProtocol, PrometheusExporterOptions, TaskQueueLabelStrategy, TelemetryOptions,
+        build_otlp_metric_exporter,
         metrics::{
             CoreMeter, CounterBase, Gauge, GaugeBase, HistogramBase, MetricKeyValue,
             MetricParameters, NewAttributes, UpDownCounterBase,
@@ -97,8 +108,295 @@ use tonic::IntoRequest;
 use url::Url;
 
 pub(crate) async fn get_text(endpoint: String) -> String {
-    temporalio_common::telemetry::ensure_default_crypto_provider();
     reqwest::get(endpoint).await.unwrap().text().await.unwrap()
+}
+
+#[rstest::rstest]
+#[case::success(false)]
+#[case::failure(true)]
+#[tokio::test]
+async fn worker_command_telemetry(#[case] fail_rpcs: bool) {
+    check_worker_command_telemetry(false, fail_rpcs).await;
+}
+
+#[tokio::test]
+async fn worker_command_telemetry_exports_opt_in_metrics() {
+    const FLAG: &str = "TEMPORAL_ENABLE_WORKER_COMMAND_METRICS";
+    if std::env::var(FLAG).as_deref() == Ok("true") {
+        check_worker_command_telemetry(true, false).await;
+        return;
+    }
+    let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .arg("worker_command_telemetry_exports_opt_in_metrics")
+        .env(FLAG, "true")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+async fn check_worker_command_telemetry(opt_in: bool, fail_rpcs: bool) {
+    let (mut telemopts, addr, _aborter) = prom_metrics(None);
+    let (log_consumer, mut logs) = CoreLogStreamConsumer::new(64);
+    if fail_rpcs {
+        telemopts.subscriber_override = None;
+        telemopts.logging = Some(Logger::Push {
+            filter: "WARN".into(),
+            consumer: Arc::new(log_consumer),
+        });
+    }
+    let runtime = CoreRuntime::new_assume_tokio(get_integ_runtime_options(telemopts)).unwrap();
+    let namespace = "command-metrics";
+    let app_queue = "application-metrics";
+    let command_queue_prefix = format!("temporal-sys/worker-commands/{namespace}/");
+    let (reply_sent, replied) = tokio::sync::oneshot::channel();
+    let reply_sent = Arc::new(std::sync::Mutex::new(Some(reply_sent)));
+    let poll_count = Arc::new(AtomicUsize::new(0));
+    let service_override = CallbackBasedGrpcService {
+        callback: Arc::new({
+            let command_queue_prefix = command_queue_prefix.clone();
+            move |request| {
+                let (command_queue_prefix, reply_sent, poll_count) = (
+                    command_queue_prefix.clone(),
+                    reply_sent.clone(),
+                    poll_count.clone(),
+                );
+                Box::pin(async move {
+                    let proto = match request.rpc.as_str() {
+                        "GetSystemInfo" => GetSystemInfoResponse::default().encode_to_vec(),
+                        "DescribeNamespace" => DescribeNamespaceResponse {
+                            namespace_info: Some(NamespaceInfo {
+                                capabilities: Some(Capabilities {
+                                    worker_heartbeats: true,
+                                    worker_commands: true,
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }
+                        .encode_to_vec(),
+                        "PollNexusTaskQueue" => {
+                            let poll = PollNexusTaskQueueRequest::decode(request.proto).unwrap();
+                            let queue = poll.task_queue.unwrap();
+                            assert_eq!(queue.kind(), TaskQueueKind::WorkerCommands);
+                            assert!(queue.name.starts_with(&command_queue_prefix));
+                            let poll_index = poll_count.fetch_add(1, Ordering::SeqCst);
+                            if fail_rpcs && poll_index == 0 {
+                                // An oversized gRPC response bypasses long-poll retries.
+                                return Err(tonic::Status::resource_exhausted(
+                                    "grpc: received message larger than max",
+                                ));
+                            }
+                            if poll_index > usize::from(fail_rpcs) {
+                                return std::future::pending().await;
+                            }
+                            PollNexusTaskQueueResponse {
+                                task_token: vec![1],
+                                request: Some(Request {
+                                    variant: Some(request::Variant::StartOperation(
+                                        StartOperationRequest {
+                                            payload: Some(Payload::default()),
+                                            ..Default::default()
+                                        },
+                                    )),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }
+                            .encode_to_vec()
+                        }
+                        "RespondNexusTaskCompleted" => {
+                            reply_sent.lock().unwrap().take().unwrap().send(()).unwrap();
+                            if fail_rpcs {
+                                return Err(tonic::Status::permission_denied(
+                                    "command reply denied",
+                                ));
+                            }
+                            RespondNexusTaskCompletedResponse::default().encode_to_vec()
+                        }
+                        "RecordWorkerHeartbeat" => {
+                            RecordWorkerHeartbeatResponse::default().encode_to_vec()
+                        }
+                        "ShutdownWorker" => ShutdownWorkerResponse::default().encode_to_vec(),
+                        rpc => panic!("unexpected RPC {rpc}"),
+                    };
+                    Ok(GrpcSuccessResponse {
+                        headers: Default::default(),
+                        proto,
+                    })
+                })
+            }
+        }),
+    };
+    let connection = Connection::connect(
+        ConnectionOptions::new(Url::parse("http://localhost:7233").unwrap())
+            .identity("command-metrics")
+            .metrics_meter(runtime.telemetry().get_temporal_metric_meter().unwrap())
+            .service_override(service_override)
+            .dns_load_balancing(None)
+            .build(),
+    )
+    .await
+    .unwrap();
+    let command_queue = format!("{command_queue_prefix}{}", connection.worker_grouping_key());
+    let worker = init_worker(
+        &runtime,
+        WorkerConfig::builder()
+            .namespace(namespace.to_owned())
+            .task_queue(app_queue.to_owned())
+            .task_types(WorkerTaskTypes::activity_only())
+            .versioning_strategy(WorkerVersioningStrategy::None {
+                build_id: String::new(),
+            })
+            .build()
+            .unwrap(),
+        connection,
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), replied)
+        .await
+        .unwrap()
+        .unwrap();
+
+    if fail_rpcs {
+        let mut expected_logs = HashMap::from([
+            (
+                "Error polling nexus task for worker commands",
+                Some(command_queue.as_str()),
+            ),
+            ("Network error while completing Nexus task", None),
+        ]);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !expected_logs.is_empty() {
+                let log = logs.next().await.expect("log stream closed");
+                if let Some(queue) = expected_logs.remove(log.message.as_str()) {
+                    assert_eq!(log.level, tracing::Level::WARN, "{}", log.message);
+                    assert_eq!(
+                        log.fields
+                            .get("control_task_queue")
+                            .and_then(|v| v.as_str()),
+                        queue,
+                        "{}",
+                        log.message,
+                    );
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("missing logs: {expected_logs:?}"));
+    }
+
+    let metrics = eventually(
+        || async {
+            let metrics = get_text(format!("http://{addr}/metrics")).await;
+            let reply_metric = if fail_rpcs {
+                "temporal_request_failure{"
+            } else {
+                "temporal_request_latency_count{"
+            };
+            if metrics.lines().any(|line| {
+                line.starts_with(reply_metric)
+                    && line.contains("operation=\"RespondNexusTaskCompleted\"")
+            }) {
+                Ok(metrics)
+            } else {
+                Err(metrics)
+            }
+        },
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let app_queue_label = format!("task_queue=\"{app_queue}\"");
+    assert!(
+        metrics.lines().any(|line| {
+            line.starts_with("temporal_worker_start{")
+                && line.contains(&app_queue_label)
+                && line.ends_with("} 1")
+        }),
+        "{metrics}"
+    );
+    assert!(
+        opt_in || !metrics.contains(&command_queue_prefix),
+        "{metrics}"
+    );
+    let command_metric_queue = format!("task_queue=\"{command_queue}\"");
+    if opt_in {
+        for name in [
+            "temporal_worker_start{",
+            "temporal_worker_task_slots_available{",
+            "temporal_worker_task_slots_used{",
+        ] {
+            assert!(
+                metrics
+                    .lines()
+                    .any(|line| line.starts_with(name) && line.contains(&command_metric_queue)),
+                "Missing opted-in metric {name}: {metrics}",
+            );
+        }
+    }
+    for line in metrics.lines().filter(|line| {
+        line.starts_with("temporal_worker_")
+            || line.starts_with("temporal_num_pollers{")
+            || line.starts_with("temporal_nexus_")
+    }) {
+        assert!(
+            line.contains(&app_queue_label) || (opt_in && line.contains(&command_metric_queue)),
+            "Unexpected worker metric: {line}"
+        );
+        assert!(
+            !line.contains("worker_commands="),
+            "Unexpected worker metric: {line}"
+        );
+    }
+    let rpc_metrics = if fail_rpcs {
+        [
+            ("PollNexusTaskQueue", &["temporal_long_request_failure"][..]),
+            (
+                "RespondNexusTaskCompleted",
+                &["temporal_request_failure"][..],
+            ),
+        ]
+    } else {
+        [
+            (
+                "PollNexusTaskQueue",
+                &[
+                    "temporal_long_request",
+                    "temporal_long_request_latency_count",
+                ][..],
+            ),
+            (
+                "RespondNexusTaskCompleted",
+                &["temporal_request", "temporal_request_latency_count"][..],
+            ),
+        ]
+    };
+    for (operation, metric_names) in rpc_metrics {
+        let operation_label = format!("operation=\"{operation}\"");
+        for &name in metric_names {
+            let mut samples = metrics
+                .lines()
+                .filter(|line| {
+                    line.split_once('{')
+                        .is_some_and(|(metric, _)| metric == name)
+                        && line.contains(&operation_label)
+                })
+                .peekable();
+            assert!(samples.peek().is_some(), "Missing {name} for {operation}");
+            for sample in samples {
+                assert!(sample.contains("worker_commands=\"true\""), "{sample}");
+                assert!(!sample.contains("task_queue="), "{sample}");
+            }
+        }
+    }
+    worker.drain_pollers_and_shutdown().await;
 }
 
 #[temporalio_macros::cloud_test_exclusion(crate::CloudTestExclusionReason::RequiresOssOnlyApis)]
@@ -984,12 +1282,9 @@ async fn docker_metrics_with_prometheus(
     eventually(
         || async {
             // Query Prometheus API for metrics
-            temporalio_common::telemetry::ensure_default_crypto_provider();
             let client = reqwest::Client::new();
-            // The task queue must be matched in the query rather than asserted on afterwards: this
-            // runtime's meter is also used by the shared-namespace worker, whose pollers report
-            // against the worker-commands control queue, and the order series come back in is not
-            // ours to choose.
+            // Match the test's queue here because the shared-namespace worker can also export
+            // poller metrics when opted in, and Prometheus can return its series first.
             let query =
                 format!("temporal_sdk_{test_uid}num_pollers{{task_queue=\"{task_queue}\"}}");
             let response = client
@@ -1579,7 +1874,6 @@ async fn test_prometheus_endpoint_integration() {
     up_down_counter.adds(-2);
 
     let url = format!("http://{addr}/metrics");
-    temporalio_common::telemetry::ensure_default_crypto_provider();
     let response = tokio::time::timeout(Duration::from_secs(10), reqwest::get(&url))
         .await
         .expect("Request timed out")
@@ -1630,7 +1924,6 @@ async fn test_prometheus_metric_format_consistency() {
     activity_histogram.record(Duration::from_millis(150), &attrs);
 
     let url = format!("http://{addr}/metrics");
-    temporalio_common::telemetry::ensure_default_crypto_provider();
     let response = tokio::time::timeout(Duration::from_secs(10), reqwest::get(&url))
         .await
         .expect("Request timed out")
