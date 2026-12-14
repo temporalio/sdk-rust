@@ -1,5 +1,5 @@
 use crate::{
-    ByteArrayRef, ByteArrayRefArray,
+    ByteArrayRef, ByteArrayRefArray, catch_panic,
     client::{
         ClientGrpcOverrideRequest, ClientGrpcOverrideResponse, RpcService,
         temporal_core_client_grpc_override_request_headers,
@@ -14,6 +14,7 @@ use crate::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use context::Context;
+use futures_util::FutureExt;
 use prost::Message;
 use std::{
     collections::HashMap,
@@ -440,6 +441,21 @@ fn test_callback_override_with_headers() {
             }))
             .unwrap();
     });
+}
+
+// Core's dbg_panic! formats its message, so the payload is a String; a bare panic!("literal")
+// carries a &str. Lang only sees what reaches the callback, so both must survive as text.
+#[test]
+fn catch_panic_returns_the_panic_message() {
+    let formatted =
+        catch_panic::<()>(async { panic!("still held: {} workflow slots", 1) }).now_or_never();
+    assert_eq!(
+        formatted,
+        Some(Err("still held: 1 workflow slots".to_owned()))
+    );
+
+    let literal = catch_panic::<()>(async { panic!("literal message") }).now_or_never();
+    assert_eq!(literal, Some(Err("literal message".to_owned())));
 }
 
 fn assert_ascii_header_value(headers: &HashMap<String, Vec<u8>>, key: &str, expected_value: &str) {

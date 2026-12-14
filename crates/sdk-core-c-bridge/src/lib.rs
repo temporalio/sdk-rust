@@ -19,7 +19,8 @@ pub mod worker;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use futures_util::FutureExt;
+use std::{collections::HashMap, panic::AssertUnwindSafe};
 
 #[repr(C)]
 pub struct ByteArrayRef {
@@ -305,6 +306,24 @@ impl From<UserDataHandle> for *mut libc::c_void {
     fn from(v: UserDataHandle) -> Self {
         v.0
     }
+}
+
+/// Lang waits on the callback that ends every spawned bridge call. A panic that unwound past that
+/// callback would only end the tokio task, leaving lang waiting forever, so it is returned as the
+/// panic message for the call to report as a failure instead. Asserting unwind safety is fine
+/// because the panicked future is dropped, and whatever it left half-done, failing the call beats
+/// never answering it.
+async fn catch_panic<T>(fut: impl Future<Output = T>) -> Result<T, String> {
+    AssertUnwindSafe(fut)
+        .catch_unwind()
+        .await
+        .map_err(|payload| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|msg| (*msg).to_owned())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "panic payload was not a string".to_owned())
+        })
 }
 
 pub struct CancellationToken {

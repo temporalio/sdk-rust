@@ -19,7 +19,7 @@ crate-type = ["cdylib"]
 anyhow = "1.0"
 async-trait = "0.1"
 crossbeam-utils = "0.8"
-futures-util = { version = "0.3", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http = "1.3"
 libc = "0.2"
 prost = { workspace = true }

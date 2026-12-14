@@ -36,6 +36,11 @@ relevant information.
 
 ## Unreleased
 
+### Fixed
+* A panic inside Core during an asynchronous bridge call, such as polling, completing a task,
+  finalizing worker shutdown, or an RPC call, now fails that call with the panic message instead
+  of leaving it waiting forever.
+
 ## [0.13.0] - 2026-12-07
 
 ### Added
