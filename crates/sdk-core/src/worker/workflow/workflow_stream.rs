@@ -5,8 +5,8 @@ use crate::{
     worker::workflow::{
         managed_run::{IncomingWft, RunUpdateAct},
         run_cache::RunCache,
-        streams::Streams,
-        wft_extraction::{HistfetchRC, HistoryFetchReq, WFTExtractorOutput},
+        streams::{ReplayReader, ReplayReads, StreamRecordsReq, Streams},
+        wft_extraction::{FetchedPage, HistfetchRC, HistoryFetchReq, WFTExtractorOutput},
         *,
     },
 };
@@ -33,9 +33,13 @@ pub(super) struct WFStream {
     /// Is filled with runs that we decided need to have their history fetched during state
     /// manipulation. Must be drained after handling each input.
     runs_needing_fetching: VecDeque<HistoryFetchReq>,
+    /// Reads of the Stream Records replays need. They go out with the output for each input, so
+    /// each read starts as soon as a replay needs it.
+    stream_records_reads: VecDeque<StreamRecordsReq>,
 
     history_fetch_refcounter: Arc<HistfetchRC>,
     shutdown_token: CancellationToken,
+    worker_config: Arc<WorkerConfig>,
 
     metrics: MetricsContext,
 }
@@ -90,6 +94,7 @@ impl WFStream {
     ) -> impl Stream<Item = Result<WFStreamOutput, PollError>> {
         let mut state = WFStream {
             buffered_polls_need_cache_slot: Default::default(),
+            worker_config: basics.worker_config.clone(),
             runs: RunCache::new(
                 basics.worker_config.clone(),
                 (basics.sdk_name.clone(), basics.sdk_version.clone()),
@@ -101,6 +106,7 @@ impl WFStream {
             shutdown_token: basics.shutdown_token,
             metrics: basics.metrics,
             runs_needing_fetching: Default::default(),
+            stream_records_reads: Default::default(),
             history_fetch_refcounter: Arc::new(HistfetchRC {}),
         };
         all_inputs
@@ -128,6 +134,26 @@ impl WFStream {
                                     NewOrFetchedComplete::New(Box::new(completion)),
                                 ));
                                 None // completions can return more than one activation
+                            }
+                            LocalInputs::FetchedPageCompletion {
+                                mut paginator,
+                                update: FetchedPage::History(update),
+                            } if ReplayReads::needed_by(&update) => {
+                                // The machines can peek a marker as soon as they receive its page,
+                                // so its Records must be read first.
+                                ReplayReader::add_to(&mut paginator, &state.worker_config);
+                                let req = NextPageReq {
+                                    paginator,
+                                    span: Span::current(),
+                                };
+                                state.stream_records_reads.push_back(
+                                    StreamRecordsReq::HistoryPage(
+                                        Box::new(req),
+                                        update,
+                                        state.history_fetch_refcounter.clone(),
+                                    ),
+                                );
+                                None
                             }
                             LocalInputs::FetchedPageCompletion { paginator, update } => {
                                 activations.extend(state.process_completion(
@@ -224,6 +250,7 @@ impl WFStream {
                 Ok(WFStreamOutput {
                     actions: actions.into(),
                     fetch_histories: std::mem::take(&mut state.runs_needing_fetching),
+                    read_stream_records: std::mem::take(&mut state.stream_records_reads),
                 })
             })
             .inspect(|o| {
@@ -256,11 +283,15 @@ impl WFStream {
 
     fn _instantiate_or_update(
         &mut self,
-        pwft: PermittedWFT,
+        mut pwft: PermittedWFT,
     ) -> Result<RunUpdateAct, HistoryFetchReq> {
         // If the run already exists, possibly buffer the work and return early if we can't handle
         // it yet.
-        let pwft = if let Some(rh) = self.runs.get_mut(&pwft.work.execution.run_id) {
+        let mut pwft = if let Some(rh) = self.runs.get_mut(&pwft.work.execution.run_id) {
+            // The Records were read in case the run was new to the cache. A cached run already
+            // delivered every Record of its markers.
+            pwft.paginator.stream_reader = None;
+            pwft.work.update.stream_reads = None;
             match rh.buffer_or_return_wft(pwft) {
                 IncomingWft::Process(pwft) => pwft,
                 IncomingWft::Buffered => return Ok(None),
@@ -290,6 +321,14 @@ impl WFStream {
                 self.history_fetch_refcounter.clone(),
             ));
         }
+        // A run new to the cache replays its History, so its read markers' Records are read first.
+        if !self.runs.has_run(&run_id) && ReplayReads::needed_by(&pwft.work.update) {
+            ReplayReader::add_to(&mut pwft.paginator, &self.worker_config);
+            let rc = self.history_fetch_refcounter.clone();
+            self.stream_records_reads
+                .push_back(StreamRecordsReq::NewRun(Box::new(pwft), rc));
+            return Ok(None);
+        }
 
         let rur = self.runs.instantiate_or_update(pwft);
         Ok(rur)
@@ -303,6 +342,19 @@ impl WFStream {
             dbg_panic!("Run missing during completion {:?}", complete);
             return vec![];
         };
+        let mut fetch_page = |npr: Box<NextPageReq>| {
+            let rc = self.history_fetch_refcounter.clone();
+            // A replay reads the Records its next Workflow Task needs before fetching more History.
+            let reader = npr.paginator.stream_reader.as_ref();
+            if reader.is_some_and(ReplayReader::has_unread) {
+                self.stream_records_reads
+                    .push_back(StreamRecordsReq::NextPart(npr, rc));
+            } else {
+                self.runs_needing_fetching
+                    .push_back(HistoryFetchReq::NextPage(npr, rc));
+            }
+            None
+        };
         let mut acts: Vec<_> = match complete {
             NewOrFetchedComplete::New(complete) => match complete.completion {
                 ValidatedCompletion::Success {
@@ -310,23 +362,15 @@ impl WFStream {
                     used_flags,
                     versioning_behavior,
                     ..
-                } => match rh.successful_completion(
-                    commands,
-                    used_flags,
-                    versioning_behavior,
-                    complete.response_tx,
-                    false,
-                ) {
-                    Ok(acts) => acts,
-                    Err(npr) => {
-                        self.runs_needing_fetching
-                            .push_back(HistoryFetchReq::NextPage(
-                                npr,
-                                self.history_fetch_refcounter.clone(),
-                            ));
-                        None
-                    }
-                },
+                } => rh
+                    .successful_completion(
+                        commands,
+                        used_flags,
+                        versioning_behavior,
+                        complete.response_tx,
+                        false,
+                    )
+                    .unwrap_or_else(&mut fetch_page),
                 ValidatedCompletion::Fail {
                     failure,
                     is_autocomplete,
@@ -350,9 +394,9 @@ impl WFStream {
                     )
                 }
             },
-            NewOrFetchedComplete::Fetched(update, paginator) => {
-                rh.fetched_page_completion(update, *paginator)
-            }
+            NewOrFetchedComplete::Fetched(update, paginator) => rh
+                .fetched_page_completion(update, *paginator)
+                .unwrap_or_else(&mut fetch_page),
         }
         .into_iter()
         .collect();
@@ -689,7 +733,7 @@ pub(super) enum LocalInputs {
     Completion(WFActCompleteMsg),
     FetchedPageCompletion {
         paginator: HistoryPaginator,
-        update: HistoryUpdate,
+        update: FetchedPage,
     },
     LocalResolution(LocalResolutionMsg),
     PostActivation(Box<PostActivationMsg>),
@@ -724,7 +768,7 @@ enum ExternalPollerInputs {
     FetchedUpdate(PermittedWFT),
     NextPage {
         paginator: HistoryPaginator,
-        update: HistoryUpdate,
+        update: FetchedPage,
         span: Span,
     },
     FailedFetch {
@@ -794,7 +838,7 @@ impl From<Result<WFTExtractorOutput, tonic::Status>> for ExternalPollerInputs {
 #[derive(Debug)]
 enum NewOrFetchedComplete {
     New(Box<WFActCompleteMsg>),
-    Fetched(HistoryUpdate, Box<HistoryPaginator>),
+    Fetched(FetchedPage, Box<HistoryPaginator>),
 }
 impl NewOrFetchedComplete {
     fn run_id(&self) -> &str {

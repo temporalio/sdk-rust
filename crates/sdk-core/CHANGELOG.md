@@ -41,6 +41,13 @@ relevant information.
   records their results in `core_stream_append` markers, so replay makes no Store call. Lang must
   handle the new `ResolveStreamAppend` activation job. A Store outage that lasts until the Workflow
   Task heartbeat fails the task with a message that starts with `StreamStoreUnavailable:`.
+* [lang-internal] Core runs `ReadStream` commands and delivers each Store page in a
+  `ResolveStreamRead` job. `StreamRuntimes::with_read_time` bounds how long reads hold a Workflow
+  Task open. A `core_stream_read` marker records each page's offset, Record count and digest, and
+  replay reads the Records from the Store again, failing with `StreamReplayError` if they changed or
+  are gone. Adding the new `WorkflowErrorType::StreamReplay` to `workflow_failure_errors` fails the
+  Workflow instead of the Workflow Task in that case. A read holds one of its Store's
+  `max_concurrent_requests` slots while the Store holds its request, also during the read's wait.
 * [lang-internal] `StreamRuntimes::with_settings` sets the retry settings, try deadline and
   request limit for every Store that has no settings of its own, and
   `StreamRuntimes::with_store_settings` sets them for one Store. Each Store has its own request

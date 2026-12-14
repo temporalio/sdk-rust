@@ -1,0 +1,1428 @@
+//! Tests for Workflow Stream reads that need a whole Worker on a mock server, such as completing a
+//! Workflow Task while a read is still running, or replaying History.
+//!
+//! The terms are those of `streams::calls` and `streams::replay`. The read time of a Workflow Task
+//! is 250 ms here (see `start`), and its end is the read limit. A check is one Store call with no
+//! wait: a read gets one before its task completes, and every read that starts after the read
+//! limit is one. A part is what a replay reads from the Store in one go.
+
+use super::*;
+use crate::{
+    test_help::NAMESPACE,
+    worker::{
+        WorkflowErrorType,
+        streams::{PeekedMarker, peeked_marker},
+    },
+};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
+use std::collections::{HashSet, VecDeque};
+use temporalio_common::protos::{
+    constants::{LOCAL_ACTIVITY_MARKER_NAME, PATCH_MARKER_NAME, STREAM_READ_MARKER_NAME},
+    coresdk::{
+        ActivityTaskCompletion,
+        activity_result::ActivityExecutionResult,
+        external_data::{StreamReadPage, StreamReadResult, stream_read_result},
+        workflow_activation::{FireTimer, ResolveStreamRead, StreamPage, resolve_stream_read},
+        workflow_commands::{SetPatchMarker, UpsertWorkflowSearchAttributes},
+        workflow_completion::workflow_activation_completion::Status,
+    },
+    temporal::api::common::v1::SearchAttributes,
+};
+use temporalio_streams::proto::{
+    AppendRecord, AppendRecordsRequest, ClientProducer, ReadRecordsRequest, StreamRecord,
+};
+
+fn client() -> Option<Producer> {
+    Some(Producer {
+        kind: Some(ProducerKind::Client(ClientProducer {
+            namespace: NAMESPACE.to_string(),
+            id: "test".to_string(),
+        })),
+    })
+}
+
+/// Appends `count` Records to the Stream `id` as a client, each with its index in the Stream as its
+/// data.
+async fn fill(store: &MemoryStore, id: &str, count: usize) {
+    let had = store.records(id).len();
+    let records = (had..had + count)
+        .map(|at| AppendRecord {
+            body: Some(Payload {
+                data: vec![at as u8],
+                ..Default::default()
+            }),
+        })
+        .collect();
+    let append = AppendRecordsRequest {
+        stream_id: id.to_string(),
+        producer: client(),
+        records,
+    };
+    store.append_records(&append, "").await.unwrap();
+}
+
+/// Appends a Record whose body has `size` bytes to the Stream `id` as a client.
+async fn append_sized(store: &MemoryStore, id: &str, size: usize) {
+    let body = Payload {
+        data: vec![0; size],
+        ..Default::default()
+    };
+    let append = AppendRecordsRequest {
+        stream_id: id.to_string(),
+        producer: client(),
+        records: vec![AppendRecord { body: Some(body) }],
+    };
+    store.append_records(&append, "").await.unwrap();
+}
+
+/// A read of Stream `id` after `after_offset` that asks the Store to wait up to `wait` for a
+/// Record.
+fn read(seq: u32, id: &str, after_offset: &[u8], wait: Duration) -> ReadStream {
+    ReadStream {
+        seq,
+        stream: Some(stream(id)),
+        after_offset: after_offset.to_vec(),
+        wait: Some(wait.try_into().unwrap()),
+        ..Default::default()
+    }
+}
+
+fn jobs_of(activation: &WorkflowActivation) -> Vec<Job> {
+    activation
+        .jobs
+        .iter()
+        .map(|job| job.variant.clone().unwrap())
+        .collect()
+}
+
+/// Returns the results of reads in `activation`.
+fn results(activation: &WorkflowActivation) -> impl Iterator<Item = &ResolveStreamRead> {
+    activation.jobs.iter().filter_map(|job| match &job.variant {
+        Some(Job::ResolveStreamRead(read)) => Some(read),
+        _ => None,
+    })
+}
+
+fn page_of(read: &ResolveStreamRead) -> Option<&StreamPage> {
+    match &read.status {
+        Some(resolve_stream_read::Status::Page(page)) => Some(page),
+        _ => None,
+    }
+}
+
+/// Returns `read` as a command whose page holds at most `max_records` Records.
+fn paged(read: ReadStream, max_records: usize) -> Command {
+    ReadStream {
+        max_records: max_records as i32,
+        ..read
+    }
+    .into()
+}
+
+/// Returns the read of Stream `s` that continues from the page of `read`, with the next seq and no
+/// wait, or `None` if the read failed or its page is empty, which is where Workflow code stops.
+fn next_read(read: &ResolveStreamRead) -> Option<ReadStream> {
+    let last = page_of(read)?.records.last()?;
+    Some(self::read(read.seq + 1, "s", &last.offset, Duration::ZERO))
+}
+
+/// Returns true if `activation` has the result of a read after which Workflow code stops reading.
+fn ends(activation: &WorkflowActivation) -> bool {
+    results(activation).any(|read| next_read(read).is_none())
+}
+
+/// The Records of each page in `jobs`, in order.
+fn records_of(jobs: &[Vec<Job>]) -> Vec<StreamRecord> {
+    jobs.iter()
+        .flatten()
+        .filter_map(|job| match job {
+            Job::ResolveStreamRead(read) => page_of(read),
+            _ => None,
+        })
+        .flat_map(|page| page.records.clone())
+        .collect()
+}
+
+/// How History reaches a Worker that doesn't have the run cached.
+#[derive(Clone, Copy, Debug)]
+enum Path {
+    /// The poll response holds the whole History.
+    FullHistory,
+    /// The poll response holds only the last Workflow Task, so the History is fetched from the
+    /// start.
+    CacheMiss,
+}
+
+/// Fires the timer most recently started in `t`.
+fn fire_last_timer(t: &mut TestHistoryBuilder) {
+    let events = t.get_full_history_info().unwrap().into_events();
+    let started = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.attributes {
+            Some(history_event::Attributes::TimerStartedEventAttributes(timer)) => {
+                Some((event.event_id, timer.timer_id.clone()))
+            }
+            _ => None,
+        });
+    let (started, id) = started.unwrap();
+    t.add_timer_fired(started, id);
+}
+
+/// Returns a History in which the first Workflow Task started timer 1, the timer fired, and the
+/// second task started.
+fn after_timer_1() -> TestHistoryBuilder {
+    let mut t = history(Duration::from_secs(60));
+    t.add_workflow_task_completed();
+    let started = t.add_timer_started("1".to_string());
+    t.add_timer_fired(started, "1".to_string());
+    t.add_workflow_task_scheduled_and_started();
+    t
+}
+
+/// Reads Stream `r` in Workflow Task 2 and Stream `s` in task 4, with a timer in each task, and
+/// completes after timer 4.
+fn read_in_the_second_and_fourth_tasks(activation: &WorkflowActivation) -> Vec<Command> {
+    let got = |seq| results(activation).any(|read| read.seq == seq);
+    let read = |seq, id| vec![read(seq, id, &[], Duration::ZERO).into()];
+    match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![timer(1)],
+        Some(Job::FireTimer(fired)) if fired.seq == 1 => read(1, "r"),
+        Some(Job::FireTimer(fired)) if fired.seq == 2 => vec![timer(3)],
+        Some(Job::FireTimer(fired)) if fired.seq == 3 => read(2, "s"),
+        Some(Job::FireTimer(_)) => vec![complete()],
+        _ if got(1) => vec![timer(2)],
+        _ if got(2) => vec![timer(4)],
+        _ => vec![],
+    }
+}
+
+// A Worker that fails the Workflow for missing Records does so only on a Workflow Task's first
+// attempt, as for nondeterminism. A later attempt of a task that the server already saw fail
+// fails only the task again, and Core doesn't report it.
+#[tokio::test]
+async fn missing_records_on_a_later_attempt_fail_only_the_task() {
+    let store = store(&["r", "s"]).await;
+    fill(&store, "r", 2).await;
+    fill(&store, "s", 3).await;
+    // The first run reads in two Workers. Each one replays the History so far, in which the timers
+    // fired, and then reads in its last Workflow Task.
+    let mut t = after_timer_1();
+    for seq in [1, 2] {
+        let first = start(t, StartOpts::new(&store));
+        loop {
+            let activation = first.worker.poll_workflow_activation().await.unwrap();
+            respond(
+                &first.worker,
+                &activation,
+                read_in_the_second_and_fourth_tasks,
+            )
+            .await;
+            if results(&activation).any(|read| read.seq == seq) {
+                break;
+            }
+        }
+        first.worker.drain_pollers_and_shutdown_ref().await;
+        t = first.history.lock().clone();
+        fire_last_timer(&mut t);
+        if seq == 1 {
+            t.add_full_wf_task();
+            let started = t.add_timer_started("3".to_string());
+            t.add_timer_fired(started, "3".to_string());
+            t.add_workflow_task_scheduled_and_started();
+        }
+    }
+    // The server schedules a second attempt after the first one fails.
+    t.add_workflow_task_scheduled_and_started();
+    let cause = WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure;
+    t.add_workflow_task_failed_with_failure(cause, Default::default());
+    let mut whole = next_task(&mut t);
+    store.forget("s");
+    // The mock poller assigns the attempt of its responses, so this task is sent on a channel.
+    whole.attempt = 2;
+    let mut opts = StartOpts::new(&store);
+    let (tasks, receiver) = tokio::sync::mpsc::unbounded_channel();
+    tasks.send(whole.clone()).unwrap();
+    opts.tasks = Some(receiver);
+    opts.responses = vec![ResponseType::Raw(whole)];
+    opts.served = None;
+    opts.configure = Box::new(|wc| {
+        wc.workflow_failure_errors = HashSet::from([WorkflowErrorType::StreamReplay]);
+    });
+    let second = start(t, opts);
+    second.drive(read_in_the_second_and_fourth_tasks).await;
+    second.worker.drain_pollers_and_shutdown_ref().await;
+    assert_eq!(second.failed.lock().clone(), []);
+    let sent = second.sent();
+    assert!(sent.is_empty(), "{sent:?}");
+}
+
+/// Answers each completion that sets `force_create_new_workflow_task` with the next Workflow Task,
+/// and one that starts a page timer but not timer 1 with a Signal and the next task. The Signal is
+/// needed because a completion doesn't force a new task for a read with no known Record.
+fn page_server() -> Eager {
+    Box::new(|completion, t| {
+        if completion.force_create_new_workflow_task {
+            return Some(next_task(t));
+        }
+        let timers: Vec<&str> = completion
+            .commands
+            .iter()
+            .filter_map(|command| match &command.attributes {
+                Some(Attributes::StartTimerCommandAttributes(timer)) => Some(&*timer.timer_id),
+                _ => None,
+            })
+            .collect();
+        // A completion that also starts timer 1 ends the reads, and the test fires timer 1.
+        let signals = timers.iter().any(|id| *id != "1") && !timers.contains(&"1");
+        signals.then(|| {
+            t.add_we_signaled("page", vec![]);
+            next_task(t)
+        })
+    })
+}
+
+/// Returns true if `activation` fires a timer other than a page timer. A page timer's seq is a
+/// Record offset, far above the seq of any other timer.
+fn fires_a_last_timer(activation: &WorkflowActivation) -> bool {
+    activation
+        .jobs
+        .iter()
+        .any(|job| matches!(&job.variant, Some(Job::FireTimer(fired)) if fired.seq < 1 << 20))
+}
+
+/// Returns the timer for the page whose last Record is at offset `seq`. It's longer than the timers
+/// a test fires, since the server fires timers of equal length in the order they started.
+fn page_timer(seq: u32) -> Command {
+    let timer = StartTimer {
+        seq,
+        start_to_fire_timeout: Some(Duration::from_secs(3600).try_into().unwrap()),
+    };
+    timer.into()
+}
+
+/// Returns Workflow code that reads Stream `s` in pages of `page_records` Records. On each page it
+/// starts a timer and the next read, so the Workflow Task completes while that read is still
+/// running and each task delivers one page. After an empty page it starts timer 1, and it completes
+/// when timer 1 fires.
+fn read_with_a_timer_at_each_page(
+    page_records: usize,
+) -> impl Fn(&WorkflowActivation) -> Vec<Command> + Copy {
+    // The offset of a page's last Record gives its timer a unique seq.
+    let seq = |offset: &[u8]| u64::from_be_bytes(offset.try_into().unwrap());
+    move |activation| match &activation.jobs[0].variant {
+        Some(Job::QueryWorkflow(_)) => answer(activation).into_iter().collect(),
+        Some(Job::InitializeWorkflow(_)) => {
+            vec![paged(read(1, "s", &[], Duration::ZERO), page_records)]
+        }
+        _ if fires_a_last_timer(activation) => vec![complete()],
+        _ => results(activation)
+            .flat_map(|result| match next_read(result) {
+                Some(next) => vec![
+                    page_timer(seq(&next.after_offset) as u32),
+                    paged(next, page_records),
+                ],
+                None => vec![timer(1)],
+            })
+            .collect(),
+    }
+}
+
+/// Runs `read_with_a_timer_at_each_page` until a read returns an empty page. Returns the jobs of
+/// each activation, the run's History with timer 1 fired and the next Workflow Task added, and that
+/// task with the whole History.
+async fn first_run_with_a_timer_at_each_page(
+    store: &Arc<MemoryStore>,
+    page_records: usize,
+) -> (
+    Vec<Vec<Job>>,
+    TestHistoryBuilder,
+    PollWorkflowTaskQueueResponse,
+) {
+    let mut opts = StartOpts::new(store);
+    opts.eager = Some(page_server());
+    let first = start(history(Duration::from_secs(60)), opts);
+    let workflow = read_with_a_timer_at_each_page(page_records);
+    let mut live = vec![];
+    loop {
+        let activation = first.worker.poll_workflow_activation().await.unwrap();
+        live.push(jobs_of(&activation));
+        respond(&first.worker, &activation, workflow).await;
+        if ends(&activation) {
+            break;
+        }
+    }
+    first.worker.drain_pollers_and_shutdown_ref().await;
+    let mut t = first.history.lock().clone();
+    fire_last_timer(&mut t);
+    let whole = next_task(&mut t);
+    (live, t, whole)
+}
+
+/// Completes `activation` if it only evicts its run, and returns true if it did.
+async fn evicted(worker: &Worker, activation: &WorkflowActivation) -> bool {
+    let evicts = activation.is_only_eviction();
+    if evicts {
+        let empty = WorkflowActivationCompletion::empty(activation.run_id.clone());
+        let _ = worker.complete_workflow_activation(empty).await;
+    }
+    evicts
+}
+
+fn recorded_page(entry: &StreamReadResult) -> Option<&StreamReadPage> {
+    match &entry.result {
+        Some(stream_read_result::Result::Page(page)) => Some(page),
+        _ => None,
+    }
+}
+
+/// Returns the encoded size of the Stream `s` Records that each read marker in `t` covers, keyed
+/// by the offset the marker's read starts after. Markers with no Record are left out.
+fn markers_of(t: &TestHistoryBuilder, store: &MemoryStore) -> HashMap<Vec<u8>, usize> {
+    let records = store.records("s");
+    let events = t.get_full_history_info().unwrap().into_events();
+    events
+        .iter()
+        .filter_map(|event| match peeked_marker(event)? {
+            Ok(PeekedMarker::Read(marker)) => Some(marker),
+            _ => None,
+        })
+        .map(|marker| {
+            let entry = &marker.reads[0];
+            let count = recorded_page(entry).map_or(0, |page| page.record_count);
+            let bytes = records
+                .iter()
+                .filter(|record| record.offset > entry.after_offset)
+                .take(count as usize)
+                .map(prost::Message::encoded_len)
+                .sum();
+            (entry.after_offset.clone(), bytes)
+        })
+        .filter(|(_, bytes)| *bytes > 0)
+        .collect()
+}
+
+/// Replays `t` from the poll response `task` on a Worker set up by `configure`, running the
+/// Workflow code that read it in pages of `page_records`. Returns the jobs of each activation and
+/// the Store reads the replay made before each one.
+async fn replay_with_reads(
+    store: &Arc<MemoryStore>,
+    t: &TestHistoryBuilder,
+    task: PollWorkflowTaskQueueResponse,
+    page_records: usize,
+    configure: impl FnOnce(&mut WorkerConfig) + 'static,
+) -> (Vec<Vec<Job>>, Vec<Vec<ReadRecordsRequest>>) {
+    let mut opts = StartOpts::new(store);
+    opts.responses = vec![ResponseType::Raw(task)];
+    opts.configure = Box::new(configure);
+    let run = start(t.clone(), opts);
+    let (mut jobs, mut reads, mut seen) = (vec![], vec![], store.reads().len());
+    while let Ok(activation) = run.worker.poll_workflow_activation().await {
+        let all = store.reads();
+        reads.push(all[seen..].to_vec());
+        seen = all.len();
+        if evicted(&run.worker, &activation).await {
+            break;
+        }
+        jobs.push(jobs_of(&activation));
+        let workflow = read_with_a_timer_at_each_page(page_records);
+        respond(&run.worker, &activation, workflow).await;
+    }
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    (jobs, reads)
+}
+
+// A replay reads History's Records from the Store again in parts, and reads the next part only
+// after Workflow code has received the previous one (except for a marker the machines peeked ahead
+// of its activation), so it never holds the Records of more than two parts.
+// `a_replay_read_gives_the_records_or_its_cause` in `replay.rs` covers which markers a part takes.
+#[tokio::test]
+async fn a_replay_holds_at_most_two_parts_of_records() {
+    const PART: usize = 64 << 10;
+    let mut most_parts = 0;
+    for seed in 0..8 {
+        let _seed = SeedOnPanic(seed);
+        let mut rng = StdRng::seed_from_u64(seed);
+        let store = store(&["s"]).await;
+        // Each Workflow Task of the first run delivers one page, so each read marker covers one
+        // page.
+        let page_records = rng.random_range(1..=8);
+        for _ in 0..page_records * rng.random_range(5..=40) {
+            let size = match rng.random_bool(0.7) {
+                true => rng.random_range(1..=2 << 10),
+                false => rng.random_range(2 << 10..=24 << 10),
+            };
+            append_sized(&store, "s", size).await;
+        }
+        let (live, t, whole) = first_run_with_a_timer_at_each_page(&store, page_records).await;
+        let bytes_after = markers_of(&t, &store);
+        let parts_of_64_kib =
+            |wc: &mut WorkerConfig| wc.stream_runtimes.read_bounds.max_task_record_bytes = PART;
+        let (jobs, reads) =
+            replay_with_reads(&store, &t, whole, page_records, parts_of_64_kib).await;
+        assert_eq!(jobs[..live.len()], live[..], "seed {seed}");
+        let fired = vec![Job::FireTimer(FireTimer { seq: 1 })];
+        assert_eq!(jobs[live.len()..], [fired], "seed {seed}");
+        most_parts = most_parts.max(reads.iter().filter(|part| !part.is_empty()).count());
+        // The bytes the replay has read, and those Workflow code has received, before each
+        // activation.
+        let size = |record: &StreamRecord| prost::Message::encoded_len(record);
+        let (mut read, mut given, mut last_two) = (0, 0, [0, 0]);
+        for (part, jobs) in reads.iter().zip(&jobs) {
+            if !part.is_empty() {
+                // The lookup panics if the replay reads after an offset where no marker starts.
+                let bytes: usize = part
+                    .iter()
+                    .map(|read| bytes_after[&read.after_offset])
+                    .sum();
+                last_two = [last_two[1], bytes];
+                read += bytes;
+            }
+            let held = read - given;
+            assert!(held <= last_two[0] + last_two[1], "seed {seed}: {held}");
+            given += records_of(std::slice::from_ref(jobs))
+                .iter()
+                .map(size)
+                .sum::<usize>();
+        }
+    }
+    assert!(most_parts > 3, "{most_parts}");
+}
+
+/// What Workflow code does on a page, besides starting the timer that lets its Workflow Task
+/// complete.
+#[derive(Clone, Copy, Debug)]
+enum AtAPage {
+    Nothing,
+    Patch,
+    Append,
+    LocalActivity,
+}
+
+impl AtAPage {
+    /// Returns what the Workflow code of `seed` does on the page whose last Record is at offset
+    /// `seq`. It's deterministic, so the first run and each replay agree.
+    fn of(seed: u64, seq: u32) -> Self {
+        let mut rng = StdRng::seed_from_u64(seed << 32 | u64::from(seq));
+        [
+            Self::Nothing,
+            Self::Patch,
+            Self::Append,
+            Self::LocalActivity,
+        ][rng.random_range(0..4)]
+    }
+}
+
+/// What the first run of a seed does. The seed decides all of it, and the first run lets one
+/// result in at a time, so two runs of a seed write the same History.
+#[derive(Clone, Debug)]
+struct Plan {
+    /// The Workflow waits for a Signal in its second Workflow Task before it reads, so its first
+    /// task completes with no command.
+    waits_for_a_signal: bool,
+    /// What Workflow code does on each page, keyed by the offset of the page's last Record.
+    at_pages: HashMap<u32, AtAPage>,
+}
+
+/// Returns the Workflow code of `plan`. It reads Stream `s` as `read_with_a_timer_at_each_page`
+/// does, one page per Workflow Task, and on each page also does what the plan says. On a page with
+/// a Local Activity, the timer and the next read wait for the Activity's result, which would
+/// otherwise end the next task's wait for the read.
+fn reads_with_peeked_results(
+    plan: Plan,
+    page_records: usize,
+) -> impl FnMut(&WorkflowActivation) -> Vec<Command> {
+    let mut notified = HashSet::new();
+    let mut deferred: Option<ReadStream> = None;
+    move |activation| {
+        for job in &activation.jobs {
+            if let Some(Job::NotifyHasPatch(patch)) = &job.variant {
+                notified.insert(patch.patch_id.clone());
+            }
+        }
+        let mut commands = vec![];
+        for job in &activation.jobs {
+            match &job.variant {
+                Some(Job::InitializeWorkflow(_)) if !plan.waits_for_a_signal => {
+                    commands.push(paged(read(1, "s", &[], Duration::ZERO), page_records));
+                }
+                Some(Job::SignalWorkflow(_)) => {
+                    commands.push(paged(read(1, "s", &[], Duration::ZERO), page_records));
+                }
+                Some(Job::ResolveActivity(_)) => {
+                    if let Some(next) = deferred.take() {
+                        let seq = u64::from_be_bytes(next.after_offset[..].try_into().unwrap());
+                        commands.push(page_timer(seq as u32));
+                        commands.push(paged(next, page_records));
+                    }
+                }
+                Some(Job::FireTimer(_)) => commands.push(complete()),
+                Some(Job::ResolveStreamRead(result)) => {
+                    let Some(next) = next_read(result) else {
+                        commands.push(timer(1));
+                        continue;
+                    };
+                    let seq = u64::from_be_bytes(next.after_offset[..].try_into().unwrap()) as u32;
+                    let at_page = plan.at_pages[&seq];
+                    match at_page {
+                        AtAPage::LocalActivity => deferred = Some(next),
+                        _ => {
+                            commands.push(page_timer(seq));
+                            commands.push(paged(next, page_records));
+                        }
+                    }
+                    match at_page {
+                        AtAPage::Nothing => {}
+                        // Like lang, a replay patches only once History has notified it.
+                        AtAPage::Patch => {
+                            let patch_id = format!("p{seq}");
+                            if !activation.is_replaying || notified.contains(&patch_id) {
+                                let deprecated = false;
+                                commands.push(
+                                    SetPatchMarker {
+                                        patch_id,
+                                        deprecated,
+                                    }
+                                    .into(),
+                                );
+                            }
+                        }
+                        AtAPage::Append => commands.push(append(seq, "a")),
+                        AtAPage::LocalActivity => commands.push(local_activity(seq)),
+                    }
+                }
+                _ => {}
+            }
+        }
+        commands
+    }
+}
+
+/// Returns the jobs of each activation as text, to compare a replay with its first run. It leaves
+/// out patch notifications, which only a replay receives, and the flag asking lang to validate an
+/// Update, which only a live run sets.
+fn job_names(jobs: &[Vec<Job>]) -> Vec<Vec<String>> {
+    let name = |job: &Job| match job {
+        Job::NotifyHasPatch(_) => None,
+        Job::DoUpdate(update) => {
+            let mut update = update.clone();
+            update.run_validator = false;
+            Some(format!("{:?}", Job::DoUpdate(update)))
+        }
+        other => Some(format!("{other:?}")),
+    };
+    jobs.iter()
+        .map(|jobs| jobs.iter().filter_map(name).collect())
+        .collect()
+}
+
+/// Runs the Workflow of `plan` until its read ends, with chunking on or off, and returns the jobs
+/// of each activation and the History with timer 1 fired. The Signal a Workflow may wait for is
+/// already in the History of its first poll.
+///
+/// Pages, append results and Local Activity results would otherwise race, so the run lets in one
+/// at a time: it lets the Store answer a read, or completes a Local Activity, only when nothing
+/// else is outstanding.
+async fn first_run_with_peeked_results(
+    plan: &Plan,
+    store: &Arc<MemoryStore>,
+    page_records: usize,
+    chunking: bool,
+) -> (Vec<Vec<Job>>, TestHistoryBuilder) {
+    let mut opts = StartOpts::new(store);
+    opts.chunking_off = !chunking;
+    // With the default read time (half the Workflow Task timeout), only the Store and Local
+    // Activities end a wait, so each page gets its own task.
+    opts.configure = Box::new(|wc| set_read_time(wc, None));
+    // The server answers each completion with the next task, except the one that starts timer 1.
+    opts.eager = Some(Box::new(move |completion, t| {
+        let ends = completion.commands.iter().any(|command| {
+            matches!(&command.attributes,
+                Some(Attributes::StartTimerCommandAttributes(timer)) if timer.timer_id == "1")
+        });
+        (!ends).then(|| next_task(t))
+    }));
+    let mut t = history(Duration::from_secs(60));
+    if plan.waits_for_a_signal {
+        t.add_workflow_task_completed();
+        t.add_we_signaled("go", vec![]);
+        t.add_workflow_task_scheduled_and_started();
+    }
+    store.hold(Op::Read);
+    let run = start(t, opts);
+    let mut workflow = reads_with_peeked_results(plan.clone(), page_records);
+    let mut live = vec![];
+    let mut flags = 0;
+    // Unfinished appends, Local Activities not yet completed, and whether a read is waiting on the
+    // Store.
+    let (mut appends, mut local_activities, mut reading) = (0, 0, false);
+    loop {
+        let activation = run.worker.poll_workflow_activation().await.unwrap();
+        live.push(jobs_of(&activation));
+        let commands = workflow(&activation);
+        let ended = ends(&activation);
+        for job in &live[live.len() - 1] {
+            if let Job::ResolveStreamAppend(_) = job {
+                appends -= 1;
+            }
+        }
+        for command in &commands {
+            match command {
+                Command::ReadStream(_) => reading = true,
+                Command::AppendToStream(_) => appends += 1,
+                Command::ScheduleLocalActivity(_) => local_activities += 1,
+                _ => {}
+            }
+        }
+        let mut completion =
+            WorkflowActivationCompletion::from_cmds(activation.run_id.clone(), commands);
+        // Each page uses a new lang flag, so each completion carries a flag the earlier ones lack.
+        if results(&activation).next().is_some()
+            && let Some(Status::Successful(success)) = completion.status.as_mut()
+        {
+            flags += 1;
+            success.used_internal_flags.push(flags);
+        }
+        run.worker
+            .complete_workflow_activation(completion)
+            .await
+            .unwrap();
+        if ended {
+            break;
+        }
+        // The Store answers an append immediately.
+        if appends > 0 {
+            continue;
+        }
+        if local_activities > 0 {
+            local_activities -= 1;
+            let task = run.worker.poll_activity_task().await.unwrap();
+            let completion = ActivityTaskCompletion {
+                task_token: task.task_token,
+                result: Some(ActivityExecutionResult::ok(Payload::default())),
+            };
+            run.worker.complete_activity_task(completion).await.unwrap();
+        } else if reading {
+            // A read the completion stopped doesn't use up the pass, so the read that continues
+            // gets it.
+            reading = false;
+            store.pass(Op::Read, 1);
+        }
+    }
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    store.release();
+    let mut t = run.history.lock().clone();
+    fire_last_timer(&mut t);
+    (live, t)
+}
+
+/// Returns what the machines peek in the completion at event `completed` of `events`.
+fn peeked_in(events: &[HistoryEvent], completed: i64) -> Vec<&'static str> {
+    let completion = events
+        .iter()
+        .skip_while(|event| event.event_id <= completed)
+        .take_while(|event| event.event_type() != EventType::WorkflowTaskScheduled);
+    completion
+        .filter_map(|event| match &event.attributes {
+            Some(history_event::Attributes::MarkerRecordedEventAttributes(marker)) => {
+                match marker.marker_name.as_str() {
+                    LOCAL_ACTIVITY_MARKER_NAME => Some("local activity"),
+                    PATCH_MARKER_NAME => Some("patch"),
+                    STREAM_READ_MARKER_NAME => Some("stream"),
+                    _ => None,
+                }
+            }
+            Some(history_event::Attributes::WorkflowExecutionUpdateAcceptedEventAttributes(_)) => {
+                Some("update")
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Returns the recorded bytes of each read marker in `events` that has Records, with the event id
+/// of the completion that holds it.
+fn recorded_markers(events: &[HistoryEvent]) -> Vec<(u64, i64)> {
+    let mut completed = 0;
+    events
+        .iter()
+        .filter_map(|event| {
+            if event.event_type() == EventType::WorkflowTaskCompleted {
+                completed = event.event_id;
+            }
+            let Ok(PeekedMarker::Read(marker)) = peeked_marker(event)? else {
+                return None;
+            };
+            let pages = marker.reads.iter().filter_map(recorded_page);
+            let recorded = pages.map(|page| page.record_bytes).sum();
+            Some((recorded, completed))
+        })
+        .filter(|(recorded, _)| *recorded > 0)
+        .collect()
+}
+
+type Poll = (
+    PollWorkflowTaskQueueResponse,
+    Vec<GetWorkflowExecutionHistoryResponse>,
+);
+
+fn poll_for_last_task(
+    t: &TestHistoryBuilder,
+    whole: PollWorkflowTaskQueueResponse,
+    path: Path,
+) -> Poll {
+    match path {
+        Path::CacheMiss => {
+            let events = whole.history.unwrap().events;
+            let tasks = t.get_full_history_info().unwrap().wf_task_count();
+            let sticky = hist_to_poll_resp(t, "fake_wf_id", ResponseType::OneTask(tasks)).resp;
+            (sticky, vec![page(&events)])
+        }
+        Path::FullHistory => (whole, vec![]),
+    }
+}
+
+/// What a replay delivered to Workflow code.
+#[derive(Debug, PartialEq)]
+struct Replayed {
+    /// The jobs of each activation, by name.
+    jobs: Vec<Vec<String>>,
+    /// The lang flags of each activation.
+    flags: Vec<Vec<u32>>,
+}
+
+async fn replay_with_bound(
+    store: &Arc<MemoryStore>,
+    t: &TestHistoryBuilder,
+    (task, pages): &Poll,
+    bound: usize,
+    label: String,
+    mut workflow: impl FnMut(&WorkflowActivation) -> Vec<Command>,
+) -> Replayed {
+    let mut opts = StartOpts::new(store);
+    opts.responses = vec![ResponseType::Raw(task.clone())];
+    opts.pages = pages.clone();
+    opts.configure =
+        Box::new(move |wc| wc.stream_runtimes.read_bounds.max_task_record_bytes = bound);
+    opts.label = label.clone();
+    let replay = start(t.clone(), opts);
+    let mut flags = vec![];
+    let flagged = |activation: &WorkflowActivation| {
+        flags.push(activation.available_internal_flags.clone());
+        workflow(activation)
+    };
+    let jobs = tokio::time::timeout(Duration::from_secs(30), replay.drive(flagged))
+        .await
+        .unwrap_or_else(|_| panic!("{label}: the replay hung"));
+    replay.worker.drain_pollers_and_shutdown_ref().await;
+    Replayed {
+        jobs: job_names(&jobs),
+        flags,
+    }
+}
+
+// Neither the bound on a replay's parts nor Workflow Task chunking changes any activation's jobs.
+// The seeds end the first part after the first, a middle or the next-to-last marker, put a patch, a
+// Local Activity or an append in that marker's completion, and run with chunking on or off.
+#[tokio::test]
+async fn a_replay_gives_the_jobs_of_the_first_run_in_both_chunking_modes() {
+    let (mut positions, mut peeked) = (HashMap::new(), HashMap::new());
+    let mut chunked_after_no_command = 0;
+    for seed in 0..40 {
+        let _seed = SeedOnPanic(seed);
+        let mut rng = StdRng::seed_from_u64(seed);
+        let store = store(&["s", "a"]).await;
+        let page_records = rng.random_range(1..=3);
+        // At least four pages, so that the first part can end after the first, a middle or the
+        // next-to-last marker.
+        fill(&store, "s", rng.random_range(3 * page_records + 1..=20)).await;
+        let records = store.records("s");
+        let pages: Vec<u32> = records
+            .chunks(page_records)
+            .map(|page| u64::from_be_bytes(page[page.len() - 1].offset[..].try_into().unwrap()))
+            .map(|seq| seq as u32)
+            .collect();
+        // The seed picks the last marker of the first part (the marker of page `last`) and what
+        // its completion holds.
+        let kind = seed as usize % 3;
+        let last = match (seed / 3) % 3 {
+            0 => 1,
+            1 => rng.random_range(2..pages.len() - 1),
+            _ => pages.len() - 1,
+        };
+        let mut at_pages: HashMap<u32, AtAPage> = pages
+            .iter()
+            .map(|seq| (*seq, AtAPage::of(seed, *seq)))
+            .collect();
+        let at = [AtAPage::Patch, AtAPage::LocalActivity, AtAPage::Append][kind];
+        at_pages.insert(pages[last - 1], at);
+        let plan = Plan {
+            waits_for_a_signal: seed % 2 == 1,
+            at_pages,
+        };
+        let chunking = (seed / 2) % 2 == 0;
+        let first_run = first_run_with_peeked_results(&plan, &store, page_records, chunking);
+        let (live, mut t) = first_run.await;
+        let whole = next_task(&mut t);
+        let events = whole.history.clone().unwrap().events;
+        let markers = recorded_markers(&events);
+        assert_eq!(markers.len(), pages.len(), "seed {seed}: {markers:?}");
+        // The first part takes the markers up to `last`, and the replay waits for the next one.
+        let bound = markers[..last]
+            .iter()
+            .map(|(recorded, _)| recorded)
+            .sum::<u64>() as usize;
+        let position = match last {
+            1 => "after the first marker",
+            _ if last == markers.len() - 1 => "before the last marker",
+            _ => "after a middle marker",
+        };
+        *positions.entry(position).or_insert(0) += 1;
+        for kind in peeked_in(&events, markers[last - 1].1) {
+            *peeked.entry(kind).or_insert(0) += 1;
+        }
+        // Count the replays with chunking on that wait for the second part after a Workflow Task
+        // with no command event.
+        let completions: Vec<i64> = events
+            .iter()
+            .filter(|event| event.event_type() == EventType::WorkflowTaskCompleted)
+            .map(|event| event.event_id)
+            .collect();
+        let unread = completions
+            .iter()
+            .position(|id| *id == markers[last].1)
+            .unwrap();
+        let no_command = unread >= 2
+            && events
+                .iter()
+                .skip_while(|event| event.event_id <= completions[unread - 2])
+                .take_while(|event| event.event_type() != EventType::WorkflowTaskScheduled)
+                .all(|event| !event.is_command_event());
+        if chunking && no_command {
+            chunked_after_no_command += 1;
+        }
+        let path = match rng.random_bool(0.5) {
+            true => Path::FullHistory,
+            false => Path::CacheMiss,
+        };
+        let poll = poll_for_last_task(&t, whole, path);
+        let mut replays = vec![];
+        for bound in [usize::MAX, bound] {
+            let label = format!("seed {seed}, bound {bound}");
+            let workflow = reads_with_peeked_results(plan.clone(), page_records);
+            replays.push(replay_with_bound(&store, &t, &poll, bound, label, workflow).await);
+        }
+        let [in_one_part, in_parts] = [&replays[0], &replays[1]];
+        assert_eq!(in_parts, in_one_part, "seed {seed}");
+        let fired = vec![Job::FireTimer(FireTimer { seq: 1 })];
+        let first_run = [live, vec![fired]].concat();
+        assert_eq!(in_parts.jobs, job_names(&first_run), "seed {seed}");
+    }
+    // The seeds cover every position, every kind of peeked result in the completion before the
+    // wait, and a chunked replay that waits after a task with no command.
+    assert_eq!(positions.len(), 3, "{positions:?}");
+    assert_eq!(peeked.len(), 3, "{peeked:?}");
+    assert!(chunked_after_no_command > 0);
+}
+
+// The server reads a query's state and its History separately, so the History can include Workflow
+// Tasks newer than the snapshot. The replay for the query must read those tasks' markers too.
+#[rstest::rstest]
+#[case::one_part(usize::MAX)]
+#[case::bounded_parts(1)]
+#[tokio::test]
+async fn a_query_reads_markers_from_history_newer_than_its_snapshot(#[case] bound: usize) {
+    let store = store(&["s"]).await;
+    fill(&store, "s", 6).await;
+    let (live, t, whole) = first_run_with_a_timer_at_each_page(&store, 1).await;
+    let mut query = query_before(&whole, t.current_event_id() - 3);
+    let events = query.history.as_ref().unwrap().events.clone();
+    let markers = recorded_markers(&events).len();
+    let completions: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| event.event_type() == EventType::WorkflowTaskCompleted)
+        .map(|(at, _)| at)
+        .collect();
+    let (first, second) = (completions[1], completions[3]);
+    query.previous_started_event_id = 3;
+    query.history = Some(History {
+        events: events[..first].to_vec(),
+    });
+    query.next_page_token = vec![1];
+    let mut opts = StartOpts::new(&store);
+    opts.responses = vec![ResponseType::Raw(query)];
+    opts.legacy_queries = 1;
+    opts.served = None;
+    opts.configure =
+        Box::new(move |wc| wc.stream_runtimes.read_bounds.max_task_record_bytes = bound);
+    opts.pages = vec![
+        GetWorkflowExecutionHistoryResponse {
+            next_page_token: vec![1],
+            ..page(&events[first..second])
+        },
+        page(&events[second..]),
+    ];
+    let before = store.reads().len();
+    let replay = start(t, opts);
+    let mut jobs = vec![];
+    let drive = async {
+        loop {
+            let activation = replay.worker.poll_workflow_activation().await.unwrap();
+            if evicted(&replay.worker, &activation).await {
+                break;
+            }
+            let is_query = matches!(activation.jobs[0].variant, Some(Job::QueryWorkflow(_)));
+            if !is_query {
+                if jobs.is_empty() {
+                    assert!(store.reads().len() - before < markers);
+                }
+                jobs.push(jobs_of(&activation));
+            }
+            respond(
+                &replay.worker,
+                &activation,
+                read_with_a_timer_at_each_page(1),
+            )
+            .await;
+            if is_query {
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), drive)
+        .await
+        .expect("The query did not finish");
+    replay.worker.drain_pollers_and_shutdown_ref().await;
+    let answers = replay.answers.lock().clone();
+    assert!(matches!(answers.as_slice(), [(_, None)]), "{answers:?}");
+    assert_eq!(job_names(&jobs), job_names(&live));
+    assert_eq!(store.reads().len() - before, markers);
+}
+
+/// What the Workflow Task after the first page holds.
+#[derive(Clone, Copy, Debug)]
+enum NoJob {
+    /// A Signal, at which Workflow code upserts a search attribute. History keeps chunking on.
+    Upsert,
+    /// No event, with chunking off.
+    EmptyUnchunked,
+}
+
+/// Returns Workflow code that reads Stream `s` one Record at a time. On the first page it appends
+/// to Stream `a` and continues reading once the append resolves. On a Signal it upserts a search
+/// attribute. It ends as `read_with_a_timer_at_each_page` does, with timer 1.
+fn reads_and_upserts() -> impl FnMut(&WorkflowActivation) -> Vec<Command> {
+    let mut after_first = None;
+    move |activation| {
+        let mut commands = vec![];
+        for job in &activation.jobs {
+            match &job.variant {
+                Some(Job::InitializeWorkflow(_)) => {
+                    commands.push(paged(read(1, "s", &[], Duration::ZERO), 1));
+                }
+                Some(Job::SignalWorkflow(_)) => {
+                    let fields = HashMap::from([("k".to_string(), Payload::default())]);
+                    let search_attributes = Some(SearchAttributes {
+                        indexed_fields: fields,
+                    });
+                    commands.push(UpsertWorkflowSearchAttributes { search_attributes }.into());
+                }
+                Some(Job::ResolveStreamRead(result)) => match next_read(result) {
+                    Some(next) if result.seq == 1 => {
+                        after_first = Some(next);
+                        commands.push(append(1, "a"));
+                    }
+                    Some(next) => commands.push(paged(next, 1)),
+                    None => commands.push(timer(1)),
+                },
+                Some(Job::ResolveStreamAppend(_)) => {
+                    commands.extend(after_first.take().map(|next| paged(next, 1)));
+                }
+                Some(Job::FireTimer(_)) => commands.push(complete()),
+                _ => {}
+            }
+        }
+        commands
+    }
+}
+
+// A replay reads its Records in parts, and a completion waits for the part the next Workflow Task
+// needs. A task with no job for Workflow code has no activation to complete, so the completion
+// before it waits instead. Here the first page's append is unfinished until task 4, so tasks 2 and
+// 3 complete at their heartbeat, and task 3 has no job.
+#[rstest::rstest]
+#[case::upsert(NoJob::Upsert)]
+#[case::empty(NoJob::EmptyUnchunked)]
+#[tokio::test]
+async fn a_replay_goes_on_after_a_task_with_no_job_before_the_next_part(#[case] no_job: NoJob) {
+    let store = store(&["s", "a"]).await;
+    fill(&store, "s", 2).await;
+    store.hold(Op::Append);
+    let mut opts = StartOpts::new(&store);
+    opts.chunking_off = matches!(no_job, NoJob::EmptyUnchunked);
+    let held = store.clone();
+    opts.served = Some(Box::new(move |number, t| {
+        if number == 1 && matches!(no_job, NoJob::Upsert) {
+            t.add_we_signaled("go", vec![]);
+        }
+        if number == 3 {
+            held.release();
+        }
+        Some(next_task(t))
+    }));
+    let run = start(history(Duration::from_millis(200)), opts);
+    let mut workflow = reads_and_upserts();
+    loop {
+        let activation = run.worker.poll_workflow_activation().await.unwrap();
+        let ended = ends(&activation);
+        let commands = workflow(&activation);
+        let completion = WorkflowActivationCompletion::from_cmds(activation.run_id, commands);
+        run.worker
+            .complete_workflow_activation(completion)
+            .await
+            .unwrap();
+        if ended {
+            break;
+        }
+    }
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    let sent = run.sent.lock().clone();
+    // At each heartbeat the append is still unfinished, so the completion has an append marker
+    // with no entry.
+    let (task_2, task_3) = match no_job {
+        NoJob::Upsert => (
+            vec![
+                CommandType::UpsertWorkflowSearchAttributes,
+                CommandType::RecordMarker,
+            ],
+            vec![CommandType::RecordMarker],
+        ),
+        NoJob::EmptyUnchunked => (
+            vec![CommandType::RecordMarker],
+            vec![CommandType::RecordMarker],
+        ),
+    };
+    assert_eq!(command_types(&sent[1]), task_2);
+    assert_eq!(command_types(&sent[2]), task_3);
+    let mut t = run.history.lock().clone();
+    fire_last_timer(&mut t);
+    let whole = next_task(&mut t);
+    // The first read marker is a part of its own, and the next one comes after the two tasks with
+    // no page.
+    let markers = recorded_markers(&whole.history.as_ref().unwrap().events);
+    assert_eq!(markers.len(), 2, "{markers:?}");
+    let poll = (whole, vec![]);
+    let mut replays = vec![];
+    for bound in [usize::MAX, markers[0].0 as usize] {
+        let label = format!("{no_job:?} bound {bound}");
+        replays.push(replay_with_bound(&store, &t, &poll, bound, label, reads_and_upserts()).await);
+    }
+    assert_eq!(replays[0], replays[1]);
+}
+
+/// A Workflow Task or query on its way to a run, with the indexes of its first reads among the
+/// Store's requests.
+struct InFlight {
+    reads: std::ops::Range<usize>,
+    /// The activation outstanding when the task comes back, or `None` if it comes back only after
+    /// every earlier task has its result.
+    at: Option<usize>,
+}
+
+// Each Workflow Task or query for an uncached run reads the first part of the run's Records before
+// the run exists. The first task to come back creates the run, and the others meet it while it
+// replays or later. Every task still gets its result, and every run replays the first run's jobs.
+#[tokio::test]
+async fn two_tasks_of_a_run_that_is_not_cached_each_get_their_result() {
+    let (mut during_a_replay, mut ahead_during_a_replay, mut read_again) = (0, 0, 0);
+    for seed in 0..200 {
+        let _seed = SeedOnPanic(seed);
+        let mut rng = StdRng::seed_from_u64(seed);
+        let store = store(&["s"]).await;
+        let page_records = rng.random_range(1..=3);
+        fill(&store, "s", page_records * rng.random_range(2..=6)).await;
+        let (live, mut t, _) = first_run_with_a_timer_at_each_page(&store, page_records).await;
+        // Another Worker took timer 1's task and started timer 2. The server hands out a query
+        // before a timer fires, while no Workflow Task is pending.
+        let before_timer_1 = t.current_event_id() - 3;
+        t.add_workflow_task_completed();
+        let started = t.add_timer_started("2".to_string());
+        let before_timer_2 = t.current_event_id();
+        t.add_timer_fired(started, "2".to_string());
+        let last = next_task(&mut t);
+        let markers = recorded_markers(&last.history.as_ref().unwrap().events);
+        // The first part holds the Records of one, some or all markers.
+        let first_part = rng.random_range(1..=markers.len());
+        let bound = markers[..first_part]
+            .iter()
+            .map(|(recorded, _)| recorded)
+            .sum::<u64>() as usize;
+        // The last Workflow Task and one or two queries, or two or three queries. One query may
+        // predate timer 1, so a run it creates hasn't seen that timer's task. Each task is paired
+        // with the number of activations its replay produces.
+        let has_workflow_task = rng.random_bool(0.6);
+        let queries = rng.random_range(2..=3) - usize::from(has_workflow_task);
+        let has_early_query = rng.random_bool(0.3);
+        let mut tasks: Vec<(PollWorkflowTaskQueueResponse, usize)> = (0..queries)
+            .map(|query| match has_early_query && query == 0 {
+                true => (query_before(&last, before_timer_1), live.len() + 1),
+                false => (query_before(&last, before_timer_2), live.len() + 2),
+            })
+            .collect();
+        if has_workflow_task {
+            tasks.push((last.clone(), live.len() + 2));
+        }
+        // The seed picks the order in which the tasks' first reads end, and which activation of
+        // the first task is outstanding when each other task comes back.
+        for last in (1..tasks.len()).rev() {
+            tasks.swap(last, rng.random_range(0..=last));
+        }
+        let activations_of_first = tasks[0].1;
+        let mut at: Vec<Option<usize>> = (1..tasks.len())
+            .map(|_| {
+                rng.random_bool(0.6)
+                    .then(|| rng.random_range(0..activations_of_first))
+            })
+            .collect();
+        at.sort_by_key(|at| at.unwrap_or(usize::MAX));
+        // A task with History the run hasn't seen evicts the run, which still answers the query
+        // it's replaying for.
+        let seen_by_first = tasks[0].0.previous_started_event_id;
+        let is_ahead = |(task, _): &(PollWorkflowTaskQueueResponse, usize)| {
+            task.previous_started_event_id > seen_by_first
+        };
+        let replays_at = |at: &Option<usize>| at.is_some_and(|at| at + 1 < activations_of_first);
+        ahead_during_a_replay += tasks[1..]
+            .iter()
+            .zip(&at)
+            .filter(|(task, at)| is_ahead(task) && replays_at(at))
+            .count();
+        during_a_replay += at.iter().flatten().count();
+
+        store.gate_reads(true);
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut opts = StartOpts::new(&store);
+        opts.tasks = Some(receiver);
+        opts.served = None;
+        // A Worker has one task slot per cached run, and up to three tasks arrive.
+        opts.cache = 3;
+        opts.legacy_queries = queries;
+        opts.label = format!("seed {seed}");
+        opts.configure = Box::new(move |wc| {
+            wc.stream_runtimes.read_bounds.max_task_record_bytes = bound;
+            // Each first part reads all its markers concurrently.
+            wc.stream_runtimes.read_bounds.replay_concurrency = 64;
+            // A read waiting at the gate must not count as an unanswered try.
+            change_settings(wc, |s| s.try_deadline = Duration::from_secs(600));
+        });
+        let run = start(t.clone(), opts);
+        // Tasks are taken only once lang polls for an activation.
+        let mut first = Box::pin(run.worker.poll_workflow_activation());
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let mut first = Some(first);
+        let mut in_flight = VecDeque::new();
+        let (count, before) = (tasks.len(), store.reads().len());
+        let at = iter::once(None).chain(at);
+        for ((task, _), at) in tasks.into_iter().zip(at) {
+            let from = store.requests().len();
+            let reads = from..from + first_part;
+            sender.send(task).unwrap();
+            store
+                .wait_until(|store| store.requests().len() == reads.end)
+                .await;
+            in_flight.push_back(InFlight { reads, at });
+        }
+        store.gate_reads(false);
+
+        // The jobs of each activation of each run, and the tasks that came back.
+        let mut runs = vec![vec![]];
+        let (mut back, mut activations) = (0, 0);
+        let results = |run: &Run| run.answers.lock().len() + run.sent().len();
+        loop {
+            if results(&run) == back {
+                let Some(next) = in_flight.pop_front() else {
+                    break;
+                };
+                store.let_go(next.reads);
+                back += 1;
+            }
+            let poll = async {
+                match first.take() {
+                    Some(first) => first.await,
+                    None => run.worker.poll_workflow_activation().await,
+                }
+            };
+            let activation = (tokio::time::timeout(Duration::from_secs(30), poll).await)
+                .unwrap_or_else(|_| panic!("seed {seed}: a task got no activation"))
+                .unwrap();
+            if evicted(&run.worker, &activation).await {
+                runs.push(vec![]);
+                continue;
+            }
+            // A task that comes back now meets the run before this activation completes.
+            let is_due = |next: &InFlight| next.at.is_some_and(|at| at <= activations);
+            while in_flight.front().is_some_and(is_due) {
+                let next = in_flight.pop_front().unwrap();
+                let passed = store.reads_let_go() + next.reads.len();
+                store.let_go(next.reads);
+                store
+                    .wait_until(|store| store.reads_let_go() == passed)
+                    .await;
+                back += 1;
+            }
+            activations += 1;
+            runs.last_mut().unwrap().push(jobs_of(&activation));
+            respond(&run.worker, &activation, |activation| {
+                match &activation.jobs[0].variant {
+                    Some(Job::FireTimer(fired)) if fired.seq == 1 => vec![timer(2)],
+                    _ => read_with_a_timer_at_each_page(page_records)(activation),
+                }
+            })
+            .await;
+        }
+        let answers = run.answers.lock().clone();
+        assert_eq!(answers.len(), queries, "seed {seed}");
+        let failed = answers.iter().any(|(_, failure)| failure.is_some());
+        assert!(!failed, "seed {seed}: {answers:?}");
+        assert_eq!(run.failed.lock().clone(), [], "seed {seed}");
+        let completes = vec![CommandType::CompleteWorkflowExecution];
+        let sent: Vec<Vec<CommandType>> = run.sent().iter().map(command_types).collect();
+        assert_eq!(
+            sent,
+            vec![completes; usize::from(has_workflow_task)],
+            "seed {seed}"
+        );
+        let fired = |seq| vec![Job::FireTimer(FireTimer { seq })];
+        let first_run = [live, vec![fired(1), fired(2)]].concat();
+        let is_query = |jobs: &&Vec<Job>| matches!(jobs[..], [Job::QueryWorkflow(_)]);
+        for jobs in &runs {
+            let replayed: Vec<&Vec<Job>> = jobs.iter().filter(|jobs| !is_query(jobs)).collect();
+            let of_first_run: Vec<&Vec<Job>> = first_run.iter().take(replayed.len()).collect();
+            assert_eq!(replayed, of_first_run, "seed {seed}");
+        }
+        // A task that meets a run drops the Records it read, so if that run left the cache before
+        // taking the task, the task reads its first part again to create the next run.
+        let reads = store.reads();
+        let first_parts = reads[before..]
+            .iter()
+            .filter(|read| read.after_offset.is_empty());
+        read_again += first_parts.count() - count;
+        // The Worker must still serve another run, which shows no Core thread panicked.
+        let other = history(Duration::from_secs(60));
+        sender.send(task_of(&other)).unwrap();
+        loop {
+            let activation = run.worker.poll_workflow_activation().await.unwrap();
+            let run_id = activation.run_id.clone();
+            let init = matches!(activation.jobs[0].variant, Some(Job::InitializeWorkflow(_)));
+            let completion = WorkflowActivationCompletion::empty(run_id);
+            let _ = run.worker.complete_workflow_activation(completion).await;
+            if init {
+                break;
+            }
+        }
+        run.worker.drain_pollers_and_shutdown_ref().await;
+    }
+    // Some tasks met a run that was still replaying, some evicted it, and some created the next
+    // run.
+    assert!(
+        during_a_replay > 0 && ahead_during_a_replay > 0 && read_again > 0,
+        "{during_a_replay} {ahead_during_a_replay} {read_again}"
+    );
+}
+
+// During a replay, a completion can wait for the Records of its own Workflow Task. A failed History
+// fetch for another task of the same run, here a query, doesn't fail that completion, so its task
+// continues.
+#[tokio::test]
+async fn a_failed_fetch_of_another_task_fails_no_completion_that_waits_for_records() {
+    let store = store(&["s"]).await;
+    fill(&store, "s", 3).await;
+    let (_, t, whole) = first_run_with_a_timer_at_each_page(&store, 1).await;
+    let reads = store.reads().len();
+    let (tasks, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut opts = StartOpts::new(&store);
+    opts.tasks = Some(receiver);
+    opts.served = None;
+    opts.failed_fetches = 1;
+    opts.configure = Box::new(|wc| {
+        wc.stream_runtimes.read_bounds.max_task_record_bytes = 1;
+        // A read the Store holds must not count as an unanswered try.
+        change_settings(wc, |s| s.try_deadline = Duration::from_secs(600));
+    });
+    let mut run = start(t, opts);
+    let workflow = read_with_a_timer_at_each_page(1);
+    tasks.send(whole.clone()).unwrap();
+    // The completion of the first activation waits for the second part.
+    let init = run.worker.poll_workflow_activation().await.unwrap();
+    store.hold(Op::Read);
+    let commands = workflow(&init);
+    let completion = WorkflowActivationCompletion::from_cmds(init.run_id, commands);
+    let mut completion = Box::pin(run.worker.complete_workflow_activation(completion));
+    assert!(futures_util::poll!(&mut completion).is_pending());
+    store.wait_until(|store| store.reads().len() > reads).await;
+    // The server hands out a query for the run, as it does after the Workflow is terminated. The
+    // query holds the first page of its History, and fetching the next page fails.
+    let mut query = query_before(&whole, i64::MAX);
+    query.history.as_mut().unwrap().events.truncate(2);
+    query.next_page_token = vec![1];
+    tasks.send(query).unwrap();
+    drop(tasks);
+    run.all_taken.take().unwrap().await.unwrap();
+    store.release();
+    completion.await.unwrap();
+    // The replay runs to the end of the task, which completes, and then the run leaves the cache.
+    // The query is dropped, since the server refuses a Workflow Task failure for its token.
+    run.drive(workflow).await;
+    assert_eq!(run.sent().len(), 1);
+    assert_eq!(run.failed.lock().clone(), []);
+    run.worker.drain_pollers_and_shutdown_ref().await;
+}
+
+// A Worker's replays read Records for at most `REPLAY_READ_RUNS` runs at a time, which bounds the
+// Records the Worker holds for them. The test overrides that bound.
+#[rstest::rstest]
+#[case::one_run_at_a_time(1)]
+#[case::two_runs_at_a_time(2)]
+#[tokio::test]
+async fn the_replays_of_a_worker_read_for_a_bounded_number_of_runs(#[case] runs: usize) {
+    let store = store(&["s"]).await;
+    fill(&store, "s", 1).await;
+    let (_, t, first) = first_run_with_a_timer_at_each_page(&store, 1).await;
+    let (_, _, second) = first_run_with_a_timer_at_each_page(&store, 1).await;
+    let reads = store.reads().len();
+    let (tasks, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut opts = StartOpts::new(&store);
+    opts.tasks = Some(receiver);
+    opts.served = None;
+    opts.cache = 2;
+    opts.configure = Box::new(move |wc| wc.stream_runtimes.read_bounds.replay_read_runs = runs);
+    let run = start(t, opts);
+    store.hold(Op::Read);
+    tasks.send(first).unwrap();
+    tasks.send(second).unwrap();
+    drop(tasks);
+    // A poll drives the replays, so the test watches the Store while a poll is pending. The Store
+    // holds the replay reads until as many as the bound allows have come.
+    let watch = async {
+        store
+            .wait_until(|store| store.reads().len() == reads + runs)
+            .await;
+        store.release();
+    };
+    let ((), activation) = tokio::join!(watch, run.worker.poll_workflow_activation());
+    let mut activation = Some(activation.unwrap());
+    let mut completed = HashSet::new();
+    while completed.len() < 2 {
+        let activation = match activation.take() {
+            Some(activation) => activation,
+            None => run.worker.poll_workflow_activation().await.unwrap(),
+        };
+        if fires_a_last_timer(&activation) {
+            completed.insert(activation.run_id.clone());
+        }
+        respond(&run.worker, &activation, read_with_a_timer_at_each_page(1)).await;
+    }
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    assert_eq!(store.most_pending_calls(), runs);
+}

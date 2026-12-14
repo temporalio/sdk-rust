@@ -2,7 +2,14 @@
 //! the Workflow Task attempts, so these tests check Producer attempts and replay against what it
 //! actually records.
 
-use crate::common::{CoreWfStarter, init_core_replay_preloaded};
+mod read_failures;
+mod read_replays;
+mod reads;
+
+use crate::common::{
+    CoreWfStarter, init_core_replay_preloaded, init_integ_telem, integ_worker_config,
+};
+use futures_util::stream;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     sync::Arc,
@@ -26,8 +33,8 @@ use temporalio_common::{
                 stream_append_result,
             },
             workflow_activation::{
-                ResolveStreamAppend, StreamAppended, WorkflowActivation,
-                remove_from_cache::EvictionReason, resolve_stream_append,
+                RemoveFromCache, ResolveStreamAppend, StreamAppended, WorkflowActivation,
+                remove_from_cache::EvictionReason, resolve_stream_append, resolve_stream_read,
                 workflow_activation_job::Variant as Job,
             },
             workflow_commands::{
@@ -47,15 +54,15 @@ use temporalio_common::{
     worker::WorkerTaskTypes,
 };
 use temporalio_sdk_core::{
-    StreamRuntimes, StreamSettings, Worker, prost_dur,
-    replay::HistoryForReplay,
+    StreamRuntimes, StreamSettings, Worker, init_replay_worker, prost_dur,
+    replay::{HistoryForReplay, ReplayWorkerInput},
     test_help::stream_store::{MemoryStore, Op, Request as StoreRequest},
 };
 use temporalio_streams::{
     StreamError, StreamRuntime, StreamStore,
     attempt::{ATTEMPT_KEY_LEN, attempt_key, producer_key},
     proto::{
-        CreateStreamRequest, Producer, WorkflowProducer, WorkflowTaskAttempt,
+        AppendRecordsRequest, CreateStreamRequest, Producer, WorkflowProducer, WorkflowTaskAttempt,
         producer::Kind as ProducerKind, sdk::StreamRef,
     },
     record::StoreLimits,
@@ -253,7 +260,7 @@ async fn workflow_task_producers_survive_eviction_and_replace_only_failed_attemp
     // Each request id belongs to a single attempt, so the Store can't take the retry's append 3 for
     // a resend of the failed attempt's.
     let mut attempts = HashMap::new();
-    for StoreRequest::Append(request, request_id) in store.requests() {
+    for (request, request_id) in store.appends() {
         let attempt = attempt_key(request.producer.unwrap().kind.as_ref());
         assert_eq!(*attempts.entry(request_id).or_insert(attempt), attempt);
     }
@@ -632,13 +639,13 @@ async fn a_resend_after_its_task_completed_equals_the_first_request(#[case] issu
         .await
         .unwrap();
 
-    let requests = store.requests();
+    let requests = store.appends();
     assert_eq!(requests.len(), 2, "{requests:?}");
     assert_eq!(requests[0], requests[1]);
     assert_eq!(store.records("s").len(), 1);
     // The first request has the values of the poll, which must also be those of the task's events.
     // Two requests that are wrong in the same way would still be equal.
-    let StoreRequest::Append(request, _) = &requests[0];
+    let (request, _) = &requests[0];
     let Some(ProducerKind::Workflow(producer)) = request.producer.clone().unwrap().kind else {
         panic!("{request:?} has no Workflow Producer");
     };
@@ -688,7 +695,8 @@ async fn a_resend_after_its_task_completed_equals_the_first_request(#[case] issu
     assert!(completed.is_some() && completed < signaled, "{history:?}");
 }
 
-/// Summarizes each job of `activation` as `init`, `append 3`, `local 2`, `signal` or `query`.
+/// Summarizes each job of `activation` as `init`, `append 3`, `read 1 of 2` with the page's Record
+/// count and ` cut` if the read time cut it, `local 2`, `signal` or `query`.
 fn summary(activation: &WorkflowActivation) -> Vec<String> {
     let jobs = activation
         .jobs
@@ -697,6 +705,13 @@ fn summary(activation: &WorkflowActivation) -> Vec<String> {
     jobs.map(|job| match job {
         Job::InitializeWorkflow(_) => "init".to_string(),
         Job::ResolveStreamAppend(append) => format!("append {}", append.seq),
+        Job::ResolveStreamRead(read) => match &read.status {
+            Some(resolve_stream_read::Status::Page(page)) => {
+                let cut = if page.wait_cut { " cut" } else { "" };
+                format!("read {} of {}{cut}", read.seq, page.records.len())
+            }
+            _ => format!("read {} failed", read.seq),
+        },
         Job::ResolveActivity(local) => format!("local {}", local.seq),
         Job::SignalWorkflow(_) => "signal".to_string(),
         Job::QueryWorkflow(_) => "query".to_string(),
@@ -729,8 +744,25 @@ async fn replay_with_no_store(
     history: &History,
     workflow: impl Fn(&WorkflowActivation) -> Vec<Command>,
 ) -> (Vec<WorkflowActivation>, EvictionReason) {
+    let (activations, eviction) = replay(history, None, workflow).await;
+    (activations, eviction.reason())
+}
+
+/// Replays `history` on a replay Worker with the Stream runtimes `runtimes`, if any, and returns
+/// each activation and the eviction that ends the replay.
+async fn replay(
+    history: &History,
+    runtimes: Option<StreamRuntimes>,
+    workflow: impl Fn(&WorkflowActivation) -> Vec<Command>,
+) -> (Vec<WorkflowActivation>, RemoveFromCache) {
+    init_integ_telem();
+    let mut config = integ_worker_config("stream_replay");
+    if let Some(runtimes) = runtimes {
+        config.stream_runtimes = runtimes;
+    }
     let history = HistoryForReplay::new(history.clone(), "fake".to_owned());
-    let worker = init_core_replay_preloaded("stream_replay", [history]);
+    let input = ReplayWorkerInput::new(config, stream::iter([history]));
+    let worker = init_replay_worker(input).expect("Replay worker must init properly");
     let mut activations = vec![];
     loop {
         let activation = worker.poll_workflow_activation().await.unwrap();
@@ -742,7 +774,7 @@ async fn replay_with_no_store(
                 .complete_workflow_activation(completion)
                 .await
                 .unwrap();
-            return (activations, eviction.reason());
+            return (activations, eviction.clone());
         }
         let commands = workflow(&activation);
         let completion =
@@ -767,28 +799,85 @@ enum LocalResults {
     /// Append 1 resolves, and the activation schedules and cancels a `WaitCancellationCompleted`
     /// Local Activity, which is still queued, so it resolves at once.
     CancelQueued,
+    /// Append 1 resolves, then read 1 receives its page, then Local Activity 1 resolves.
+    ReadFirst,
+    /// Append 2 resolves, then read 1, Local Activity 1 and append 1. Reads and appends count their
+    /// seqs apart, so read 1 and append 1 each keep their own place.
+    ReadAndAppendWithOneSeq,
+    /// Append 1 resolves, then the read time ends the call of read 1, which is waiting for a
+    /// Record, then Local Activity 1 resolves.
+    CutReadFirst,
+    /// As `CutReadFirst`, with Local Activity 1 resolving before the read time ends.
+    CutReadLast,
+    /// Append 1 resolves, then read 1 receives its page, append 2 resolves, and the read time ends
+    /// the call of read 2.
+    PageAppendAndCut,
 }
 
 // Local Activity and Stream results that arrive while an activation is outstanding go to the next
 // activation in arrival order. The commands of the outstanding activation are applied first, so a
-// cancelled Local Activity resolves before them. Each marker records the position of its result,
-// so a replay with no Store delivers the same activations.
+// cancelled Local Activity resolves before them. A read result is the answer of the read's Store
+// call, also when the read time ends the call, so it keeps its place in that order too. Each marker
+// records the position of its result, so a replay delivers the same activations. Replaying appends
+// needs no Store.
 #[rstest::rstest]
 #[case::interleave(LocalResults::Interleave)]
 #[case::cancel_running(LocalResults::CancelRunning)]
 #[case::cancel_queued(LocalResults::CancelQueued)]
+#[case::read_first(LocalResults::ReadFirst)]
+#[case::read_and_append_with_one_seq(LocalResults::ReadAndAppendWithOneSeq)]
+#[case::cut_read_first(LocalResults::CutReadFirst)]
+#[case::cut_read_last(LocalResults::CutReadLast)]
+#[case::page_append_and_cut(LocalResults::PageAppendAndCut)]
 #[tokio::test]
 async fn local_activity_and_append_results_keep_their_order(#[case] results: LocalResults) {
     let (store, runtimes) = store().await;
-    for id in ["t", "u"] {
+    for id in ["t", "u", "w"] {
         let create = CreateStreamRequest {
             stream_id: id.to_string(),
             ..Default::default()
         };
         store.create_stream(&create, id).await.unwrap();
     }
-    store.hold_stream("t");
-    store.hold_stream("u");
+    let cut = matches!(
+        results,
+        LocalResults::CutReadFirst | LocalResults::CutReadLast | LocalResults::PageAppendAndCut
+    );
+    let has_reads = cut
+        || matches!(
+            results,
+            LocalResults::ReadFirst | LocalResults::ReadAndAppendWithOneSeq
+        );
+    // Stream `s` has one Record for read 1, and `w` stays empty.
+    if matches!(
+        results,
+        LocalResults::ReadFirst
+            | LocalResults::ReadAndAppendWithOneSeq
+            | LocalResults::PageAppendAndCut
+    ) {
+        reads::fill(&store, "s", 1).await;
+    }
+    let held: &[&str] = match results {
+        LocalResults::Interleave | LocalResults::CancelRunning | LocalResults::CancelQueued => {
+            &["t", "u"]
+        }
+        LocalResults::ReadFirst => &[],
+        LocalResults::ReadAndAppendWithOneSeq => &["t"],
+        LocalResults::CutReadFirst | LocalResults::CutReadLast => &["w"],
+        LocalResults::PageAppendAndCut => &["s", "t", "w"],
+    };
+    for id in held {
+        store.hold_stream(id);
+    }
+    // A read of a Record answers at once, so the gate keeps it until the activation of the first
+    // append result is outstanding.
+    store.gate_reads(has_reads && !cut);
+    let runtimes = if cut {
+        runtimes.with_read_time(Duration::from_millis(500)).unwrap()
+    } else {
+        runtimes
+    };
+    let replay_runtimes = has_reads.then(|| runtimes.clone());
     let mut starter = CoreWfStarter::new("local_activity_and_append_order");
     // A heartbeat would split the run's single Workflow Task.
     starter.workflow_options.task_timeout = Some(Duration::from_secs(60));
@@ -806,6 +895,7 @@ async fn local_activity_and_append_results_keep_their_order(#[case] results: Loc
         }
         .into()
     };
+    let read = |seq: u32, id: &str, wait: u64| reads::read_of(seq, id, Duration::from_secs(wait));
     let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
         let (try_cancel, wait) = (
             ActivityCancellationType::TryCancel,
@@ -830,10 +920,35 @@ async fn local_activity_and_append_results_keep_their_order(#[case] results: Loc
             (Some(Job::InitializeWorkflow(_)), LocalResults::CancelQueued) => {
                 vec![append(1, "t", STORE), append(2, "s", STORE)]
             }
+            (Some(Job::InitializeWorkflow(_)), LocalResults::ReadFirst) => vec![
+                local_activity(1, try_cancel),
+                append(1, "u", STORE),
+                read(1, "s", 0),
+            ],
+            (Some(Job::InitializeWorkflow(_)), LocalResults::ReadAndAppendWithOneSeq) => vec![
+                local_activity(1, try_cancel),
+                append(1, "t", STORE),
+                append(2, "u", STORE),
+                read(1, "s", 0),
+            ],
+            (
+                Some(Job::InitializeWorkflow(_)),
+                LocalResults::CutReadFirst | LocalResults::CutReadLast,
+            ) => vec![
+                local_activity(1, try_cancel),
+                append(1, "u", STORE),
+                read(1, "w", 30),
+            ],
+            (Some(Job::InitializeWorkflow(_)), LocalResults::PageAppendAndCut) => vec![
+                append(1, "u", STORE),
+                read(1, "s", 60),
+                read(2, "w", 60),
+                append(2, "t", STORE),
+            ],
             _ if activation.jobs.len() > 1 => vec![complete()],
-            (_, LocalResults::Interleave) => vec![],
             (_, LocalResults::CancelRunning) => vec![cancel()],
             (_, LocalResults::CancelQueued) => vec![local_activity(1, wait), cancel()],
+            _ => vec![],
         }
     };
     let run = async {
@@ -845,8 +960,8 @@ async fn local_activity_and_append_results_keep_their_order(#[case] results: Loc
         let mut tokens = HashMap::new();
         let started = match results {
             LocalResults::Interleave => 2,
-            LocalResults::CancelRunning => 1,
-            LocalResults::CancelQueued => 0,
+            LocalResults::CancelQueued | LocalResults::PageAppendAndCut => 0,
+            _ => 1,
         };
         for _ in 0..started {
             let task = core.poll_activity_task().await.unwrap();
@@ -862,25 +977,51 @@ async fn local_activity_and_append_results_keep_their_order(#[case] results: Loc
             result: Some(ActivityExecutionResult::ok(vec![1].into())),
         };
         // Store calls run on this test's current-thread runtime. So a Store task sends its result
-        // in the same poll that writes the Record, and the result is on its way to the run before
-        // the wait returns.
-        if results == LocalResults::Interleave {
-            store.release_stream("u");
-            store
-                .wait_until(|store| !store.records("u").is_empty())
-                .await;
-            core.complete_activity_task(done("2")).await.unwrap();
-            store.release_stream("t");
-            store
-                .wait_until(|store| !store.records("t").is_empty())
-                .await;
-            core.complete_activity_task(done("1")).await.unwrap();
-        } else {
-            store.release_stream("t");
-            store
-                .wait_until(|store| !store.records("t").is_empty())
-                .await;
+        // in the same poll that writes the Record or lets its read leave the Store, and the result
+        // is on its way to the run before the wait returns.
+        let appended = |id: &'static str| {
+            store.release_stream(id);
+            store.wait_until(move |store| !store.records(id).is_empty())
+        };
+        // The read time ends the call of the held read, which then leaves the Store.
+        let read_time_over = || async {
+            store.wait_until(|store| !store.reads().is_empty()).await;
+            store.wait_until(|store| store.pending_calls() == 0).await;
+        };
+        match results {
+            LocalResults::Interleave => {
+                appended("u").await;
+                core.complete_activity_task(done("2")).await.unwrap();
+                appended("t").await;
+                core.complete_activity_task(done("1")).await.unwrap();
+            }
+            LocalResults::CancelRunning | LocalResults::CancelQueued => appended("t").await,
+            LocalResults::ReadFirst | LocalResults::ReadAndAppendWithOneSeq => {
+                store.wait_until(|store| !store.reads().is_empty()).await;
+                store.let_go(0..store.requests().len());
+                store.wait_until(|store| store.reads_let_go() == 1).await;
+                core.complete_activity_task(done("1")).await.unwrap();
+                if results == LocalResults::ReadAndAppendWithOneSeq {
+                    appended("t").await;
+                }
+            }
+            LocalResults::CutReadFirst => {
+                read_time_over().await;
+                core.complete_activity_task(done("1")).await.unwrap();
+            }
+            LocalResults::CutReadLast => {
+                core.complete_activity_task(done("1")).await.unwrap();
+                read_time_over().await;
+            }
+            LocalResults::PageAppendAndCut => {
+                store.wait_until(|store| store.pending_calls() == 3).await;
+                store.release_stream("s");
+                store.wait_until(|store| store.pending_calls() == 2).await;
+                appended("t").await;
+                store.wait_until(|store| store.pending_calls() == 0).await;
+            }
         }
+        store.gate_reads(false);
         let completion =
             WorkflowActivationCompletion::from_cmds(first.run_id.clone(), workflow(&first));
         core.complete_workflow_activation(completion).await.unwrap();
@@ -905,14 +1046,14 @@ async fn local_activity_and_append_results_keep_their_order(#[case] results: Loc
         core.complete_workflow_activation(completion).await.unwrap();
 
         let history = starter.get_history().await;
-        let (replayed, evicted) = replay_with_no_store(&history, &workflow).await;
-        (live, history, replayed, evicted)
+        let (replayed, evicted) = replay(&history, replay_runtimes, &workflow).await;
+        (live, history, replayed, evicted.reason())
     };
     let (live, history, replayed, evicted) = tokio::time::timeout(Duration::from_secs(60), run)
         .await
         .unwrap();
 
-    let (activations, appends, locals) = match results {
+    let (activations, appends, reads, locals) = match results {
         LocalResults::Interleave => (
             vec![
                 vec!["init"],
@@ -920,12 +1061,64 @@ async fn local_activity_and_append_results_keep_their_order(#[case] results: Loc
                 vec!["append 3", "local 2", "append 2", "local 1"],
             ],
             vec![vec![(1, 1, 0)], vec![(2, 2, 2), (3, 2, 0)]],
+            vec![],
             vec![(2, Some(2), Some(1)), (1, Some(2), Some(3))],
         ),
         LocalResults::CancelRunning | LocalResults::CancelQueued => (
             vec![vec!["init"], vec!["append 2"], vec!["local 1", "append 1"]],
             vec![vec![(2, 1, 0)], vec![(1, 2, 1)]],
+            vec![],
             vec![(1, Some(2), Some(0))],
+        ),
+        LocalResults::ReadFirst => (
+            vec![
+                vec!["init"],
+                vec!["append 1"],
+                vec!["read 1 of 1", "local 1"],
+            ],
+            vec![vec![(1, 1, 0)]],
+            vec![vec![(1, 2, 0)]],
+            vec![(1, Some(2), Some(1))],
+        ),
+        LocalResults::ReadAndAppendWithOneSeq => (
+            vec![
+                vec!["init"],
+                vec!["append 2"],
+                vec!["read 1 of 1", "local 1", "append 1"],
+            ],
+            vec![vec![(2, 1, 0)], vec![(1, 2, 2)]],
+            vec![vec![(1, 2, 0)]],
+            vec![(1, Some(2), Some(1))],
+        ),
+        LocalResults::CutReadFirst => (
+            vec![
+                vec!["init"],
+                vec!["append 1"],
+                vec!["read 1 of 0 cut", "local 1"],
+            ],
+            vec![vec![(1, 1, 0)]],
+            vec![vec![(1, 2, 0)]],
+            vec![(1, Some(2), Some(1))],
+        ),
+        LocalResults::CutReadLast => (
+            vec![
+                vec!["init"],
+                vec!["append 1"],
+                vec!["local 1", "read 1 of 0 cut"],
+            ],
+            vec![vec![(1, 1, 0)]],
+            vec![vec![(1, 2, 1)]],
+            vec![(1, Some(2), Some(0))],
+        ),
+        LocalResults::PageAppendAndCut => (
+            vec![
+                vec!["init"],
+                vec!["append 1"],
+                vec!["read 1 of 1", "append 2", "read 2 of 0 cut"],
+            ],
+            vec![vec![(1, 1, 0)], vec![(2, 2, 1)]],
+            vec![vec![(1, 2, 0), (2, 2, 2)]],
+            vec![],
         ),
     };
     assert_eq!(live, activations);
@@ -943,6 +1136,22 @@ async fn local_activity_and_append_results_keep_their_order(#[case] results: Loc
         .map(|marker| marker.appends.iter().map(place).collect())
         .collect();
     assert_eq!(recorded, appends);
+    let recorded: Vec<Vec<_>> = reads::read_markers(&history)
+        .iter()
+        .map(|(_, marker)| {
+            let entries = marker.reads.iter();
+            entries
+                .map(|entry| {
+                    (
+                        entry.seq,
+                        entry.activation_index,
+                        entry.activation_sub_index,
+                    )
+                })
+                .collect()
+        })
+        .collect();
+    assert_eq!(recorded, reads);
     // Local Activity markers come in the order that their results arrive.
     let recorded: Vec<_> = history
         .events
@@ -1246,11 +1455,7 @@ async fn completions_while_appends_run_replay_as_the_first_run() {
         [vec![(3, 1)], vec![], vec![], vec![(1, 0)], vec![(2, 1)]]
     );
     // Each append reaches the Store once, with its own request id.
-    let ids: HashSet<String> = store
-        .requests()
-        .into_iter()
-        .map(|StoreRequest::Append(_, id)| id)
-        .collect();
+    let ids: HashSet<String> = store.appends().into_iter().map(|(_, id)| id).collect();
     assert_eq!((store.requests().len(), ids.len()), (3, 3));
     // History has no query, so the replay has no query activation.
     let replayed: Vec<_> = replayed.iter().map(summary).collect();
@@ -1446,7 +1651,7 @@ async fn a_store_outage_fails_the_task_at_its_heartbeat(#[case] outage: Outage) 
         .collect();
     assert_eq!(task_ends, [Err(failure), Ok(())]);
 
-    let requests = store.requests();
+    let requests = store.appends();
     assert_eq!(requests.len(), tries + 1, "{requests:?}");
     let failed = &requests[..tries];
     match outage {
@@ -1455,8 +1660,7 @@ async fn a_store_outage_fails_the_task_at_its_heartbeat(#[case] outage: Outage) 
         _ => assert!(tries > 1 && failed.iter().all(|request| *request == failed[0])),
     }
     // The retry of the task writes as the attempt that History gives it, with a new request id.
-    let attempt_of = |request: &StoreRequest| {
-        let StoreRequest::Append(append, request_id) = request;
+    let attempt_of = |(append, request_id): &(AppendRecordsRequest, String)| {
         let Some(ProducerKind::Workflow(producer)) = append.producer.clone().unwrap().kind else {
             panic!("{append:?} has no Workflow Producer");
         };
@@ -1655,10 +1859,10 @@ async fn stores_keep_their_own_queues_and_request_limits(#[case] first: FirstApp
     assert_eq!(written, [body(1), body(2), body(3), fourth]);
     if retrying {
         // The retry of append 1 comes after append 2 and resends the same request.
-        let requests = slow.requests();
+        let requests = slow.appends();
         let ids: Vec<_> = requests
             .iter()
-            .map(|StoreRequest::Append(append, _)| append.stream_id.as_str())
+            .map(|(append, _)| append.stream_id.as_str())
             .collect();
         assert_eq!(ids, ["s", "t", "s"]);
         assert_eq!(requests[0], requests[2]);
@@ -1799,9 +2003,9 @@ async fn the_last_command_drops_each_append_with_no_result() {
     // Each append reached the Store at most once, and none of those that the last command found
     // queued or sent with it did.
     let mut called: Vec<_> = store
-        .requests()
+        .appends()
         .into_iter()
-        .map(|StoreRequest::Append(append, _)| append.stream_id)
+        .map(|(append, _)| append.stream_id)
         .collect();
     called.sort();
     let expected = [

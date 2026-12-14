@@ -287,6 +287,9 @@ pub struct WorkerConfig {
     /// no Store name uses the runtime registered under `""`. If no runtime matches, the Workflow
     /// Task fails.
     ///
+    /// Replaying a read needs the runtime of the Store that History recorded, and that Store must
+    /// still have the Records, because replay reads them again to check their digest.
+    ///
     /// Register each Store under a single name. Appends to a Stream are ordered per Store name, so
     /// a Store registered twice could receive appends to one Stream out of order.
     ///
@@ -1872,6 +1875,12 @@ pub enum CompleteNexusError {
 pub enum WorkflowErrorType {
     /// A nondeterminism error
     Nondeterminism,
+    /// A replay whose Store no longer has the Records a Stream read delivered, or has different
+    /// ones. As for [`WorkflowErrorType::Nondeterminism`], only the first attempt of the Workflow
+    /// Task fails the Workflow. A query of such a Workflow fails without failing the Workflow. A
+    /// Store that doesn't answer, or a Worker with no runtime for it, fails only the Workflow Task.
+    /// NOTE: Experimental
+    StreamReplay,
 }
 
 /// This trait allows users to customize the performance characteristics of workers dynamically.

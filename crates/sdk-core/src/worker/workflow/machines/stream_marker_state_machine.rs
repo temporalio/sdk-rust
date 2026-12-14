@@ -5,23 +5,23 @@
 //! appends 1 and 2 in one activation and of append 3 in the next, the completion has two markers:
 //! one for 1 and 2, and one for 3. Replay then delivers 1 and 2 together and 3 after them, as the
 //! first run did. Results that arrive together, from appends to several Streams, add one event to
-//! History.
+//! History. A `core_stream_read` marker records the read results of an activation the same way.
 //!
-//! A marker with no results is also recorded when a Workflow Task completes while an append is
-//! still waiting for its result. See `WorkflowStreamState::take_completion_marker` for when and
-//! why.
+//! A marker with no results is also recorded when a Workflow Task completes while an append or a
+//! read is still waiting for its result. See `WorkflowStreamState::take_completion_marker` for
+//! when and why.
 //!
 //! # Why a second machine
 //!
 //! Each command sent to the server has one machine, which receives the History event that answers
-//! it. An append sends no command, and one marker holds the results of several appends, or none,
-//! so no append machine can own the marker command. This machine owns it, and checks that History
+//! it. An append or a read sends no command, and one marker holds the results of several calls,
+//! or none, so no call can own the marker command. This machine owns it, and checks that History
 //! has the marker it sent. A Local Activity needs no second machine, because each one has its own
 //! marker.
 //!
 //! Replay sends the same marker commands as the first run, built from the results that lookahead
 //! found, so its marker events match commands in the queue as any other command event does. The
-//! exception is a marker with no results: replay has no unfinished append to send one for, so
+//! exception is a marker with no results: replay has no unfinished call to send one for, so
 //! `WorkflowMachines` applies that event without a command.
 
 use super::{
@@ -33,7 +33,7 @@ use crate::worker::workflow::{
     streams::{PeekedMarker, marker_details, peeked_marker},
 };
 use temporalio_common::protos::{
-    constants::STREAM_APPEND_MARKER_NAME,
+    constants::{STREAM_APPEND_MARKER_NAME, STREAM_READ_MARKER_NAME},
     temporal::api::{command::v1::RecordMarkerCommandAttributes, enums::v1::CommandType},
 };
 
@@ -52,6 +52,7 @@ fsm! {
 pub(super) fn stream_marker(data: PeekedMarker) -> NewMachineWithCommand {
     let (name, details) = match &data {
         PeekedMarker::Append(append) => (STREAM_APPEND_MARKER_NAME, marker_details(append)),
+        PeekedMarker::Read(read) => (STREAM_READ_MARKER_NAME, marker_details(read)),
     };
     let attrs = RecordMarkerCommandAttributes {
         marker_name: name.to_owned(),
