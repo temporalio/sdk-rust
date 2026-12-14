@@ -1,5 +1,6 @@
 use crate::{
-    ByteArray, ByteArrayRef, CancellationToken, MetadataRef, UserDataHandle, runtime::Runtime,
+    ByteArray, ByteArrayRef, CancellationToken, MetadataRef, UserDataHandle, catch_panic,
+    runtime::Runtime,
 };
 
 use futures_util::FutureExt;
@@ -166,25 +167,28 @@ pub extern "C" fn temporal_core_client_connect(
     let user_data = UserDataHandle(user_data);
     connection_options.metrics_meter = runtime.core.telemetry().get_temporal_metric_meter();
     runtime.core.tokio_handle().spawn(async move {
-        match temporalio_client::Connection::connect(connection_options).await {
-            Ok(connection) => {
-                let owned_client = Box::into_raw(Box::new(Connection {
-                    runtime: runtime.clone(),
-                    core: connection,
-                }));
-                unsafe {
-                    callback(user_data.into(), owned_client, std::ptr::null());
+        let (owned_client, fail) = catch_panic("Connection", async {
+            match temporalio_client::Connection::connect(connection_options).await {
+                Ok(connection) => {
+                    let owned_client = Box::into_raw(Box::new(Connection {
+                        runtime: runtime.clone(),
+                        core: connection,
+                    }));
+                    (owned_client, std::ptr::null())
                 }
-            }
-            Err(err) => unsafe {
-                callback(
-                    user_data.into(),
+                Err(err) => (
                     std::ptr::null_mut(),
                     runtime
                         .alloc_utf8(&format!("Connection failed: {err}"))
-                        .into_raw(),
-                );
-            },
+                        .into_raw()
+                        .cast_const(),
+                ),
+            }
+        })
+        .await
+        .unwrap_or_else(|fail| (std::ptr::null_mut(), fail));
+        unsafe {
+            callback(user_data.into(), owned_client, fail);
         }
     });
 }
@@ -534,41 +538,57 @@ pub extern "C" fn temporal_core_client_rpc_call(
     let cancel_token = unsafe { options.cancellation_token.as_ref() }.map(|v| v.token.clone());
     let user_data = UserDataHandle(user_data);
     client.runtime.core.tokio_handle().spawn(async move {
-        let res = match options.service {
-            RpcService::Workflow => {
-                service_call!(call_workflow_service, client, options, cancel_token)
-            }
-            RpcService::Cloud => {
-                service_call!(call_cloud_service, client, options, cancel_token)
-            }
-            RpcService::Operator => {
-                service_call!(call_operator_service, client, options, cancel_token)
-            }
-            RpcService::Test => service_call!(call_test_service, client, options, cancel_token),
-            RpcService::Health => service_call!(call_health_service, client, options, cancel_token),
-        };
-        let (success, status_code, failure_message, failure_details) = match res {
-            Ok(b) => (
-                ByteArray::from_vec(b).into_raw(),
-                0,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            ),
-            Err(err) => match err.downcast::<tonic::Status>() {
-                Ok(status) => (
-                    std::ptr::null_mut(),
-                    status.code() as u32,
-                    ByteArray::from_utf8(status.message().to_string()).into_raw(),
-                    ByteArray::from_vec(status.details().to_owned()).into_raw(),
-                ),
-                Err(err) => (
+        let (success, status_code, failure_message, failure_details) =
+            catch_panic("RPC call", async {
+                let res = match options.service {
+                    RpcService::Workflow => {
+                        service_call!(call_workflow_service, client, options, cancel_token)
+                    }
+                    RpcService::Cloud => {
+                        service_call!(call_cloud_service, client, options, cancel_token)
+                    }
+                    RpcService::Operator => {
+                        service_call!(call_operator_service, client, options, cancel_token)
+                    }
+                    RpcService::Test => {
+                        service_call!(call_test_service, client, options, cancel_token)
+                    }
+                    RpcService::Health => {
+                        service_call!(call_health_service, client, options, cancel_token)
+                    }
+                };
+                match res {
+                    Ok(b) => (
+                        ByteArray::from_vec(b).into_raw(),
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    ),
+                    Err(err) => match err.downcast::<tonic::Status>() {
+                        Ok(status) => (
+                            std::ptr::null_mut(),
+                            status.code() as u32,
+                            ByteArray::from_utf8(status.message().to_string()).into_raw(),
+                            ByteArray::from_vec(status.details().to_owned()).into_raw(),
+                        ),
+                        Err(err) => (
+                            std::ptr::null_mut(),
+                            0,
+                            ByteArray::from_utf8(format!("{err}")).into_raw(),
+                            std::ptr::null_mut(),
+                        ),
+                    },
+                }
+            })
+            .await
+            .unwrap_or_else(|fail| {
+                (
                     std::ptr::null_mut(),
                     0,
-                    ByteArray::from_utf8(format!("{err}")).into_raw(),
+                    fail.cast_mut(),
                     std::ptr::null_mut(),
-                ),
-            },
-        };
+                )
+            });
         unsafe {
             callback(
                 user_data.into(),

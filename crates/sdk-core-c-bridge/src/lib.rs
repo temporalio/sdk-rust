@@ -19,7 +19,8 @@ pub mod worker;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use futures_util::FutureExt;
+use std::{collections::HashMap, panic::AssertUnwindSafe};
 
 #[repr(C)]
 pub struct ByteArrayRef {
@@ -305,6 +306,28 @@ impl From<UserDataHandle> for *mut libc::c_void {
     fn from(v: UserDataHandle) -> Self {
         v.0
     }
+}
+
+/// Lang waits on the callback that ends every spawned bridge call. A panic that unwound past that
+/// callback would only end the tokio task, leaving lang waiting forever, so it becomes a failure
+/// naming the call, for the callback to carry instead. Asserting unwind safety is fine because the
+/// panicked future is dropped, and whatever it left half-done, failing the call beats never
+/// answering it. The failure is not allocated on the runtime because callers cannot lend it here
+/// while their future still borrows it.
+async fn catch_panic<T>(call: &str, fut: impl Future<Output = T>) -> Result<T, *const ByteArray> {
+    AssertUnwindSafe(fut)
+        .catch_unwind()
+        .await
+        .map_err(|payload| {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("panic payload was not a string");
+            ByteArray::from_utf8(format!("{call} panicked: {msg}"))
+                .into_raw()
+                .cast_const()
+        })
 }
 
 pub struct CancellationToken {

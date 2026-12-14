@@ -36,6 +36,10 @@ relevant information.
 
 ## Unreleased
 
+### Fixed
+* A panic inside Core during an asynchronous bridge call, such as polling, completing a task,
+  finalizing worker shutdown, or an RPC call, now fails that call with the panic message instead
+  of leaving it waiting forever.
 ### Added
 * [lang-internal] The `evict_cached_workflows_on_shutdown` worker option makes Core evict each cached workflow run after shutdown starts, when that run has no pending work. These evictions have the new `WORKER_SHUTDOWN` reason, and shutdown waits until lang completes them.
 
