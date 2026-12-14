@@ -4,7 +4,7 @@
 
 mod read_failures;
 mod read_replays;
-mod reads;
+pub(crate) mod reads;
 
 use crate::common::{
     CoreWfStarter, init_core_replay_preloaded, init_integ_telem, integ_worker_config,
@@ -69,7 +69,7 @@ use temporalio_streams::{
 };
 use tokio::sync::Notify;
 
-const STORE: &str = "mem";
+pub(crate) const STORE: &str = "mem";
 
 /// The Workflow Task timeout of the tests that wait for a Workflow Task heartbeat. Core completes
 /// or fails the task at 80% of it, and the server times the task out at 100%. The 2 seconds
@@ -91,7 +91,7 @@ fn append(seq: u32, id: &str, store: &str) -> Command {
 }
 
 /// Returns a Store holding an empty Stream `s`, and Worker runtimes backed by it.
-async fn store() -> (Arc<MemoryStore>, StreamRuntimes) {
+pub(crate) async fn store() -> (Arc<MemoryStore>, StreamRuntimes) {
     let store = Arc::new(MemoryStore::default());
     let create = CreateStreamRequest {
         stream_id: "s".to_string(),

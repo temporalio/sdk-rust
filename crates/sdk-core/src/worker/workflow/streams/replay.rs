@@ -20,15 +20,18 @@
 use super::{
     StreamRuntimes,
     digest::{digest, is_known_format},
-    manager::{cut, is_outage, next_wait, retry_waits},
+    manager::{cut, failed, is_outage, next_wait, retry_waits},
     marker::{PeekedMarker, is_read_marker, peeked_marker},
 };
-use crate::worker::{
-    WorkerConfig,
-    workflow::{
-        NextPageReq, PermittedWFT, UnstoredWftFailInfo, WFMachinesError, WftFailureKind,
-        history_update::{HistoryPaginator, HistoryUpdate},
-        wft_extraction::{FetchedPage, HistfetchRC, WFTExtractorOutput},
+use crate::{
+    telemetry::metrics::{MetricsContext, stream_store},
+    worker::{
+        WorkerConfig,
+        workflow::{
+            NextPageReq, PermittedWFT, UnstoredWftFailInfo, WFMachinesError, WftFailureKind,
+            history_update::{HistoryPaginator, HistoryUpdate},
+            wft_extraction::{FetchedPage, HistfetchRC, WFTExtractorOutput},
+        },
     },
 };
 use futures_util::{
@@ -51,7 +54,7 @@ use temporalio_common::protos::{
     temporal::api::{failure::v1::failure::FailureInfo, history::v1::HistoryEvent},
 };
 use temporalio_streams::{
-    AnyReason, ReadReason,
+    AnyReason, ReadError, ReadReason, StreamError,
     proto::{ReadRecordsRequest, StreamRecord, sdk::StreamRef},
     record::field_len,
 };
@@ -236,16 +239,24 @@ struct UnreadEntry {
 }
 
 /// Reads the Records of one run's read markers for its replay, a part at a time.
-#[derive(Debug)]
+#[derive(derive_more::Debug)]
 pub(crate) struct ReplayReader {
     runtimes: StreamRuntimes,
     unread: VecDeque<UnreadMarker>,
+    #[debug(skip)]
+    metrics: MetricsContext,
+    #[debug(skip)]
+    store_metrics: HashMap<String, MetricsContext>,
 }
 
 impl ReplayReader {
-    pub(crate) fn new(runtimes: StreamRuntimes) -> Self {
-        let unread = VecDeque::new();
-        Self { runtimes, unread }
+    pub(crate) fn new(runtimes: StreamRuntimes, metrics: MetricsContext) -> Self {
+        Self {
+            runtimes,
+            unread: VecDeque::new(),
+            metrics,
+            store_metrics: HashMap::new(),
+        }
     }
 
     pub(crate) fn queue<'a>(&mut self, events: impl Iterator<Item = &'a HistoryEvent>) -> u64 {
@@ -316,6 +327,14 @@ impl ReplayReader {
             .iter()
             .map(|(_, entry)| (entry.stream.store.clone(), Deadline::default()))
             .collect();
+        // History can name any Store. Only a Store of this Worker has metrics, so a History can't
+        // add a label value for each name in it.
+        for store in deadlines.keys() {
+            if self.runtimes.get(store).is_some() {
+                let new = || self.metrics.with_new_attrs([stream_store(store.clone())]);
+                self.store_metrics.entry(store.clone()).or_insert_with(new);
+            }
+        }
         let (reader, deadlines) = (&*self, &deadlines);
         let mut read = stream::iter(entries)
             .map(|(event_id, entry)| async move {
@@ -337,10 +356,14 @@ impl ReplayReader {
         reads
     }
 
-    pub(crate) fn add_to(paginator: &mut HistoryPaginator, config: &WorkerConfig) {
+    pub(crate) fn add_to(
+        paginator: &mut HistoryPaginator,
+        config: &WorkerConfig,
+        metrics: &MetricsContext,
+    ) {
         paginator
             .stream_reader
-            .get_or_insert_with(|| Self::new(config.stream_runtimes.clone()));
+            .get_or_insert_with(|| Self::new(config.stream_runtimes.clone(), metrics.clone()));
     }
 
     async fn read_first_part(paginator: &mut HistoryPaginator, update: &mut HistoryUpdate) {
@@ -387,6 +410,7 @@ impl ReplayReader {
                 range()
             ))));
         }
+        let metrics = &self.store_metrics[&stream.store];
         let settings = self.runtimes.settings(&stream.store);
         let bound = self.runtimes.read_bounds.replay_retry_bound;
         let recorded = usize::try_from(entry.record_bytes).unwrap_or(usize::MAX);
@@ -404,21 +428,55 @@ impl ReplayReader {
             // Past the recorded bytes the hint is 0, which means no cap, so a replay whose Records
             // grew reads the rest in pages of the Store's size.
             request.max_bytes = i64::try_from(recorded.saturating_sub(bytes)).unwrap_or(i64::MAX);
-            let read = runtime.read_records(&request);
-            let read = tokio::time::timeout(settings.try_deadline, read);
-            // Once the deadline passes, no try starts, and one in flight stops.
-            let answer = match future::select(pin!(deadline.passed()), pin!(read)).await {
-                Either::Left((first_error, _)) => {
+            let mut started = None;
+            let answer = {
+                let read = runtime.read_records_observed(
+                    &request,
+                    false,
+                    || {
+                        started = Some(Instant::now());
+                        metrics.stream_replay_read_executed();
+                    },
+                    |count| metrics.stream_replay_read_records(count as u64),
+                );
+                let read = tokio::time::timeout(settings.try_deadline, read);
+                // `select` polls the deadline first, so once the replay has given up on the Store
+                // no try starts or counts, and a try in flight stops.
+                match future::select(pin!(deadline.passed()), pin!(read)).await {
+                    Either::Left((first_error, _)) => Err(first_error),
+                    Either::Right((answer, _)) => Ok(answer),
+                }
+            };
+            let answer = match answer {
+                Err(first_error) => {
+                    if let Some(started) = started {
+                        let error = ReadError::store_unavailable(&first_error);
+                        failed(metrics, &error).stream_replay_read_execution_failed();
+                        metrics.stream_replay_read_exec_latency(started.elapsed());
+                    }
                     return Err(ReplayError::Unavailable(cut(format!(
                         "The Store is unavailable, so the replay can't read {} within {bound:?} \
                          of its first failed try: {first_error}",
                         range()
                     ))));
                 }
-                Either::Right((answer, _)) => answer,
+                Ok(answer) => answer,
             };
+            let answer = answer.unwrap_or_else(|_| {
+                Err(StreamError::store_unavailable(format!(
+                    "The Store gave no answer in {:?}",
+                    settings.try_deadline
+                )))
+            });
+            if let Some(started) = started {
+                metrics.stream_replay_read_exec_latency(started.elapsed());
+                if let Err(error) = &answer {
+                    failed(metrics, error).stream_replay_read_execution_failed();
+                }
+            }
             let error = match answer {
-                Ok(Ok(page)) => {
+                Ok(page) => {
+                    let page = page.response;
                     waits = retry_waits(&settings);
                     let Some(last) = page.records.last() else {
                         return Err(gone(format!("it has only {} of them", records.len())));
@@ -439,7 +497,7 @@ impl ReplayReader {
                 }
                 // These say what this Worker can't do, not what the Store lost, so another Worker
                 // may still read the Records.
-                Ok(Err(error))
+                Err(error)
                     if matches!(
                         error.reason,
                         ReadReason::Other(
@@ -454,11 +512,10 @@ impl ReplayReader {
                         range()
                     ))));
                 }
-                Ok(Err(error)) if !is_outage(&error) => {
+                Err(error) if !is_outage(&error) => {
                     return Err(gone(error.to_string()));
                 }
-                Ok(Err(error)) => error.to_string(),
-                Err(_) => format!("The Store gave no answer in {:?}", settings.try_deadline),
+                Err(error) => error.to_string(),
             };
             let left = deadline.start(bound, error);
             let wait = next_wait(&mut waits);
@@ -842,7 +899,7 @@ mod tests {
             bounds.max_task_record_bytes = rng.random_range(1..=2 * recorded + 1);
             let max_bytes = bounds.max_task_record_bytes;
             runtimes.read_bounds = bounds;
-            let mut reader = ReplayReader::new(runtimes);
+            let mut reader = ReplayReader::new(runtimes, MetricsContext::no_op());
             reader.queue(events.iter());
             // The reader gives each marker in one part, in the order of History.
             let mut results = HashMap::<i64, MarkerReads>::new();
@@ -987,6 +1044,7 @@ mod tests {
         settings: StreamSettings,
         bounds: ReadBounds,
         limits: StoreLimits,
+        metrics: MetricsContext,
         edit: impl FnOnce(&mut StreamReadPage),
         fault: impl FnMut(&mut StdRng, &ReadRecordsRequest) -> Option<Fault> + Send + 'static,
     ) -> MarkerReads {
@@ -1014,7 +1072,7 @@ mod tests {
             .with_settings(settings)
             .unwrap();
         runtimes.read_bounds = bounds;
-        let mut reader = ReplayReader::new(runtimes);
+        let mut reader = ReplayReader::new(runtimes, metrics);
         reader.queue([event].iter());
         reader.read_next().await.take(5)
     }
@@ -1031,6 +1089,7 @@ mod tests {
             settings,
             ReadBounds::default(),
             limits,
+            MetricsContext::no_op(),
             newer,
             |_, _| None,
         )
@@ -1039,6 +1098,69 @@ mod tests {
             panic!("{results:?}");
         };
         assert!(message.contains("digest format"), "{message}");
+    }
+
+    #[rstest::rstest]
+    #[case::retry_succeeds(Duration::from_secs(2), false, 2)]
+    #[case::deadline_during_try(Duration::from_secs(2), true, 2)]
+    #[case::deadline_before_retry(Duration::ZERO, true, 1)]
+    #[tokio::test(start_paused = true)]
+    async fn replay_store_io_has_its_own_counters(
+        #[case] retry_bound: Duration,
+        #[case] retry_hangs: bool,
+        #[case] tries: u64,
+    ) {
+        let (buffer, metrics) = super::super::manager::tests::metric_buffer();
+        let given = record(&[1], 0, 10);
+        let mut first = true;
+        let started = Instant::now();
+        let result = replay_record(
+            &given,
+            StreamSettings {
+                try_deadline: Duration::from_secs(10),
+                retry_initial_interval: Duration::from_millis(50),
+                ..Default::default()
+            },
+            ReadBounds {
+                replay_retry_bound: retry_bound,
+                ..Default::default()
+            },
+            StoreLimits::default(),
+            metrics,
+            |_| {},
+            move |_, _| {
+                if std::mem::take(&mut first) {
+                    Some(Fault::Fails(StreamError::store_unavailable("down")))
+                } else {
+                    retry_hangs.then_some(Fault::Silent)
+                }
+            },
+        )
+        .await;
+        if retry_hangs {
+            let elapsed = started.elapsed();
+            assert!(elapsed >= retry_bound && elapsed < retry_bound + Duration::from_millis(50));
+            assert!(matches!(
+                result.as_slice(),
+                [Some(Err(ReplayError::Unavailable(_)))]
+            ));
+        } else {
+            assert_eq!(result, vec![Some(Ok(vec![given]))]);
+        }
+        let expected = [
+            ("stream_replay_read_total", "", tries),
+            (
+                "stream_replay_read_execution_failed",
+                "stream_store_unavailable",
+                if retry_hangs { tries } else { 1 },
+            ),
+            ("stream_replay_read_execution_latency", "", tries),
+        ]
+        .into_iter()
+        .chain((!retry_hangs).then_some(("stream_replay_read_records", "", 1)))
+        .map(|(name, reason, value)| ((name.to_string(), reason.to_string()), value))
+        .collect();
+        assert_eq!(super::super::manager::tests::totals(&buffer), expected);
     }
 
     // A Record over the Record size of the runtime leaves its entry unknown, since a runtime with
@@ -1052,6 +1174,7 @@ mod tests {
             settings,
             ReadBounds::default(),
             limits,
+            MetricsContext::no_op(),
             |_| {},
             |_, _| None,
         )
@@ -1075,6 +1198,7 @@ mod tests {
             settings,
             ReadBounds::default(),
             limits,
+            MetricsContext::no_op(),
             recorded,
             |_, _| None,
         )
@@ -1105,8 +1229,8 @@ mod tests {
             (!std::mem::replace(&mut failed, true)).then_some(Fault::Fails(down))
         };
         let given = record(&[1], 0, 10);
-        let limits = StoreLimits::default();
-        let result = replay_record(&given, settings, bounds, limits, |_| {}, fault).await;
+        let (limits, metrics) = (StoreLimits::default(), MetricsContext::no_op());
+        let result = replay_record(&given, settings, bounds, limits, metrics, |_| {}, fault).await;
         assert_eq!(result, vec![Some(Ok(vec![given]))]);
     }
 }
