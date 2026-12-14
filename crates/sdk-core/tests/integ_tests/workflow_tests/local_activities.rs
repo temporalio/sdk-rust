@@ -5487,20 +5487,15 @@ async fn cancel_after_act_starts_canned(
     let timer_started_event_id = t.add_by_type(EventType::TimerStarted);
     t.add_timer_fired(timer_started_event_id, "1".to_string());
     t.add_full_wf_task();
-    // This extra workflow task serves to prevent looking ahead and pre-resolving during
-    // wait-cancel.
-    // TODO: including this on non wait-cancel seems to cause double-send of
-    //   marker recorded cmd
-    if cancel_type == ActivityCancellationType::WaitCancellationCompleted {
-        t.add_full_wf_task();
-    }
     if cancel_type != ActivityCancellationType::WaitCancellationCompleted {
         // With non-wait cancels, the cancel is immediate
         t.add_local_activity_cancel_marker(1, "1");
     }
     let timer_started_event_id = t.add_by_type(EventType::TimerStarted);
     if cancel_type == ActivityCancellationType::WaitCancellationCompleted {
-        // With wait cancels, the cancel marker is not recorded until activity reports.
+        // Record the timer on the task that started it, but put the cancel marker in a later
+        // task so the wait-cancel cannot resolve from lookahead.
+        t.add_full_wf_task();
         t.add_local_activity_cancel_marker(1, "1");
     }
     t.add_timer_fired(timer_started_event_id, "2".to_string());
@@ -5516,38 +5511,37 @@ async fn cancel_after_act_starts_canned(
     let allow_cancel_barr_clone = allow_cancel_barr.clone();
 
     if !replay {
+        let waits_for_cancel = cancel_type == ActivityCancellationType::WaitCancellationCompleted;
+        mock_cfg.num_expected_completions = Some(if waits_for_cancel { 4 } else { 3 }.into());
         mock_cfg.completion_asserts_from_expectations(|mut asserts| {
             asserts
-                .then(move |wft| {
-                    assert_eq!(wft.commands.len(), 1);
-                    assert_eq!(wft.commands[0].command_type, CommandType::StartTimer as i32);
+                .then(|wft| {
+                    assert_eq!(command_types(wft), [CommandType::StartTimer]);
                 })
                 .then(move |wft| {
-                    let commands = &wft.commands;
-                    if cancel_type == ActivityCancellationType::WaitCancellationCompleted {
-                        assert_eq!(commands.len(), 1);
-                        assert_eq!(commands[0].command_type, CommandType::StartTimer as i32);
+                    if waits_for_cancel {
+                        assert_eq!(command_types(wft), [CommandType::StartTimer]);
                     } else {
-                        // Try-cancel/abandon immediately recordsmarker (when not replaying)
-                        assert_eq!(commands.len(), 2);
-                        assert_eq!(commands[0].command_type, CommandType::RecordMarker as i32);
-                        assert_eq!(commands[1].command_type, CommandType::StartTimer as i32);
+                        assert_eq!(
+                            command_types(wft),
+                            [CommandType::RecordMarker, CommandType::StartTimer]
+                        );
                     }
                     // Allow the wait-cancel to actually cancel
                     allow_cancel_barr.cancel();
                 })
                 .then(move |wft| {
-                    let commands = &wft.commands;
-                    if cancel_type == ActivityCancellationType::WaitCancellationCompleted {
-                        assert_eq!(commands[0].command_type, CommandType::StartTimer as i32);
-                        assert_eq!(commands[1].command_type, CommandType::RecordMarker as i32);
+                    if waits_for_cancel {
+                        assert_eq!(command_types(wft), [CommandType::RecordMarker]);
                     } else {
-                        assert_eq!(
-                            commands[0].command_type,
-                            CommandType::CompleteWorkflowExecution as i32
-                        );
+                        assert_eq!(command_types(wft), [CommandType::CompleteWorkflowExecution]);
                     }
                 });
+            if waits_for_cancel {
+                asserts.then(|wft| {
+                    assert_eq!(command_types(wft), [CommandType::CompleteWorkflowExecution]);
+                });
+            }
         });
     }
 

@@ -4850,6 +4850,7 @@ name = "temporalio-streams"
 version = "0.1.0"
 dependencies = [
  "enum-iterator",
+ "futures-channel",
  "futures-util",
  "parking_lot",
  "prost",
