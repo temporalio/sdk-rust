@@ -230,6 +230,7 @@ impl WFStream {
                 activations.extend(maybe_act);
                 activations.extend(state.reconcile_buffered());
                 activations.extend(state.evict_idle_runs_on_shutdown());
+                activations.retain(|act| !state.fetch_page_before_autocomplete(act));
                 actions.extend(
                     activations
                         .into_iter()
@@ -397,6 +398,29 @@ impl WFStream {
             acts.extend(self.request_eviction_of_lru_run().into_run_update_resp())
         }
         acts
+    }
+
+    /// The activation poll completes autocompletes itself, so one that needs another history page
+    /// (ex: replay reaching a page boundary without producing jobs) would hold the poll until the
+    /// page arrives. Start the fetch here instead. Returns true if the autocomplete must be
+    /// withheld from the poll until then.
+    fn fetch_page_before_autocomplete(&mut self, act: &ActivationOrAuto) -> bool {
+        let ActivationOrAuto::Autocomplete { run_id } = act else {
+            return false;
+        };
+        let Some(npr) = self
+            .runs
+            .get_mut(run_id)
+            .and_then(|rh| rh.start_autocomplete_page_fetch())
+        else {
+            return false;
+        };
+        self.runs_needing_fetching
+            .push_back(HistoryFetchReq::NextPage(
+                npr,
+                self.history_fetch_refcounter.clone(),
+            ));
+        true
     }
 
     fn process_post_activation(&mut self, report: PostActivationMsg) -> RunUpdateAct {

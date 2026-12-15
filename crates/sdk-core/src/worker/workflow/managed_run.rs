@@ -100,6 +100,7 @@ pub(super) struct ManagedRun {
     /// We store the paginator used for our own run's history fetching
     paginator: Option<HistoryPaginator>,
     completion_waiting_on_page_fetch: Option<RunActivationCompletion>,
+    autocomplete_page_fetch: Option<AutocompletePageFetch>,
     config: Arc<WorkerConfig>,
     /// The most recent versioning behavior lang reported for this run. Completions Core issues on
     /// its own (ex: WFT heartbeats while LAs run) have no behavior from lang, so they reuse this
@@ -128,6 +129,7 @@ impl ManagedRun {
             metrics,
             paginator: None,
             completion_waiting_on_page_fetch: None,
+            autocomplete_page_fetch: None,
             config,
             lang_versioning_behavior: VersioningBehavior::Unspecified,
         };
@@ -562,6 +564,11 @@ impl ManagedRun {
                 && !is_forced_failure
                 && !self.wfm.ready_to_apply_next_wft()
             {
+                if let Some(AutocompletePageFetch::Failed(info)) =
+                    self.autocomplete_page_fetch.take()
+                {
+                    return Ok(self.fail_completion_on_page_fetch(info, rac.resp_chan));
+                }
                 return if let Some(paginator) = self.paginator.take() {
                     debug!("Need to fetch a history page before next WFT can be applied");
                     self.completion_waiting_on_page_fetch = Some(rac);
@@ -583,6 +590,40 @@ impl ManagedRun {
 
             Ok(self.process_completion(rac))
         }
+    }
+
+    /// Returns a page request if completing this run's outstanding autocomplete would first need
+    /// more history. The autocomplete then stays outstanding, and [Self::fetched_page_completion]
+    /// releases it once the page arrives.
+    pub(super) fn start_autocomplete_page_fetch(&mut self) -> Option<Box<NextPageReq>> {
+        if !matches!(self.activation, Some(OutstandingActivation::Autocomplete))
+            || self.autocomplete_page_fetch.is_some()
+            || self.wft.is_none()
+            || self.wfm.ready_to_apply_next_wft()
+        {
+            return None;
+        }
+        let paginator = self.paginator.take()?;
+        debug!("Need to fetch a history page before autocompleting");
+        self.autocomplete_page_fetch = Some(AutocompletePageFetch::InFlight);
+        Some(Box::new(NextPageReq {
+            paginator,
+            span: Span::current(),
+        }))
+    }
+
+    fn fail_completion_on_page_fetch(
+        &mut self,
+        info: RequestEvictMsg,
+        resp_chan: Option<oneshot::Sender<ActivationCompleteResult>>,
+    ) -> RunUpdateAct {
+        self.failed_completion(
+            WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure,
+            info.reason,
+            Failure::application_failure(info.message, false).into(),
+            true,
+            resp_chan,
+        )
     }
 
     /// Core has received from lang a sequence containing all commands generated
@@ -626,6 +667,18 @@ impl ManagedRun {
         update: HistoryUpdate,
         paginator: HistoryPaginator,
     ) -> RunUpdateAct {
+        if matches!(
+            self.autocomplete_page_fetch,
+            Some(AutocompletePageFetch::InFlight)
+        ) {
+            self.autocomplete_page_fetch = None;
+            self.paginator = Some(paginator);
+            self.wfm.feed_history_from_new_page(update);
+            // The autocomplete has been outstanding since the fetch began
+            return Some(ActivationOrAuto::Autocomplete {
+                run_id: self.run_id().to_string(),
+            });
+        }
         let res = self._fetched_page_completion(update, paginator);
         self.update_to_acts(res.map(Into::into))
     }
@@ -1023,17 +1076,22 @@ impl ManagedRun {
     pub(super) fn request_eviction(&mut self, info: RequestEvictMsg) -> EvictionRequestResult {
         // If we were waiting on a page fetch and we're getting evicted because fetching failed,
         // then make sure we allow the completion to proceed, otherwise we're stuck waiting forever.
-        if matches!(info.reason, EvictionReason::PaginationOrHistoryFetch)
-            && let Some(c) = self.completion_waiting_on_page_fetch.take()
-        {
-            let run_upd = self.failed_completion(
-                WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure,
-                info.reason,
-                Failure::application_failure(info.message, false).into(),
-                true,
-                c.resp_chan,
-            );
-            return EvictionRequestResult::EvictionRequested(run_upd);
+        if matches!(info.reason, EvictionReason::PaginationOrHistoryFetch) {
+            if let Some(c) = self.completion_waiting_on_page_fetch.take() {
+                let run_upd = self.fail_completion_on_page_fetch(info, c.resp_chan);
+                return EvictionRequestResult::EvictionRequested(run_upd);
+            }
+            if matches!(
+                self.autocomplete_page_fetch,
+                Some(AutocompletePageFetch::InFlight)
+            ) {
+                self.autocomplete_page_fetch = Some(AutocompletePageFetch::Failed(info));
+                return EvictionRequestResult::EvictionRequested(Some(
+                    ActivationOrAuto::Autocomplete {
+                        run_id: self.run_id().to_string(),
+                    },
+                ));
+            }
         }
 
         if !self.activation_is_eviction() && self.trying_to_evict.is_none() {
@@ -1761,6 +1819,18 @@ impl FulfillableActivationComplete {
             let _ = resp_chan.send(self.result);
         }
     }
+}
+
+/// Progress of the history fetch that an outstanding autocomplete needs before it can complete.
+/// The activation poll completes autocompletes inline, so it would otherwise wait on the fetch and
+/// hold up activations for every other run.
+#[derive(Debug)]
+enum AutocompletePageFetch {
+    /// The autocomplete is withheld from the activation poll until the page arrives
+    InFlight,
+    /// The fetch failed. The autocomplete was released so that its completion can report the
+    /// task failure.
+    Failed(RequestEvictMsg),
 }
 
 #[derive(Debug)]
