@@ -32,6 +32,33 @@ interface notification-service {
     failure(failure),
   }
 
+  /// @nexus.doc "Identifies the Nexus operation whose outcome is being delivered."
+  /// @nexus.proto "temporal.api.notificationservice.v1.NexusCompletionSource"
+  record nexus-completion-source {
+    /// @nexus.doc "The endpoint that received the original Nexus operation."
+    endpoint: string,
+    /// @nexus.doc "The original Nexus service."
+    service: string,
+    /// @nexus.doc "The original Nexus operation name."
+    operation: string,
+    /// @nexus.doc "The identifier of the original Nexus operation."
+    operation-id: string,
+  }
+
+  /// @nexus.doc "The type of operation that produced a completion outcome."
+  /// @nexus.proto "temporal.api.notificationservice.v1.CompletionSource.kind"
+  variant completion-source-kind {
+    /// @nexus.doc "The outcome belongs to a Nexus operation."
+    nexus(nexus-completion-source),
+  }
+
+  /// @nexus.doc "Describes the operation that produced the outcome."
+  /// @nexus.proto "temporal.api.notificationservice.v1.CompletionSource"
+  record completion-source {
+    /// @nexus.doc "The type and identity of the original operation."
+    kind: completion-source-kind,
+  }
+
   /// @nexus.doc "A notification that reports that a source operation completed."
   /// @nexus.experimental
   /// @nexus.proto "temporal.api.notificationservice.v1.OnCompleteRequest"
@@ -40,6 +67,8 @@ interface notification-service {
     %result: on-complete-request-result,
     /// @nexus.doc "User-supplied data associated with the source invocation, if provided."
     source-context: option<source-context-t>,
+    /// @nexus.doc "The operation that produced the outcome, when present."
+    source: option<completion-source>,
   }
 
   /// @nexus.doc "An empty response that acknowledges a completion notification."

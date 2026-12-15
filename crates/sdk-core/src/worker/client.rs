@@ -336,7 +336,7 @@ pub trait WorkerClient: Sync + Send {
     /// Complete a Nexus task
     async fn complete_nexus_task(
         &self,
-        task_token: TaskToken,
+        task: TaskInfo,
         response: nexus::v1::Response,
     ) -> Result<RespondNexusTaskCompletedResponse>;
     /// Record an activity heartbeat
@@ -369,7 +369,7 @@ pub trait WorkerClient: Sync + Send {
     /// Fail a Nexus task
     async fn fail_nexus_task(
         &self,
-        task_token: TaskToken,
+        task: TaskInfo,
         error: NexusTaskFailure,
     ) -> Result<RespondNexusTaskFailedResponse>;
     /// Get the workflow execution history
@@ -440,6 +440,7 @@ pub struct TaskInfo {
     /// Lets proxies identify the task without decoding the task token: `workflow:<workflow_id>`,
     /// or `activity:<activity_id>` for a standalone activity.
     pub resource_id: String,
+    pub nexus_context: Option<nexus::v1::PropagatedSerializationContext>,
 }
 
 /// Configuration options shared by workflow, activity, and Nexus polling calls
@@ -790,6 +791,7 @@ impl WorkerClient for WorkerClientBag {
                     deployment: None,
                     deployment_options: self.deployment_options(),
                     resource_id: task.resource_id,
+                    propagated_nexus_serialization_context: task.nexus_context,
                 }
                 .into_request(),
             )
@@ -799,7 +801,7 @@ impl WorkerClient for WorkerClientBag {
 
     async fn complete_nexus_task(
         &self,
-        task_token: TaskToken,
+        task: TaskInfo,
         response: nexus::v1::Response,
     ) -> Result<RespondNexusTaskCompletedResponse> {
         Ok(self
@@ -809,8 +811,9 @@ impl WorkerClient for WorkerClientBag {
                 RespondNexusTaskCompletedRequest {
                     namespace: self.namespace.clone(),
                     identity: self.identity(),
-                    task_token: task_token.into_inner(),
+                    task_token: task.task_token.into_inner(),
                     response: Some(response),
+                    propagated_nexus_serialization_context: task.nexus_context,
                     poller_group_id: Default::default(),
                 }
                 .into_request(),
@@ -834,6 +837,7 @@ impl WorkerClient for WorkerClientBag {
                     identity: self.identity(),
                     namespace: self.namespace.clone(),
                     resource_id: task.resource_id,
+                    propagated_nexus_serialization_context: task.nexus_context,
                 }
                 .into_request(),
             )
@@ -861,6 +865,7 @@ impl WorkerClient for WorkerClientBag {
                     deployment: None,
                     deployment_options: self.deployment_options(),
                     resource_id: task.resource_id,
+                    propagated_nexus_serialization_context: task.nexus_context,
                 }
                 .into_request(),
             )
@@ -891,6 +896,7 @@ impl WorkerClient for WorkerClientBag {
                     deployment: None,
                     deployment_options: self.deployment_options(),
                     resource_id: task.resource_id,
+                    propagated_nexus_serialization_context: task.nexus_context,
                     cause: cause as i32,
                 }
                 .into_request(),
@@ -930,7 +936,7 @@ impl WorkerClient for WorkerClientBag {
 
     async fn fail_nexus_task(
         &self,
-        task_token: TaskToken,
+        task: TaskInfo,
         error: NexusTaskFailure,
     ) -> Result<RespondNexusTaskFailedResponse> {
         let (error, failure) = match error {
@@ -946,9 +952,10 @@ impl WorkerClient for WorkerClientBag {
                 RespondNexusTaskFailedRequest {
                     namespace: self.namespace.clone(),
                     identity: self.identity(),
-                    task_token: task_token.into_inner(),
+                    task_token: task.task_token.into_inner(),
                     failure,
                     error,
+                    propagated_nexus_serialization_context: task.nexus_context,
                     poller_group_id: Default::default(),
                 }
                 .into_request(),
@@ -1321,6 +1328,7 @@ mod tests {
                 TaskInfo {
                     task_token: vec![1].into(),
                     resource_id: String::new(),
+                    nexus_context: None,
                 },
                 ActivityTaskFailedCause::ActivityWorkerUnhandledFailure,
                 None,
@@ -1558,6 +1566,7 @@ mod tests {
                                     ..Default::default()
                                 }],
                             }),
+                            propagated_nexus_serialization_context: None,
                         },
                     ),
                 ),

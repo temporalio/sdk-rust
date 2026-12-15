@@ -565,6 +565,7 @@ impl Workflows {
                             TaskInfo {
                                 task_token,
                                 resource_id: format!("workflow:{workflow_id}"),
+                                nexus_context: None,
                             },
                             cause,
                             failure.failure,
@@ -1755,6 +1756,8 @@ enum CommandID {
 /// Is a subset of `WorkflowExecutionStartedEventAttributes`, but avoids holding on to huge fields.
 #[derive(Debug, Clone)]
 struct WorkflowStartedInfo {
+    nexus_context:
+        Option<temporalio_common::protos::temporal::api::nexus::v1::PropagatedSerializationContext>,
     workflow_task_timeout: Option<Duration>,
     memo: Option<Memo>,
     search_attrs: Option<SearchAttributes>,

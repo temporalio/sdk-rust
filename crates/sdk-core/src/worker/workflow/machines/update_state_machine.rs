@@ -23,6 +23,7 @@ use temporalio_common::protos::{
         common::v1::Payload,
         enums::v1::{CommandType, EventType},
         failure::v1::Failure,
+        nexus::v1::PropagatedSerializationContext,
         protocol::v1::Message as ProtocolMessage,
         update,
         update::v1::{Acceptance, Outcome, Rejection, Response, outcome},
@@ -82,6 +83,7 @@ pub(super) struct SharedState {
     instance_id: String,
     event_seq_id: i64,
     meta: update::v1::Meta,
+    nexus_context: Option<PropagatedSerializationContext>,
 }
 
 impl UpdateMachine {
@@ -106,6 +108,7 @@ impl UpdateMachine {
                 .propagated_nexus_serialization_context
                 .clone(),
         };
+        let nexus_context = do_update.propagated_nexus_serialization_context.clone();
         let me = Self::from_parts(
             RequestInitiated {
                 original_request: request.original,
@@ -116,6 +119,7 @@ impl UpdateMachine {
                 instance_id,
                 event_seq_id,
                 meta,
+                nexus_context,
             },
         );
         NewMachineWithResponse {
@@ -270,6 +274,7 @@ impl WFMachinesAdapter for UpdateMachine {
                 format!("{}/complete", self.shared_state.message_id),
                 UpdateMsg::Response(Response {
                     meta: Some(self.shared_state.meta.clone()),
+                    propagated_nexus_serialization_context: self.shared_state.nexus_context.clone(),
                     outcome: Some(Outcome {
                         value: Some(outcome::Value::Success(p.into())),
                     }),
@@ -279,6 +284,7 @@ impl WFMachinesAdapter for UpdateMachine {
                 format!("{}/complete", self.shared_state.message_id),
                 UpdateMsg::Response(Response {
                     meta: Some(self.shared_state.meta.clone()),
+                    propagated_nexus_serialization_context: self.shared_state.nexus_context.clone(),
                     outcome: Some(Outcome {
                         value: Some(outcome::Value::Failure(f)),
                     }),

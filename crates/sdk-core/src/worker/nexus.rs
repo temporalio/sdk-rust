@@ -4,7 +4,7 @@ use crate::{
     telemetry::metrics::{self, FailureReason, MetricsContext},
     worker::{
         CompleteNexusError, NexusSlotKind, PollError,
-        client::{WorkerClient, payload_limit_violation_from},
+        client::{TaskInfo, WorkerClient, payload_limit_violation_from},
     },
 };
 use anyhow::anyhow;
@@ -38,8 +38,8 @@ use temporalio_common::{
             nexus::{
                 self,
                 v1::{
-                    NexusTaskFailure, UnsuccessfulOperationError, request::Variant, response,
-                    start_operation_response,
+                    NexusTaskFailure, PropagatedSerializationContext, UnsuccessfulOperationError,
+                    request::Variant, response, start_operation_response,
                 },
             },
         },
@@ -169,6 +169,11 @@ impl NexusManager {
         task_info: &NexusInFlightTask,
         client: &dyn WorkerClient,
     ) -> Result<(bool, Option<tonic::Status>), CompleteNexusError> {
+        let reply_task = TaskInfo {
+            task_token: tt,
+            resource_id: String::new(),
+            nexus_context: task_info.nexus_context.clone(),
+        };
         let (did_send, maybe_net_err) = match status {
             nexus_task_completion::Status::Completed(mut c) => {
                 // Server doesn't provide obvious errors for this validation, so it's done
@@ -263,12 +268,15 @@ impl NexusManager {
                         });
                     }
                 }
-                let net_err = match client.complete_nexus_task(tt.clone(), c).await {
+                let net_err = match client.complete_nexus_task(reply_task.clone(), c).await {
                     Ok(_) => None,
                     Err(e) => {
                         if let Some(violation) = payload_limit_violation_from(&e) {
                             client
-                                .fail_nexus_task(tt, payloads_too_large_nexus_failure(violation))
+                                .fail_nexus_task(
+                                    reply_task,
+                                    payloads_too_large_nexus_failure(violation),
+                                )
                                 .await
                                 .err()
                         } else {
@@ -295,7 +303,7 @@ impl NexusManager {
                     ))])
                     .nexus_task_execution_failed();
                 let maybe_net_err = client
-                    .fail_nexus_task(tt, NexusTaskFailure::Legacy(e))
+                    .fail_nexus_task(reply_task, NexusTaskFailure::Legacy(e))
                     .await
                     .err();
                 (true, maybe_net_err)
@@ -346,7 +354,7 @@ impl NexusManager {
                     NexusTaskFailure::Legacy(h)
                 };
 
-                let maybe_net_err = client.fail_nexus_task(tt, task_failure).await.err();
+                let maybe_net_err = client.fail_nexus_task(reply_task, task_failure).await.err();
                 (true, maybe_net_err)
             }
         };
@@ -516,6 +524,11 @@ where
                                 tt,
                                 NexusInFlightTask {
                                     request_kind,
+                                    nexus_context: (!endpoint.is_empty()).then(|| PropagatedSerializationContext {
+                                        endpoint: endpoint.clone(),
+                                        service: service.clone(),
+                                        operation: operation.clone(),
+                                    }),
                                     timeout_task,
                                     scheduled_time: t
                                         .resp
@@ -587,6 +600,7 @@ type OutstandingTaskMap = Arc<parking_lot::Mutex<HashMap<TaskToken, NexusInFligh
 
 struct NexusInFlightTask {
     request_kind: RequestKind,
+    nexus_context: Option<PropagatedSerializationContext>,
     timeout_task: Option<JoinHandle<()>>,
     scheduled_time: Option<SystemTime>,
     start_time: Instant,
