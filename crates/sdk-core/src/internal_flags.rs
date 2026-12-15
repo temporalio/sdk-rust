@@ -218,6 +218,7 @@ impl CoreInternalFlags {
             | Self::NexusOperationDeterminismChecks
             | Self::TooHigh => None,
             Self::DisableWorkflowTaskChunking => Some((0, 13)),
+            Self::ChildWorkflowCancelOnRequest => Some((0, 14)),
         }
     }
 

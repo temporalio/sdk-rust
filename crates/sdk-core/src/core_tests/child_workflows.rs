@@ -33,8 +33,7 @@ use temporalio_common::protos::{
 };
 
 #[rstest::rstest]
-// TODO(#TBD): Expect the new behavior live, as `live(false, false)`, once the flag is recorded.
-#[case::live(false, true)]
+#[case::live(false, false)]
 #[case::replay(true, false)]
 #[case::replay_upgraded_after_cancel(true, true)]
 #[tokio::test]
@@ -64,6 +63,8 @@ async fn child_cancel_wait_requested_resolves_on_acknowledgment(
     });
     t.add_full_wf_task();
     let flag = CoreInternalFlags::ChildWorkflowCancelOnRequest;
+    // Before its adoption target, a live worker keeps the legacy behavior.
+    let legacy_cancel = legacy_cancel || (!replay && !flag.allows_new_adoption());
     if replay && !legacy_cancel {
         t.set_flags_last_wft(&[flag], &[]);
     }
