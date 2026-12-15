@@ -1023,11 +1023,9 @@ impl ManagedRun {
     pub(super) fn request_eviction(&mut self, info: RequestEvictMsg) -> EvictionRequestResult {
         // If we were waiting on a page fetch and we're getting evicted because fetching failed,
         // then make sure we allow the completion to proceed, otherwise we're stuck waiting forever.
-        if self.completion_waiting_on_page_fetch.is_some()
-            && matches!(info.reason, EvictionReason::PaginationOrHistoryFetch)
+        if matches!(info.reason, EvictionReason::PaginationOrHistoryFetch)
+            && let Some(c) = self.completion_waiting_on_page_fetch.take()
         {
-            // We just checked it is some, unwrap OK.
-            let c = self.completion_waiting_on_page_fetch.take().unwrap();
             let run_upd = self.failed_completion(
                 WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure,
                 info.reason,
