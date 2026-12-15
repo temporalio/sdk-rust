@@ -53,6 +53,10 @@ relevant information.
 * A panic inside Core during an asynchronous bridge call, such as polling, completing a task,
   finalizing worker shutdown, or an RPC call, now fails that call with the panic message instead
   of leaving it waiting forever.
+* Fix replay failures on paginated cache-miss reloads when history has advanced beyond the polled
+  Workflow Task. Replay preserves patch markers and continues through tasks with no activation
+  jobs. Ignore history reloads for expired workflow tasks when a newer task has already taken over,
+  preventing stale fetch errors from evicting the cached workflow.
 
 ## [0.13.0] - 2026-12-07
 

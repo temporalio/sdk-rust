@@ -1189,6 +1189,10 @@ struct UnstoredWftFailInfo {
     attempt: u32,
     workflow_type: String,
     kind: WftFailureKind,
+    /// Started event ID of the task a full history reload is for. A failed fetch loses the task, so
+    /// the stream uses this to ignore errors from reloads the run has already moved past. `None` for
+    /// other fetches and legacy queries.
+    full_reload_started_event_id: Option<i64>,
 }
 
 struct ServerCommandsWithWorkflowInfo {
