@@ -1165,6 +1165,8 @@ impl PreparedWFT {
 #[derive(Debug)]
 struct OutstandingTask {
     info: WorkflowTaskInfo,
+    /// Set until the replacement task arrives. If pending workflow jobs prevent the heartbeat from
+    /// being reported, it must still be honored after those jobs are processed.
     heartbeat_requested: Option<HeartbeatTrigger>,
     /// Set if the outstanding task has quer(ies) which must be fulfilled upon finishing replay
     pending_queries: Vec<QueryWorkflow>,

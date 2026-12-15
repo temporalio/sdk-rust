@@ -886,32 +886,41 @@ impl ManagedRun {
                 if let Some(wola) = self.waiting_on_la.as_mut() {
                     wola.hb_timeout_handle.abort();
                 }
-                let hb_timeout_handle = sink_heartbeat_timeout_start(
-                    self.run_id().to_string(),
-                    self.local_activity_request_sink.as_deref(),
-                    start_t,
-                    wft_timeout,
-                );
-                if self
-                    .wft
-                    .as_ref()
-                    .is_some_and(|task| task.heartbeat_requested == Some(HeartbeatTrigger::Timer))
-                {
-                    hb_timeout_handle.abort();
-                }
-                self.waiting_on_la = Some(WaitingOnLAs {
-                    wft_timeout,
-                    hb_timeout_handle,
-                });
                 if completing_la_heartbeat || !data.query_responses.is_empty() {
                     // Reporting a query while an LA is still running must request another WFT;
                     // otherwise the LA could resolve without a task on which to deliver its job.
+                    let hb_timeout_handle = sink_heartbeat_timeout_start(
+                        self.run_id().to_string(),
+                        self.local_activity_request_sink.as_deref(),
+                        start_t,
+                        wft_timeout,
+                    );
+                    // A notification heartbeat can be held back by pending workflow jobs, so the
+                    // timer keeps running to report whether the regular deadline passed first.
+                    if self.wft.as_ref().is_none_or(|task| {
+                        task.heartbeat_requested != Some(HeartbeatTrigger::Notification)
+                    }) {
+                        hb_timeout_handle.abort();
+                    }
+                    self.waiting_on_la = Some(WaitingOnLAs {
+                        wft_timeout,
+                        hb_timeout_handle,
+                    });
                     Ok(Some(self.prepare_complete_resp(
                         completion.resp_chan,
                         data,
                         true,
                     )))
                 } else {
+                    self.waiting_on_la = Some(WaitingOnLAs {
+                        wft_timeout,
+                        hb_timeout_handle: sink_heartbeat_timeout_start(
+                            self.run_id().to_string(),
+                            self.local_activity_request_sink.as_deref(),
+                            start_t,
+                            wft_timeout,
+                        ),
+                    });
                     Ok(Some(FulfillableActivationComplete {
                         result: ActivationCompleteResult {
                             outcome: ActivationCompleteOutcome::DoNothing,
@@ -1383,9 +1392,6 @@ impl ManagedRun {
         };
         let replaying = machines_wft_response.replaying;
         if matches!(outcome, ActivationCompleteOutcome::ReportWFTSuccess(_)) {
-            if let Some(waiting) = self.waiting_on_la.as_mut() {
-                waiting.hb_timeout_handle.abort();
-            }
             self.wfm.hold_local_resolutions_until_next_wft();
         }
         if evict_after_report {
