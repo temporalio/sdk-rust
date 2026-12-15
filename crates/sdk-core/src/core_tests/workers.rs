@@ -1031,7 +1031,11 @@ async fn nexus_task_completion_with_failure_status() {
     client
         .expect_fail_nexus_task()
         .times(1)
-        .withf(|_, error| {
+        .withf(|task, error| {
+            let context = task.nexus_context.as_ref().expect("Nexus reply context");
+            assert_eq!(context.endpoint, "test-endpoint");
+            assert_eq!(context.service, "test-service");
+            assert_eq!(context.operation, "test-operation");
 
             matches!(error,
                 NexusTaskFailure::Temporal(Failure{ message, failure_info, .. })
@@ -1218,7 +1222,11 @@ async fn nexus_start_operation_failure_with_application_failure_info() {
     client
         .expect_complete_nexus_task()
         .times(1)
-        .withf(|_, response| {
+        .withf(|task, response| {
+            let context = task.nexus_context.as_ref().expect("Nexus reply context");
+            assert_eq!(context.endpoint, "test-endpoint");
+            assert_eq!(context.service, "test-service");
+            assert_eq!(context.operation, "test-operation");
             matches!(response,
                 nexus::v1::Response{
                     variant: Some(response::Variant::StartOperation(StartOperationResponse {

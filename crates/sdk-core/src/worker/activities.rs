@@ -53,6 +53,7 @@ use temporalio_common::{
             failure::v1::{
                 ApplicationFailureInfo, CanceledFailureInfo, Failure, failure::FailureInfo,
             },
+            nexus::v1::PropagatedSerializationContext,
             workflowservice::v1::{
                 PollActivityTaskQueueResponse, RecordActivityTaskHeartbeatRequest,
             },
@@ -129,6 +130,7 @@ struct RemoteInFlightActInfo {
     /// Sent on every RPC for this activity so proxies can identify it without decoding the task
     /// token: `workflow:<workflow_id>`, or `activity:<activity_id>` for a standalone activity.
     resource_id: String,
+    nexus_context: Option<PropagatedSerializationContext>,
     /// The permit from the max concurrent semaphore
     _permit: UsedMeteredSemPermit<ActivitySlotKind>,
 }
@@ -161,6 +163,7 @@ impl RemoteInFlightActInfo {
             timeout_resetter: None,
             last_heartbeat_details: None,
             resource_id,
+            nexus_context: poll_resp.propagated_nexus_serialization_context.clone(),
             _permit: permit,
         }
     }
@@ -378,6 +381,7 @@ impl WorkerActivityTasks {
             let task_info = TaskInfo {
                 task_token: task_token.clone(),
                 resource_id: act_info.resource_id,
+                nexus_context: act_info.nexus_context,
             };
 
             if let Some(jh) = act_info.local_timeouts_task {
@@ -589,7 +593,7 @@ impl WorkerActivityTasks {
         details: ActivityHeartbeat,
     ) -> Result<(), ActivityHeartbeatError> {
         // TODO: Propagate these back as cancels. Silent fails is too nonobvious
-        let (heartbeat_timeout, timeout_resetter, resource_id) = {
+        let (heartbeat_timeout, timeout_resetter, task_info) = {
             let mut outstanding_activity_tasks = self.outstanding_activity_tasks.lock();
             let task_token: TaskToken = details.task_token.clone().into();
             let at_info = outstanding_activity_tasks
@@ -599,7 +603,11 @@ impl WorkerActivityTasks {
             (
                 at_info.heartbeat_timeout,
                 at_info.timeout_resetter.clone(),
-                at_info.resource_id.clone(),
+                TaskInfo {
+                    task_token,
+                    resource_id: at_info.resource_id.clone(),
+                    nexus_context: at_info.nexus_context.clone(),
+                },
             )
         };
         let heartbeat_timeout: Duration = heartbeat_timeout
@@ -620,8 +628,12 @@ impl WorkerActivityTasks {
         };
         let throttle_interval =
             std::cmp::min(throttle_interval, self.max_heartbeat_throttle_interval);
-        self.heartbeat_manager
-            .record(details, throttle_interval, timeout_resetter, resource_id)
+        self.heartbeat_manager.record(
+            details.details,
+            throttle_interval,
+            timeout_resetter,
+            task_info,
+        )
     }
 
     /// Returns a handle that the workflows management side can use to interact with this manager

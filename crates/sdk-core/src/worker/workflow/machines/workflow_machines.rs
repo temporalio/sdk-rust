@@ -1818,9 +1818,25 @@ impl WorkflowMachines {
 
     fn add_terminal_command(
         &mut self,
-        machine: NewMachineWithCommand,
+        mut machine: NewMachineWithCommand,
         annotations: CommandAnnotations,
     ) {
+        let nexus_context = self
+            .drive_me
+            .get_started_info()
+            .and_then(|info| info.nexus_context.clone());
+        match &mut machine.command {
+            ProtoCmdAttrs::CompleteWorkflowExecutionCommandAttributes(attrs) => {
+                attrs.propagated_nexus_serialization_context = nexus_context;
+            }
+            ProtoCmdAttrs::FailWorkflowExecutionCommandAttributes(attrs) => {
+                attrs.propagated_nexus_serialization_context = nexus_context;
+            }
+            ProtoCmdAttrs::CancelWorkflowExecutionCommandAttributes(attrs) => {
+                attrs.propagated_nexus_serialization_context = nexus_context;
+            }
+            _ => {}
+        }
         let cwfm = self.add_new_command_machine(machine, annotations);
         self.workflow_end_time = Some(SystemTime::now());
         self.current_wf_task_commands.push_back(cwfm);

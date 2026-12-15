@@ -101,7 +101,7 @@ mockall::mock! {
 
         fn complete_nexus_task<'a, 'b>(
             &self,
-            task_token: TaskToken,
+            task: TaskInfo,
             response: nexus::v1::Response,
         ) -> impl Future<Output = Result<RespondNexusTaskCompletedResponse>> + Send + 'b
             where 'a: 'b, Self: 'b;
@@ -132,7 +132,7 @@ mockall::mock! {
 
         fn fail_nexus_task<'a, 'b>(
             &self,
-            task_token: TaskToken,
+            task: TaskInfo,
             error: NexusTaskFailure,
         ) -> impl Future<Output = Result<RespondNexusTaskFailedResponse>> + Send + 'b
             where 'a: 'b, Self: 'b;
