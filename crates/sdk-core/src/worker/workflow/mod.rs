@@ -133,7 +133,10 @@ pub(crate) struct Workflows {
         BoxedActivationStream,
         // Used to indicate polling may begin
         Option<oneshot::Sender<()>>,
+        // Stream responses to autocompletions, which the poll finishes as they arrive
+        UnboundedReceiver<CompletionResponse>,
     )>,
+    autocomplete_response_tx: UnboundedSender<CompletionResponse>,
     client: Arc<dyn WorkerClient>,
     /// Will be populated when this worker is using a cache and should complete WFTs with a sticky
     /// queue.
@@ -218,6 +221,7 @@ impl Workflows {
         };
         let (activation_tx, activation_rx) = unbounded_channel();
         let (start_polling_tx, start_polling_rx) = oneshot::channel();
+        let (autocomplete_response_tx, autocomplete_response_rx) = unbounded_channel();
         // We must spawn a task to constantly poll the activation stream, because otherwise
         // activation completions would not cause anything to happen until the next poll.
         let processing_task = thread::Builder::new()
@@ -284,7 +288,9 @@ impl Workflows {
             activation_stream: tokio::sync::Mutex::new((
                 UnboundedReceiverStream::new(activation_rx).boxed(),
                 Some(start_polling_tx),
+                autocomplete_response_rx,
             )),
+            autocomplete_response_tx,
             client,
             sticky_attrs,
             activity_tasks_handle,
@@ -303,11 +309,29 @@ impl Workflows {
         loop {
             let action = {
                 let mut lock = self.activation_stream.lock().await;
-                let (stream, beginner) = lock.deref_mut();
+                let (stream, beginner, autocomplete_responses) = lock.deref_mut();
                 if let Some(beginner) = beginner.take() {
                     let _ = beginner.send(());
                 }
-                stream.next().await.unwrap_or(Err(PollError::ShutDown))?
+                tokio::select! {
+                    biased;
+                    Some(response) = autocomplete_responses.recv() => Either::Left(response),
+                    action = stream.next() => {
+                        Either::Right(action.unwrap_or(Err(PollError::ShutDown))?)
+                    }
+                }
+            };
+            let action = match action {
+                Either::Left(response) => {
+                    self.finish_activation_completion(
+                        response,
+                        true,
+                        Option::<Box<dyn Fn(PostActivateHookData) + Send>>::None,
+                    )
+                    .await;
+                    continue;
+                }
+                Either::Right(action) => action,
             };
             match action {
                 WorkflowStreamAction::Activation(al) => match al {
@@ -318,23 +342,28 @@ impl Workflows {
                         break Ok(act);
                     }
                     ActivationOrAuto::Autocomplete { run_id } => {
-                        if let Err(e) = self
-                            .activation_completed(
-                                WorkflowActivationCompletion {
-                                    run_id,
-                                    status: Some(
-                                        workflow_completion::Success::from_variants(vec![]).into(),
-                                    ),
-                                    ..Default::default()
-                                },
-                                true,
-                                // We need to say a type, but the type is irrelevant, so imagine some
-                                // boxed function we'll never call.
-                                Option::<Box<dyn Fn(PostActivateHookData) + Send>>::None,
-                            )
-                            .await
-                        {
-                            error!(error=?e, "Error while auto-completing workflow task");
+                        // The response can wait on a history page fetch, so it is finished by a
+                        // later loop iteration and the poll stays free for other runs.
+                        match self.send_completion(
+                            WorkflowActivationCompletion {
+                                run_id,
+                                status: Some(
+                                    workflow_completion::Success::from_variants(vec![]).into(),
+                                ),
+                                ..Default::default()
+                            },
+                            true,
+                        ) {
+                            Ok(Some(response)) => {
+                                let response_tx = self.autocomplete_response_tx.clone();
+                                tokio::spawn(async move {
+                                    let _ = response_tx.send(response.await);
+                                });
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                error!(error=?e, "Error while auto-completing workflow task");
+                            }
                         }
                     }
                     ActivationOrAuto::AutoFail {
@@ -616,6 +645,22 @@ impl Workflows {
         is_autocomplete: bool,
         post_activate_hook: Option<impl Fn(PostActivateHookData)>,
     ) -> Result<(), CompleteWfError> {
+        let Some(response) = self.send_completion(completion, is_autocomplete)? else {
+            return Ok(());
+        };
+        self.finish_activation_completion(response.await, is_autocomplete, post_activate_hook)
+            .await;
+        Ok(())
+    }
+
+    /// Sends a completion to the workflow stream and returns a future of the stream's response.
+    /// Returns `None` if an empty completion could not be sent.
+    fn send_completion(
+        &self,
+        completion: WorkflowActivationCompletion,
+        is_autocomplete: bool,
+    ) -> Result<Option<impl Future<Output = CompletionResponse> + Send + 'static>, CompleteWfError>
+    {
         let is_empty_completion = completion.is_empty();
         let task_storage_metrics = TaskStorageMetrics::from_completion(&completion);
         let completion = validate_completion(completion, is_autocomplete)?;
@@ -628,21 +673,42 @@ impl Workflows {
         if !was_sent {
             if is_empty_completion {
                 // Empty complete which is likely an evict reply, we can just ignore.
-                return Ok(());
+                return Ok(None);
             }
             panic!(
                 "A non-empty completion was not processed. Workflow processing may have \
                  terminated unexpectedly. This is a bug."
             );
         }
+        Ok(Some(async move {
+            CompletionResponse {
+                run_id,
+                is_empty_completion,
+                task_storage_metrics,
+                outcome: rx.await.ok(),
+            }
+        }))
+    }
 
-        let mut completion_outcome = if let Ok(c) = rx.await {
+    async fn finish_activation_completion(
+        &self,
+        response: CompletionResponse,
+        is_autocomplete: bool,
+        post_activate_hook: Option<impl Fn(PostActivateHookData)>,
+    ) {
+        let CompletionResponse {
+            run_id,
+            is_empty_completion,
+            task_storage_metrics,
+            outcome,
+        } = response;
+        let mut completion_outcome = if let Some(c) = outcome {
             c
         } else if is_empty_completion {
             // The stream may shut down after accepting the message but before processing
             // it (e.g. an eviction reply racing with shutdown_done()).
             // Empty complete which is likely an evict reply, we can just ignore as above.
-            return Ok(());
+            return;
         } else {
             dbg_panic!("Send half of activation complete response channel went missing");
             self.request_eviction(
@@ -650,7 +716,7 @@ impl Workflows {
                 "Send half of activation complete response channel went missing",
                 EvictionReason::Fatal,
             );
-            return Ok(());
+            return;
         };
         let replaying = completion_outcome.replaying;
         let task_token = completion_outcome.task_token.take();
@@ -691,8 +757,6 @@ impl Workflows {
             is_autocomplete,
             task_storage_metrics,
         });
-
-        Ok(())
     }
 
     /// Tell workflow that a local activity has finished with the provided result
@@ -976,6 +1040,15 @@ struct CacheMissFetchReq {
 struct NextPageReq {
     paginator: HistoryPaginator,
     span: Span,
+}
+
+/// The workflow stream's response to a completion, with what finishing it needs to know
+struct CompletionResponse {
+    run_id: String,
+    is_empty_completion: bool,
+    task_storage_metrics: TaskStorageMetrics,
+    /// `None` if the stream dropped the response channel
+    outcome: Option<ActivationCompleteResult>,
 }
 
 #[derive(Debug)]
