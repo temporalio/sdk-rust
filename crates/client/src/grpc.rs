@@ -2436,6 +2436,9 @@ mod tests {
             .expect_cancel_activity_callback()
             .returning(|| None);
         mock_provider
+            .expect_workflow_heartbeat_notification_callback()
+            .returning(|| None);
+        mock_provider
             .expect_new_shared_namespace_worker()
             .returning(move || Ok(Box::new(CommandReceiver(commands_enabled))));
         let uuid = Uuid::new_v4();

@@ -8,6 +8,7 @@ mod replay_flag;
 mod updates;
 mod workers;
 mod workflow_cancels;
+mod workflow_heartbeat_notifications;
 mod workflow_tasks;
 
 use crate::{

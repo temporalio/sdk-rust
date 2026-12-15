@@ -67,7 +67,6 @@ impl WFStream {
         wft_stream: impl Stream<Item = Result<WFTExtractorOutput, tonic::Status>> + Send + 'static,
         local_rx: impl Stream<Item = LocalInput> + Send + 'static,
         local_activity_request_sink: Option<impl LocalActivityRequestSink>,
-        heartbeat_registrar: WorkflowHeartbeatRegistrar,
     ) -> impl Stream<Item = Result<WFStreamOutput, PollError>> {
         let all_inputs = stream::select_with_strategy(
             local_rx.map(Into::into),
@@ -79,19 +78,13 @@ impl WFStream {
             // Priority always goes to the local stream
             |_: &mut ()| PollNext::Left,
         );
-        Self::build_internal(
-            all_inputs,
-            basics,
-            local_activity_request_sink,
-            heartbeat_registrar,
-        )
+        Self::build_internal(all_inputs, basics, local_activity_request_sink)
     }
 
     fn build_internal(
         all_inputs: impl Stream<Item = WFStreamInput>,
         basics: WorkflowBasics,
         local_activity_request_sink: Option<impl LocalActivityRequestSink>,
-        heartbeat_registrar: WorkflowHeartbeatRegistrar,
     ) -> impl Stream<Item = Result<WFStreamOutput, PollError>> {
         let mut state = WFStream {
             evict_cached_workflows_on_shutdown: basics
@@ -104,7 +97,6 @@ impl WFStream {
                 basics.server_capabilities,
                 local_activity_request_sink,
                 basics.metrics.clone(),
-                heartbeat_registrar,
             ),
             shutdown_token: basics.shutdown_token,
             metrics: basics.metrics,
@@ -160,12 +152,11 @@ impl WFStream {
                                 state.process_post_activation(*report)
                             }
                             LocalInputs::LocalResolution(res) => state.local_resolution(res),
-                            LocalInputs::HeartbeatNotification { run_id, task_token } => state
-                                .runs
-                                .get_mut(&run_id)
-                                .and_then(|run| run.heartbeat_notification(&task_token)),
                             LocalInputs::HeartbeatTimeout(hbt) => {
                                 state.process_heartbeat_timeout(hbt)
+                            }
+                            LocalInputs::HeartbeatNotification(msg) => {
+                                state.process_heartbeat_notification(msg)
                             }
                             LocalInputs::LocalActivityCancelProcessed(run_id) => state
                                 .runs
@@ -531,6 +522,18 @@ impl WFStream {
         }
     }
 
+    fn process_heartbeat_notification(&mut self, msg: HeartbeatNotificationMsg) -> RunUpdateAct {
+        let execution = msg.command.execution.unwrap_or_default();
+        let (outcome, act) = self
+            .runs
+            .get_mut(&execution.run_id)
+            .filter(|rh| rh.workflow_id() == execution.workflow_id)
+            .map(|rh| rh.heartbeat_notification(&msg.command.task_token.into()))
+            .unwrap_or_default();
+        let _ = msg.response_tx.send(outcome);
+        act
+    }
+
     /// Request a workflow eviction. This will (eventually, after replay is done) queue up an
     /// activation to evict the workflow from the lang side. Workflow will not *actually* be evicted
     /// until lang replies to that activation
@@ -768,10 +771,7 @@ pub(super) enum LocalInputs {
     PostActivation(Box<PostActivationMsg>),
     RequestEviction(RequestEvictMsg),
     HeartbeatTimeout(String),
-    HeartbeatNotification {
-        run_id: String,
-        task_token: TaskToken,
-    },
+    HeartbeatNotification(HeartbeatNotificationMsg),
     /// A queued cancel was handed to lang, so the run may be ready to evict
     #[from(ignore)]
     LocalActivityCancelProcessed(String),
@@ -786,9 +786,11 @@ impl LocalInputs {
             LocalInputs::LocalResolution(lr) => &lr.run_id,
             LocalInputs::PostActivation(pa) => &pa.run_id,
             LocalInputs::RequestEviction(re) => &re.run_id,
-            LocalInputs::HeartbeatNotification { run_id, .. } => run_id,
             LocalInputs::HeartbeatTimeout(run_id)
             | LocalInputs::LocalActivityCancelProcessed(run_id) => run_id,
+            LocalInputs::HeartbeatNotification(msg) => {
+                return msg.command.execution.as_ref().map(|e| e.run_id.as_str());
+            }
             LocalInputs::GetStateInfo(_) | LocalInputs::BumpStream => return None,
         })
     }

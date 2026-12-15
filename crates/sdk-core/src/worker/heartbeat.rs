@@ -2,7 +2,6 @@ use crate::{
     WorkerClient, WorkerConfig,
     worker::{
         PollError, PollerBehavior, TaskPollers, Worker, WorkerTelemetry, WorkerVersioningStrategy,
-        worker_control_task_queue,
     },
 };
 use parking_lot::RwLock;
@@ -19,7 +18,7 @@ use temporalio_client::{
     request_extensions::WORKER_COMMAND_REPLY,
     worker::{
         NamespaceDescriptionSource, SharedNamespaceWorkerTrait, WorkerCallbacks,
-        WorkflowHeartbeatNotifications,
+        worker_control_task_queue,
     },
 };
 use temporalio_common::{
@@ -31,8 +30,10 @@ use temporalio_common::{
             nexus,
             nexusservices::workerservice::v1::{ExecuteCommandsRequest, ExecuteCommandsResponse},
             worker::v1::{
-                WorkerCommandResult, worker_command::Type as WorkerCommandType,
+                WorkerCommandResult, WorkflowHeartbeatNotificationResult,
+                worker_command::Type as WorkerCommandType,
                 worker_command_result::Type as WorkerCommandResultType,
+                workflow_heartbeat_notification_result::Outcome as WorkflowHeartbeatOutcome,
             },
         },
     },
@@ -50,7 +51,6 @@ pub(crate) struct SharedNamespaceWorker {
     namespace: String,
     cancel: CancellationToken,
     worker_control_task_queue_enabled: Arc<AtomicBool>,
-    workflow_heartbeat_notifications: Arc<WorkflowHeartbeatNotifications>,
 }
 
 impl SharedNamespaceWorker {
@@ -61,14 +61,12 @@ impl SharedNamespaceWorker {
         telemetry: Option<WorkerTelemetry>,
         namespace_description: Arc<NamespaceDescriptionSource>,
     ) -> Result<Self, anyhow::Error> {
-        let workflow_heartbeat_notifications = Arc::new(WorkflowHeartbeatNotifications::default());
         let reset_notify = Arc::new(Notify::new());
         let cancel = CancellationToken::new();
         let callbacks_map = Arc::new(RwLock::new(HashMap::<Uuid, WorkerCallbacks>::new()));
         let worker_control_task_queue_enabled = Arc::new(AtomicBool::new(false));
 
         tokio::spawn({
-            let workflow_heartbeat_notifications = workflow_heartbeat_notifications.clone();
             let client = client.clone();
             let namespace = namespace.clone();
             let callbacks_map = callbacks_map.clone();
@@ -146,13 +144,11 @@ impl SharedNamespaceWorker {
                 async fn handle_nexus_poll(
                     worker: &Worker,
                     callbacks_map: &Arc<RwLock<HashMap<Uuid, WorkerCallbacks>>>,
-                    notifications: &WorkflowHeartbeatNotifications,
                     nexus_result: Result<NexusTask, PollError>,
                 ) -> bool {
                     match nexus_result {
                         Ok(task) => {
-                            handle_worker_command_task(worker, callbacks_map, notifications, task)
-                                .await;
+                            handle_worker_command_task(worker, callbacks_map, task).await;
                             false
                         }
                         Err(PollError::ShutDown) => true,
@@ -168,7 +164,7 @@ impl SharedNamespaceWorker {
                         .namespace(namespace.clone())
                         .task_queue(worker_control_task_queue(
                             &namespace,
-                            &client.worker_grouping_key().to_string(),
+                            client.worker_grouping_key(),
                         ))
                         .task_types(WorkerTaskTypes::nexus_only())
                         .max_outstanding_nexus_tasks(5_usize)
@@ -202,7 +198,7 @@ impl SharedNamespaceWorker {
                                     loop {
                                         tokio::select! {
                                             nexus_result = worker.poll_nexus_task() => {
-                                                if handle_nexus_poll(&worker, &cm, &workflow_heartbeat_notifications, nexus_result).await {
+                                                if handle_nexus_poll(&worker, &cm, nexus_result).await {
                                                     break;
                                                 }
                                             }
@@ -243,7 +239,6 @@ impl SharedNamespaceWorker {
             namespace,
             cancel,
             worker_control_task_queue_enabled,
-            workflow_heartbeat_notifications,
         })
     }
 }
@@ -272,10 +267,6 @@ impl SharedNamespaceWorkerTrait for SharedNamespaceWorker {
         self.callbacks_map.read().len()
     }
 
-    fn workflow_heartbeat_notifications(&self) -> Option<Arc<WorkflowHeartbeatNotifications>> {
-        Some(self.workflow_heartbeat_notifications.clone())
-    }
-
     fn worker_control_task_queue_enabled(&self) -> bool {
         self.worker_control_task_queue_enabled
             .load(Ordering::Relaxed)
@@ -285,7 +276,6 @@ impl SharedNamespaceWorkerTrait for SharedNamespaceWorker {
 async fn handle_worker_command_task(
     worker: &Worker,
     callbacks_map: &Arc<RwLock<HashMap<Uuid, WorkerCallbacks>>>,
-    notifications: &WorkflowHeartbeatNotifications,
     task: NexusTask,
 ) {
     let Some(nexus_task::Variant::Task(poll_resp)) = task.variant else {
@@ -338,8 +328,23 @@ async fn handle_worker_command_task(
                 ))
             }
             Some(WorkerCommandType::WorkflowHeartbeatNotification(command)) => {
+                let notify_callbacks: Vec<_> = callbacks_map
+                    .read()
+                    .values()
+                    .filter_map(|cb| cb.workflow_heartbeat_notification.clone())
+                    .collect();
+                let mut result = None;
+                for cb in notify_callbacks {
+                    result = cb(command.clone()).await;
+                    if result.is_some() {
+                        break;
+                    }
+                }
                 Some(WorkerCommandResultType::WorkflowHeartbeatNotification(
-                    notifications.notify(command),
+                    result.unwrap_or_else(|| WorkflowHeartbeatNotificationResult {
+                        outcome: WorkflowHeartbeatOutcome::TaskTokenMismatch.into(),
+                        current_task_token: vec![],
+                    }),
                 ))
             }
             None => {
@@ -876,6 +881,3 @@ mod tests {
         );
     }
 }
-
-#[cfg(test)]
-mod workflow_heartbeat_tests;

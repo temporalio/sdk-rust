@@ -38,10 +38,10 @@ relevant information.
 
 ### Added
 * [lang-internal] The `evict_cached_workflows_on_shutdown` worker option makes Core evict each cached workflow run after shutdown starts, when that run has no pending work. These evictions have the new `WORKER_SHUTDOWN` reason, and shutdown waits until lang completes them.
-* Support best-effort Workflow Heartbeat Notifications on the worker control queue, allowing early
-  Workflow Task heartbeats at safe yield points while Local Activity work remains pending. Ready
-  notifications take priority over queued Local Activity completions. Heartbeat completions identify
-  notifications as their trigger only when the regular heartbeat timer has not fired before reporting.
+* Workers that poll the worker control queue handle Workflow Heartbeat Notifications. While Local
+  Activities run, a notification makes Core heartbeat the Workflow Task early so new events reach
+  the workflow. The timed heartbeat remains the fallback. Completions set
+  `notification_triggered_heartbeat` when a notification, not the heartbeat timer, caused them.
 
 ### Changed
 * [lang-internal] `StreamStore` methods borrow their request and request id, so a bridge's Store

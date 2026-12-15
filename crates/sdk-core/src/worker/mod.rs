@@ -66,7 +66,7 @@ use crate::{
 };
 use activities::WorkerActivityTasks;
 use anyhow::bail;
-use futures_util::{StreamExt, stream};
+use futures_util::{FutureExt, StreamExt, stream};
 use gethostname::gethostname;
 use parking_lot::{Mutex, RwLock};
 use slot_provider::SlotProvider;
@@ -83,7 +83,7 @@ use std::{
 };
 use temporalio_client::worker::{
     CancelActivityCallback, ClientWorker, HeartbeatCallback, HeartbeatSuccessCallback,
-    SharedNamespaceWorkerTrait, Slot as SlotTrait,
+    SharedNamespaceWorkerTrait, Slot as SlotTrait, WorkflowHeartbeatNotificationCallback,
 };
 #[cfg(test)]
 use temporalio_common::protos::temporal::api::namespace::v1::NamespaceInfo as ApiNamespaceInfo;
@@ -873,6 +873,10 @@ impl Worker {
         // client-worker registrator can resolve it lazily (the activity task manager doesn't
         // exist until the pollers are built).
         let cancel_activity_slot: Arc<OnceLock<CancelActivityCallback>> = Arc::new(OnceLock::new());
+        // Filled the same way once the workflow subsystem exists.
+        let workflow_heartbeat_notification_slot: Arc<
+            OnceLock<WorkflowHeartbeatNotificationCallback>,
+        > = Arc::new(OnceLock::new());
 
         let deployment_options = match &config.versioning_strategy {
             WorkerVersioningStrategy::WorkerDeploymentBased(opts) => Some(opts.clone()),
@@ -919,6 +923,7 @@ impl Worker {
             slot_provider: provider,
             heartbeat_manager: worker_heartbeat,
             cancel_activity_slot: cancel_activity_slot.clone(),
+            workflow_heartbeat_notification_slot: workflow_heartbeat_notification_slot.clone(),
             client: RwLock::new(client.clone()),
             namespace_description,
             shared_namespace_worker,
@@ -1149,6 +1154,10 @@ impl Worker {
                             .and_then(|telem| telem.trace_subscriber.clone()),
                     )
                 });
+                if let Some(workflows) = &workflows {
+                    let _ = workflow_heartbeat_notification_slot
+                        .set(workflows.heartbeat_notification_callback());
+                }
                 TaskSubsystems {
                     workflows,
                     at_task_mgr,
@@ -2244,6 +2253,8 @@ struct ClientWorkerRegistrator {
     /// Slot filled by the deferred poller build with the activity cancellation callback. Shared
     /// with the worker so it can be resolved lazily once the activity task manager is constructed.
     cancel_activity_slot: Arc<OnceLock<CancelActivityCallback>>,
+    /// Filled by the deferred poller build with the workflow heartbeat notification callback.
+    workflow_heartbeat_notification_slot: Arc<OnceLock<WorkflowHeartbeatNotificationCallback>>,
     client: RwLock<Arc<dyn WorkerClient>>,
     namespace_description: Arc<NamespaceDescriptionSource>,
     shared_namespace_worker: bool,
@@ -2294,6 +2305,17 @@ impl ClientWorker for ClientWorkerRegistrator {
         let slot = self.cancel_activity_slot.clone();
         Some(Arc::new(move |tt| {
             slot.get().map(|cb| cb(tt)).unwrap_or(false)
+        }))
+    }
+
+    fn workflow_heartbeat_notification_callback(
+        &self,
+    ) -> Option<WorkflowHeartbeatNotificationCallback> {
+        // Without workflows the slot stays empty, and this worker holds no Workflow Task
+        let slot = self.workflow_heartbeat_notification_slot.clone();
+        Some(Arc::new(move |command| match slot.get() {
+            Some(cb) => cb(command),
+            None => future::ready(None).boxed(),
         }))
     }
 
@@ -2587,10 +2609,6 @@ where
         last_interval_processed_tasks: 0,
         last_interval_failure_tasks: 0,
     })
-}
-
-fn worker_control_task_queue(namespace: &str, grouping_key: &str) -> String {
-    format!("temporal-sys/worker-commands/{namespace}/{grouping_key}")
 }
 
 #[cfg(test)]

@@ -12,7 +12,7 @@ use crate::{
             LocalResolution, NextPageReq, OutstandingActivation, OutstandingTask, PermittedWFT,
             RequestEvictMsg, RunBasics, ServerCommandsWithWorkflowInfo, TaskStorageMetrics,
             WFCommand, WFCommandVariant, WFMachinesError, WFT_HEARTBEAT_TIMEOUT_FRACTION,
-            WFTReportStatus, WftFailureKind, WorkflowHeartbeatRegistrar, WorkflowTaskInfo,
+            WFTReportStatus, WftFailureKind, WorkflowTaskInfo,
             history_update::HistoryPaginator,
             machines::{MachinesWFTResponseContent, WorkflowMachines},
         },
@@ -42,6 +42,9 @@ use temporalio_common::protos::{
     temporal::api::{
         enums::v1::{CommandType, VersioningBehavior, WorkflowTaskFailedCause},
         failure::v1::Failure,
+        worker::v1::{
+            WorkflowHeartbeatNotificationResult, workflow_heartbeat_notification_result::Outcome,
+        },
     },
 };
 use tokio::sync::oneshot;
@@ -105,14 +108,12 @@ pub(super) struct ManagedRun {
     /// its own (ex: WFT heartbeats while LAs run) have no behavior from lang, so they reuse this
     /// one rather than falling back to the worker's default.
     lang_versioning_behavior: VersioningBehavior,
-    heartbeat_registrar: WorkflowHeartbeatRegistrar,
 }
 impl ManagedRun {
     pub(super) fn new(
         basics: RunBasics,
         wft: PermittedWFT,
         local_activity_request_sink: Option<Rc<dyn LocalActivityRequestSink>>,
-        heartbeat_registrar: WorkflowHeartbeatRegistrar,
     ) -> (Self, RunUpdateAct) {
         let metrics = basics.metrics.clone();
         let config = basics.worker_config.clone();
@@ -132,7 +133,6 @@ impl ManagedRun {
             completion_waiting_on_page_fetch: None,
             config,
             lang_versioning_behavior: VersioningBehavior::Unspecified,
-            heartbeat_registrar,
         };
         let rua = me.incoming_wft(wft);
         (me, rua)
@@ -243,15 +243,8 @@ impl ManagedRun {
         }
 
         self.paginator = Some(pwft.paginator);
-        let heartbeat_registration = if was_legacy_query {
-            None
-        } else {
-            self.heartbeat_registrar
-                .register(wft_info.task_token.clone(), work.execution.clone())
-        };
         self.wft = Some(OutstandingTask {
             info: wft_info,
-            heartbeat_registration,
             heartbeat_requested: None,
             pending_queries,
             start_time,
@@ -962,15 +955,35 @@ impl ManagedRun {
         }
     }
 
-    pub(super) fn heartbeat_notification(&mut self, token: &TaskToken) -> RunUpdateAct {
-        self.wft.as_ref().filter(|task| {
-            &task.info.task_token == token
-                && task
-                    .heartbeat_registration
-                    .as_ref()
-                    .is_some_and(|registration| registration.is_active())
-        })?;
-        self.request_heartbeat(HeartbeatTrigger::Notification)
+    /// Answers a Workflow Heartbeat Notification for this run. Returns no result if the run holds
+    /// no Workflow Task that the notification could refer to.
+    pub(super) fn heartbeat_notification(
+        &mut self,
+        token: &TaskToken,
+    ) -> (Option<WorkflowHeartbeatNotificationResult>, RunUpdateAct) {
+        // Legacy query tasks cannot be heartbeated
+        let Some(task) = self
+            .wft
+            .as_ref()
+            .filter(|_| !self.pending_work_is_legacy_query())
+        else {
+            return (None, None);
+        };
+        if &task.info.task_token != token {
+            let result = WorkflowHeartbeatNotificationResult {
+                outcome: Outcome::TaskTokenMismatch.into(),
+                current_task_token: task.info.task_token.clone().into_inner(),
+            };
+            return (Some(result), None);
+        }
+        let result = WorkflowHeartbeatNotificationResult {
+            outcome: Outcome::Accepted.into(),
+            current_task_token: vec![],
+        };
+        (
+            Some(result),
+            self.request_heartbeat(HeartbeatTrigger::Notification),
+        )
     }
 
     pub(super) fn heartbeat_timeout(&mut self) -> RunUpdateAct {
@@ -1307,7 +1320,11 @@ impl ManagedRun {
             || is_query_playback
             || (data.activation_was_eviction && !eviction_has_output)
             || machines_wft_response.have_seen_terminal_event);
-        // Pending LA resolutions need a task on which to deliver their resulting commands.
+        // LA results arriving while lang answers queries wait for the next WFT, but commands sent
+        // with the query responses can still resolve an LA here (ex: a try-cancel of a running LA,
+        // which resolves synchronously in Core). If so, force a new task, as otherwise once we tell
+        // lang about the LA resolution there wouldn't be any task to reply to with the result of
+        // iterating the workflow.
         if has_query_responses && machines_wft_response.have_pending_la_resolutions {
             force_new_wft = true;
         }
@@ -1493,6 +1510,10 @@ impl ManagedRun {
         self.activation
             .map(|a| matches!(a, OutstandingActivation::Eviction))
             .unwrap_or_default()
+    }
+
+    pub(super) fn workflow_id(&self) -> &str {
+        &self.wfm.machines.workflow_id
     }
 
     fn run_id(&self) -> &str {
@@ -2181,7 +2202,6 @@ mod tests {
                 workflow::{PermittedWFT, wft_poller::validate_wft},
             },
         };
-        use temporalio_client::worker::WorkflowHeartbeatNotifications;
         use temporalio_common::protos::coresdk::{
             WorkflowSlotInfo,
             workflow_commands::{ActivityCancellationType, workflow_command},
@@ -2192,16 +2212,13 @@ mod tests {
             Timer,
         }
 
+        /// Once the regular heartbeat deadline passes, the heartbeat is no longer early, whether
+        /// a notification for the same task arrived before or after it.
         #[rstest::rstest]
-        #[case::notification(vec![Request::Notification], true)]
-        #[case::timer(vec![Request::Timer], false)]
-        #[case::notification_then_timer(vec![Request::Notification, Request::Timer], false)]
-        #[case::timer_then_notification(vec![Request::Timer, Request::Notification], false)]
+        #[case::notification_then_timer([Request::Notification, Request::Timer])]
+        #[case::timer_then_notification([Request::Timer, Request::Notification])]
         #[tokio::test]
-        async fn heartbeat_trigger_survives_activation(
-            #[case] requests: Vec<Request>,
-            #[case] notification_triggered: bool,
-        ) {
+        async fn timer_deadline_clears_notification_trigger(#[case] requests: [Request; 2]) {
             let mut history = TestHistoryBuilder::default();
             history.add_wfe_started_with_wft_timeout(Duration::from_secs(60));
             history.add_workflow_task_scheduled_and_started();
@@ -2219,7 +2236,6 @@ mod tests {
                 workflow_type: work.workflow_type.clone(),
                 is_sticky: false,
             });
-            let (notification_tx, _notification_rx) = tokio::sync::mpsc::unbounded_channel();
             let (mut run, _) = ManagedRun::new(
                 RunBasics {
                     worker_config: test_worker_cfg().build().unwrap().into(),
@@ -2238,15 +2254,7 @@ mod tests {
                     paginator,
                 },
                 None,
-                WorkflowHeartbeatRegistrar {
-                    client,
-                    namespace: "test".to_owned(),
-                    notification_tx,
-                },
             );
-            let router = Arc::new(WorkflowHeartbeatNotifications::default());
-            run.wft.as_mut().unwrap().heartbeat_registration =
-                Some(router.register(token.clone(), execution, || true));
             let (tx, rx) = oneshot::channel();
             run.successful_completion(
                 (1..=2)
@@ -2289,21 +2297,12 @@ mod tests {
 
             for request in requests {
                 let activation = match request {
-                    Request::Notification => run.heartbeat_notification(&token),
+                    Request::Notification => run.heartbeat_notification(&token).1,
                     Request::Timer => run.heartbeat_timeout(),
                 };
                 assert!(
                     activation.is_none(),
                     "heartbeat interrupted workflow execution"
-                );
-            }
-            if notification_triggered {
-                assert!(
-                    !run.waiting_on_la
-                        .as_ref()
-                        .unwrap()
-                        .hb_timeout_handle
-                        .is_aborted()
                 );
             }
             let (tx, rx) = oneshot::channel();
@@ -2328,14 +2327,7 @@ mod tests {
                 panic!("expected workflow task completion");
             };
             assert!(force_new_wft);
-            assert_eq!(notification_triggered_heartbeat, notification_triggered);
-            assert!(
-                run.waiting_on_la
-                    .as_ref()
-                    .unwrap()
-                    .hb_timeout_handle
-                    .is_aborted()
-            );
+            assert!(!notification_triggered_heartbeat);
         }
     }
 

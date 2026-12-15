@@ -65,7 +65,7 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime},
 };
-use temporalio_client::{MESSAGE_TOO_LARGE_KEY, worker::WorkflowHeartbeatRegistration};
+use temporalio_client::{MESSAGE_TOO_LARGE_KEY, worker::WorkflowHeartbeatNotificationCallback};
 use temporalio_common::{
     payload_limits::PayloadLimitViolation,
     protos::{
@@ -94,6 +94,9 @@ use temporalio_common::{
             query::v1::WorkflowQuery,
             sdk::v1::{EventGroupMarker, UserMetadata, WorkflowTaskCompletedMetadata},
             taskqueue::v1::StickyExecutionAttributes,
+            worker::v1::{
+                WorkflowHeartbeatNotificationCommand, WorkflowHeartbeatNotificationResult,
+            },
             workflowservice::v1::{PollActivityTaskQueueResponse, get_system_info_response},
         },
     },
@@ -126,7 +129,6 @@ type InternalFlagsRef = Rc<RefCell<InternalFlags>>;
 /// Centralizes all state related to workflows and workflow tasks
 pub(crate) struct Workflows {
     task_queue: String,
-    namespace: String,
     local_tx: UnboundedSender<LocalInput>,
     processing_task: TakeCell<thread::JoinHandle<()>>,
     activation_poll: tokio::sync::Mutex<ActivationPollState>,
@@ -153,40 +155,6 @@ struct ActivationPollState {
     pending_autocompletions: FuturesUnordered<BoxFuture<'static, CompletionResponse>>,
 }
 
-// Adapts notifications to Core's workflow input queue without making the client depend on Core.
-#[derive(Clone)]
-struct WorkflowHeartbeatRegistrar {
-    client: Arc<dyn WorkerClient>,
-    namespace: String,
-    notification_tx: UnboundedSender<LocalInput>,
-}
-
-impl WorkflowHeartbeatRegistrar {
-    fn register(
-        &self,
-        token: TaskToken,
-        execution: WorkflowExecution,
-    ) -> Option<WorkflowHeartbeatRegistration> {
-        let router = self
-            .client
-            .workers()
-            .workflow_heartbeat_notifications(&self.namespace)?;
-        let notification_tx = self.notification_tx.clone();
-        let run_id = execution.run_id.clone();
-        Some(router.register(token.clone(), execution, move || {
-            notification_tx
-                .send(LocalInput {
-                    input: LocalInputs::HeartbeatNotification {
-                        run_id: run_id.clone(),
-                        task_token: token.clone(),
-                    },
-                    span: Span::current(),
-                })
-                .is_ok()
-        }))
-    }
-}
-
 pub(crate) struct WorkflowBasics {
     pub(crate) worker_config: Arc<WorkerConfig>,
     pub(crate) shutdown_token: CancellationToken,
@@ -210,31 +178,6 @@ pub(crate) struct RunBasics<'a> {
     pub(crate) sdk_version: &'a str,
 }
 
-fn workflow_inputs(
-    heartbeat_rx: UnboundedReceiver<LocalInput>,
-    local_rx: UnboundedReceiver<LocalInput>,
-    la_notify_rx: Option<UnboundedReceiver<LocalActivityNotification>>,
-) -> impl Stream<Item = LocalInput> {
-    let locals_stream = if let Some(la_notify_rx) = la_notify_rx {
-        // LA manager notifications go first so that one is never processed after an input lang
-        // could only have produced in reaction to it, such as the resolution of an attempt
-        // whose cancel delivery the notification announces
-        Either::Left(stream::select_with_strategy(
-            UnboundedReceiverStream::new(la_notify_rx).map(Into::into),
-            UnboundedReceiverStream::new(local_rx),
-            |_: &mut ()| PollNext::Left,
-        ))
-    } else {
-        Either::Right(UnboundedReceiverStream::new(local_rx))
-    };
-    // Start a ready WHN before a queued LA result can remove the need for a heartbeat.
-    stream::select_with_strategy(
-        UnboundedReceiverStream::new(heartbeat_rx),
-        locals_stream,
-        |_: &mut ()| PollNext::Left,
-    )
-}
-
 impl Workflows {
     #[allow(clippy::too_many_arguments)] // Not much worth combining here
     pub(super) fn new(
@@ -250,16 +193,9 @@ impl Workflows {
         tracing_sub: Option<Arc<dyn Subscriber + Send + Sync>>,
     ) -> Self {
         let (local_tx, local_rx) = unbounded_channel();
-        let (heartbeat_tx, heartbeat_rx) = unbounded_channel();
-        let heartbeat_registrar = WorkflowHeartbeatRegistrar {
-            client: client.clone(),
-            namespace: basics.worker_config.namespace.clone(),
-            notification_tx: heartbeat_tx,
-        };
         let (fetch_tx, fetch_rx) = unbounded_channel();
         let shutdown_tok = basics.shutdown_token.clone();
         let task_queue = basics.worker_config.task_queue.clone();
-        let namespace = basics.worker_config.namespace.clone();
         let max_eager_activity_reservations_per_workflow_task = basics
             .worker_config
             .max_eager_activity_reservations_per_workflow_task;
@@ -272,7 +208,18 @@ impl Workflows {
             wft_stream,
             UnboundedReceiverStream::new(fetch_rx),
         );
-        let locals_stream = workflow_inputs(heartbeat_rx, local_rx, la_notify_rx);
+        let locals_stream = if let Some(la_notify_rx) = la_notify_rx {
+            // LA manager notifications go first so that one is never processed after an input lang
+            // could only have produced in reaction to it, such as the resolution of an attempt
+            // whose cancel delivery the notification announces
+            Either::Left(stream::select_with_strategy(
+                UnboundedReceiverStream::new(la_notify_rx).map(Into::into),
+                UnboundedReceiverStream::new(local_rx),
+                |_: &mut ()| PollNext::Left,
+            ))
+        } else {
+            Either::Right(UnboundedReceiverStream::new(local_rx))
+        };
         let (activation_tx, activation_rx) = unbounded_channel();
         let (start_polling_tx, start_polling_rx) = oneshot::channel();
         // We must spawn a task to constantly poll the activation stream, because otherwise
@@ -308,7 +255,6 @@ impl Workflows {
                         extracted_wft_stream,
                         locals_stream,
                         local_activity_request_sink,
-                        heartbeat_registrar,
                     );
 
                     while let Some(output) = stream.next().await {
@@ -337,7 +283,6 @@ impl Workflows {
             .expect("Must be able to spawn workflow processing thread");
         Self {
             task_queue,
-            namespace,
             local_tx,
             processing_task: TakeCell::new(processing_task),
             activation_poll: tokio::sync::Mutex::new(ActivationPollState {
@@ -672,21 +617,6 @@ impl Workflows {
         completion_outcome: ActivationCompleteResult,
     ) -> WFTReportStatus {
         let completion_time = Instant::now();
-        // Stop accepting WHN before sending the WFT response.
-        // OutstandingTask remains alive until the RPC result is processed.
-        let token = match &completion_outcome.outcome {
-            ActivationCompleteOutcome::ReportWFTSuccess(report) => Some(&report.task_token),
-            ActivationCompleteOutcome::ReportWFTFail(report) => Some(&report.task_token),
-            ActivationCompleteOutcome::DoNothing => None,
-        };
-        if let Some(token) = token
-            && let Some(router) = self
-                .client
-                .workers()
-                .workflow_heartbeat_notifications(&self.namespace)
-        {
-            router.retire(run_id, token);
-        }
 
         match completion_outcome.outcome {
             ActivationCompleteOutcome::ReportWFTSuccess(report) => {
@@ -863,6 +793,24 @@ impl Workflows {
         let (tx, rx) = oneshot::channel();
         self.send_local(GetStateInfoMsg { response_tx: tx });
         rx
+    }
+
+    /// Returns a callback that delivers Workflow Heartbeat Notifications to this worker's runs and
+    /// resolves with the answer of the run they name.
+    pub(super) fn heartbeat_notification_callback(&self) -> WorkflowHeartbeatNotificationCallback {
+        let local_tx = self.local_tx.clone();
+        Arc::new(move |command| {
+            let (response_tx, response_rx) = oneshot::channel();
+            // If the stream is gone, the dropped sender resolves the reply to `None`
+            let _ = local_tx.send(LocalInput {
+                input: LocalInputs::HeartbeatNotification(HeartbeatNotificationMsg {
+                    command,
+                    response_tx,
+                }),
+                span: Span::current(),
+            });
+            async move { response_rx.await.ok().flatten() }.boxed()
+        })
     }
 
     /// Send a `BumpStream` message to the workflow stream. This ensures that any pending
@@ -1217,7 +1165,6 @@ impl PreparedWFT {
 #[derive(Debug)]
 struct OutstandingTask {
     info: WorkflowTaskInfo,
-    heartbeat_registration: Option<WorkflowHeartbeatRegistration>,
     heartbeat_requested: Option<HeartbeatTrigger>,
     /// Set if the outstanding task has quer(ies) which must be fulfilled upon finishing replay
     pending_queries: Vec<QueryWorkflow>,
@@ -1497,6 +1444,11 @@ pub(crate) enum LocalActivityNotification {
 #[derive(Debug)]
 struct GetStateInfoMsg {
     response_tx: oneshot::Sender<WorkflowStateInfo>,
+}
+#[derive(Debug)]
+struct HeartbeatNotificationMsg {
+    command: WorkflowHeartbeatNotificationCommand,
+    response_tx: oneshot::Sender<Option<WorkflowHeartbeatNotificationResult>>,
 }
 
 /// Each activation completion produces one of these
@@ -2186,74 +2138,6 @@ mod tests {
             temporal::api::enums::v1::EventType,
         },
     };
-
-    #[rstest::rstest]
-    #[tokio::test]
-    async fn ready_whn_precedes_local_activity_completion(
-        #[values(false, true)] with_la_notifications: bool,
-    ) {
-        let (local_tx, local_rx) = unbounded_channel();
-        let (heartbeat_tx, heartbeat_rx) = unbounded_channel();
-        let (la_tx, la_rx) = unbounded_channel();
-        let run_id = "run".to_owned();
-        local_tx
-            .send(LocalInput {
-                input: LocalInputs::LocalResolution(LocalResolutionMsg {
-                    run_id: run_id.clone(),
-                    res: LocalResolution::LocalActivity(LocalActivityResolution {
-                        seq: 1,
-                        result: LocalActivityExecutionResult::Completed(Default::default()),
-                        runtime: Duration::ZERO,
-                        attempt: 1,
-                        backoff: None,
-                        original_schedule_time: None,
-                    }),
-                }),
-                span: Span::none(),
-            })
-            .unwrap();
-        if with_la_notifications {
-            la_tx
-                .send(LocalActivityNotification::CancelProcessed {
-                    run_id: run_id.clone(),
-                    span: Span::none(),
-                })
-                .unwrap();
-        }
-        heartbeat_tx
-            .send(LocalInput {
-                input: LocalInputs::HeartbeatNotification {
-                    run_id,
-                    task_token: vec![1].into(),
-                },
-                span: Span::none(),
-            })
-            .unwrap();
-        drop(local_tx);
-        drop(heartbeat_tx);
-        drop(la_tx);
-        let inputs = workflow_inputs(
-            heartbeat_rx,
-            local_rx,
-            with_la_notifications.then_some(la_rx),
-        );
-        tokio::pin!(inputs);
-        assert_matches!(
-            inputs.next().await.unwrap().input,
-            LocalInputs::HeartbeatNotification { .. }
-        );
-        if with_la_notifications {
-            assert_matches!(
-                inputs.next().await.unwrap().input,
-                LocalInputs::LocalActivityCancelProcessed(_)
-            );
-        }
-        assert_matches!(
-            inputs.next().await.unwrap().input,
-            LocalInputs::LocalResolution(_)
-        );
-        assert!(inputs.next().await.is_none());
-    }
 
     #[test]
     fn task_storage_metrics_from_completion_keeps_directions_distinct() {

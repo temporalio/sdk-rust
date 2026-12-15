@@ -3,13 +3,8 @@
 //! This module is public for use by `temporalio-sdk-core` and is not intended to be used directly
 //! by SDK users.
 
-mod workflow_heartbeat_notifications;
-#[doc(hidden)]
-pub use workflow_heartbeat_notifications::{
-    WorkflowHeartbeatNotifications, WorkflowHeartbeatRegistration,
-};
-
 use anyhow::bail;
+use futures_util::future::BoxFuture;
 use parking_lot::RwLock;
 use rand::seq::SliceRandom;
 use std::{
@@ -24,7 +19,10 @@ use temporalio_common::{
     protos::{
         TaskToken,
         temporal::api::{
-            worker::v1::WorkerHeartbeat,
+            worker::v1::{
+                WorkerHeartbeat, WorkflowHeartbeatNotificationCommand,
+                WorkflowHeartbeatNotificationResult,
+            },
             workflowservice::v1::{DescribeNamespaceResponse, PollWorkflowTaskQueueResponse},
         },
     },
@@ -240,6 +238,9 @@ impl ClientWorkerSetImpl {
                     heartbeat_callback,
                     worker.heartbeat_success_callback(),
                     worker.cancel_activity_callback(),
+                )
+                .with_workflow_heartbeat_notification(
+                    worker.workflow_heartbeat_notification_callback(),
                 ),
             );
         }
@@ -394,11 +395,6 @@ pub trait SharedNamespaceWorkerTrait {
     fn worker_control_task_queue_enabled(&self) -> bool {
         false
     }
-
-    /// Internal routing shared by workflow workers in this namespace.
-    fn workflow_heartbeat_notifications(&self) -> Option<Arc<WorkflowHeartbeatNotifications>> {
-        None
-    }
 }
 
 /// Enables local workers to make themselves visible to a shared client instance.
@@ -434,25 +430,12 @@ impl ClientWorkerSet {
             .namespace_description_source(namespace)
     }
 
-    #[doc(hidden)]
-    pub fn workflow_heartbeat_notifications(
-        &self,
-        namespace: &str,
-    ) -> Option<Arc<WorkflowHeartbeatNotifications>> {
-        self.worker_manager
-            .read()
-            .shared_worker
-            .get(namespace)
-            .and_then(|worker| worker.workflow_heartbeat_notifications())
-    }
-
+    /// The worker control task queue to advertise for `namespace`, or empty if its shared worker
+    /// is not polling one.
     #[doc(hidden)]
     pub fn worker_control_task_queue(&self, namespace: &str) -> String {
         if self.worker_control_task_queue_enabled(namespace) {
-            format!(
-                "temporal-sys/worker-commands/{namespace}/{}",
-                self.worker_grouping_key()
-            )
+            worker_control_task_queue(namespace, self.worker_grouping_key())
         } else {
             String::new()
         }
@@ -545,6 +528,22 @@ pub type HeartbeatSuccessCallback = Arc<dyn Fn() + Send + Sync>;
 /// Callback to cancel an activity by task token. Returns true if the activity was found.
 pub type CancelActivityCallback = Arc<dyn Fn(TaskToken) -> bool + Send + Sync>;
 
+/// Callback to deliver a Workflow Heartbeat Notification. Resolves to `None` if the worker holds
+/// no Workflow Task for the command's execution.
+pub type WorkflowHeartbeatNotificationCallback = Arc<
+    dyn Fn(
+            WorkflowHeartbeatNotificationCommand,
+        ) -> BoxFuture<'static, Option<WorkflowHeartbeatNotificationResult>>
+        + Send
+        + Sync,
+>;
+
+/// Builds the name of the worker control task queue shared by a client's workers in `namespace`.
+#[doc(hidden)]
+pub fn worker_control_task_queue(namespace: &str, worker_grouping_key: Uuid) -> String {
+    format!("temporal-sys/worker-commands/{namespace}/{worker_grouping_key}")
+}
+
 /// Bundles all per-worker callbacks registered with the SharedNamespaceWorker.
 #[non_exhaustive]
 pub struct WorkerCallbacks {
@@ -554,6 +553,8 @@ pub struct WorkerCallbacks {
     pub heartbeat_success: Option<HeartbeatSuccessCallback>,
     /// Callback to cancel an activity by task token.
     pub cancel_activity: Option<CancelActivityCallback>,
+    /// Callback to deliver a Workflow Heartbeat Notification.
+    pub workflow_heartbeat_notification: Option<WorkflowHeartbeatNotificationCallback>,
 }
 
 impl WorkerCallbacks {
@@ -567,7 +568,17 @@ impl WorkerCallbacks {
             heartbeat,
             heartbeat_success,
             cancel_activity,
+            workflow_heartbeat_notification: None,
         }
+    }
+
+    /// Sets the callback that delivers Workflow Heartbeat Notifications to this worker.
+    pub fn with_workflow_heartbeat_notification(
+        mut self,
+        callback: Option<WorkflowHeartbeatNotificationCallback>,
+    ) -> Self {
+        self.workflow_heartbeat_notification = callback;
+        self
     }
 }
 
@@ -608,6 +619,13 @@ pub trait ClientWorker: Send + Sync {
 
     /// Returns a callback that can cancel an activity by task token.
     fn cancel_activity_callback(&self) -> Option<CancelActivityCallback>;
+
+    /// Returns a callback that delivers Workflow Heartbeat Notifications to this worker.
+    fn workflow_heartbeat_notification_callback(
+        &self,
+    ) -> Option<WorkflowHeartbeatNotificationCallback> {
+        None
+    }
 
     /// Creates a new worker that implements the [SharedNamespaceWorkerTrait]
     fn new_shared_namespace_worker(
@@ -1012,7 +1030,6 @@ mod tests {
         let namespace = "test_namespace";
 
         assert!(!manager.worker_control_task_queue_enabled(namespace));
-        assert!(manager.worker_control_task_queue(namespace).is_empty());
 
         manager.worker_manager.write().shared_worker.insert(
             namespace.to_string(),
@@ -1023,19 +1040,7 @@ mod tests {
         );
 
         assert!(manager.worker_control_task_queue_enabled(namespace));
-        assert_eq!(
-            manager.worker_control_task_queue(namespace),
-            format!(
-                "temporal-sys/worker-commands/{namespace}/{}",
-                manager.worker_grouping_key()
-            )
-        );
         assert!(!manager.worker_control_task_queue_enabled("other_namespace"));
-        assert!(
-            manager
-                .worker_control_task_queue("other_namespace")
-                .is_empty()
-        );
     }
 
     fn new_mock_provider_with_heartbeat(
@@ -1084,6 +1089,9 @@ mod tests {
                 .returning(|| None);
             mock_provider
                 .expect_cancel_activity_callback()
+                .returning(|| None);
+            mock_provider
+                .expect_workflow_heartbeat_notification_callback()
                 .returning(|| None);
 
             let namespace_clone = namespace.clone();
