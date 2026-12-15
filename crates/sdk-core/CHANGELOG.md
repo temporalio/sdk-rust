@@ -57,6 +57,8 @@ relevant information.
   Workflow Task. Replay preserves patch markers and continues through tasks with no activation
   jobs. Ignore history reloads for expired workflow tasks when a newer task has already taken over,
   preventing stale fetch errors from evicting the cached workflow.
+* Fetch additional history after replaying a Workflow Task with no activation jobs without delaying
+  delivery of ready activations for other runs on the worker.
 
 ## [0.13.0] - 2026-12-07
 
