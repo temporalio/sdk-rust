@@ -33,7 +33,8 @@ use temporalio_common::protos::{
 };
 
 #[rstest::rstest]
-#[case::live(false, false)]
+// TODO(#TBD): Expect the new behavior live, as `live(false, false)`, once the flag is recorded.
+#[case::live(false, true)]
 #[case::replay(true, false)]
 #[case::replay_upgraded_after_cancel(true, true)]
 #[tokio::test]

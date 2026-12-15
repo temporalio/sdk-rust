@@ -1438,7 +1438,10 @@ impl WorkflowMachines {
                                 if child.waits_for_cancel_request()
                         ) && self.try_use_flag(
                             CoreInternalFlags::ChildWorkflowCancelOnRequest,
-                            !self.replaying,
+                            // TODO(#TBD): Record with `!self.replaying` once two releases can
+                            //   replay this flag, so workers rolled back past this one still
+                            //   replay the histories it writes.
+                            false,
                         ))
                         .then_some(smk);
                         #[allow(deprecated)]

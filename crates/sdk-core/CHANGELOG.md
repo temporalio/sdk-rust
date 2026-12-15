@@ -120,6 +120,9 @@ relevant information.
   error.
 * A Child Workflow with `WAIT_CANCELLATION_REQUESTED` now resolves as canceled when the server
   acknowledges the cancellation request. Existing histories retain their recorded replay behavior.
+* Core can now replay histories in which a Child Workflow with `WAIT_CANCELLATION_REQUESTED`
+  resolved as canceled when the server acknowledged the cancellation request. New workflows keep
+  the existing behavior until a later release turns it on.
 
 ## [0.12.0] - 2026-11-23
 
