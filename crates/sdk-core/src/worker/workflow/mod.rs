@@ -303,25 +303,21 @@ impl Workflows {
     pub(super) async fn next_workflow_activation(&self) -> Result<WorkflowActivation, PollError> {
         self.ever_polled.store(true, atomic::Ordering::Release);
         loop {
-            let mut poll = self.activation_poll.lock().await;
-            let ActivationPollState {
-                stream,
-                start_polling,
-                pending_autocompletions,
-            } = &mut *poll;
-            if let Some(start_polling) = start_polling.take() {
+            let mut poll_guard = self.activation_poll.lock().await;
+            let poll_state = &mut *poll_guard;
+            if let Some(start_polling) = poll_state.start_polling.take() {
                 let _ = start_polling.send(());
             }
             let action = tokio::select! {
                 biased;
-                Some(response) = pending_autocompletions.next() => Either::Left(response),
-                action = stream.next() => {
+                Some(response) = poll_state.pending_autocompletions.next() => Either::Left(response),
+                action = poll_state.stream.next() => {
                     Either::Right(action.unwrap_or(Err(PollError::ShutDown))?)
                 }
             };
             let action = match action {
                 Either::Left(response) => {
-                    drop(poll);
+                    drop(poll_guard);
                     self.finish_activation_completion(
                         response,
                         true,
@@ -336,7 +332,7 @@ impl Workflows {
                 WorkflowStreamAction::Activation(al) => match al {
                     ActivationOrAuto::LangActivation(mut act)
                     | ActivationOrAuto::ReadyForQueries(mut act) => {
-                        drop(poll);
+                        drop(poll_guard);
                         prepare_to_ship_activation(&mut act);
                         debug!(activation=%act, "Sending activation to lang");
                         break Ok(act);
@@ -355,7 +351,9 @@ impl Workflows {
                             // The response can wait on a history page fetch. Queue it so the poll
                             // can deliver activations for other runs. If this poll returns first,
                             // a later poll handles the response once it is ready.
-                            Ok(Some(response)) => pending_autocompletions.push(response.boxed()),
+                            Ok(Some(response)) => {
+                                poll_state.pending_autocompletions.push(response.boxed());
+                            }
                             Ok(None) => {}
                             Err(e) => {
                                 error!(error=?e, "Error while auto-completing workflow task");
@@ -366,7 +364,7 @@ impl Workflows {
                         run_id,
                         machines_err,
                     } => {
-                        drop(poll);
+                        drop(poll_guard);
                         if let Err(e) = self
                             .activation_completed(
                                 WorkflowActivationCompletion {
@@ -384,7 +382,7 @@ impl Workflows {
                     }
                 },
                 WorkflowStreamAction::FailUnstoredWft { run_id, report } => {
-                    drop(poll);
+                    drop(poll_guard);
                     self.handle_activation_failed(&run_id, Instant::now(), *report)
                         .await;
                 }
