@@ -18,6 +18,7 @@ use temporalio_common::{
         TaskToken,
         temporal::api::{
             common::v1::Payloads,
+            nexus::v1::PropagatedSerializationContext,
             workflowservice::v1::{
                 RecordActivityTaskHeartbeatByIdRequest, RecordActivityTaskHeartbeatByIdResponse,
                 RecordActivityTaskHeartbeatRequest, RecordActivityTaskHeartbeatResponse,
@@ -136,12 +137,26 @@ impl ActivityIdentifier {
 pub struct AsyncActivityHandle<CT> {
     client: CT,
     identifier: ActivityIdentifier,
+    nexus_context: Option<PropagatedSerializationContext>,
 }
 
 impl<CT> AsyncActivityHandle<CT> {
     /// Create a new async activity handle.
     pub fn new(client: CT, identifier: ActivityIdentifier) -> Self {
-        Self { client, identifier }
+        Self {
+            client,
+            identifier,
+            nexus_context: None,
+        }
+    }
+
+    /// Return a handle which identifies the original Nexus operation in activity reporting RPCs.
+    pub fn with_nexus_serialization_context(
+        mut self,
+        context: PropagatedSerializationContext,
+    ) -> Self {
+        self.nexus_context = Some(context);
+        self
     }
 
     /// Get the identifier for this activity.
@@ -170,6 +185,7 @@ impl<CT: WorkflowService + NamespacedClient + Clone> AsyncActivityHandle<CT> {
             CompleteAsyncActivityInput::new(self.identifier.clone(), result, rpc_options),
             Next::new({
                 let mut client = self.client.clone();
+                let nexus_context = self.nexus_context.clone();
                 move |input: CompleteAsyncActivityInput| -> BoxFuture<
                     '_,
                     Result<(), AsyncActivityError>,
@@ -180,6 +196,7 @@ impl<CT: WorkflowService + NamespacedClient + Clone> AsyncActivityHandle<CT> {
                         let result = encode_optional_value(result, client.data_converter(), &context_data).await?;
                         if let ActivityIdentifier::TaskToken(token) = identifier {
                             let mut request = RespondActivityTaskCompletedRequest {
+                                propagated_nexus_serialization_context: nexus_context,
                                 task_token: token.into_inner(),
                                 result,
                                 identity: client.identity(),
@@ -199,6 +216,7 @@ impl<CT: WorkflowService + NamespacedClient + Clone> AsyncActivityHandle<CT> {
                             let (workflow_id, run_id, activity_id) = identifier.into_parts().unwrap();
                             let resource_id = activity_resource_id(&workflow_id, &activity_id);
                             let mut request = RespondActivityTaskCompletedByIdRequest {
+                                propagated_nexus_serialization_context: nexus_context,
                                 namespace: client.namespace(),
                                 workflow_id,
                                 run_id,
@@ -253,6 +271,7 @@ impl<CT: WorkflowService + NamespacedClient + Clone> AsyncActivityHandle<CT> {
             ),
             Next::new({
                 let mut client = self.client.clone();
+                let nexus_context = self.nexus_context.clone();
                 move |input: FailAsyncActivityInput| -> BoxFuture<
                     '_,
                     Result<(), AsyncActivityError>,
@@ -278,6 +297,7 @@ impl<CT: WorkflowService + NamespacedClient + Clone> AsyncActivityHandle<CT> {
                             encode_optional_value(details, &data_converter, &context_data).await?;
                         if let ActivityIdentifier::TaskToken(token) = identifier {
                             let mut request = RespondActivityTaskFailedRequest {
+                                propagated_nexus_serialization_context: nexus_context,
                                 task_token: token.into_inner(),
                                 failure: Some(failure),
                                 identity: client.identity(),
@@ -298,6 +318,7 @@ impl<CT: WorkflowService + NamespacedClient + Clone> AsyncActivityHandle<CT> {
                             let (workflow_id, run_id, activity_id) = identifier.into_parts().unwrap();
                             let resource_id = activity_resource_id(&workflow_id, &activity_id);
                             let mut request = RespondActivityTaskFailedByIdRequest {
+                                propagated_nexus_serialization_context: nexus_context,
                                 namespace: client.namespace(),
                                 workflow_id,
                                 run_id,
@@ -351,6 +372,7 @@ impl<CT: WorkflowService + NamespacedClient + Clone> AsyncActivityHandle<CT> {
             ),
             Next::new({
                 let mut client = self.client.clone();
+                let nexus_context = self.nexus_context.clone();
                 move |input: ReportAsyncActivityCancellationInput| -> BoxFuture<
                     '_,
                     Result<(), AsyncActivityError>,
@@ -361,6 +383,7 @@ impl<CT: WorkflowService + NamespacedClient + Clone> AsyncActivityHandle<CT> {
                         let details = encode_optional_value(details, client.data_converter(), &context_data).await?;
                         if let ActivityIdentifier::TaskToken(token) = identifier {
                             let mut request = RespondActivityTaskCanceledRequest {
+                                propagated_nexus_serialization_context: nexus_context,
                                 task_token: token.into_inner(),
                                 details,
                                 identity: client.identity(),
@@ -380,6 +403,7 @@ impl<CT: WorkflowService + NamespacedClient + Clone> AsyncActivityHandle<CT> {
                             let (workflow_id, run_id, activity_id) = identifier.into_parts().unwrap();
                             let resource_id = activity_resource_id(&workflow_id, &activity_id);
                             let mut request = RespondActivityTaskCanceledByIdRequest {
+                                propagated_nexus_serialization_context: nexus_context,
                                 namespace: client.namespace(),
                                 workflow_id,
                                 run_id,
@@ -431,6 +455,7 @@ impl<CT: WorkflowService + NamespacedClient + Clone> AsyncActivityHandle<CT> {
             HeartbeatAsyncActivityInput::new(self.identifier.clone(), details, rpc_options),
             Next::new({
                 let mut client = self.client.clone();
+                let nexus_context = self.nexus_context.clone();
                 move |input: HeartbeatAsyncActivityInput| -> BoxFuture<
                     '_,
                     Result<ActivityHeartbeatResponse, AsyncActivityError>,
@@ -441,6 +466,7 @@ impl<CT: WorkflowService + NamespacedClient + Clone> AsyncActivityHandle<CT> {
                         let details = encode_optional_value(details, client.data_converter(), &context_data).await?;
                         if let ActivityIdentifier::TaskToken(token) = identifier {
                             let mut request = RecordActivityTaskHeartbeatRequest {
+                                propagated_nexus_serialization_context: nexus_context,
                                 task_token: token.into_inner(),
                                 details,
                                 identity: client.identity(),
@@ -462,6 +488,7 @@ impl<CT: WorkflowService + NamespacedClient + Clone> AsyncActivityHandle<CT> {
                             let (workflow_id, run_id, activity_id) = identifier.into_parts().unwrap();
                             let resource_id = activity_resource_id(&workflow_id, &activity_id);
                             let mut request = RecordActivityTaskHeartbeatByIdRequest {
+                                propagated_nexus_serialization_context: nexus_context,
                                 namespace: client.namespace(),
                                 workflow_id,
                                 run_id,

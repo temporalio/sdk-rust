@@ -1966,6 +1966,7 @@ pub mod temporal {
                             Self::CompleteWorkflowExecutionCommandAttributes(
                                 CompleteWorkflowExecutionCommandAttributes {
                                     result: c.result.map(Into::into),
+                                    propagated_nexus_serialization_context: None,
                                 },
                             )
                         }
@@ -1976,6 +1977,7 @@ pub mod temporal {
                             Self::FailWorkflowExecutionCommandAttributes(
                                 FailWorkflowExecutionCommandAttributes {
                                     failure: c.failure.map(Into::into),
+                                    propagated_nexus_serialization_context: None,
                                 },
                             )
                         }
@@ -2016,7 +2018,10 @@ pub mod temporal {
                     impl From<workflow_commands::CancelWorkflowExecution> for command::Attributes {
                         fn from(c: workflow_commands::CancelWorkflowExecution) -> Self {
                             Self::CancelWorkflowExecutionCommandAttributes(
-                                CancelWorkflowExecutionCommandAttributes { details: c.details },
+                                CancelWorkflowExecutionCommandAttributes {
+                                    details: c.details,
+                                    propagated_nexus_serialization_context: None,
+                                },
                             )
                         }
                     }

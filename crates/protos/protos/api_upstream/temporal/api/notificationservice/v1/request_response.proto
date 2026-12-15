@@ -12,6 +12,26 @@ option csharp_namespace = "Temporalio.Api.NotificationService.V1";
 import "temporal/api/common/v1/message.proto";
 import "temporal/api/failure/v1/message.proto";
 
+// NexusCompletionSource identifies the Nexus operation that completed.
+message NexusCompletionSource {
+    // The endpoint targeted by the completing operation.
+    string endpoint = 1;
+    // The service targeted by the completing operation.
+    string service = 2;
+    // The operation name within the service.
+    string operation = 3;
+    // The execution ID of the completing standalone Nexus operation.
+    string operation_id = 4;
+}
+
+// CompletionSource identifies the execution that produced the result.
+message CompletionSource {
+    oneof kind {
+        // A completed standalone Nexus operation.
+        NexusCompletionSource nexus = 1;
+    }
+}
+
 // OnCompleteRequest is the request type to the NotificationService's OnComplete operation,
 // allowing for defining completion handlers for arbitrary operations.
 //
@@ -31,6 +51,8 @@ message OnCompleteRequest {
 
     // User-supplied data which was added to the source invocation. (As applicable.)
     temporal.api.common.v1.Payload source_context = 3;
+    // The completing execution. Absent on legacy notifications.
+    CompletionSource source = 4;
 }
 
 // OnCompleteResponse is the return type of the OnComplete operation.

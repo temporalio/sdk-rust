@@ -94,4 +94,6 @@ message Acceptance {
 message Response {
     Meta meta = 1;
     Outcome outcome = 2;
+    // Nexus serialization context used for the outcome of this update, when applicable.
+    temporal.api.nexus.v1.PropagatedSerializationContext propagated_nexus_serialization_context = 3;
 }

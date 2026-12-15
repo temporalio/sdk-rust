@@ -522,6 +522,7 @@ mod tests {
                 message: "x".repeat(1000),
                 ..Default::default()
             }),
+            ..Default::default()
         };
         let violation = validate_payload_limits(&attr, &worker_limits(100, 100))
             .expect("whole-failure should error");
@@ -642,6 +643,7 @@ mod tests {
                     attributes: Some(Attributes::CompleteWorkflowExecutionCommandAttributes(
                         CompleteWorkflowExecutionCommandAttributes {
                             result: Some(payloads(1)),
+                            ..Default::default()
                         },
                     )),
                     ..Default::default()

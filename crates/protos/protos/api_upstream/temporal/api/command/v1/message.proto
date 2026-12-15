@@ -15,6 +15,7 @@ import "temporal/api/enums/v1/workflow.proto";
 import "temporal/api/enums/v1/command_type.proto";
 import "temporal/api/common/v1/message.proto";
 import "temporal/api/failure/v1/message.proto";
+import "temporal/api/nexus/v1/message.proto";
 import "temporal/api/taskqueue/v1/message.proto";
 import "temporal/api/session/v1/message.proto";
 import "temporal/api/workflow/v1/message.proto";
@@ -91,10 +92,14 @@ message StartTimerCommandAttributes {
 
 message CompleteWorkflowExecutionCommandAttributes {
     temporal.api.common.v1.Payloads result = 1;
+    // Nexus serialization context used for the result, when applicable.
+    temporal.api.nexus.v1.PropagatedSerializationContext propagated_nexus_serialization_context = 2;
 }
 
 message FailWorkflowExecutionCommandAttributes {
     temporal.api.failure.v1.Failure failure = 1;
+    // Nexus serialization context used for the failure, when applicable.
+    temporal.api.nexus.v1.PropagatedSerializationContext propagated_nexus_serialization_context = 2;
 }
 
 message CancelTimerCommandAttributes {
@@ -104,6 +109,7 @@ message CancelTimerCommandAttributes {
 
 message CancelWorkflowExecutionCommandAttributes {
     temporal.api.common.v1.Payloads details = 1;
+    temporal.api.nexus.v1.PropagatedSerializationContext propagated_nexus_serialization_context = 2;
 }
 
 message RequestCancelExternalWorkflowExecutionCommandAttributes {

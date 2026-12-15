@@ -688,6 +688,8 @@ message RecordActivityTaskHeartbeatRequest {
     string namespace = 4;
     // Resource ID for routing. Contains the workflow ID or activity ID for standalone activities.
     string resource_id = 5;
+    // Nexus serialization context used for the reported standalone activity payloads, when applicable.
+    temporal.api.nexus.v1.PropagatedSerializationContext propagated_nexus_serialization_context = 6;
 }
 
 message RecordActivityTaskHeartbeatResponse {
@@ -719,6 +721,8 @@ message RecordActivityTaskHeartbeatByIdRequest {
     string identity = 6;
     // Resource ID for routing. Contains "workflow:workflow_id" or "activity:activity_id" for standalone activities.
     string resource_id = 7;
+    // Nexus serialization context used for the reported standalone activity payloads, when applicable.
+    temporal.api.nexus.v1.PropagatedSerializationContext propagated_nexus_serialization_context = 8;
 }
 
 message RecordActivityTaskHeartbeatByIdResponse {
@@ -755,6 +759,8 @@ message RespondActivityTaskCompletedRequest {
     temporal.api.deployment.v1.Deployment deployment = 6 [deprecated = true];
     // Worker deployment options that user has set in the worker.
     temporal.api.deployment.v1.WorkerDeploymentOptions deployment_options = 7;
+    // Nexus serialization context used for the reported standalone activity payloads, when applicable.
+    temporal.api.nexus.v1.PropagatedSerializationContext propagated_nexus_serialization_context = 9;
 }
 
 message RespondActivityTaskCompletedResponse {
@@ -776,6 +782,8 @@ message RespondActivityTaskCompletedByIdRequest {
     string identity = 6;
     // Resource ID for routing. Contains "workflow:workflow_id" or "activity:activity_id" for standalone activities.
     string resource_id = 7;
+    // Nexus serialization context used for the reported standalone activity payloads, when applicable.
+    temporal.api.nexus.v1.PropagatedSerializationContext propagated_nexus_serialization_context = 8;
 }
 
 message RespondActivityTaskCompletedByIdResponse {
@@ -806,6 +814,8 @@ message RespondActivityTaskFailedRequest {
     temporal.api.deployment.v1.WorkerDeploymentOptions deployment_options = 8;
     // Why did the task fail? When unset, the failure is treated as an unspecified activity failure.
     temporal.api.enums.v1.ActivityTaskFailedCause cause = 10;
+    // Nexus serialization context used for the reported standalone activity payloads, when applicable.
+    temporal.api.nexus.v1.PropagatedSerializationContext propagated_nexus_serialization_context = 11;
 }
 
 message RespondActivityTaskFailedResponse {
@@ -835,6 +845,8 @@ message RespondActivityTaskFailedByIdRequest {
     // Why did the activity task fail? Optional; when unset the failure is treated as a normal
     // activity failure. See the type's doc for more.
     temporal.api.enums.v1.ActivityTaskFailedCause cause = 9;
+    // Nexus serialization context used for the reported standalone activity payloads, when applicable.
+    temporal.api.nexus.v1.PropagatedSerializationContext propagated_nexus_serialization_context = 10;
 }
 
 message RespondActivityTaskFailedByIdResponse {
@@ -864,6 +876,8 @@ message RespondActivityTaskCanceledRequest {
     temporal.api.deployment.v1.Deployment deployment = 6 [deprecated = true];
     // Worker deployment options that user has set in the worker.
     temporal.api.deployment.v1.WorkerDeploymentOptions deployment_options = 7;
+    // Nexus serialization context used for the reported standalone activity payloads, when applicable.
+    temporal.api.nexus.v1.PropagatedSerializationContext propagated_nexus_serialization_context = 9;
 }
 
 message RespondActivityTaskCanceledResponse {
@@ -887,6 +901,8 @@ message RespondActivityTaskCanceledByIdRequest {
     temporal.api.deployment.v1.WorkerDeploymentOptions deployment_options = 7;
     // Resource ID for routing. Contains "workflow:workflow_id" or "activity:activity_id" for standalone activities.
     string resource_id = 8;
+    // Nexus serialization context used for the reported standalone activity payloads, when applicable.
+    temporal.api.nexus.v1.PropagatedSerializationContext propagated_nexus_serialization_context = 9;
 }
 
 message RespondActivityTaskCanceledByIdResponse {
@@ -2153,6 +2169,10 @@ message RespondNexusTaskCompletedRequest {
     // Client must forward the poller_group_id received in PollNexusTaskQueueResponse for proper
     // routing of the response.
     string poller_group_id = 5;
+    // Serialization context of the Nexus operation this task belongs to, taken from the
+    // PollNexusTaskQueueResponse request. The payloads in this request were encoded with it.
+    // Unset when the poll response carried no endpoint.
+    temporal.api.nexus.v1.PropagatedSerializationContext propagated_nexus_serialization_context = 6;
 }
 
 message RespondNexusTaskCompletedResponse {
@@ -2171,6 +2191,10 @@ message RespondNexusTaskFailedRequest {
     // Client must forward the poller_group_id received in PollNexusTaskQueueResponse for proper
     // routing of the response.
     string poller_group_id = 6;
+    // Serialization context of the Nexus operation this task belongs to, taken from the
+    // PollNexusTaskQueueResponse request. The payloads in this request were encoded with it.
+    // Unset when the poll response carried no endpoint.
+    temporal.api.nexus.v1.PropagatedSerializationContext propagated_nexus_serialization_context = 7;
 }
 
 message RespondNexusTaskFailedResponse {
