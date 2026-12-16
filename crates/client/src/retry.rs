@@ -24,8 +24,7 @@ const RETRYABLE_ERROR_CODES: [Code; 7] = [
     Code::Unavailable,
 ];
 const LONG_POLL_FATAL_GRACE: Duration = Duration::from_secs(60);
-/// Bounds the retries of requests the transport cancelled before sending them, in case a
-/// connection keeps cancelling requests instead of closing.
+/// More than one, because a retry can land on the same closing connection before it is replaced.
 const MAX_UNSENT_REQUEST_RETRIES: usize = 3;
 
 /// Configuration for retrying requests to the server
@@ -279,11 +278,10 @@ impl ErrorHandler<tonic::Status> for TonicErrorHandler {
         current_attempt: usize,
         mut e: tonic::Status,
     ) -> RetryPolicy<tonic::Status> {
-        // A request the transport cancelled before sending it, such as one given to a connection
-        // that the server is closing with GOAWAY, never reached the server. So, like gRPC's
-        // transparent retry, send it again even when the call's policy allows no retries, and do
-        // not count it against that policy. The next attempt uses a new connection, so there is
-        // no reason to wait.
+        // The server can't have run this request: the client cancelled it before sending, typically
+        // because the server was closing the connection. Sending it again is safe even when this
+        // call asked for no retries, as other gRPC clients do. There is nothing to back off from,
+        // and it doesn't count against the call's retry limit.
         if e.code() == Code::Cancelled
             && self.unsent_request_retries < MAX_UNSENT_REQUEST_RETRIES
             && is_unsent_request(&e)
@@ -393,9 +391,13 @@ fn is_transport_cancelled(status: &tonic::Status) -> bool {
         .is_some()
 }
 
-/// Returns true if hyper cancelled the request before writing any of it. A transport-sourced
-/// `Code::Cancelled` alone is not enough, because tonic also maps an `RST_STREAM(CANCEL)` from the
-/// server to it, and the server may have processed that request.
+/// Returns true if hyper cancelled the request before sending it.
+///
+/// The `Cancelled` code alone isn't enough, because the server can also cancel a request it
+/// already received. hyper uses its "canceled" error only for requests it never sent, but documents
+/// that only as the usual case, and tonic hides hyper's documented way of telling. So recheck this
+/// when updating hyper. Since hyper 1.13 the request's headers may have been sent, but never its
+/// body, so the server still can't have run it.
 fn is_unsent_request(status: &tonic::Status) -> bool {
     let mut source = status.source();
     while let Some(err) = source {
