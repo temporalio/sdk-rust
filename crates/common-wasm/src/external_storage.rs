@@ -66,7 +66,21 @@ pub struct StorageDriverActivityInfo {
     pub activity_type: Option<String>,
 }
 
-/// The execution a payload is being stored on behalf of.
+/// Identity of a Nexus operation a payload is being stored on behalf of. It has no namespace, since
+/// the caller and the handler of an operation can be in different namespaces.
+#[derive(Clone, Debug, Default, PartialEq, Eq, bon::Builder)]
+#[builder(state_mod(vis = "pub"))]
+#[non_exhaustive]
+pub struct StorageDriverNexusInfo {
+    /// Endpoint name, when known. A handler may not be given the endpoint it was called through.
+    pub endpoint: Option<String>,
+    /// Service name, when known.
+    pub service: Option<String>,
+    /// Operation name, when known.
+    pub operation: Option<String>,
+}
+
+/// The workflow, standalone activity or Nexus operation a payload is being stored on behalf of.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StorageDriverTargetInfo {
@@ -74,6 +88,8 @@ pub enum StorageDriverTargetInfo {
     Workflow(StorageDriverWorkflowInfo),
     /// Stored on behalf of a standalone activity.
     Activity(StorageDriverActivityInfo),
+    /// Stored on behalf of a Nexus operation.
+    Nexus(StorageDriverNexusInfo),
 }
 
 /// Held for the duration of one storage request. The limit is released when this is dropped.
@@ -181,8 +197,9 @@ impl ExternalStorageConcurrency {
 #[builder(state_mod(vis = "pub"))]
 #[non_exhaustive]
 pub struct StorageDriverStoreContext {
-    /// The execution the payloads are being stored on behalf of. `None` when the SDK cannot tell,
-    /// such as when an activity is completed through the client by its task token.
+    /// The workflow, standalone activity or Nexus operation the payloads are being stored on behalf
+    /// of. `None` when the SDK cannot tell, such as when an activity is completed through the
+    /// client by its task token.
     pub target: Option<StorageDriverTargetInfo>,
     /// The namespace of the client or worker performing the store. `None` when it is not known.
     pub namespace: Option<String>,
@@ -204,8 +221,9 @@ impl fmt::Debug for StorageDriverStoreContext {
 #[builder(state_mod(vis = "pub"))]
 #[non_exhaustive]
 pub struct StorageDriverSelectContext {
-    /// The execution the payload is being stored on behalf of. `None` when the SDK cannot tell,
-    /// such as when an activity is completed through the client by its task token.
+    /// The workflow, standalone activity or Nexus operation the payload is being stored on behalf
+    /// of. `None` when the SDK cannot tell, such as when an activity is completed through the
+    /// client by its task token.
     pub target: Option<StorageDriverTargetInfo>,
     /// The namespace of the client or worker performing the store. `None` when it is not known.
     pub namespace: Option<String>,

@@ -7,7 +7,8 @@
 
 #[cfg(feature = "experimental")]
 use crate::data_converters::{
-    StorageDriverActivityInfo, StorageDriverTargetInfo, StorageDriverWorkflowInfo,
+    StorageDriverActivityInfo, StorageDriverNexusInfo, StorageDriverTargetInfo,
+    StorageDriverWorkflowInfo,
 };
 use crate::{
     data_converters::{DataConverter, PayloadConversionError, SerializationContextData},
@@ -110,9 +111,9 @@ pub async fn store_external_payloads<M: PayloadFieldCollectable + Send>(
     Ok(metrics)
 }
 
-/// The execution an outbound message's payloads are stored on behalf of, given to
-/// [`store_external_payloads`]. Callers build this rather than the driver-facing target type,
-/// which only exists with the `experimental` feature.
+/// The workflow, standalone activity or Nexus operation an outbound message's payloads are stored
+/// on behalf of, given to [`store_external_payloads`]. Callers build this rather than the
+/// driver-facing target type, which only exists with the `experimental` feature.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoreTarget {
     #[cfg(feature = "experimental")]
@@ -175,6 +176,26 @@ impl StoreTarget {
             Self::activity(namespace, activity_id, run_id, "")
         } else {
             Self::workflow(namespace, workflow_id, run_id, "")
+        }
+    }
+
+    /// A Nexus operation target. An empty string, which is how a proto leaves a field unset, means
+    /// unknown.
+    pub fn nexus(endpoint: &str, service: &str, operation: &str) -> Self {
+        #[cfg(feature = "experimental")]
+        return Self {
+            info: StorageDriverTargetInfo::Nexus(
+                StorageDriverNexusInfo::builder()
+                    .maybe_endpoint(non_empty(endpoint))
+                    .maybe_service(non_empty(service))
+                    .maybe_operation(non_empty(operation))
+                    .build(),
+            ),
+        };
+        #[cfg(not(feature = "experimental"))]
+        {
+            let _ = (endpoint, service, operation);
+            Self {}
         }
     }
 }

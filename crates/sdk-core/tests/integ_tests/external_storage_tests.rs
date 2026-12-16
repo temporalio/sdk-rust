@@ -3,13 +3,14 @@ use crate::{
         CoreWfStarter, eventually, get_integ_connection, get_integ_runtime_options,
         integ_namespace, prom_metrics, rand_6_chars,
     },
-    integ_tests::metrics_tests::get_text,
+    integ_tests::{metrics_tests::get_text, mk_nexus_endpoint_for_client},
 };
 use anyhow::anyhow;
 use futures::{
     TryStreamExt,
     future::{self, BoxFuture},
 };
+use nexus_rpc::service;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -21,9 +22,9 @@ use std::{
     time::Duration,
 };
 use temporalio_client::{
-    ActivityIdentifier, ActivityStartOptions, Client, ClientOptions, WorkflowDescribeOptions,
-    WorkflowExecuteUpdateOptions, WorkflowListOptions, WorkflowQueryOptions, WorkflowSignalOptions,
-    WorkflowStartOptions, WorkflowTerminateOptions,
+    ActivityIdentifier, ActivityStartOptions, Client, ClientOptions, NexusOperationStartOptions,
+    WorkflowDescribeOptions, WorkflowExecuteUpdateOptions, WorkflowListOptions,
+    WorkflowQueryOptions, WorkflowSignalOptions, WorkflowStartOptions, WorkflowTerminateOptions,
     errors::{WorkflowGetResultError, WorkflowStartError},
     schedules::{CreateScheduleOptions, ScheduleAction, ScheduleDescriptionAction, ScheduleSpec},
 };
@@ -33,27 +34,36 @@ use temporalio_common::{
         DataConverter, DefaultFailureConverter, ExternalStorage, ExternalStorageError,
         PayloadCodec, PayloadConversionError, PayloadConverter, SerializationContextData,
         StorageDriver, StorageDriverActivityInfo, StorageDriverClaim, StorageDriverError,
-        StorageDriverRetrieveContext, StorageDriverStoreContext, StorageDriverTargetInfo,
-        StorageDriverWorkflowInfo,
+        StorageDriverNexusInfo, StorageDriverRetrieveContext, StorageDriverStoreContext,
+        StorageDriverTargetInfo, StorageDriverWorkflowInfo,
     },
     protos::{
         coresdk::{
-            common::ExternalStorageMetrics, workflow_completion::WorkflowActivationCompletion,
+            AsJsonPayloadExt, common::ExternalStorageMetrics,
+            workflow_completion::WorkflowActivationCompletion,
         },
         temporal::api::{
-            common::v1::{Header, Payload, RetryPolicy},
+            common::v1::{ActivityType, Header, Payload, Payloads, RetryPolicy},
             enums::v1::WorkflowTaskFailedCause,
             failure::v1::failure::FailureInfo,
-            history::v1::history_event::Attributes,
+            history::v1::{WorkflowExecutionStartedEventAttributes, history_event::Attributes},
+            nexus::v1::PropagatedSerializationContext,
+            workflowservice::v1::PollActivityTaskQueueResponse,
         },
+        utilities::pack_any,
     },
 };
 use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::{
-    ActivityOptions, ChildWorkflowOptions, ContinueAsNewOptions, LocalActivityOptions, Runtime,
-    SyncWorkflowContext, WorkerOptions, WorkflowContext, WorkflowContextView, WorkflowResult,
+    ActivityOptions, ChildWorkflowOptions, ContinueAsNewOptions, EventGroup, LocalActivityOptions,
+    Runtime, SyncWorkflowContext, WorkerOptions, WorkflowContext, WorkflowContextView,
+    WorkflowResult,
     activities::{ActivityContext, ActivityError},
     interceptors::WorkerInterceptor,
+    nexus::{
+        NexusOperationOptions, NexusServiceClientOptions, NexusServiceHandler,
+        TemporalOperationResult,
+    },
     workflow_interceptors::{
         CancellableWorkflowOutboundFuture, ContinueAsNewInput, ContinueAsNewResult,
         ScheduleActivityInput, ScheduleActivityResult, ScheduleLocalActivityInput,
@@ -62,7 +72,14 @@ use temporalio_sdk::{
         WorkflowInterceptorConstructor, WorkflowInterceptorContext, WorkflowNext,
     },
 };
-use temporalio_sdk_core::CoreRuntime;
+use temporalio_sdk_core::{
+    CoreRuntime,
+    replay::{DEFAULT_WORKFLOW_TYPE, TestHistoryBuilder, default_wes_attribs},
+    test_help::{
+        MockPollCfg, PollWFTRespExt, ResponseType, build_mock_pollers, hist_to_poll_resp,
+        mock_worker,
+    },
+};
 use tokio::sync::mpsc;
 
 const REFERENCE_MESSAGE_TYPE: &[u8] = b"temporal.api.sdk.v1.ExternalStorageReference";
@@ -2053,6 +2070,273 @@ async fn drivers_are_told_which_standalone_activity_a_payload_is_stored_for() {
     assert_same_targets(
         driver.targets.lock().unwrap().clone(),
         vec![activity(None), activity(Some(&run_id))],
+    );
+}
+
+#[service(name = "storage-target-service")]
+trait StorageTargetService {
+    #[operation(name = "echo")]
+    fn echo(input: String) -> String;
+}
+
+fn echo_service() -> NexusServiceHandler<StorageTargetService> {
+    NexusServiceHandler::new(StorageTargetService)
+        .operation(StorageTargetService::echo, |_, _, input| async move {
+            Ok(TemporalOperationResult::Sync(input))
+        })
+        .unwrap()
+}
+
+fn echo_operation_target(endpoint: &str) -> Option<StorageDriverTargetInfo> {
+    Some(StorageDriverTargetInfo::Nexus(
+        StorageDriverNexusInfo::builder()
+            .endpoint(endpoint.to_owned())
+            .service("storage-target-service".to_owned())
+            .operation("echo".to_owned())
+            .build(),
+    ))
+}
+
+#[workflow]
+struct NexusTargetsWorkflow {
+    endpoint: String,
+}
+
+#[workflow_methods]
+impl NexusTargetsWorkflow {
+    #[init]
+    fn new(_ctx: &WorkflowContextView, endpoint: String) -> Self {
+        Self { endpoint }
+    }
+
+    #[run]
+    async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<usize> {
+        let client = ctx.nexus_client(
+            StorageTargetService,
+            NexusServiceClientOptions::new(ctx.state(|wf| wf.endpoint.clone())).build(),
+        );
+        let output = client
+            .execute(
+                StorageTargetService::echo,
+                "n".repeat(10_000),
+                NexusOperationOptions::builder()
+                    .schedule_to_close_timeout(Duration::from_secs(30))
+                    .event_groups(vec![EventGroup::new("group").with_label("g".repeat(2_000))])
+                    .build(),
+            )
+            .await?;
+        Ok(output.len())
+    }
+}
+
+#[temporalio_macros::cloud_test_exclusion(
+    crate::CloudTestExclusionReason::RequiresCloudProvisioning,
+    "Creates a Nexus endpoint through the Operator Service, unavailable to isolated Cloud namespace credentials."
+)]
+#[tokio::test]
+async fn drivers_are_told_which_nexus_operation_a_workflow_payload_is_stored_for() {
+    let driver = Arc::new(InMemoryDriver::default());
+    let client = client_with_storage(driver.clone()).await;
+    let task_queue = format!("nexus_store_targets_{}", rand_6_chars());
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+    let worker_options = WorkerOptions::new(task_queue.clone())
+        .register_workflow::<NexusTargetsWorkflow>()
+        .unwrap()
+        .register_nexus_service(echo_service())
+        .unwrap()
+        .build();
+    let endpoint = mk_nexus_endpoint_for_client(&client, &task_queue).await;
+    let worker = temporalio_sdk::Worker::new(&runtime, client.clone(), worker_options).unwrap();
+
+    let mut run_id = String::new();
+    worker
+        .run_until(async {
+            let handle = client
+                .start_workflow(
+                    NexusTargetsWorkflow::run,
+                    endpoint.clone(),
+                    WorkflowStartOptions::new(task_queue.clone(), task_queue.clone()).build(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(handle.get_result(Default::default()).await.unwrap(), 10_000);
+            run_id = handle.run_id().unwrap().to_owned();
+        })
+        .await
+        .unwrap();
+
+    assert_same_targets(
+        driver.targets.lock().unwrap().clone(),
+        vec![
+            // The handler reads the operation's input, and the caller its output.
+            echo_operation_target(&endpoint),
+            echo_operation_target(&endpoint),
+            // The Event Group label is written to the workflow's own history.
+            Some(StorageDriverTargetInfo::Workflow(
+                StorageDriverWorkflowInfo::builder()
+                    .namespace(integ_namespace())
+                    .id(task_queue.clone())
+                    .run_id(run_id)
+                    .workflow_type(NexusTargetsWorkflow::name().to_owned())
+                    .build(),
+            )),
+        ],
+    );
+}
+
+#[temporalio_macros::cloud_test_exclusion(
+    crate::CloudTestExclusionReason::RequiresCloudProvisioning,
+    "Creates a Nexus endpoint through the Operator Service, unavailable to isolated Cloud namespace credentials."
+)]
+#[tokio::test]
+async fn drivers_are_told_which_nexus_operation_a_client_payload_is_stored_for() {
+    let driver = Arc::new(InMemoryDriver::default());
+    let client = client_with_storage(driver.clone()).await;
+    let task_queue = format!("standalone_nexus_store_targets_{}", rand_6_chars());
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+    let worker_options = WorkerOptions::new(task_queue.clone())
+        .register_nexus_service(echo_service())
+        .unwrap()
+        .build();
+    let endpoint = mk_nexus_endpoint_for_client(&client, &task_queue).await;
+    let worker = temporalio_sdk::Worker::new(&runtime, client.clone(), worker_options).unwrap();
+
+    let input = "c".repeat(10_000);
+    worker
+        .run_until(async {
+            let handle = client
+                .nexus_client(StorageTargetService, endpoint.clone())
+                .start(
+                    StorageTargetService::echo,
+                    input.clone(),
+                    NexusOperationStartOptions::new(format!("{task_queue}/operation"))
+                        .schedule_to_close_timeout(Duration::from_secs(30))
+                        .static_summary("s".repeat(2_000))
+                        .build(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(handle.result().await.unwrap(), input);
+        })
+        .await
+        .unwrap();
+
+    // The summary is kept on the operation, beside its input and output.
+    assert_same_targets(
+        driver.targets.lock().unwrap().clone(),
+        vec![
+            echo_operation_target(&endpoint),
+            echo_operation_target(&endpoint),
+            echo_operation_target(&endpoint),
+        ],
+    );
+}
+
+#[workflow]
+#[derive(Default)]
+struct NexusStartedWorkflow {
+    updated: bool,
+}
+
+#[workflow_methods(factory_only)]
+impl NexusStartedWorkflow {
+    #[run(name = DEFAULT_WORKFLOW_TYPE)]
+    async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<String> {
+        ctx.wait_condition(|s| s.updated).await?;
+        Ok("r".repeat(10_000))
+    }
+
+    #[update(name = "update_fn")]
+    fn update_fn(&mut self, _ctx: &mut SyncWorkflowContext<Self>) -> String {
+        self.updated = true;
+        "u".repeat(10_000)
+    }
+}
+
+#[temporalio_macros::cloud_test_exclusion(crate::CloudTestExclusionReason::DoesNotUseServer)]
+#[tokio::test]
+async fn results_returned_to_a_nexus_caller_are_stored_for_the_operation() {
+    let caller = |operation: &str| PropagatedSerializationContext {
+        endpoint: "caller-endpoint".to_owned(),
+        service: "caller-service".to_owned(),
+        operation: operation.to_owned(),
+    };
+    let mut history = TestHistoryBuilder::default();
+    history.add(WorkflowExecutionStartedEventAttributes {
+        propagated_nexus_serialization_context: Some(caller("start-workflow")),
+        ..default_wes_attribs()
+    });
+    history.add_workflow_task_scheduled_and_started();
+    let mut task = hist_to_poll_resp(&history, "fake_wf_id", ResponseType::AllHistory).resp;
+    let mut request = task.add_update_request("update", task.started_event_id - 1);
+    request.propagated_nexus_serialization_context = Some(caller("update-workflow"));
+    task.messages.last_mut().unwrap().body = Some(
+        pack_any(
+            "type.googleapis.com/temporal.api.update.v1.Request".to_owned(),
+            &request,
+        )
+        .unwrap(),
+    );
+    let mut mock_cfg = MockPollCfg::from_resps(history, [ResponseType::Raw(task)]);
+    mock_cfg.using_rust_sdk = true;
+    mock_cfg.activity_responses = Some(vec![
+        PollActivityTaskQueueResponse {
+            task_token: vec![1],
+            activity_id: "activity".to_owned(),
+            activity_type: Some(ActivityType {
+                name: LargePayloadActivities::echo.name().to_owned(),
+            }),
+            input: Some(Payloads {
+                payloads: vec!["a".repeat(10_000).as_json_payload().unwrap()],
+            }),
+            propagated_nexus_serialization_context: Some(caller("start-activity")),
+            ..Default::default()
+        }
+        .into(),
+    ]);
+    mock_cfg
+        .mock_client
+        .expect_complete_activity_task()
+        .times(1)
+        .returning(|_, _| Ok(Default::default()));
+    let core = mock_worker(build_mock_pollers(mock_cfg));
+    let driver = Arc::new(InMemoryDriver::default());
+    let storage = ExternalStorage::new(driver.clone())
+        .unwrap()
+        .with_payload_size_threshold(1024);
+    let client_options = ClientOptions::new(core.get_config().namespace.clone())
+        .data_converter(DataConverter::default().with_external_storage(storage))
+        .build();
+    let mut worker_options = WorkerOptions::new(core.get_config().task_queue.clone()).build();
+    worker_options
+        .register_workflow_with_factory(NexusStartedWorkflow::default)
+        .unwrap()
+        .register_activities(LargePayloadActivities);
+    let mut worker = temporalio_sdk::Worker::new_from_core_options(
+        Arc::new(core),
+        client_options,
+        worker_options,
+    )
+    .unwrap();
+
+    worker.run().await.unwrap();
+
+    let operation = |operation: &str| {
+        Some(StorageDriverTargetInfo::Nexus(
+            StorageDriverNexusInfo::builder()
+                .endpoint("caller-endpoint".to_owned())
+                .service("caller-service".to_owned())
+                .operation(operation.to_owned())
+                .build(),
+        ))
+    };
+    assert_same_targets(
+        driver.targets.lock().unwrap().clone(),
+        vec![
+            operation("update-workflow"),
+            operation("start-workflow"),
+            operation("start-activity"),
+        ],
     );
 }
 
