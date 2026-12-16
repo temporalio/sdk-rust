@@ -59,6 +59,9 @@ relevant information.
   preventing stale fetch errors from evicting the cached workflow.
 * Fetch additional history after replaying a Workflow Task with no activation jobs without delaying
   delivery of ready activations for other runs on the worker.
+* Core can now replay histories in which a Child Workflow with `WAIT_CANCELLATION_REQUESTED`
+  resolved as canceled when the server acknowledged the cancellation request. Workflows adopt this
+  behavior starting with Core 0.14.
 
 ## [0.13.0] - 2026-12-07
 
@@ -118,11 +121,6 @@ relevant information.
   behavior instead of the worker's default. Previously, a Pinned Workflow on a worker defaulting to
   Auto-Upgrade could be moved to a new Worker Deployment Version and fail with a nondeterminism
   error.
-* A Child Workflow with `WAIT_CANCELLATION_REQUESTED` now resolves as canceled when the server
-  acknowledges the cancellation request. Existing histories retain their recorded replay behavior.
-* Core can now replay histories in which a Child Workflow with `WAIT_CANCELLATION_REQUESTED`
-  resolved as canceled when the server acknowledged the cancellation request. New workflows keep
-  the existing behavior until a later release turns it on.
 
 ## [0.12.0] - 2026-11-23
 
