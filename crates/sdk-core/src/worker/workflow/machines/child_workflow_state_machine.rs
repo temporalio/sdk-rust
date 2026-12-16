@@ -1,13 +1,13 @@
 use super::{
     EventInfo, MachineError, NewMachineWithCommand, OnEventWrapper, StateMachine, TransitionResult,
-    WFMachinesAdapter, WFMachinesError, fsm, process_machine_commands,
-    workflow_machines::MachineResponse,
+    WFMachinesAdapter, WFMachinesError, fsm, workflow_machines::MachineResponse,
 };
 use crate::{
     abstractions::dbg_panic,
     internal_flags::CoreInternalFlags,
     worker::workflow::{
-        CommandAnnotations, InternalFlagsRef, fatal, machines::HistEventData, nondeterminism,
+        CommandAnnotations, InternalFlagsRef, ProtoCommandExt, fatal, machines::HistEventData,
+        nondeterminism,
     },
 };
 use itertools::Itertools;
@@ -30,7 +30,7 @@ use temporalio_common::protos::{
     },
     temporal::api::{
         command::v1::{
-            RequestCancelExternalWorkflowExecutionCommandAttributes,
+            Command as ProtoCommand, RequestCancelExternalWorkflowExecutionCommandAttributes,
             start_child_workflow_cmd_to_api,
         },
         common::v1::{Payload, Payloads, WorkflowExecution, WorkflowType},
@@ -67,8 +67,13 @@ fsm! {
     // while the child start is still in flight.
     StartEventRecorded --(Cancel(String), shared on_cancelled) --> StartEventRecorded;
     StartEventRecorded --(Cancel(String), shared on_cancelled) --> Cancelled;
-    StartEventRecorded --(CancelRequestAcknowledged, shared on_cancel_request_acknowledged) --> Cancelled;
     StartEventRecorded --(CommandRequestCancelExternalWorkflowExecution) --> StartEventRecorded;
+    StartEventRecorded --(RequestCancelExternalWorkflowExecutionInitiated) --> StartEventRecorded;
+    StartEventRecorded --(ExternalWorkflowExecutionCancelRequested,
+        shared on_external_workflow_execution_cancel_requested) --> StartEventRecorded;
+    StartEventRecorded --(ExternalWorkflowExecutionCancelRequested,
+        shared on_external_workflow_execution_cancel_requested) --> Cancelled;
+    StartEventRecorded --(RequestCancelExternalWorkflowExecutionFailed) --> StartEventRecorded;
 
     Started --(ChildWorkflowExecutionCompleted(Option<Payloads>),
         on_child_workflow_execution_completed) --> Completed;
@@ -86,16 +91,29 @@ fsm! {
     Started --(Cancel(String), shared on_cancelled) --> Started;
     // Abandon & try cancel modes may immediately move to cancelled
     Started --(Cancel(String), shared on_cancelled) --> Cancelled;
-    Started --(CancelRequestAcknowledged, on_cancel_request_acknowledged) --> Cancelled;
     Started --(CommandRequestCancelExternalWorkflowExecution) --> Started;
+    Started --(RequestCancelExternalWorkflowExecutionInitiated) --> Started;
+    Started --(ExternalWorkflowExecutionCancelRequested,
+        shared on_external_workflow_execution_cancel_requested) --> Started;
+    Started --(ExternalWorkflowExecutionCancelRequested,
+        shared on_external_workflow_execution_cancel_requested) --> Cancelled;
+    Started --(RequestCancelExternalWorkflowExecutionFailed) --> Started;
 
-    // The child can resolve while the server is delivering the cancellation request.
-    Cancelled --(CancelRequestAcknowledged) --> Cancelled;
-    Failed --(CancelRequestAcknowledged) --> Failed;
-    StartFailed --(CancelRequestAcknowledged) --> StartFailed;
-    TimedOut --(CancelRequestAcknowledged) --> TimedOut;
-    Completed --(CancelRequestAcknowledged) --> Completed;
-    Terminated --(CancelRequestAcknowledged) --> Terminated;
+    // The child can resolve while the server is delivering the cancellation request, and
+    // lang is never told whether delivery failed.
+    Cancelled --(RequestCancelExternalWorkflowExecutionInitiated) --> Cancelled;
+    Cancelled --(ExternalWorkflowExecutionCancelRequested) --> Cancelled;
+    Cancelled --(RequestCancelExternalWorkflowExecutionFailed) --> Cancelled;
+    Failed --(ExternalWorkflowExecutionCancelRequested) --> Failed;
+    Failed --(RequestCancelExternalWorkflowExecutionFailed) --> Failed;
+    StartFailed --(ExternalWorkflowExecutionCancelRequested) --> StartFailed;
+    StartFailed --(RequestCancelExternalWorkflowExecutionFailed) --> StartFailed;
+    TimedOut --(ExternalWorkflowExecutionCancelRequested) --> TimedOut;
+    TimedOut --(RequestCancelExternalWorkflowExecutionFailed) --> TimedOut;
+    Completed --(ExternalWorkflowExecutionCancelRequested) --> Completed;
+    Completed --(RequestCancelExternalWorkflowExecutionFailed) --> Completed;
+    Terminated --(ExternalWorkflowExecutionCancelRequested) --> Terminated;
+    Terminated --(RequestCancelExternalWorkflowExecutionFailed) --> Terminated;
 
     // Ignore any spurious cancellations after resolution
     Cancelled --(Cancel(String)) --> Cancelled;
@@ -306,13 +324,20 @@ impl StartCommandCreated {
 pub(super) struct StartEventRecorded {}
 
 impl StartEventRecorded {
-    pub(super) fn on_cancel_request_acknowledged(
+    pub(super) fn on_external_workflow_execution_cancel_requested(
         self,
         state: &mut SharedState,
-    ) -> ChildWorkflowMachineTransition<Cancelled> {
-        TransitionResult::commands([ChildWorkflowCommand::StartCancel(
-            state.cancellation_failure(),
-        )])
+    ) -> ChildWorkflowMachineTransition<StartEventRecordedOrCancelled> {
+        if state.resolve_on_cancel_request {
+            TransitionResult::ok(
+                [ChildWorkflowCommand::StartCancel(
+                    state.cancellation_failure(),
+                )],
+                StartEventRecordedOrCancelled::Cancelled(Default::default()),
+            )
+        } else {
+            TransitionResult::ok([], StartEventRecordedOrCancelled::StartEventRecorded(self))
+        }
     }
 
     pub(super) fn on_child_workflow_execution_started(
@@ -360,10 +385,18 @@ pub(super) struct StartFailed {}
 pub(super) struct Started {}
 
 impl Started {
-    pub(super) fn on_cancel_request_acknowledged(
+    pub(super) fn on_external_workflow_execution_cancel_requested(
         self,
-    ) -> ChildWorkflowMachineTransition<Cancelled> {
-        TransitionResult::commands([ChildWorkflowCommand::Cancel])
+        state: &mut SharedState,
+    ) -> ChildWorkflowMachineTransition<StartedOrCancelled> {
+        if state.resolve_on_cancel_request {
+            TransitionResult::ok(
+                [ChildWorkflowCommand::Cancel],
+                StartedOrCancelled::Cancelled(Default::default()),
+            )
+        } else {
+            TransitionResult::ok([], StartedOrCancelled::Started(self))
+        }
     }
 
     fn on_child_workflow_execution_completed(
@@ -478,6 +511,9 @@ pub(super) struct SharedState {
     workflow_type: String,
     cancelled_before_sent: bool,
     cancel_type: ChildWorkflowCancellationType,
+    // Fixed when the cancel command is issued so a worker upgrade before the acknowledgment
+    // cannot change replay.
+    resolve_on_cancel_request: bool,
     internal_flags: InternalFlagsRef,
     annotations: CommandAnnotations,
 }
@@ -528,6 +564,7 @@ impl ChildWorkflowMachine {
                 initiated_event_id: 0,
                 started_event_id: 0,
                 cancelled_before_sent: false,
+                resolve_on_cancel_request: false,
                 annotations,
             },
         );
@@ -550,26 +587,26 @@ impl ChildWorkflowMachine {
         }
     }
 
-    pub(super) fn waits_for_cancel_request(&self) -> bool {
-        self.shared_state.cancel_type == ChildWorkflowCancellationType::WaitCancellationRequested
-    }
-
-    pub(super) fn cancel_request_acknowledged(
-        &mut self,
-    ) -> Result<Vec<MachineResponse>, WFMachinesError> {
-        let commands = OnEventWrapper::on_event_mut(
-            self,
-            ChildWorkflowMachineEvents::CancelRequestAcknowledged,
-        )?;
-        process_machine_commands(self, commands, None)
-    }
-
     pub(super) fn cancel(
         &mut self,
         reason: String,
         annotations: CommandAnnotations,
+        replaying: bool,
     ) -> Result<Vec<MachineResponse>, MachineError<WFMachinesError>> {
         self.shared_state.annotations.override_with(annotations);
+        if self.shared_state.cancel_type == ChildWorkflowCancellationType::WaitCancellationRequested
+            && matches!(
+                self.state(),
+                ChildWorkflowMachineState::StartEventRecorded(_)
+                    | ChildWorkflowMachineState::Started(_)
+            )
+        {
+            self.shared_state.resolve_on_cancel_request = self
+                .shared_state
+                .internal_flags
+                .borrow_mut()
+                .try_use(CoreInternalFlags::ChildWorkflowCancelOnRequest, !replaying);
+        }
         let event = ChildWorkflowMachineEvents::Cancel(reason);
         let vec = OnEventWrapper::on_event_mut(self, event)?;
         let res = vec
@@ -698,6 +735,15 @@ impl TryFrom<HistEventData> for ChildWorkflowMachineEvents {
                 Self::ChildWorkflowExecutionTerminated
             }
             Ok(EventType::ChildWorkflowExecutionCanceled) => Self::ChildWorkflowExecutionCancelled,
+            Ok(EventType::RequestCancelExternalWorkflowExecutionInitiated) => {
+                Self::RequestCancelExternalWorkflowExecutionInitiated
+            }
+            Ok(EventType::ExternalWorkflowExecutionCancelRequested) => {
+                Self::ExternalWorkflowExecutionCancelRequested
+            }
+            Ok(EventType::RequestCancelExternalWorkflowExecutionFailed) => {
+                Self::RequestCancelExternalWorkflowExecutionFailed
+            }
             _ => {
                 return Err(nondeterminism!(
                     "Child workflow machine does not handle this event: {e:?}"
@@ -800,8 +846,8 @@ impl WFMachinesAdapter for ChildWorkflowMachine {
                 let mut resps = vec![];
                 if self.shared_state.cancel_type != ChildWorkflowCancellationType::Abandon {
                     #[allow(deprecated)]
-                    resps.push(MachineResponse::NewCoreOriginatedCommand {
-                        attrs: RequestCancelExternalWorkflowExecutionCommandAttributes {
+                    resps.push(MachineResponse::IssueNewCommand(ProtoCommand::new(
+                        RequestCancelExternalWorkflowExecutionCommandAttributes {
                             namespace: self.shared_state.namespace.clone(),
                             workflow_id: self.shared_state.workflow_id.clone(),
                             child_workflow_only: true,
@@ -809,8 +855,8 @@ impl WFMachinesAdapter for ChildWorkflowMachine {
                             ..Default::default()
                         }
                         .into(),
-                        annotations: self.shared_state.annotations.clone(),
-                    })
+                        self.shared_state.annotations.clone(),
+                    )))
                 }
                 if self.shared_state.resolves_immediately_on_cancel() {
                     resps.push(self.resolve_cancelled_msg().into())
@@ -995,6 +1041,7 @@ mod test {
                 run_id: String::new(),
                 workflow_type: "child-type".into(),
                 cancelled_before_sent: false,
+                resolve_on_cancel_request: false,
                 cancel_type: ChildWorkflowCancellationType::WaitCancellationCompleted,
                 internal_flags: Rc::new(RefCell::new(InternalFlags::default())),
                 annotations: Default::default(),
@@ -1057,19 +1104,21 @@ mod test {
                 run_id: "first-run-id".into(),
                 workflow_type: "child-type".into(),
                 cancelled_before_sent: false,
+                resolve_on_cancel_request: false,
                 cancel_type: ChildWorkflowCancellationType::WaitCancellationCompleted,
                 internal_flags: Rc::new(RefCell::new(InternalFlags::default())),
                 annotations: Default::default(),
             },
         );
         let responses = machine
-            .cancel("cancel reason".to_string(), Default::default())
+            .cancel("cancel reason".to_string(), Default::default(), false)
             .unwrap();
-        let [MachineResponse::NewCoreOriginatedCommand { attrs, .. }] = responses.as_slice() else {
+        let [MachineResponse::IssueNewCommand(cmd)] = responses.as_slice() else {
             panic!("Expected a single cancel command");
         };
-        let command::Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(attrs) =
-            attrs
+        let Some(command::Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(
+            attrs,
+        )) = &cmd.attributes
         else {
             panic!("Expected request cancel external command");
         };
@@ -1101,13 +1150,14 @@ mod test {
                     run_id: "".to_string(),
                     workflow_type: "".to_string(),
                     cancelled_before_sent: false,
+                    resolve_on_cancel_request: false,
                     cancel_type: Default::default(),
                     internal_flags: Rc::new(RefCell::new(InternalFlags::default())),
                     annotations: Default::default(),
                 },
             );
             let cmds = s
-                .cancel("cancel reason".to_string(), Default::default())
+                .cancel("cancel reason".to_string(), Default::default(), false)
                 .unwrap();
             assert_eq!(cmds.len(), 0);
             assert_eq!(discriminant(&state), discriminant(s.state()));
@@ -1129,6 +1179,7 @@ mod test {
             run_id: "".to_string(),
             workflow_type: "".to_string(),
             cancelled_before_sent: false,
+            resolve_on_cancel_request: false,
             cancel_type,
             internal_flags: Rc::new(RefCell::new(InternalFlags::default())),
             annotations: Default::default(),
@@ -1204,13 +1255,14 @@ mod test {
                 run_id: "".to_string(),
                 workflow_type: "child".to_string(),
                 cancelled_before_sent: false,
+                resolve_on_cancel_request: false,
                 cancel_type,
                 internal_flags: Rc::new(RefCell::new(InternalFlags::default())),
                 annotations: Default::default(),
             },
         );
         let cmds = s
-            .cancel("parent cancelled".to_string(), Default::default())
+            .cancel("parent cancelled".to_string(), Default::default(), false)
             .expect("Cancel in StartEventRecorded should not fail");
         assert!(
             !cmds.is_empty(),
