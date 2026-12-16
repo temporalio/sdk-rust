@@ -261,7 +261,7 @@ interface stream-service {
     constructor(stream-ref: stream-ref, created: option<bool>);
 
     // The Workflow `append` has no `producer`, because the request field has a Workflow source.
-    // An append doesn't wait for the Store, so nothing would switch tasks in an `await`.
+    // `append` is sync because it doesn't wait for the Store.
     /// @nexus.doc
     ///   "Append values, which the Store writes later. A refusal fails the next flush."
     /// @nexus.operation "append-records"
@@ -286,16 +286,24 @@ interface stream-service {
     /// @nexus.doc
     ///   "Read one page of Records. The poll iterator keeps reading after a page with no Record."
     /// @nexus.operation "read-records"
+    /// @nexus.impl targets="workflow" python="workflow_read_records"
+    ///   returns="read-records-response"
+    /// @nexus.impl targets="client" python="client_read_records"
+    ///   returns="read-records-response"
     read: func(
       after-offset: option<list<u8>>,
       max-records: option<s32>,
       wait: option<duration>,
       max-bytes: option<s64>,
-    ) -> read-records-response;
+    );
 
     /// @nexus.doc "Return the newest offset of the Stream."
     /// @nexus.operation "describe-stream"
-    describe: func() -> describe-stream-response;
+    /// @nexus.impl targets="workflow" python="workflow_describe_stream"
+    ///   returns="describe-stream-response"
+    /// @nexus.impl targets="client" python="client_describe_stream"
+    ///   returns="describe-stream-response"
+    describe: func();
   }
 
   /// @nexus.proto "temporal.api.sdk.v1.CreateStreamResponse"
@@ -303,6 +311,8 @@ interface stream-service {
 
   // The Workflow API has no other way to create a Stream, so this function stays public.
   /// @nexus.operation name="CreateStream"
+  /// @nexus.impl targets="workflow" python="workflow_create_stream"
+  /// @nexus.impl targets="client" python="client_create_stream"
   create-stream: func(request: create-stream-request) -> create-stream-result;
 
   /// @nexus.doc "Append one batch. For Workflow code, Core makes the call."
