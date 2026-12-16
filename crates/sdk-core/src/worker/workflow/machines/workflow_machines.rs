@@ -1709,13 +1709,15 @@ impl WorkflowMachines {
                     );
                 }
                 WFCommandVariant::CancelChild(attrs) => {
+                    let replaying = self.replaying;
                     cancel_machine!(
                         self,
                         CommandID::ChildWorkflowStart(attrs.child_workflow_seq),
                         ChildWorkflowMachine,
                         cancel,
                         attrs.reason,
-                        annotations
+                        annotations,
+                        replaying
                     );
                 }
                 WFCommandVariant::RequestCancelExternalWorkflow(attrs) => {

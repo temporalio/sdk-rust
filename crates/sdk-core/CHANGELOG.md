@@ -59,6 +59,9 @@ relevant information.
   preventing stale fetch errors from evicting the cached workflow.
 * Fetch additional history after replaying a Workflow Task with no activation jobs without delaying
   delivery of ready activations for other runs on the worker.
+* Core can now replay histories in which a Child Workflow with `WAIT_CANCELLATION_REQUESTED`
+  resolved as canceled when the server acknowledged the cancellation request. Workflows adopt this
+  behavior starting with Core 0.15.
 
 ## [0.13.0] - 2026-12-07
 
