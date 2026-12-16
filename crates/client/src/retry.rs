@@ -415,20 +415,25 @@ mod tests {
     use crate::{
         Client, ClientOptions, Connection, ConnectionOptions,
         callback_based::{CallbackBasedGrpcService, GrpcSuccessResponse},
+        grpc::WorkflowService,
     };
     use assert_matches::assert_matches;
     use bytes::Bytes;
     use http_body_util::Empty;
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use prost::Message;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+    use std::{
+        future::poll_fn,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
     };
     use temporalio_common::protos::temporal::api::workflowservice::v1::{
-        CountWorkflowExecutionsResponse, PollActivityTaskQueueRequest, PollNexusTaskQueueRequest,
-        PollWorkflowTaskQueueRequest,
+        CountWorkflowExecutionsResponse, GetSystemInfoRequest, PollActivityTaskQueueRequest,
+        PollNexusTaskQueueRequest, PollWorkflowTaskQueueRequest,
     };
+    use tokio::net::TcpListener;
     use tonic::{IntoRequest, Status};
     use url::Url;
 
@@ -826,5 +831,92 @@ mod tests {
         assert_matches!(result, RetryPolicy::WaitRetry(_));
         let result = err_handler.handle(3, Status::unavailable("retryable"));
         assert_matches!(result, RetryPolicy::ForwardError(_));
+    }
+
+    #[derive(Clone, Copy)]
+    enum ServerFailure {
+        ResetWithCancel,
+        GoAwayAndClose,
+        Disconnect,
+    }
+
+    /// The server has the whole request in each case, so a call that asked for no retries must not
+    /// send it again. Fails if a tonic or hyper update starts reporting any of these failures the
+    /// way it reports a request it never sent.
+    #[rstest::rstest]
+    #[case::reset_with_cancel(ServerFailure::ResetWithCancel)]
+    #[case::go_away_and_close(ServerFailure::GoAwayAndClose)]
+    #[case::disconnect(ServerFailure::Disconnect)]
+    #[tokio::test]
+    async fn received_request_not_sent_again_when_retries_disabled(#[case] failure: ServerFailure) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let received = Arc::new(Mutex::new(Vec::new()));
+            let server_received = received.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let received = server_received.clone();
+                    tokio::spawn(async move {
+                        let mut conn = h2::server::handshake(socket).await.unwrap();
+                        while let Some(Ok((request, mut respond))) = conn.accept().await {
+                            let mut body = request.into_body();
+                            let headers_ended_stream = body.is_end_stream();
+                            let body_complete = tokio::select! {
+                                result = async {
+                                    while let Some(chunk) = body.data().await {
+                                        chunk?;
+                                    }
+                                    Ok::<_, h2::Error>(())
+                                } => result.is_ok(),
+                                _ = poll_fn(|cx| conn.poll_closed(cx)) => false,
+                            };
+                            if !body_complete {
+                                return;
+                            }
+                            received.lock().unwrap().push(headers_ended_stream);
+                            match failure {
+                                ServerFailure::ResetWithCancel => {
+                                    respond.send_reset(h2::Reason::CANCEL);
+                                }
+                                ServerFailure::GoAwayAndClose => {
+                                    conn.abrupt_shutdown(h2::Reason::NO_ERROR);
+                                    let _ = poll_fn(|cx| conn.poll_closed(cx)).await;
+                                    return;
+                                }
+                                ServerFailure::Disconnect => return,
+                            }
+                        }
+                    });
+                }
+            });
+            let mut connection = Connection::connect(
+                ConnectionOptions::new(Url::parse(&format!("http://{addr}")).unwrap())
+                    .retry_options(RetryOptions::no_retries())
+                    .skip_get_system_info(true)
+                    .dns_load_balancing(None)
+                    .build(),
+            )
+            .await
+            .unwrap();
+
+            let status = connection
+                .get_system_info(GetSystemInfoRequest::default().into_request())
+                .await
+                .unwrap_err();
+
+            if matches!(failure, ServerFailure::ResetWithCancel) {
+                // Unless this looks like an unsent request's status, the case proves nothing.
+                assert_eq!(status.code(), Code::Cancelled, "{status:?}");
+            }
+            let received = received.lock().unwrap();
+            assert_eq!(received.len(), 1, "{status:?}");
+            // The unsent-request check relies on a server being unable to run a request from its
+            // headers alone.
+            assert!(!received[0], "the request's headers ended the stream");
+        })
+        .await
+        .unwrap();
     }
 }
