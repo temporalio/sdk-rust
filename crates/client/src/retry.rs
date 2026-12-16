@@ -24,6 +24,9 @@ const RETRYABLE_ERROR_CODES: [Code; 7] = [
     Code::Unavailable,
 ];
 const LONG_POLL_FATAL_GRACE: Duration = Duration::from_secs(60);
+/// Bounds the retries of requests the transport cancelled before sending them, in case a
+/// connection keeps cancelling requests instead of closing.
+const MAX_UNSENT_REQUEST_RETRIES: usize = 3;
 
 /// Configuration for retrying requests to the server
 #[derive(Clone, Debug, PartialEq, bon::Builder)]
@@ -202,6 +205,7 @@ pub(crate) struct TonicErrorHandler {
     max_interval: Duration,
     first_fatal_error_at: Option<tokio::time::Instant>,
     max_retries: usize,
+    unsent_request_retries: usize,
     call_type: CallType,
     call_name: &'static str,
     retry_short_circuit: Option<NoRetryOnMatching>,
@@ -213,6 +217,7 @@ impl TonicErrorHandler {
             call_type: call_info.call_type,
             call_name: call_info.call_name,
             max_retries: call_info.retry_cfg.max_retries,
+            unsent_request_retries: 0,
             max_interval: call_info.retry_cfg.max_interval,
             backoff: call_info.retry_cfg.jittered_backoff(),
             throttle_backoff: throttle_cfg.jittered_backoff(),
@@ -274,6 +279,21 @@ impl ErrorHandler<tonic::Status> for TonicErrorHandler {
         current_attempt: usize,
         mut e: tonic::Status,
     ) -> RetryPolicy<tonic::Status> {
+        // A request the transport cancelled before sending it, such as one given to a connection
+        // that the server is closing with GOAWAY, never reached the server. So, like gRPC's
+        // transparent retry, send it again even when the call's policy allows no retries, and do
+        // not count it against that policy. The next attempt uses a new connection, so there is
+        // no reason to wait.
+        if e.code() == Code::Cancelled
+            && self.unsent_request_retries < MAX_UNSENT_REQUEST_RETRIES
+            && is_unsent_request(&e)
+        {
+            self.unsent_request_retries += 1;
+            debug!(error=?e, "gRPC call {} was not sent, sending it again", self.call_name);
+            return RetryPolicy::Repeat;
+        }
+        let current_attempt = current_attempt - self.unsent_request_retries;
+
         // 0 max retries means unlimited retries
         if self.max_retries > 0 && current_attempt >= self.max_retries {
             return RetryPolicy::ForwardError(e);
@@ -373,6 +393,20 @@ fn is_transport_cancelled(status: &tonic::Status) -> bool {
         .is_some()
 }
 
+/// Returns true if hyper cancelled the request before writing any of it. A transport-sourced
+/// `Code::Cancelled` alone is not enough, because tonic also maps an `RST_STREAM(CANCEL)` from the
+/// server to it, and the server may have processed that request.
+fn is_unsent_request(status: &tonic::Status) -> bool {
+    let mut source = status.source();
+    while let Some(err) = source {
+        if let Some(hyper_err) = err.downcast_ref::<hyper::Error>() {
+            return hyper_err.is_canceled();
+        }
+        source = err.source();
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,6 +415,9 @@ mod tests {
         callback_based::{CallbackBasedGrpcService, GrpcSuccessResponse},
     };
     use assert_matches::assert_matches;
+    use bytes::Bytes;
+    use http_body_util::Empty;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
     use prost::Message;
     use std::sync::{
         Arc,
@@ -724,5 +761,68 @@ mod tests {
                 "Transport error should be retried on attempt {i}"
             );
         }
+    }
+
+    /// The error hyper gives a request sent to a connection that stopped taking requests, as
+    /// happens after the server sends GOAWAY.
+    async fn unsent_request_status() -> Status {
+        let (io, _peer) = tokio::io::duplex(1024);
+        let (mut send_request, connection) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(io))
+                .await
+                .unwrap();
+        drop(connection);
+        let err = send_request
+            .send_request(http::Request::new(Empty::<Bytes>::new()))
+            .await
+            .unwrap_err();
+        assert!(err.is_canceled());
+        Status::from_error(Box::new(err))
+    }
+
+    #[tokio::test]
+    async fn unsent_request_retried_when_retries_disabled() {
+        let mut err_handler = TonicErrorHandler::new(
+            CallInfo {
+                call_type: CallType::Normal,
+                call_name: "get_system_info",
+                retry_cfg: RetryOptions::no_retries(),
+                retry_short_circuit: None,
+            },
+            TEST_RETRY_CONFIG,
+        );
+        for attempt in 1..=MAX_UNSENT_REQUEST_RETRIES {
+            let status = unsent_request_status().await;
+            assert_eq!(status.code(), Code::Cancelled);
+            let result = err_handler.handle(attempt, status);
+            assert_matches!(result, RetryPolicy::Repeat);
+        }
+        let result = err_handler.handle(
+            MAX_UNSENT_REQUEST_RETRIES + 1,
+            unsent_request_status().await,
+        );
+        assert_matches!(result, RetryPolicy::ForwardError(_));
+    }
+
+    #[tokio::test]
+    async fn unsent_request_retries_do_not_use_retry_budget() {
+        let mut err_handler = TonicErrorHandler::new(
+            CallInfo {
+                call_type: CallType::Normal,
+                call_name: "get_system_info",
+                retry_cfg: RetryOptions {
+                    max_retries: 2,
+                    ..TEST_RETRY_CONFIG
+                },
+                retry_short_circuit: None,
+            },
+            TEST_RETRY_CONFIG,
+        );
+        let result = err_handler.handle(1, unsent_request_status().await);
+        assert_matches!(result, RetryPolicy::Repeat);
+        let result = err_handler.handle(2, Status::unavailable("retryable"));
+        assert_matches!(result, RetryPolicy::WaitRetry(_));
+        let result = err_handler.handle(3, Status::unavailable("retryable"));
+        assert_matches!(result, RetryPolicy::ForwardError(_));
     }
 }

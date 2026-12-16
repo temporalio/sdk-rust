@@ -62,6 +62,9 @@ relevant information.
 * Core can now replay histories in which a Child Workflow with `WAIT_CANCELLATION_REQUESTED`
   resolved as canceled when the server acknowledged the cancellation request. Workflows adopt this
   behavior starting with Core 0.15.
+* RPC calls with retries disabled no longer fail with `CANCELLED` ("operation was canceled") when
+  they race the server closing a connection, for example at its maximum connection age. Core now
+  sends a request again, up to 3 times, when the connection cancelled it before sending it.
 
 ## [0.13.0] - 2026-12-07
 
