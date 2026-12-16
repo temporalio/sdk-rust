@@ -900,8 +900,10 @@ impl ScheduleUpdate {
         self
     }
 
-    /// Set whether to keep the original workflow ID without appending a
-    /// timestamp.
+    /// This policy was never implemented by the server and has no effect.
+    ///
+    /// Scheduled workflow IDs always have a timestamp appended, regardless of this setting.
+    #[deprecated(note = "This policy was never implemented by the server and has no effect.")]
     pub fn set_keep_original_workflow_id(&mut self, keep: bool) -> &mut Self {
         self.policies_mut().keep_original_workflow_id = keep;
         self
