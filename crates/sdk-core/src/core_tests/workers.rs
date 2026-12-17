@@ -1808,3 +1808,67 @@ async fn nexus_shutdown_does_not_hang_when_completion_is_malformed() {
         worker.finalize_shutdown().await;
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_waits_for_nexus_slot_release() {
+    let mut client = mock_manual_worker_client();
+    let release_completion = Arc::new(Notify::new());
+    let release_completion_clone = release_completion.clone();
+    client
+        .expect_complete_nexus_task()
+        .times(1)
+        .returning(move |_, _| {
+            let release_completion = release_completion_clone.clone();
+            async move {
+                release_completion.notified().await;
+                Ok(RespondNexusTaskCompletedResponse::default())
+            }
+            .boxed()
+        });
+
+    let mut mocks = MocksHolder::from_client_with_custom(
+        client,
+        None::<stream::Empty<PollWorkflowTaskQueueResponse>>,
+        None::<Vec<QueueResponse<PollActivityTaskQueueResponse>>>,
+        Some(vec![QueueResponse::from(create_test_nexus_task(
+            None,
+            Some(nexus::v1::request::Capabilities {
+                temporal_failure_responses: true,
+            }),
+        ))]),
+    );
+    mocks.worker_cfg(|w| {
+        w.task_types = WorkerTaskTypes {
+            enable_workflows: false,
+            enable_local_activities: false,
+            enable_remote_activities: false,
+            enable_nexus: true,
+        };
+        w.skip_client_worker_set_check = true;
+    });
+    let worker = mock_worker(mocks);
+    let nexus_task = worker.poll_nexus_task().await.unwrap();
+    worker.initiate_shutdown();
+
+    let completion =
+        worker.complete_nexus_task(create_test_nexus_completion(nexus_task.task_token()));
+    let shutdown = async {
+        // The task stops being outstanding before its completion RPC is sent, so polling reports
+        // shutdown while the task still holds its slot.
+        assert_matches!(worker.poll_nexus_task().await, Err(PollError::ShutDown));
+        let shutdown_waited = tokio::time::timeout(Duration::from_secs(1), worker.shutdown())
+            .await
+            .is_err();
+        release_completion.notify_one();
+        worker.shutdown().await;
+        shutdown_waited
+    };
+    // Assert only after the completion finishes: dropping it while pending panics again.
+    let (completion_result, shutdown_waited) = tokio::join!(completion, shutdown);
+    completion_result.unwrap();
+    assert!(
+        shutdown_waited,
+        "shutdown must wait for the Nexus slot to be released"
+    );
+    worker.finalize_shutdown().await;
+}
