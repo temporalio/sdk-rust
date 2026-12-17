@@ -509,6 +509,30 @@ impl HistoryUpdate {
         <I as IntoIterator>::IntoIter: Send + 'static,
     {
         let mut all_events: Vec<_> = events.into_iter().collect();
+        if has_last_wft
+            && wft_started_id == 0
+            && !all_events
+                .last()
+                .is_some_and(HistoryEvent::is_final_wf_execution_event)
+        {
+            // A legacy query doesn't own the next task. Leave its inputs for the poll that
+            // supplies its clock, but retain initialization and the recorded commands for replay.
+            let boundary = all_events
+                .iter()
+                .enumerate()
+                .rfind(|&(ix, event)| match event.event_type() {
+                    EventType::WorkflowExecutionStarted | EventType::WorkflowTaskCompleted => true,
+                    EventType::WorkflowTaskStarted => !all_events.get(ix + 1).is_some_and(|next| {
+                        matches!(
+                            next.event_type(),
+                            EventType::WorkflowTaskFailed | EventType::WorkflowTaskTimedOut
+                        )
+                    }),
+                    _ => event.is_command_event(),
+                })
+                .map_or(0, |(ix, _)| ix + 1);
+            all_events.truncate(boundary);
+        }
         chunking_disabled |= all_events
             .iter()
             .find(|event| event.event_type() == EventType::WorkflowTaskCompleted)
@@ -955,6 +979,91 @@ mod tests {
         let seq = update.take_next_wft_sequence(from_id).unwrap_events();
         assert_eq!(seq, seq_peeked);
         seq
+    }
+
+    #[rstest::rstest]
+    #[case::activity(EventType::ActivityTaskCompleted)]
+    #[case::timer(EventType::TimerFired)]
+    #[case::signal(EventType::WorkflowExecutionSignaled)]
+    fn legacy_query_does_not_deliver_inputs_before_workflow_task_started(#[case] input: EventType) {
+        let mut history = TestHistoryBuilder::default();
+        history.add_by_type(EventType::WorkflowExecutionStarted);
+        history.add_full_wf_task();
+        let mut events = history.get_full_history_info().unwrap().events().to_vec();
+        events.push(HistoryEvent {
+            event_id: 5,
+            event_type: input as i32,
+            ..Default::default()
+        });
+        events.push(HistoryEvent {
+            event_id: 6,
+            event_type: EventType::WorkflowTaskScheduled as i32,
+            ..Default::default()
+        });
+        let (mut query, remaining) = HistoryUpdate::from_events(events, 3, 0, true, false);
+        assert!(remaining.is_empty());
+        assert_eq!(
+            query
+                .take_next_wft_sequence(0)
+                .unwrap_events()
+                .last()
+                .unwrap()
+                .event_id,
+            3
+        );
+        assert_eq!(
+            query
+                .take_next_wft_sequence(3)
+                .unwrap_events()
+                .last()
+                .unwrap()
+                .event_id,
+            4
+        );
+        assert_matches!(query.take_next_wft_sequence(3), NextWFT::ReplayOver);
+
+        let mut events = history.get_full_history_info().unwrap().events().to_vec();
+        events.push(HistoryEvent {
+            event_id: 5,
+            event_type: input as i32,
+            ..Default::default()
+        });
+        events.push(HistoryEvent {
+            event_id: 6,
+            event_type: EventType::WorkflowTaskScheduled as i32,
+            ..Default::default()
+        });
+        events.push(HistoryEvent {
+            event_id: 7,
+            event_type: EventType::WorkflowTaskStarted as i32,
+            ..Default::default()
+        });
+        let (mut query, _) = HistoryUpdate::from_events(events, 3, 0, true, false);
+        query.take_next_wft_sequence(0).unwrap_events();
+        let next = query.take_next_wft_sequence(3).unwrap_events();
+        assert_eq!(next.last().unwrap().event_id, 7);
+        assert!(next.iter().any(|event| event.event_type() == input));
+    }
+
+    #[rstest::rstest]
+    fn legacy_query_preserves_initialization_without_a_successful_task(
+        #[values(false, true)] timed_out: bool,
+    ) {
+        let mut history = TestHistoryBuilder::default();
+        history.add_by_type(EventType::WorkflowExecutionStarted);
+        if timed_out {
+            history.add_workflow_task_scheduled_and_started();
+            history.add_workflow_task_timed_out();
+        }
+        history.add_we_signaled("pending", vec![]);
+        history.add_by_type(EventType::WorkflowTaskScheduled);
+        let events = history.get_full_history_info().unwrap().into_events();
+        let (mut query, _) = HistoryUpdate::from_events(events, 0, 0, true, false);
+
+        let init = next_check_peek(&mut query, 0);
+        assert_eq!(init.len(), 1);
+        assert_eq!(init[0].event_type(), EventType::WorkflowExecutionStarted);
+        assert_matches!(query.take_next_wft_sequence(0), NextWFT::ReplayOver);
     }
 
     #[test]

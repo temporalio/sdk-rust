@@ -61,6 +61,8 @@ relevant information.
   preventing stale fetch errors from evicting the cached workflow.
 * Fetch additional history after replaying a Workflow Task with no activation jobs without delaying
   delivery of ready activations for other runs on the worker.
+* Legacy Queries no longer deliver pending inputs for an unstarted Workflow Task in open
+  Workflows. Those inputs are delivered with the next task's recorded Workflow clock.
 * Core can now replay histories in which a Child Workflow with `WAIT_CANCELLATION_REQUESTED`
   resolved as canceled when the server acknowledged the cancellation request. Workflows adopt this
   behavior starting with Core 0.15.
