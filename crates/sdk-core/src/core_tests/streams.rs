@@ -3,7 +3,7 @@
 //! server writes each completion into History, so a replay Worker can replay the same run.
 
 use crate::{
-    StreamRuntimes, StreamSettings, Worker, WorkerConfig, init_replay_worker,
+    StreamRuntimes, StreamSettings, Worker, WorkerConfig, WorkflowErrorType, init_replay_worker,
     internal_flags::CoreInternalFlags,
     replay::{HistoryForReplay, ReplayWorkerInput, TestHistoryBuilder, default_act_sched},
     test_help::{
@@ -25,7 +25,7 @@ use parking_lot::Mutex;
 use prost::Message;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -2409,6 +2409,147 @@ async fn a_replay_keeps_an_update_and_a_local_activity_result_that_arrived_toget
     assert_eq!(summaries(&first)[1], ["DoUpdate", "local 1"]);
     let replayed = run.replay(&workflow).await;
     assert_eq!(summaries(&replayed), summaries(&first));
+}
+
+/// Runs `workflow` until Workflow Task 2 completes. Workflow Task 1 completes at its heartbeat
+/// with no command, and Local Activity 1 answers before Workflow Task 2, which has Update "u".
+/// Returns the run, evicted, and the jobs of each activation.
+async fn an_update_after_a_task_with_no_command(
+    store: &Arc<MemoryStore>,
+    workflow: Workflow,
+) -> (Run, Vec<Vec<Job>>) {
+    let t = history(Duration::from_millis(200));
+    let first_task = task_of(&t);
+    let (tasks, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut opts = StartOpts::new(store);
+    opts.tasks = Some(receiver);
+    let (heartbeat, completed) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (at_heartbeat, at_completion) = (heartbeat.clone(), completed.clone());
+    opts.eager = Some(Box::new(move |completion, _| {
+        match completion.force_create_new_workflow_task {
+            true => at_heartbeat.notify_one(),
+            false => at_completion.notify_one(),
+        }
+        None
+    }));
+    let run = start(t, opts);
+    let run_id = run.history.lock().get_orig_run_id().to_string();
+    tasks.send(first_task).unwrap();
+    let answer = async {
+        let task = run.worker.poll_activity_task().await.unwrap();
+        heartbeat.notified().await;
+        let done = ActivityTaskCompletion {
+            task_token: task.task_token,
+            result: Some(ActivityExecutionResult::ok(vec![1].into())),
+        };
+        run.worker.complete_activity_task(done).await.unwrap();
+        // The run takes its local inputs before a new Workflow Task, so it holds the result for
+        // Workflow Task 2.
+        let mut task = {
+            let mut t = run.history.lock();
+            t.add_workflow_task_scheduled_and_started();
+            task_of(&t)
+        };
+        let scheduled = task.started_event_id - 1;
+        task.add_update_request("u", scheduled);
+        tasks.send(task).unwrap();
+        completed.notified().await;
+        run.worker.request_workflow_eviction(&run_id);
+        std::future::pending::<()>().await
+    };
+    let first = tokio::select! {
+        jobs = run.drive(workflow) => jobs,
+        () = answer => unreachable!(),
+    };
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    assert_eq!(command_types(&run.sent()[0]), []);
+    (run, first)
+}
+
+// A Worker that takes over applies Workflow Tasks 1 and 2 as one batch and holds the Update for
+// activation 0 of Workflow Task 2. When lang fails the activation before it with a nondeterminism
+// error, the Workflow fails once with that error, and lang receives no further activation.
+#[tokio::test]
+async fn a_nondeterminism_failure_fails_the_workflow_once_while_a_replay_holds_jobs() {
+    let store = store(&["s"]).await;
+    let workflow: Workflow = |activation| {
+        let mut commands = vec![];
+        for job in variants(activation) {
+            match job {
+                Job::InitializeWorkflow(_) => commands.push(local_activity(1)),
+                Job::DoUpdate(_) => commands.push(update_response(
+                    activation,
+                    update_response::Response::Accepted(()),
+                )),
+                Job::ResolveActivity(result) if result.is_local => {
+                    commands.extend([append(1, "s"), flush(1, "s")])
+                }
+                _ => {}
+            }
+        }
+        commands
+    };
+    let (run, first) = an_update_after_a_task_with_no_command(&store, workflow).await;
+    let summaries: Vec<_> = first[1].iter().map(summary).collect();
+    assert_eq!(summaries, ["DoUpdate", "local 1"]);
+
+    let mut t = run.history.lock().clone();
+    t.add_we_signaled("go", vec![]);
+    let task = next_task(&mut t);
+    let sent = Arc::new(Mutex::new(vec![]));
+    let kept = sent.clone();
+    let mut mh = MockPollCfg::from_resps(t, vec![ResponseType::Raw(task)]);
+    mh.make_poll_stream_interminable = true;
+    mh.num_expected_completions = Some((0..).into());
+    mh.completion_mock_fn = Some(Box::new(move |completion| {
+        kept.lock().push(command_types(completion));
+        Ok(Default::default())
+    }));
+    let mut mock = build_mock_pollers(mh);
+    mock.worker_cfg(|wc| {
+        wc.max_cached_workflows = 1;
+        wc.stream_runtimes = runtimes(store.clone());
+        wc.workflow_failure_errors = HashSet::from([WorkflowErrorType::Nondeterminism]);
+    });
+    let worker = mock_worker(mock);
+    let mut jobs = vec![];
+    let lang = async {
+        loop {
+            let activation = worker.poll_workflow_activation().await.unwrap();
+            if activation.is_only_eviction() {
+                let run_id = activation.run_id;
+                let done = WorkflowActivationCompletion::empty(run_id);
+                worker.complete_workflow_activation(done).await.unwrap();
+                break;
+            }
+            jobs.push(variants(&activation));
+            // Lang fails the first activation, and has no command for a later one.
+            let completion = match jobs.len() {
+                1 => WorkflowActivationCompletion::fail(
+                    activation.run_id,
+                    "changed".into(),
+                    Some(WorkflowTaskFailedCause::NonDeterministicError),
+                ),
+                _ => WorkflowActivationCompletion::empty(activation.run_id),
+            };
+            worker
+                .complete_workflow_activation(completion)
+                .await
+                .unwrap();
+        }
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(10), lang).await;
+    assert!(ended.is_ok(), "The run wasn't evicted: {jobs:?}");
+    worker.drain_pollers_and_shutdown_ref().await;
+    assert!(
+        matches!(&jobs[..], [init] if matches!(init[..], [Job::InitializeWorkflow(_)])),
+        "{jobs:?}"
+    );
+    assert_eq!(
+        *sent.lock(),
+        [vec![CommandType::FailWorkflowExecution]],
+        "Expected one completion, with only the failure"
+    );
 }
 
 /// Generates Workflow code as the commands for each activation that has a job other than a query
