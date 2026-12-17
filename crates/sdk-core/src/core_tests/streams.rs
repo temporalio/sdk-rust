@@ -2224,6 +2224,7 @@ async fn a_replay_keeps_the_activations_of_a_worker_that_starts_after_a_task_wit
 // the two together, because Workflow code that races them can branch on which one comes first.
 #[rstest::rstest]
 #[case::with_a_timer(false, false)]
+#[case::with_a_flush(true, false)]
 #[tokio::test]
 async fn a_replay_keeps_a_signal_and_a_local_activity_result_that_arrived_together(
     #[case] stream: bool,
