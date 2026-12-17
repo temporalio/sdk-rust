@@ -64,6 +64,9 @@ relevant information.
 * Core can now replay histories in which a Child Workflow with `WAIT_CANCELLATION_REQUESTED`
   resolved as canceled when the server acknowledged the cancellation request. Workflows adopt this
   behavior starting with Core 0.15.
+* Worker shutdown now waits for Nexus task slots to be released, as it already did for workflow
+  and activity slots. Before, shutdown could finish while a Nexus poll or task completion still
+  held a slot, so a custom slot supplier could see that slot released after shutdown.
 
 ## [0.13.0] - 2026-12-07
 
