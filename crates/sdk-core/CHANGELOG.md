@@ -69,6 +69,9 @@ relevant information.
 * Worker shutdown now waits for Nexus task slots to be released, as it already did for workflow
   and activity slots. Before, shutdown could finish while a Nexus poll or task completion still
   held a slot, so a custom slot supplier could see that slot released after shutdown.
+* RPC calls with retries disabled no longer fail with `CANCELLED` ("operation was canceled") when
+  they race the server closing a connection, for example at its maximum connection age. Core now
+  sends a request again, up to 3 times, when the connection cancelled it before sending it.
 
 ## [0.13.0] - 2026-12-07
 

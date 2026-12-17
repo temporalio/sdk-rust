@@ -1,0 +1,1 @@
+Client calls now send a request again, up to 3 times, when the connection cancels it before sending it, for example when the server closes the connection at its maximum connection age. This happens even with `RetryOptions::no_retries()`, and these retries do not count against `max_retries`.
