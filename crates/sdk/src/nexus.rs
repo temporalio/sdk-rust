@@ -78,7 +78,7 @@ use temporalio_common::{
         TemporalSerializable,
     },
     error::OutgoingNexusError,
-    external_storage::{retrieve_external_payloads, store_external_payloads},
+    external_storage::{StoreTarget, retrieve_external_payloads, store_external_payloads},
     payload_visitor::encode_payloads,
     protos::{
         coresdk::nexus::{NexusTaskCompletion, nexus_task, nexus_task_completion},
@@ -920,6 +920,22 @@ impl NexusHalf {
                         }
                         Some(nexus_task::Variant::Task(task_request)) => {
                             let token = task_request.task_token;
+                            // Taken from the request, since interceptors can change the handler's
+                            // view of the operation.
+                            let (service, operation) = match task_request
+                                .request
+                                .as_ref()
+                                .and_then(|request| request.variant.as_ref())
+                            {
+                                Some(request::Variant::StartOperation(start)) => {
+                                    (start.service.as_str(), start.operation.as_str())
+                                }
+                                Some(request::Variant::CancelOperation(cancel)) => {
+                                    (cancel.service.as_str(), cancel.operation.as_str())
+                                }
+                                None => ("", ""),
+                            };
+                            let store_target = StoreTarget::nexus(&task.endpoint, service, operation);
                             let cancellation = CancellationToken::new();
                             cancellations.insert(token.clone(), cancellation.clone());
                             let services = self.services.clone();
@@ -945,7 +961,7 @@ impl NexusHalf {
                                         },
                                     ).await
                                 };
-                                let status = execute_request(execute, &cancellation, &converter, &config.namespace).await;
+                                let status = execute_request(execute, &cancellation, &converter, &config.namespace, store_target).await;
                                 let result = worker.complete_nexus_task(NexusTaskCompletion {
                                     task_token: token.clone(),
                                     status: Some(status),
@@ -1108,6 +1124,7 @@ async fn execute_request(
     cancellation: &CancellationToken,
     converter: &DataConverter,
     namespace: &str,
+    target: StoreTarget,
 ) -> nexus_task_completion::Status {
     let execute = async {
         let status = match AssertUnwindSafe(execute).catch_unwind().await {
@@ -1152,7 +1169,7 @@ async fn execute_request(
             converter,
             &serialization_context(),
             namespace,
-            None,
+            Some(target),
         )
         .await?;
         Ok::<_, PayloadConversionError>(completion.status.expect("completion has a status"))
@@ -1295,7 +1312,8 @@ mod tests {
         data_converters::{
             DefaultFailureConverter, ExternalStorage, FailureConverter, PayloadCodec,
             PayloadConversionError, PayloadConverter, RawValue, StorageDriver, StorageDriverClaim,
-            StorageDriverError, StorageDriverRetrieveContext, StorageDriverStoreContext,
+            StorageDriverError, StorageDriverNexusInfo, StorageDriverRetrieveContext,
+            StorageDriverStoreContext, StorageDriverTargetInfo,
         },
         error::IncomingError,
         protos::temporal::api::{
@@ -1434,6 +1452,10 @@ mod tests {
             ClientOptions::new("test").build(),
         )
         .unwrap()
+    }
+
+    fn store_target() -> StoreTarget {
+        StoreTarget::nexus("payments", "Payments", "quote")
     }
 
     fn task_context() -> NexusTaskContext<'static> {
@@ -2085,7 +2107,14 @@ mod tests {
             }),
             task_context(),
         );
-        let status = execute_request(execute, &CancellationToken::new(), &converter, "test").await;
+        let status = execute_request(
+            execute,
+            &CancellationToken::new(),
+            &converter,
+            "test",
+            store_target(),
+        )
+        .await;
         let nexus_task_completion::Status::Completed(proto::Response {
             variant:
                 Some(response::Variant::StartOperation(proto::StartOperationResponse {
@@ -2122,7 +2151,7 @@ mod tests {
             std::future::pending().await
         };
         let (status, ()) = tokio::join!(
-            execute_request(execute, &token, &converter, "test"),
+            execute_request(execute, &token, &converter, "test", store_target()),
             async {
                 started.notified().await;
                 token.cancel();
@@ -2144,6 +2173,7 @@ mod tests {
             &token,
             &converter,
             "test",
+            store_target(),
         )
         .await;
         assert!(matches!(
@@ -2158,6 +2188,7 @@ mod tests {
             &token,
             &converter,
             "test",
+            store_target(),
         )
         .await;
         assert!(matches!(
@@ -2511,8 +2542,14 @@ mod tests {
                 }),
                 task_context(),
             );
-            let nexus_task_completion::Status::Failure(failure) =
-                execute_request(execute, &CancellationToken::new(), &converter, "test").await
+            let nexus_task_completion::Status::Failure(failure) = execute_request(
+                execute,
+                &CancellationToken::new(),
+                &converter,
+                "test",
+                store_target(),
+            )
+            .await
             else {
                 panic!("invalid input must not invoke the handler")
             };
@@ -2624,6 +2661,7 @@ mod tests {
                 &CancellationToken::new(),
                 &converter,
                 "test",
+                store_target(),
             )
             .await;
             let nexus_task_completion::Status::Failure(failure) = status else {
@@ -2653,6 +2691,7 @@ mod tests {
             &CancellationToken::new(),
             &DataConverter::default(),
             "test",
+            store_target(),
         )
         .await;
         let nexus_task_completion::Status::Failure(failure) = status else {
@@ -2769,8 +2808,14 @@ mod tests {
             }),
             task_context(),
         );
-        let nexus_task_completion::Status::Failure(failure) =
-            execute_request(execute, &CancellationToken::new(), &converter, "test").await
+        let nexus_task_completion::Status::Failure(failure) = execute_request(
+            execute,
+            &CancellationToken::new(),
+            &converter,
+            "test",
+            store_target(),
+        )
+        .await
         else {
             panic!("expected a Nexus handler failure");
         };
@@ -2823,8 +2868,14 @@ mod tests {
             }),
             task_context(),
         );
-        let nexus_task_completion::Status::Failure(failure) =
-            execute_request(execute, &CancellationToken::new(), &converter, "test").await
+        let nexus_task_completion::Status::Failure(failure) = execute_request(
+            execute,
+            &CancellationToken::new(),
+            &converter,
+            "test",
+            store_target(),
+        )
+        .await
         else {
             panic!("the handler must not receive an unresolved storage reference")
         };
@@ -2850,6 +2901,16 @@ mod tests {
             _: Vec<Payload>,
         ) -> BoxFuture<'static, Result<Vec<StorageDriverClaim>, StorageDriverError>> {
             assert_eq!(context.namespace.as_deref(), Some("test"));
+            assert_eq!(
+                context.target,
+                Some(StorageDriverTargetInfo::Nexus(
+                    StorageDriverNexusInfo::builder()
+                        .endpoint("payments".to_owned())
+                        .service("Payments".to_owned())
+                        .operation("quote".to_owned())
+                        .build()
+                ))
+            );
             self.0.fetch_add(1, Ordering::SeqCst);
             async { Err(StorageDriverError::Other(anyhow::anyhow!("store outage"))) }.boxed()
         }
@@ -2885,6 +2946,7 @@ mod tests {
             &CancellationToken::new(),
             &converter,
             "test",
+            store_target(),
         )
         .await
         else {
@@ -2923,6 +2985,7 @@ mod tests {
             &CancellationToken::new(),
             &converter,
             "test",
+            store_target(),
         )
         .await
         else {
@@ -2999,7 +3062,13 @@ mod tests {
         ));
         let cancellation = CancellationToken::new();
         let (completion, ()) = tokio::join!(
-            execute_request(async { Ok(response) }, &cancellation, &converter, "test"),
+            execute_request(
+                async { Ok(response) },
+                &cancellation,
+                &converter,
+                "test",
+                store_target()
+            ),
             async {
                 started.notified().await;
                 cancellation.cancel();
