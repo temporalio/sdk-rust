@@ -515,8 +515,9 @@ impl HistoryUpdate {
                 .last()
                 .is_some_and(HistoryEvent::is_final_wf_execution_event)
         {
-            // A legacy query doesn't own the next task. Leave its inputs for the poll that
-            // supplies its clock, but retain initialization and the recorded commands for replay.
+            // If the next task hasn't started, processing its inputs would use the previous
+            // task's timestamp. We still need to initialize the Workflow and validate commands
+            // already recorded in history.
             let boundary = all_events
                 .iter()
                 .enumerate()
