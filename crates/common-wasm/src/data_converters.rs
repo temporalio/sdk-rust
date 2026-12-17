@@ -431,17 +431,7 @@ pub struct DefaultPayloadCodec;
 ///
 /// You don't need to implement this unless you are using a non-serde-compatible custom converter,
 /// in which case you should implement the to/from_payload functions on some wrapper type.
-/// Models implementing [`HasTransferType`] can derive `temporalio_macros::TemporalTransfer`
-/// instead of implementing this trait manually.
 pub trait TemporalSerializable {
-    /// Converts a model to its declared transfer representation, if present.
-    #[doc(hidden)]
-    fn to_transfer_value(
-        &self,
-    ) -> Result<Option<__private::TransferValue>, PayloadConversionError> {
-        Ok(None)
-    }
-
     /// Return a reference to this value as a serde-serializable trait object.
     fn as_serde(&self) -> Result<&dyn erased_serde::Serialize, PayloadConversionError> {
         Err(PayloadConversionError::WrongEncoding)
@@ -457,21 +447,19 @@ pub trait TemporalSerializable {
     ) -> Result<Vec<Payload>, PayloadConversionError> {
         Ok(vec![self.to_payload(ctx)?])
     }
+    #[doc(hidden)]
+    fn to_transfer_value(
+        &self,
+    ) -> Result<Option<__private::TransferValue>, PayloadConversionError> {
+        Ok(None)
+    }
 }
 
 /// Indicates some type can be deserialized for use with Temporal.
 ///
 /// You don't need to implement this unless you are using a non-serde-compatible custom converter,
 /// in which case you should implement the to/from_payload functions on some wrapper type.
-/// Models implementing [`HasTransferType`] can derive `temporalio_macros::TemporalTransfer`
-/// instead of implementing this trait manually.
 pub trait TemporalDeserializable: Sized {
-    /// Selects the transfer representation and model reconstruction adapter, if present.
-    #[doc(hidden)]
-    fn transfer_decoder() -> Option<__private::TransferDecoder<Self>> {
-        None
-    }
-
     /// Deserialize from a serde-based payload converter.
     fn from_serde(
         _: &dyn ErasedSerdePayloadConverter,
@@ -497,6 +485,10 @@ pub trait TemporalDeserializable: Sized {
             return Err(PayloadConversionError::WrongEncoding);
         }
         Self::from_payload(ctx, payloads.into_iter().next().unwrap())
+    }
+    #[doc(hidden)]
+    fn transfer_decoder() -> Option<__private::TransferDecoder<Self>> {
+        None
     }
 }
 
