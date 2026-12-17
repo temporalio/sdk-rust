@@ -698,6 +698,8 @@ impl ManagedRun {
             )
         {
             warn!(failure=?failure, "Failing workflow due to nondeterminism error");
+            // Lang receives no activation after this failure.
+            self.wfm.machines.drop_held_jobs();
             return self
                 .successful_completion(
                     vec![WFCommand::new(WFCommandVariant::FailWorkflow(

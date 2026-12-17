@@ -90,6 +90,10 @@ impl ActivationOrder {
         self.held_jobs = jobs;
     }
 
+    pub(super) fn drop_held_jobs(&mut self) {
+        self.held_jobs.clear();
+    }
+
     pub(super) fn observe_stream_marker(&mut self, marker: &StreamFlushMarkerData) {
         self.has_stream_marker = true;
         // A cached run delivered the results of this Workflow Task after the jobs of the earlier

@@ -741,6 +741,11 @@ impl WorkflowMachines {
             .result_activation(local, self.streams.next_ready_activation())
     }
 
+    /// Drops the jobs that replay holds for the last Workflow Task of the batch.
+    pub(crate) fn drop_held_jobs(&mut self) {
+        self.activation_order.drop_held_jobs();
+    }
+
     pub(crate) fn activation_needed(&self) -> bool {
         self.drive_me.peek_pending_jobs().iter().any(|job| {
             // Avoid sending activations containing only patch notifications: they exist only on
