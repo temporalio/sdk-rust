@@ -1625,6 +1625,107 @@ async fn a_cached_run_that_missed_a_task_fails_the_task_after_a_legacy_query() {
     );
 }
 
+// As above, with `FlushStream` 1 queued on the cached run, whose Store doesn't answer. The other
+// Worker's Store answers, and Workflow Task 2 records the result of flush 1. The cached run can't
+// apply that result when the legacy query reaches it, and an answer from its own state would
+// contradict History. So the query receives no answer, the run leaves the cache, and Workflow Task
+// 3 replays from History.
+#[tokio::test]
+async fn a_legacy_query_evicts_a_cached_run_that_missed_a_flush_result() {
+    let held = store(&["s"]).await;
+    held.hold_stream("s");
+    let store = store(&["s"]).await;
+    let heartbeat = Arc::new(Notify::new());
+    let mut opts = StartOpts::new(&held);
+    opts.configure = long_try_deadline;
+    let reported = heartbeat.clone();
+    // The server creates Workflow Task 2 for the completion at the heartbeat, and the other Worker
+    // takes it.
+    opts.eager = Some(Box::new(move |completion, t| {
+        if completion.force_create_new_workflow_task {
+            t.add_workflow_task_scheduled_and_started();
+            reported.notify_one();
+        }
+        None
+    }));
+    let (tasks, receiver) = tokio::sync::mpsc::unbounded_channel();
+    opts.tasks = Some(receiver);
+    let t = history(Duration::from_secs(1));
+    tasks.send(task_of(&t)).unwrap();
+    let run = start(t, opts);
+    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![append(1, "s"), flush(1, "s")],
+        Some(Job::SignalWorkflow(_)) => vec![complete()],
+        _ => vec![],
+    };
+    let other_worker = async {
+        heartbeat.notified().await;
+        let mut t = run.history.lock().clone();
+        // On a slow machine, the other Worker's heartbeat must not be due before its answer.
+        t.modify_event(1, |started| {
+            if let Some(history_event::Attributes::WorkflowExecutionStartedEventAttributes(a)) =
+                &mut started.attributes
+            {
+                a.workflow_task_timeout = Some(Duration::from_secs(60).try_into().unwrap());
+            }
+        });
+        let run_id = t.get_orig_run_id().to_string();
+        let completed = Arc::new(Notify::new());
+        let mut opts = StartOpts::new(&store);
+        opts.responses = vec![ResponseType::Raw(task_of(&t))];
+        let reported = completed.clone();
+        opts.eager = Some(Box::new(move |_, _| {
+            reported.notify_one();
+            None
+        }));
+        let other = start(t, opts);
+        let leave = async {
+            completed.notified().await;
+            other.worker.request_workflow_eviction(&run_id);
+            std::future::pending::<()>().await
+        };
+        tokio::select! {
+            _ = other.drive(workflow) => {}
+            () = leave => unreachable!(),
+        }
+        other.worker.drain_pollers_and_shutdown_ref().await;
+        let recorded: Vec<_> = other.sent().iter().flat_map(markers).collect();
+        assert!(
+            recorded.iter().any(|marker| marker.seq == 1),
+            "{recorded:?}"
+        );
+        let mut t = other.history.lock().clone();
+        let mut legacy = task_of(&t);
+        legacy.query = Some(query());
+        // The server sends a query with no Workflow Task of its own.
+        legacy.started_event_id = 0;
+        tasks.send(legacy).unwrap();
+        t.add_we_signaled("go", vec![]);
+        tasks.send(next_task(&mut t)).unwrap();
+    };
+    let cached = tokio::time::timeout(Duration::from_secs(30), run.drive(workflow));
+    let (cached, ()) = tokio::join!(cached, other_worker);
+    let cached = cached.expect("The run never left the cache");
+    assert!(
+        matches!(&cached[..], [init] if matches!(init[..], [Job::InitializeWorkflow(_)])),
+        "{cached:?}"
+    );
+    let replayed = tokio::time::timeout(Duration::from_secs(30), run.drive(workflow)).await;
+    let replayed = replayed.expect("Workflow Task 3 didn't replay");
+    drop(tasks);
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    let offset = store.records("s")[0].offset.clone();
+    assert!(
+        matches!(&replayed[..], [init, result, signal]
+            if matches!(init[..], [Job::InitializeWorkflow(_)])
+                && *result == [flushed(1, offset)]
+                && matches!(signal[..], [Job::SignalWorkflow(_)])),
+        "{replayed:?}"
+    );
+    let last = command_types(run.sent().last().unwrap());
+    assert_eq!(last.last(), Some(&CommandType::CompleteWorkflowExecution));
+}
+
 // A task that has only an Update holds its Stream commands until Workflow code accepts the
 // Update. Held commands then go live in command order, before a later command of their Stream.
 #[tokio::test]
