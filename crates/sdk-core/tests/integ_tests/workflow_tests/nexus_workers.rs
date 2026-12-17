@@ -11,6 +11,7 @@ use temporalio_common::protos::temporal::api::{
     common::v1::{Link, link, link::workflow_event},
     enums::v1::EventType,
     history::v1::history_event::Attributes,
+    nexus::v1::PropagatedSerializationContext,
 };
 use temporalio_macros::{workflow, workflow_methods};
 use temporalio_sdk::{
@@ -419,7 +420,7 @@ async fn standalone_nexus_worker_workflow_links(
     let endpoint = mk_nexus_endpoint_for_client(&client, &task_queue).await;
     let worker = Worker::new(&runtime, client.clone(), options).unwrap();
     let handle = client
-        .nexus_client(PaymentService, endpoint)
+        .nexus_client(PaymentService, endpoint.clone())
         .start(
             PaymentService::quote,
             ChargeInput {
@@ -459,6 +460,18 @@ async fn standalone_nexus_worker_workflow_links(
     else {
         panic!("expected a workflow started event");
     };
+    // Signal-with-start requests have no field for the context, and the other targets were started
+    // by this test's own client.
+    assert_eq!(
+        attrs.propagated_nexus_serialization_context,
+        matches!((action, existing_target), (LinkedAction::Start, false)).then(|| {
+            PropagatedSerializationContext {
+                endpoint,
+                service: "payment-worker-service".to_owned(),
+                operation: "quote-payment".to_owned(),
+            }
+        }),
+    );
     let event_type = match (action, existing_target) {
         (LinkedAction::Start, false) => EventType::WorkflowExecutionStarted,
         (LinkedAction::Start, true) => EventType::WorkflowExecutionOptionsUpdated,

@@ -483,6 +483,11 @@ impl<S: NexusService> NexusServiceHandler<S> {
                         .map_err(TemporalOperationError::input_conversion_error)?;
                     let outbound_links = Arc::new(Mutex::new(Vec::new()));
                     let handler_links = outbound_links.clone();
+                    let propagated_context = proto::PropagatedSerializationContext {
+                        endpoint: context.info.endpoint.clone(),
+                        service: client.request.service.clone(),
+                        operation: client.request.operation.clone(),
+                    };
                     let input = NexusOperationStartInput {
                         context,
                         input: Box::new(input),
@@ -504,6 +509,7 @@ impl<S: NexusService> NexusServiceHandler<S> {
                             let result = temporalio_client::__internal::scope_nexus_links(
                                 client.client,
                                 client.request.request_id.clone(),
+                                propagated_context,
                                 request_links,
                                 handler_links,
                                 |scoped_client| {
@@ -1876,6 +1882,14 @@ mod tests {
                                 assert_eq!(request.request_id, "stable-request");
                                 assert_eq!(request.task_queue.unwrap().name, worker_task_queue);
                                 assert_eq!(request.links, vec![expected_link.clone()]);
+                                assert_eq!(
+                                    request.propagated_nexus_serialization_context,
+                                    Some(proto::PropagatedSerializationContext {
+                                        endpoint: "payments".to_owned(),
+                                        service: Payments::name().to_owned(),
+                                        operation: "quote".to_owned(),
+                                    })
+                                );
                                 assert_eq!(
                                     request.completion_callbacks.len(),
                                     usize::from(with_callback)

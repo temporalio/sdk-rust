@@ -57,11 +57,14 @@ pub mod __internal {
             atomic::{AtomicBool, Ordering},
         },
     };
-    use temporalio_common::protos::temporal::api::common::v1::Link;
+    use temporalio_common::protos::temporal::api::{
+        common::v1::Link, nexus::v1::PropagatedSerializationContext,
+    };
 
     pub(super) struct NexusLinks {
         request_id: String,
         request_id_used: AtomicBool,
+        serialization_context: PropagatedSerializationContext,
         inbound: Vec<Link>,
         outbound: Arc<Mutex<Vec<Link>>>,
     }
@@ -69,6 +72,7 @@ pub mod __internal {
     pub async fn scope_nexus_links<T, F: Future<Output = T>>(
         mut client: Client,
         request_id: String,
+        serialization_context: PropagatedSerializationContext,
         inbound: Vec<Link>,
         outbound: Arc<Mutex<Vec<Link>>>,
         handler: impl FnOnce(Client) -> F,
@@ -76,6 +80,7 @@ pub mod __internal {
         let links = Arc::new(NexusLinks {
             request_id,
             request_id_used: AtomicBool::new(false),
+            serialization_context,
             inbound,
             outbound,
         });
@@ -105,6 +110,14 @@ pub mod __internal {
             request_id.clone_from(&nexus.request_id);
         }
         Ok(())
+    }
+
+    /// The server hands this to the started execution's worker, which returns the execution's
+    /// result and failure to the Nexus caller under it.
+    pub(super) fn nexus_serialization_context(
+        client: &impl crate::NamespacedClient,
+    ) -> Option<PropagatedSerializationContext> {
+        current_nexus_links(client).map(|nexus| nexus.serialization_context.clone())
     }
 
     pub(crate) fn forward_nexus_request_links(
@@ -143,7 +156,10 @@ pub mod __internal {
 
 pub use crate::{proxy::HttpConnectProxyOptions, request_extensions::PayloadErrorLimits};
 #[cfg(feature = "experimental")]
-use __internal::{capture_nexus_response_link, claim_nexus_request_id, with_nexus_start_links};
+use __internal::{
+    capture_nexus_response_link, claim_nexus_request_id, nexus_serialization_context,
+    with_nexus_start_links,
+};
 pub use activity::*;
 pub use async_activity_handle::{
     ActivityHeartbeatResponse, ActivityIdentifier, AsyncActivityHandle,
@@ -2036,6 +2052,11 @@ where
                         store_external_payloads(&mut request, &data_converter, &context_data, &client.namespace(), Some(target)).await?;
                         #[cfg(feature = "experimental")]
                         claim_nexus_request_id(&client, &mut request.request_id)?;
+                        #[cfg(feature = "experimental")]
+                        {
+                            request.propagated_nexus_serialization_context =
+                                nexus_serialization_context(&client);
+                        }
                         let mut request = request.into_request();
                         rpc_options.apply_to(&mut request);
                         let response = client
@@ -2950,6 +2971,7 @@ mod tests {
         __internal::scope_nexus_links(
             client,
             "nexus-request".to_owned(),
+            Default::default(),
             Vec::new(),
             Arc::default(),
             |client| async move {
