@@ -39,6 +39,7 @@ use temporalio_common::protos::{
         },
         failure::v1::{self as failure, Failure, failure::FailureInfo},
         history::v1::{
+            ChildWorkflowExecutionCanceledEventAttributes,
             ChildWorkflowExecutionCompletedEventAttributes,
             ChildWorkflowExecutionFailedEventAttributes,
             ChildWorkflowExecutionStartedEventAttributes,
@@ -81,7 +82,7 @@ fsm! {
         shared on_child_workflow_execution_failed) --> Failed;
     Started --(ChildWorkflowExecutionTimedOut(RetryState),
         shared on_child_workflow_execution_timed_out) --> TimedOut;
-    Started --(ChildWorkflowExecutionCancelled,
+    Started --(ChildWorkflowExecutionCancelled(Option<Payloads>),
         on_child_workflow_execution_cancelled) --> Cancelled;
     Started --(ChildWorkflowExecutionTerminated,
         shared on_child_workflow_execution_terminated) --> Terminated;
@@ -121,7 +122,7 @@ fsm! {
     Cancelled --(ChildWorkflowExecutionStarted(ChildWorkflowExecutionStartedEvent)) --> Cancelled;
     Cancelled --(StartChildWorkflowExecutionFailed(StartChildWorkflowExecutionFailedCause)) --> Cancelled;
     Cancelled --(CommandRequestCancelExternalWorkflowExecution) --> Cancelled;
-    Cancelled --(ChildWorkflowExecutionCancelled,
+    Cancelled --(ChildWorkflowExecutionCancelled(Option<Payloads>),
         on_child_workflow_execution_cancelled) --> Cancelled;
     // Late terminal events cannot affect children whose result was resolved on cancellation.
     Cancelled --(ChildWorkflowExecutionCompleted(Option<Payloads>),
@@ -153,7 +154,7 @@ pub(super) enum ChildWorkflowCommand {
     #[display("Fail")]
     Fail(Failure),
     #[display("Cancel")]
-    Cancel,
+    Cancel(Option<Payloads>),
     #[display("StartFail")]
     StartFail(StartChildWorkflowExecutionFailedCause),
     #[display("StartCancel")]
@@ -189,6 +190,7 @@ impl Cancelled {
 
     pub(super) fn on_child_workflow_execution_cancelled(
         self,
+        _: Option<Payloads>,
     ) -> ChildWorkflowMachineTransition<Cancelled> {
         if self.seen_cancelled_event {
             ChildWorkflowMachineTransition::Err(fatal!(
@@ -331,7 +333,7 @@ impl StartEventRecorded {
         if state.resolve_on_cancel_request {
             TransitionResult::ok(
                 [ChildWorkflowCommand::StartCancel(
-                    state.cancellation_failure(),
+                    state.cancellation_failure(None),
                 )],
                 StartEventRecordedOrCancelled::Cancelled(Default::default()),
             )
@@ -391,7 +393,7 @@ impl Started {
     ) -> ChildWorkflowMachineTransition<StartedOrCancelled> {
         if state.resolve_on_cancel_request {
             TransitionResult::ok(
-                [ChildWorkflowCommand::Cancel],
+                [ChildWorkflowCommand::Cancel(None)],
                 StartedOrCancelled::Cancelled(Default::default()),
             )
         } else {
@@ -447,9 +449,12 @@ impl Started {
             TimedOut::default(),
         )
     }
-    fn on_child_workflow_execution_cancelled(self) -> ChildWorkflowMachineTransition<Cancelled> {
+    fn on_child_workflow_execution_cancelled(
+        self,
+        details: Option<Payloads>,
+    ) -> ChildWorkflowMachineTransition<Cancelled> {
         ChildWorkflowMachineTransition::ok(
-            vec![ChildWorkflowCommand::Cancel],
+            vec![ChildWorkflowCommand::Cancel(details)],
             Cancelled {
                 seen_cancelled_event: true,
             },
@@ -519,12 +524,13 @@ pub(super) struct SharedState {
 }
 
 impl SharedState {
-    fn cancellation_failure(&self) -> Failure {
+    fn cancellation_failure(&self, details: Option<Payloads>) -> Failure {
         Failure {
             message: "Child Workflow execution cancelled".to_owned(),
             cause: Some(Box::new(Failure {
                 failure_info: Some(FailureInfo::CanceledFailureInfo(
                     failure::CanceledFailureInfo {
+                        details,
                         ..Default::default()
                     },
                 )),
@@ -576,12 +582,12 @@ impl ChildWorkflowMachine {
         }
     }
 
-    fn resolve_cancelled_msg(&self) -> ResolveChildWorkflowExecution {
+    fn resolve_cancelled_msg(&self, details: Option<Payloads>) -> ResolveChildWorkflowExecution {
         ResolveChildWorkflowExecution {
             seq: self.shared_state.lang_sequence_number,
             result: Some(ChildWorkflowResult {
                 status: Some(ChildWorkflowStatus::Cancelled(wfr::Cancellation {
-                    failure: Some(self.shared_state.cancellation_failure()),
+                    failure: Some(self.shared_state.cancellation_failure(details)),
                 })),
             }),
         }
@@ -734,7 +740,20 @@ impl TryFrom<HistEventData> for ChildWorkflowMachineEvents {
             Ok(EventType::ChildWorkflowExecutionTerminated) => {
                 Self::ChildWorkflowExecutionTerminated
             }
-            Ok(EventType::ChildWorkflowExecutionCanceled) => Self::ChildWorkflowExecutionCancelled,
+            Ok(EventType::ChildWorkflowExecutionCanceled) => {
+                if let Some(
+                    history_event::Attributes::ChildWorkflowExecutionCanceledEventAttributes(
+                        ChildWorkflowExecutionCanceledEventAttributes { details, .. },
+                    ),
+                ) = e.attributes
+                {
+                    Self::ChildWorkflowExecutionCancelled(details)
+                } else {
+                    return Err(fatal!(
+                        "ChildWorkflowExecutionCanceled attributes were unset"
+                    ));
+                }
+            }
             Ok(EventType::RequestCancelExternalWorkflowExecutionInitiated) => {
                 Self::RequestCancelExternalWorkflowExecutionInitiated
             }
@@ -839,8 +858,8 @@ impl WFMachinesAdapter for ChildWorkflowMachine {
                     .into(),
                 ]
             }
-            ChildWorkflowCommand::Cancel => {
-                vec![self.resolve_cancelled_msg().into()]
+            ChildWorkflowCommand::Cancel(details) => {
+                vec![self.resolve_cancelled_msg(details).into()]
             }
             ChildWorkflowCommand::IssueCancelAfterStarted { reason } => {
                 let mut resps = vec![];
@@ -859,7 +878,7 @@ impl WFMachinesAdapter for ChildWorkflowMachine {
                     )))
                 }
                 if self.shared_state.resolves_immediately_on_cancel() {
-                    resps.push(self.resolve_cancelled_msg().into())
+                    resps.push(self.resolve_cancelled_msg(None).into())
                 }
                 resps
             }

@@ -38,6 +38,8 @@ relevant information.
 
 ### Added
 * [lang-internal] The `evict_cached_workflows_on_shutdown` worker option makes Core evict each cached workflow run after shutdown starts, when that run has no pending work. These evictions have the new `WORKER_SHUTDOWN` reason, and shutdown waits until lang completes them.
+* When a Child Workflow completes as cancelled with details, the parent's cancellation error now
+  carries them.
 
 ### Changed
 * [lang-internal] `StreamStore` methods borrow their request and request id, so a bridge's Store
@@ -62,6 +64,9 @@ relevant information.
 * Core can now replay histories in which a Child Workflow with `WAIT_CANCELLATION_REQUESTED`
   resolved as canceled when the server acknowledged the cancellation request. Workflows adopt this
   behavior starting with Core 0.15.
+* Worker shutdown now waits for Nexus task slots to be released, as it already did for workflow
+  and activity slots. Before, shutdown could finish while a Nexus poll or task completion still
+  held a slot, so a custom slot supplier could see that slot released after shutdown.
 * RPC calls with retries disabled no longer fail with `CANCELLED` ("operation was canceled") when
   they race the server closing a connection, for example at its maximum connection age. Core now
   sends a request again, up to 3 times, when the connection cancelled it before sending it.
