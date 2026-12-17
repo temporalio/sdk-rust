@@ -59,7 +59,7 @@ pub(crate) async fn decode_references_in<M: PayloadFieldCollectable + Send>(
 /// Encode and mark every plain reference in a message.
 ///
 /// On error the message is left partly processed and must not be used.
-pub(crate) async fn encode_references_in<M: PayloadFieldCollectable + Send>(
+pub(crate) async fn encode_references_in<M: PayloadFieldCollectable + Send + ?Sized>(
     message: &mut M,
     codec: &(dyn PayloadCodec + Send + Sync),
     context: &SerializationContextData,

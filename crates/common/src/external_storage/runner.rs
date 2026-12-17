@@ -2,9 +2,9 @@
 //!
 //! Outbound, a payload at or above the configured size threshold is handed to a storage driver and
 //! replaced by a reference to what the driver stored. Inbound, references are swapped back for the
-//! payloads they point at. [`store_in`] and [`retrieve_in`] run either direction over a whole message,
-//! visiting every payload-bearing field except search attributes, which the server has to be able
-//! to read.
+//! payloads they point at. [`store_in`] and [`retrieve_in`] run either direction over whole
+//! messages, visiting every payload-bearing field except search attributes, which the server has to
+//! be able to read.
 //!
 //! These passes only handle plain references. Applying the payload codec to references is done
 //! around them, by [`super::reference_codec`].
@@ -33,23 +33,26 @@ use crate::{
     protos::temporal::api::common::v1::Payload,
 };
 
-/// Replace every eligible payload in an outbound message with a reference. Does nothing when no
-/// external storage is configured.
+/// Replace every eligible payload in several outbound messages with a reference, storing each
+/// message's payloads for its own target. Does nothing when no external storage is configured.
 ///
-/// On error the message is left partly processed and must not be used.
-pub(crate) async fn store_in<M: PayloadFieldCollectable + Send>(
+/// The metrics cover every store that finished, even when another failed. On error the messages
+/// are left partly processed and must not be used.
+pub(crate) async fn store_in<M: PayloadFieldCollectable + Send + ?Sized>(
     storage: Option<&ExternalStorage>,
-    message: &mut M,
+    messages: Vec<(&mut M, Option<&StorageDriverTargetInfo>)>,
     namespace: Option<&str>,
-    target: Option<&StorageDriverTargetInfo>,
-) -> Result<Option<StorageOperationMetrics>, ExternalStorageError> {
+) -> (
+    Option<StorageOperationMetrics>,
+    Result<(), ExternalStorageError>,
+) {
     match storage {
         Some(storage) => {
             ExternalStorageRunner::new(storage, namespace)
-                .store_in(message, target)
+                .store_in(messages)
                 .await
         }
-        None => Ok(None),
+        None => (None, Ok(())),
     }
 }
 
@@ -97,9 +100,9 @@ impl<Item: Sync> StorageDriverLimiter<Item> for UnboundedLimiter {
 
 /// Drives external storage for the payloads reachable from one activation or request.
 ///
-/// A worker completion holds many commands that offload to different targets, so the caller
-/// matches on the command and calls `store_in` once for each part of a command that has its own
-/// target. A uniform message, such as a client request, is a single call.
+/// A worker completion holds many commands, and parts of one command can offload to different
+/// targets, so the caller hands `store_in` every part with its own target, and one limit covers
+/// them all. A uniform message, such as a client request, goes in alone with its one target.
 pub(crate) struct ExternalStorageRunner<'a> {
     storage: &'a ExternalStorage,
     namespace: Option<&'a str>,
@@ -117,36 +120,47 @@ impl<'a> ExternalStorageRunner<'a> {
         }
     }
 
-    /// Replace every eligible payload in a message with a reference.
+    /// Replace every eligible payload in several messages with a reference, storing each message's
+    /// payloads for its own target.
     ///
-    /// On error the message is left partly processed and must not be used.
-    pub(crate) async fn store_in<M: PayloadFieldCollectable + Send>(
+    /// The metrics cover every store that finished, even when another failed. On error the messages
+    /// are left partly processed and must not be used.
+    pub(crate) async fn store_in<M: PayloadFieldCollectable + Send + ?Sized>(
         &self,
-        message: &mut M,
-        target: Option<&StorageDriverTargetInfo>,
-    ) -> Result<Option<StorageOperationMetrics>, ExternalStorageError> {
+        messages: Vec<(&mut M, Option<&StorageDriverTargetInfo>)>,
+    ) -> (
+        Option<StorageOperationMetrics>,
+        Result<(), ExternalStorageError>,
+    ) {
         let start = Instant::now();
         let mut totals = StorageOperationTotals::default();
         // Boxed and collected first so the stream holds no closures, without which the compiler
         // cannot prove a caller's future is `Send`.
-        let stores: Vec<_> = transformable_fields(message)
-            .map(|field| {
-                store_payloads(
-                    field.into_payloads_mut(),
-                    self.storage,
-                    self.namespace,
-                    target,
-                    &self.store_limiter,
-                )
-                .boxed()
+        let stores: Vec<_> = messages
+            .into_iter()
+            .flat_map(|(message, target)| {
+                transformable_fields(message).map(move |field| {
+                    store_payloads(
+                        field.into_payloads_mut(),
+                        self.storage,
+                        self.namespace,
+                        target,
+                        &self.store_limiter,
+                    )
+                    .boxed()
+                })
             })
             .collect();
         let mut stored =
             stream::iter(stores).buffer_unordered(self.storage.max_operations_per_message());
-        while let Some(field_totals) = stored.try_next().await? {
-            totals.add(field_totals);
+        let result = async {
+            while let Some(field_totals) = stored.try_next().await? {
+                totals.add(field_totals);
+            }
+            Ok(())
         }
-        Ok(totals.into_metrics(start))
+        .await;
+        (totals.into_metrics(start), result)
     }
 
     /// Replace every reference in a message with the payload it points at.
@@ -523,7 +537,8 @@ pub(super) mod tests {
             fields: (0..limit + 2).map(|i| (i.to_string(), sized(1))).collect(),
         };
 
-        runner.store_in(&mut memo, None).await.unwrap();
+        let (_, result) = runner.store_in(vec![(&mut memo, None)]).await;
+        result.unwrap();
         assert_eq!(driver.peak.swap(0, Ordering::SeqCst), limit);
         runner.retrieve_in(&mut memo).await.unwrap();
         assert_eq!(driver.peak.load(Ordering::SeqCst), limit);
@@ -996,20 +1011,17 @@ pub(super) mod tests {
             driver_names: BTreeSet::from(["a".to_owned(), "b".to_owned()]),
         };
 
-        let stored = runner.store_in(&mut message, None).await.unwrap().unwrap();
-        assert_eq!(stored.totals, expected);
+        let (stored, result) = runner.store_in(vec![(&mut message, None)]).await;
+        result.unwrap();
+        assert_eq!(stored.unwrap().totals, expected);
         let retrieved = runner.retrieve_in(&mut message).await.unwrap().unwrap();
         assert_eq!(retrieved.totals, expected);
 
-        let nothing_to_store = runner
-            .store_in(
-                &mut Payloads {
-                    payloads: vec![filled(b'a', 1)],
-                },
-                None,
-            )
-            .await
-            .unwrap();
+        let mut under_threshold = Payloads {
+            payloads: vec![filled(b'a', 1)],
+        };
+        let (nothing_to_store, result) = runner.store_in(vec![(&mut under_threshold, None)]).await;
+        result.unwrap();
         assert_eq!(nothing_to_store, None);
     }
 
@@ -1136,7 +1148,8 @@ pub(super) mod tests {
         let mut request = request_with_large_payloads();
         let before = request.clone();
 
-        runner.store_in(&mut request, None).await.unwrap();
+        let (_, result) = runner.store_in(vec![(&mut request, None)]).await;
+        result.unwrap();
         assert!(is_plain_reference(
             &request.input.as_ref().unwrap().payloads[0]
         ));
@@ -1223,7 +1236,8 @@ pub(super) mod tests {
     ) {
         let storage = storage_with_threshold(1, stored);
         let runner = ExternalStorageRunner::new(&storage, None);
-        runner.store_in(request, None).await.unwrap();
+        let (_, result) = runner.store_in(vec![(request, None)]).await;
+        result.unwrap();
     }
 
     #[tokio::test]
@@ -1284,7 +1298,8 @@ pub(super) mod tests {
         let mut request = request_with_large_payloads();
         let before = request.clone();
 
-        store_in(None, &mut request, None, None).await.unwrap();
+        let (_, stored) = store_in(None, vec![(&mut request, None)], None).await;
+        stored.unwrap();
         retrieve_in(None, &mut request).await.unwrap();
 
         assert_eq!(request, before);

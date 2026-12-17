@@ -88,27 +88,60 @@ pub async fn store_external_payloads<M: PayloadFieldCollectable + Send>(
     namespace: &str,
     target: Option<StoreTarget>,
 ) -> Result<Option<StorageOperationMetrics>, PayloadConversionError> {
+    let (metrics, stored) =
+        store_all_external_payloads(vec![(msg, target)], data_converter, context, namespace).await;
+    stored.map(|()| metrics)
+}
+
+/// Like [`store_external_payloads`], for several messages that each store for their own target,
+/// such as the parts of a workflow completion's commands. One limit on concurrent storage operations
+/// covers all of them, so a message's stores don't wait for the previous message's to finish.
+///
+/// The metrics cover every store that finished, including when the result is an error, since those
+/// stores still took time. On error the messages are left partly processed and must not be sent.
+pub async fn store_all_external_payloads<M: PayloadFieldCollectable + Send + ?Sized>(
+    msgs: Vec<(&mut M, Option<StoreTarget>)>,
+    data_converter: &DataConverter,
+    context: &SerializationContextData,
+    namespace: &str,
+) -> (
+    Option<StorageOperationMetrics>,
+    Result<(), PayloadConversionError>,
+) {
     #[cfg(feature = "experimental")]
-    let metrics = {
+    {
+        let mut msgs = msgs;
         let storage = data_converter.external_storage();
-        let metrics = runner::store_in(
+        let (metrics, stored) = runner::store_in(
             storage,
-            msg,
+            msgs.iter_mut()
+                .map(|(msg, target)| (&mut **msg, target.as_ref().map(|t| &t.info)))
+                .collect(),
             (!namespace.is_empty()).then_some(namespace),
-            target.as_ref().map(|t| &t.info),
         )
-        .await?;
-        if storage.is_some_and(|storage| storage.encodes_references()) {
-            reference_codec::encode_references_in(msg, data_converter.codec(), context).await?;
+        .await;
+        let result = async {
+            stored?;
+            if storage.is_some_and(|storage| storage.encodes_references()) {
+                for (msg, _) in &mut msgs {
+                    reference_codec::encode_references_in(
+                        &mut **msg,
+                        data_converter.codec(),
+                        context,
+                    )
+                    .await?;
+                }
+            }
+            Ok(())
         }
-        metrics
-    };
+        .await;
+        (metrics, result)
+    }
     #[cfg(not(feature = "experimental"))]
-    let metrics = {
-        let _ = (msg, data_converter, context, namespace, target);
-        None
-    };
-    Ok(metrics)
+    {
+        let _ = (msgs, data_converter, context, namespace);
+        (None, Ok(()))
+    }
 }
 
 /// The workflow, standalone activity or Nexus operation an outbound message's payloads are stored

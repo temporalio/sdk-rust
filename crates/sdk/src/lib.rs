@@ -154,9 +154,10 @@ use temporalio_common::{
         SerializationContextData, WorkflowSerializationContext,
     },
     external_storage::{
-        StorageOperationMetrics, StoreTarget, retrieve_external_payloads, store_external_payloads,
+        StorageOperationMetrics, StoreTarget, retrieve_external_payloads,
+        store_all_external_payloads, store_external_payloads,
     },
-    payload_visitor::{decode_payloads, encode_payloads},
+    payload_visitor::{PayloadFieldCollectable, decode_payloads, encode_payloads},
     protos::{
         TaskToken,
         coresdk::{
@@ -1127,70 +1128,64 @@ async fn encode_workflow_completion(
     run: Option<&RunStoreTargets>,
 ) {
     let run_id = completion.run_id.clone();
-    let mut uploads = Vec::new();
+    let mut upload = None;
     let context = SerializationContextData::Workflow(WorkflowSerializationContext::new());
     let encoded = async {
         encode_payloads(completion, data_converter.codec(), &context).await?;
         match &mut completion.status {
             Some(workflow_activation_completion::Status::Successful(success)) => {
-                for command in &mut success.commands {
-                    let targets = run.and_then(|run| run.for_command(command));
+                let targets: Vec<_> = success
+                    .commands
+                    .iter()
+                    .map(|command| run.and_then(|run| run.for_command(command)))
+                    .collect();
+                // A command's summary and Event Group markers can have other targets than the
+                // command itself, so they are taken out and stored as parts of their own. Every
+                // field is named so that a field added to the API fails to compile until someone
+                // decides its target.
+                let mut detached: Vec<_> = success
+                    .commands
+                    .iter_mut()
+                    .map(|command| {
+                        let WorkflowCommand {
+                            user_metadata,
+                            event_group_markers,
+                            variant: _,
+                        } = command;
+                        (user_metadata.take(), std::mem::take(event_group_markers))
+                    })
+                    .collect();
+                let mut parts: Vec<(&mut (dyn PayloadFieldCollectable + Send), _)> = Vec::new();
+                for ((command, targets), (user_metadata, event_group_markers)) in
+                    success.commands.iter_mut().zip(targets).zip(&mut detached)
+                {
                     let (variant_target, user_metadata_target) = targets
                         .map(|targets| (targets.variant_target, targets.user_metadata_target))
                         .unzip();
-                    // Every field is named so that a field added to the API fails to compile until
-                    // someone decides its target.
-                    let WorkflowCommand {
-                        user_metadata,
-                        event_group_markers,
-                        variant: _,
-                    } = command;
-                    let mut user_metadata = user_metadata.take();
-                    let mut event_group_markers = std::mem::take(event_group_markers);
-                    uploads.push(
-                        store_external_payloads(
-                            command,
-                            data_converter,
-                            &context,
-                            namespace,
-                            variant_target,
-                        )
-                        .await?,
-                    );
-                    if let Some(user_metadata) = &mut user_metadata {
-                        uploads.push(
-                            store_external_payloads(
-                                user_metadata,
-                                data_converter,
-                                &context,
-                                namespace,
-                                user_metadata_target,
-                            )
-                            .await?,
-                        );
+                    parts.push((command, variant_target));
+                    if let Some(user_metadata) = user_metadata {
+                        parts.push((user_metadata, user_metadata_target));
                     }
-                    for marker in &mut event_group_markers {
-                        uploads.push(
-                            store_external_payloads(
-                                marker,
-                                data_converter,
-                                &context,
-                                namespace,
-                                run.map(RunStoreTargets::current),
-                            )
-                            .await?,
-                        );
+                    for marker in event_group_markers {
+                        parts.push((marker, run.map(RunStoreTargets::current)));
                     }
+                }
+                let stored;
+                (upload, stored) =
+                    store_all_external_payloads(parts, data_converter, &context, namespace).await;
+                stored?;
+                for (command, (user_metadata, event_group_markers)) in
+                    success.commands.iter_mut().zip(detached)
+                {
                     command.user_metadata = user_metadata;
                     command.event_group_markers = event_group_markers;
                 }
             }
             Some(workflow_activation_completion::Status::Failed(failed)) => {
                 let target = run.map(RunStoreTargets::current);
-                uploads.push(
+                upload =
                     store_external_payloads(failed, data_converter, &context, namespace, target)
-                        .await?,
-                );
+                        .await?;
             }
             None => {}
         }
@@ -1209,11 +1204,7 @@ async fn encode_workflow_completion(
         );
     }
     // Also reported for a failed completion, since stores that succeeded still took time.
-    completion.payload_upload_metrics = uploads
-        .into_iter()
-        .flatten()
-        .reduce(StorageOperationMetrics::merge)
-        .map(StorageOperationMetrics::into_proto);
+    completion.payload_upload_metrics = upload.map(StorageOperationMetrics::into_proto);
 }
 
 fn workflow_task_failed_cause(err: &PayloadConversionError) -> WorkflowTaskFailedCause {
@@ -2908,7 +2899,7 @@ mod tests {
                 coresdk::{
                     workflow_activation::{DoUpdate, WorkflowActivationJob},
                     workflow_commands::{
-                        ScheduleNexusOperation, SignalExternalWorkflowExecution,
+                        ScheduleActivity, ScheduleNexusOperation, SignalExternalWorkflowExecution,
                         StartChildWorkflowExecution, UpdateResponse,
                     },
                     workflow_completion::Success,
@@ -2920,6 +2911,7 @@ mod tests {
                 },
             },
         };
+        use tokio::sync::Semaphore;
 
         fn run_store_targets() -> RunStoreTargets {
             RunStoreTargets {
@@ -3158,12 +3150,86 @@ mod tests {
             );
         }
 
-        #[derive(Default)]
-        struct TargetRecordingDriver {
-            targets: Mutex<HashMap<Vec<u8>, Option<StorageDriverTargetInfo>>>,
+        fn payload(data: &str) -> Payload {
+            Payload {
+                data: data.as_bytes().to_vec(),
+                ..Default::default()
+            }
         }
 
-        impl StorageDriver for TargetRecordingDriver {
+        fn schedule_activity(argument: &str) -> workflow_command::Variant {
+            workflow_command::Variant::ScheduleActivity(ScheduleActivity {
+                arguments: vec![payload(argument)],
+                ..Default::default()
+            })
+        }
+
+        /// A command with a summary and an Event Group label, whose payloads are named after
+        /// `prefix`.
+        fn annotated(variant: workflow_command::Variant, prefix: &str) -> WorkflowCommand {
+            WorkflowCommand {
+                user_metadata: Some(UserMetadata {
+                    summary: Some(payload(&format!("{prefix}-summary"))),
+                    details: None,
+                }),
+                event_group_markers: vec![EventGroupMarker {
+                    variant: Some(event_group_marker::Variant::Label(
+                        event_group_marker::Label {
+                            id: format!("{prefix}-marker"),
+                            label: Some(payload(&format!("{prefix}-label"))),
+                        },
+                    )),
+                }],
+                variant: Some(variant),
+            }
+        }
+
+        fn successful_completion(commands: Vec<WorkflowCommand>) -> WorkflowActivationCompletion {
+            WorkflowActivationCompletion {
+                run_id: "parent-run".to_owned(),
+                status: Some(workflow_activation_completion::Status::Successful(
+                    Success {
+                        commands,
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            }
+        }
+
+        fn workflow_target(
+            id: &str,
+            run_id: Option<&str>,
+            workflow_type: &str,
+        ) -> Option<StorageDriverTargetInfo> {
+            Some(StorageDriverTargetInfo::Workflow(
+                StorageDriverWorkflowInfo::builder()
+                    .namespace("this-ns".to_owned())
+                    .id(id.to_owned())
+                    .maybe_run_id(run_id.map(str::to_owned))
+                    .workflow_type(workflow_type.to_owned())
+                    .build(),
+            ))
+        }
+
+        fn claims(payloads: &[Payload]) -> Vec<StorageDriverClaim> {
+            payloads
+                .iter()
+                .map(|_| StorageDriverClaim::new(HashMap::new()))
+                .collect()
+        }
+
+        /// Records the target each payload was stored for, and the most stores it has had in flight
+        /// at once. Each store yields once before finishing, so every store started together is in
+        /// flight together.
+        #[derive(Default)]
+        struct RecordingDriver {
+            targets: Mutex<HashMap<Vec<u8>, Option<StorageDriverTargetInfo>>>,
+            in_flight: Arc<AtomicUsize>,
+            peak: Arc<AtomicUsize>,
+        }
+
+        impl StorageDriver for RecordingDriver {
             fn name(&self) -> &str {
                 "recording"
             }
@@ -3182,11 +3248,16 @@ mod tests {
                 for payload in &payloads {
                     targets.insert(payload.data.clone(), context.target.clone());
                 }
-                let claims = payloads
-                    .iter()
-                    .map(|_| StorageDriverClaim::new(HashMap::new()))
-                    .collect();
-                async move { Ok(claims) }.boxed()
+                let in_flight = Arc::clone(&self.in_flight);
+                let peak = Arc::clone(&self.peak);
+                async move {
+                    let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    Ok(claims(&payloads))
+                }
+                .boxed()
             }
 
             fn retrieve(
@@ -3194,66 +3265,81 @@ mod tests {
                 _: &StorageDriverRetrieveContext,
                 _: Vec<StorageDriverClaim>,
             ) -> BoxFuture<'static, Result<Vec<Payload>, StorageDriverError>> {
-                unreachable!("this test only stores completions");
+                unreachable!("these tests only store completions");
+            }
+        }
+
+        /// Fails to store the payload `fail`, but only once every other store has finished, so the
+        /// test knows which stores finished before the failure.
+        struct FailsLastDriver {
+            others: u32,
+            finished: Arc<Semaphore>,
+        }
+
+        impl StorageDriver for FailsLastDriver {
+            fn name(&self) -> &str {
+                "fails-last"
+            }
+
+            fn driver_type(&self) -> &str {
+                "test.fails-last"
+            }
+
+            fn store(
+                &self,
+                _: &StorageDriverStoreContext,
+                payloads: Vec<Payload>,
+            ) -> BoxFuture<'static, Result<Vec<StorageDriverClaim>, StorageDriverError>>
+            {
+                let fails = payloads.iter().any(|payload| payload.data == b"fail");
+                let finished = Arc::clone(&self.finished);
+                let others = self.others;
+                async move {
+                    if fails {
+                        let _permits = finished.acquire_many(others).await;
+                        return Err(StorageDriverError::Other("store outage".into()));
+                    }
+                    finished.add_permits(1);
+                    Ok(claims(&payloads))
+                }
+                .boxed()
+            }
+
+            fn retrieve(
+                &self,
+                _: &StorageDriverRetrieveContext,
+                _: Vec<StorageDriverClaim>,
+            ) -> BoxFuture<'static, Result<Vec<Payload>, StorageDriverError>> {
+                unreachable!("these tests only store completions");
             }
         }
 
         #[tokio::test]
         async fn summaries_stay_with_this_run_except_a_child_starts_and_markers_always_do() {
-            let payload = |data: &str| Payload {
-                data: data.as_bytes().to_vec(),
-                ..Default::default()
-            };
-            let annotate = |variant: workflow_command::Variant, prefix: &str| WorkflowCommand {
-                user_metadata: Some(UserMetadata {
-                    summary: Some(payload(&format!("{prefix}-summary"))),
-                    details: None,
-                }),
-                event_group_markers: vec![EventGroupMarker {
-                    variant: Some(event_group_marker::Variant::Label(
-                        event_group_marker::Label {
-                            id: format!("{prefix}-marker"),
-                            label: Some(payload(&format!("{prefix}-label"))),
-                        },
-                    )),
-                }],
-                variant: Some(variant),
-            };
-            let mut completion = WorkflowActivationCompletion {
-                run_id: "parent-run".to_owned(),
-                status: Some(workflow_activation_completion::Status::Successful(
-                    Success {
-                        commands: vec![
-                            annotate(
-                                workflow_command::Variant::ScheduleNexusOperation(
-                                    ScheduleNexusOperation {
-                                        endpoint: "payments".to_owned(),
-                                        service: "Payments".to_owned(),
-                                        operation: "charge".to_owned(),
-                                        input: Some(payload("nexus-input")),
-                                        ..Default::default()
-                                    },
-                                ),
-                                "nexus",
-                            ),
-                            annotate(
-                                workflow_command::Variant::StartChildWorkflowExecution(
-                                    StartChildWorkflowExecution {
-                                        workflow_id: "child-id".to_owned(),
-                                        workflow_type: "Child".to_owned(),
-                                        input: vec![payload("child-input")],
-                                        ..Default::default()
-                                    },
-                                ),
-                                "child",
-                            ),
-                        ],
+            let mut completion = successful_completion(vec![
+                annotated(
+                    workflow_command::Variant::ScheduleNexusOperation(ScheduleNexusOperation {
+                        endpoint: "payments".to_owned(),
+                        service: "Payments".to_owned(),
+                        operation: "charge".to_owned(),
+                        input: Some(payload("nexus-input")),
                         ..Default::default()
-                    },
-                )),
-                ..Default::default()
-            };
-            let driver = Arc::new(TargetRecordingDriver::default());
+                    }),
+                    "nexus",
+                ),
+                annotated(
+                    workflow_command::Variant::StartChildWorkflowExecution(
+                        StartChildWorkflowExecution {
+                            workflow_id: "child-id".to_owned(),
+                            workflow_type: "Child".to_owned(),
+                            input: vec![payload("child-input")],
+                            ..Default::default()
+                        },
+                    ),
+                    "child",
+                ),
+            ]);
+            let driver = Arc::new(RecordingDriver::default());
             let data_converter = DataConverter::default().with_external_storage(
                 ExternalStorage::new(driver.clone())
                     .unwrap()
@@ -3268,18 +3354,8 @@ mod tests {
             )
             .await;
 
-            let workflow = |id: &str, run_id: Option<&str>, workflow_type: &str| {
-                Some(StorageDriverTargetInfo::Workflow(
-                    StorageDriverWorkflowInfo::builder()
-                        .namespace("this-ns".to_owned())
-                        .id(id.to_owned())
-                        .maybe_run_id(run_id.map(str::to_owned))
-                        .workflow_type(workflow_type.to_owned())
-                        .build(),
-                ))
-            };
-            let this_run = workflow("parent-id", Some("parent-run"), "Parent");
-            let child = workflow("child-id", None, "Child");
+            let this_run = workflow_target("parent-id", Some("parent-run"), "Parent");
+            let child = workflow_target("child-id", None, "Child");
             let nexus = Some(StorageDriverTargetInfo::Nexus(
                 StorageDriverNexusInfo::builder()
                     .endpoint("payments".to_owned())
@@ -3311,6 +3387,97 @@ mod tests {
                 );
                 assert_eq!(command.event_group_markers.len(), 1);
             }
+        }
+
+        #[tokio::test]
+        async fn completion_stores_command_parts_concurrently_for_their_own_targets() {
+            let driver = Arc::new(RecordingDriver::default());
+            let storage = ExternalStorage::new(driver.clone())
+                .unwrap()
+                .with_payload_size_threshold(0);
+            let limit = storage.max_operations_per_message();
+            let data_converter = DataConverter::default().with_external_storage(storage);
+            // limit + 1 fields: an argument per activity, and the child's input, summary and label.
+            // The commands' own fields fall short of the limit, so it is only reached if the summary
+            // and label are stored together with them.
+            let mut commands: Vec<WorkflowCommand> = (0..limit - 2)
+                .map(|i| schedule_activity(&format!("activity-{i}")).into())
+                .collect();
+            commands.push(annotated(
+                workflow_command::Variant::StartChildWorkflowExecution(
+                    StartChildWorkflowExecution {
+                        workflow_id: "child-id".to_owned(),
+                        workflow_type: "Child".to_owned(),
+                        input: vec![payload("child-input")],
+                        ..Default::default()
+                    },
+                ),
+                "child",
+            ));
+            let mut completion = successful_completion(commands);
+
+            encode_workflow_completion(
+                &mut completion,
+                &data_converter,
+                "this-ns",
+                Some(&run_store_targets()),
+            )
+            .await;
+
+            assert!(matches!(
+                completion.status,
+                Some(workflow_activation_completion::Status::Successful(_))
+            ));
+            assert_eq!(driver.peak.load(Ordering::SeqCst), limit);
+            let this_run = workflow_target("parent-id", Some("parent-run"), "Parent");
+            let child = workflow_target("child-id", None, "Child");
+            let targets = driver.targets.lock();
+            assert_eq!(targets[b"activity-0".as_slice()], this_run);
+            assert_eq!(targets[b"child-input".as_slice()], child);
+            assert_eq!(targets[b"child-summary".as_slice()], child);
+            assert_eq!(targets[b"child-label".as_slice()], this_run);
+            assert_eq!(
+                completion.payload_upload_metrics.unwrap().payload_count,
+                limit as u64 + 1
+            );
+        }
+
+        #[tokio::test]
+        async fn failed_completion_reports_the_stores_that_finished() {
+            let others = 3;
+            let storage = ExternalStorage::new(Arc::new(FailsLastDriver {
+                others,
+                finished: Arc::new(Semaphore::new(0)),
+            }))
+            .unwrap()
+            .with_payload_size_threshold(0);
+            let data_converter = DataConverter::default().with_external_storage(storage);
+            let mut commands: Vec<_> = (0..others)
+                .map(|i| schedule_activity(&format!("activity-{i}")))
+                .collect();
+            commands.push(schedule_activity("fail"));
+            let mut completion = WorkflowActivationCompletion::from_cmds("run-id", commands);
+
+            encode_workflow_completion(
+                &mut completion,
+                &data_converter,
+                "this-ns",
+                Some(&run_store_targets()),
+            )
+            .await;
+
+            let Some(workflow_activation_completion::Status::Failed(failed)) = &completion.status
+            else {
+                panic!("expected failed workflow completion")
+            };
+            assert_eq!(
+                failed.force_cause,
+                WorkflowTaskFailedCause::ExternalStorageFailure as i32
+            );
+            assert_eq!(
+                completion.payload_upload_metrics.unwrap().payload_count,
+                u64::from(others)
+            );
         }
     }
 }
