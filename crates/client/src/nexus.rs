@@ -46,7 +46,7 @@ use temporalio_common::{
         PayloadConversionError, RawValue, SerializationContext, SerializationContextData,
         TemporalDeserializable, TemporalSerializable,
     },
-    external_storage::{retrieve_external_payloads, store_external_payloads},
+    external_storage::{StoreTarget, retrieve_external_payloads, store_external_payloads},
     payload_visitor::{decode_payloads, encode_payloads},
     protos::{
         temporal::api::{
@@ -521,12 +521,14 @@ impl<S: NexusService> NexusClient<S> {
                         user_metadata,
                         ..Default::default()
                     };
+                    let target =
+                        StoreTarget::nexus(&request.endpoint, &request.service, &request.operation);
                     store_external_payloads(
                         &mut request,
                         converter,
                         &context,
                         &self.client.namespace(),
-                        None,
+                        Some(target),
                     )
                     .await?;
                     let mut request = tonic::Request::new(request);

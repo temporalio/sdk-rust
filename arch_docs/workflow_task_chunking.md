@@ -54,8 +54,14 @@ their persisted tasks can therefore replay without reconstructing the rejected r
 recorded, the mode is honored even by builds with the Cargo feature disabled; disabling adoption
 only changes the default for new workflows.
 
-The C bridge forwards the same Cargo feature to Core. It is enabled when building the bridge,
-rather than through a worker option at runtime.
+Core 0.12.0 and later can replay histories with flag 5 regardless of the Cargo feature. No
+intermediate release with the feature enabled is needed to establish replay compatibility.
+Workers built with older Core versions should not receive tasks for runs that have recorded
+this flag.
+
+The Rust SDK enables this feature on its Core dependency. Other SDKs enable it when building
+their bridges; the C bridge forwards the same Cargo feature to Core. It is not a runtime worker
+option.
 
 ## Possible issues as of this writing (5/25)
 

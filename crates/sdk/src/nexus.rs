@@ -78,7 +78,7 @@ use temporalio_common::{
         TemporalSerializable,
     },
     error::OutgoingNexusError,
-    external_storage::{retrieve_external_payloads, store_external_payloads},
+    external_storage::{StoreTarget, retrieve_external_payloads, store_external_payloads},
     payload_visitor::encode_payloads,
     protos::{
         coresdk::nexus::{NexusTaskCompletion, nexus_task, nexus_task_completion},
@@ -198,7 +198,6 @@ pub struct TemporalNexusClient {
     client: Client,
     worker_task_queue: String,
     request: proto::StartOperationRequest,
-    outbound_links: Arc<Mutex<Vec<Link>>>,
 }
 
 /// Information about the Nexus request currently being served.
@@ -242,7 +241,7 @@ impl TemporalNexusClient {
 
     /// Start a workflow that completes this Nexus operation when it completes.
     ///
-    /// The Nexus request ID is used as the workflow start RPC's idempotency key.
+    /// The Nexus request ID, when present, is used as the workflow start RPC's idempotency key.
     ///
     /// The workflow ID identifies the operation, including cancellation. Do not reuse it for
     /// independent operations, since a delayed cancellation could target a later execution.
@@ -262,13 +261,6 @@ impl TemporalNexusClient {
         let links = caller_links_from_nexus(&self.request.links)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| TemporalOperationError::handler("BAD_REQUEST", error, false))?;
-        // Older servers accept only workflow-event links at the top level of a start request.
-        options.links.extend(
-            links
-                .iter()
-                .filter(|link| matches!(link.variant, Some(link::Variant::WorkflowEvent(_))))
-                .cloned(),
-        );
         if !self.request.callback.is_empty() {
             let mut header = self.request.callback_header.clone();
             // Completion can reach the caller before AsyncSuccess supplies the operation identity.
@@ -281,18 +273,7 @@ impl TemporalNexusClient {
                 links,
             });
         }
-        let response_link = temporalio_client::__internal::start_nexus_workflow(
-            &self.client,
-            workflow,
-            input,
-            options,
-            &self.request.request_id,
-        )
-        .await
-        .map_err(TemporalOperationError::from)?;
-        if let Some(link) = response_link {
-            self.outbound_links.lock().push(link);
-        }
+        self.client.start_workflow(workflow, input, options).await?;
         Ok(TemporalOperationResult::Async(TemporalOperationToken {
             token,
             output: PhantomData,
@@ -500,7 +481,8 @@ impl<S: NexusService> NexusServiceHandler<S> {
                             payload,
                         )
                         .map_err(TemporalOperationError::input_conversion_error)?;
-                    let outbound_links = client.outbound_links.clone();
+                    let outbound_links = Arc::new(Mutex::new(Vec::new()));
+                    let handler_links = outbound_links.clone();
                     let input = NexusOperationStartInput {
                         context,
                         input: Box::new(input),
@@ -523,7 +505,7 @@ impl<S: NexusService> NexusServiceHandler<S> {
                                 client.client,
                                 client.request.request_id.clone(),
                                 request_links,
-                                client.outbound_links.clone(),
+                                handler_links,
                                 |scoped_client| {
                                     handler(
                                         input.context,
@@ -757,7 +739,8 @@ impl From<WorkflowStartError> for TemporalOperationError {
         match error {
             WorkflowStartError::Rpc(status) => status.into(),
             WorkflowStartError::PayloadConversion(error) => error.into(),
-            error @ WorkflowStartError::AlreadyStarted { .. } => {
+            error @ (WorkflowStartError::AlreadyStarted { .. }
+            | WorkflowStartError::NexusRequestIdAlreadyUsed(_)) => {
                 HandlerError::new(HandlerErrorType::Internal, error.to_string())
                     .with_retry_behavior(HandlerErrorRetryBehavior::NonRetryable)
                     .with_source(error)
@@ -778,6 +761,12 @@ impl From<WorkflowInteractionError> for TemporalOperationError {
             }
             WorkflowInteractionError::PayloadConversion(error) => error.into(),
             WorkflowInteractionError::Other(error) => Self::Unexpected(error),
+            WorkflowInteractionError::NexusRequestIdAlreadyUsed(error) => {
+                HandlerError::new(HandlerErrorType::Internal, error.to_string())
+                    .with_retry_behavior(HandlerErrorRetryBehavior::NonRetryable)
+                    .with_source(error)
+                    .into()
+            }
             error => HandlerError::new(HandlerErrorType::Internal, "Internal handler error")
                 .with_source(error)
                 .into(),
@@ -931,6 +920,22 @@ impl NexusHalf {
                         }
                         Some(nexus_task::Variant::Task(task_request)) => {
                             let token = task_request.task_token;
+                            // Taken from the request, since interceptors can change the handler's
+                            // view of the operation.
+                            let (service, operation) = match task_request
+                                .request
+                                .as_ref()
+                                .and_then(|request| request.variant.as_ref())
+                            {
+                                Some(request::Variant::StartOperation(start)) => {
+                                    (start.service.as_str(), start.operation.as_str())
+                                }
+                                Some(request::Variant::CancelOperation(cancel)) => {
+                                    (cancel.service.as_str(), cancel.operation.as_str())
+                                }
+                                None => ("", ""),
+                            };
+                            let store_target = StoreTarget::nexus(&task.endpoint, service, operation);
                             let cancellation = CancellationToken::new();
                             cancellations.insert(token.clone(), cancellation.clone());
                             let services = self.services.clone();
@@ -956,7 +961,7 @@ impl NexusHalf {
                                         },
                                     ).await
                                 };
-                                let status = execute_request(execute, &cancellation, &converter, &config.namespace).await;
+                                let status = execute_request(execute, &cancellation, &converter, &config.namespace, store_target).await;
                                 let result = worker.complete_nexus_task(NexusTaskCompletion {
                                     task_token: token.clone(),
                                     status: Some(status),
@@ -1017,7 +1022,6 @@ async fn dispatch(
                     client,
                     worker_task_queue: context.task_queue.to_owned(),
                     request: start,
-                    outbound_links: Arc::default(),
                 },
                 converter,
                 &services.interceptors,
@@ -1120,6 +1124,7 @@ async fn execute_request(
     cancellation: &CancellationToken,
     converter: &DataConverter,
     namespace: &str,
+    target: StoreTarget,
 ) -> nexus_task_completion::Status {
     let execute = async {
         let status = match AssertUnwindSafe(execute).catch_unwind().await {
@@ -1164,7 +1169,7 @@ async fn execute_request(
             converter,
             &serialization_context(),
             namespace,
-            None,
+            Some(target),
         )
         .await?;
         Ok::<_, PayloadConversionError>(completion.status.expect("completion has a status"))
@@ -1307,7 +1312,8 @@ mod tests {
         data_converters::{
             DefaultFailureConverter, ExternalStorage, FailureConverter, PayloadCodec,
             PayloadConversionError, PayloadConverter, RawValue, StorageDriver, StorageDriverClaim,
-            StorageDriverError, StorageDriverRetrieveContext, StorageDriverStoreContext,
+            StorageDriverError, StorageDriverNexusInfo, StorageDriverRetrieveContext,
+            StorageDriverStoreContext, StorageDriverTargetInfo,
         },
         error::IncomingError,
         protos::temporal::api::{
@@ -1446,6 +1452,10 @@ mod tests {
             ClientOptions::new("test").build(),
         )
         .unwrap()
+    }
+
+    fn store_target() -> StoreTarget {
+        StoreTarget::nexus("payments", "Payments", "quote")
     }
 
     fn task_context() -> NexusTaskContext<'static> {
@@ -1666,7 +1676,7 @@ mod tests {
                                 send("first", Default::default()).await?;
                                 assert!(matches!(
                                     send("requires-explicit-id", Default::default()).await,
-                                    Err(WorkflowInteractionError::NexusSignalRequestIdAlreadyUsed)
+                                    Err(WorkflowInteractionError::NexusRequestIdAlreadyUsed(_))
                                 ));
                                 barrier.wait().await;
                                 for signal in ["second", "no-backlink"] {
@@ -2097,7 +2107,14 @@ mod tests {
             }),
             task_context(),
         );
-        let status = execute_request(execute, &CancellationToken::new(), &converter, "test").await;
+        let status = execute_request(
+            execute,
+            &CancellationToken::new(),
+            &converter,
+            "test",
+            store_target(),
+        )
+        .await;
         let nexus_task_completion::Status::Completed(proto::Response {
             variant:
                 Some(response::Variant::StartOperation(proto::StartOperationResponse {
@@ -2134,7 +2151,7 @@ mod tests {
             std::future::pending().await
         };
         let (status, ()) = tokio::join!(
-            execute_request(execute, &token, &converter, "test"),
+            execute_request(execute, &token, &converter, "test", store_target()),
             async {
                 started.notified().await;
                 token.cancel();
@@ -2156,6 +2173,7 @@ mod tests {
             &token,
             &converter,
             "test",
+            store_target(),
         )
         .await;
         assert!(matches!(
@@ -2170,6 +2188,7 @@ mod tests {
             &token,
             &converter,
             "test",
+            store_target(),
         )
         .await;
         assert!(matches!(
@@ -2523,8 +2542,14 @@ mod tests {
                 }),
                 task_context(),
             );
-            let nexus_task_completion::Status::Failure(failure) =
-                execute_request(execute, &CancellationToken::new(), &converter, "test").await
+            let nexus_task_completion::Status::Failure(failure) = execute_request(
+                execute,
+                &CancellationToken::new(),
+                &converter,
+                "test",
+                store_target(),
+            )
+            .await
             else {
                 panic!("invalid input must not invoke the handler")
             };
@@ -2636,6 +2661,7 @@ mod tests {
                 &CancellationToken::new(),
                 &converter,
                 "test",
+                store_target(),
             )
             .await;
             let nexus_task_completion::Status::Failure(failure) = status else {
@@ -2665,6 +2691,7 @@ mod tests {
             &CancellationToken::new(),
             &DataConverter::default(),
             "test",
+            store_target(),
         )
         .await;
         let nexus_task_completion::Status::Failure(failure) = status else {
@@ -2781,8 +2808,14 @@ mod tests {
             }),
             task_context(),
         );
-        let nexus_task_completion::Status::Failure(failure) =
-            execute_request(execute, &CancellationToken::new(), &converter, "test").await
+        let nexus_task_completion::Status::Failure(failure) = execute_request(
+            execute,
+            &CancellationToken::new(),
+            &converter,
+            "test",
+            store_target(),
+        )
+        .await
         else {
             panic!("expected a Nexus handler failure");
         };
@@ -2835,8 +2868,14 @@ mod tests {
             }),
             task_context(),
         );
-        let nexus_task_completion::Status::Failure(failure) =
-            execute_request(execute, &CancellationToken::new(), &converter, "test").await
+        let nexus_task_completion::Status::Failure(failure) = execute_request(
+            execute,
+            &CancellationToken::new(),
+            &converter,
+            "test",
+            store_target(),
+        )
+        .await
         else {
             panic!("the handler must not receive an unresolved storage reference")
         };
@@ -2862,6 +2901,16 @@ mod tests {
             _: Vec<Payload>,
         ) -> BoxFuture<'static, Result<Vec<StorageDriverClaim>, StorageDriverError>> {
             assert_eq!(context.namespace.as_deref(), Some("test"));
+            assert_eq!(
+                context.target,
+                Some(StorageDriverTargetInfo::Nexus(
+                    StorageDriverNexusInfo::builder()
+                        .endpoint("payments".to_owned())
+                        .service("Payments".to_owned())
+                        .operation("quote".to_owned())
+                        .build()
+                ))
+            );
             self.0.fetch_add(1, Ordering::SeqCst);
             async { Err(StorageDriverError::Other(anyhow::anyhow!("store outage"))) }.boxed()
         }
@@ -2897,6 +2946,7 @@ mod tests {
             &CancellationToken::new(),
             &converter,
             "test",
+            store_target(),
         )
         .await
         else {
@@ -2935,6 +2985,7 @@ mod tests {
             &CancellationToken::new(),
             &converter,
             "test",
+            store_target(),
         )
         .await
         else {
@@ -3011,7 +3062,13 @@ mod tests {
         ));
         let cancellation = CancellationToken::new();
         let (completion, ()) = tokio::join!(
-            execute_request(async { Ok(response) }, &cancellation, &converter, "test"),
+            execute_request(
+                async { Ok(response) },
+                &cancellation,
+                &converter,
+                "test",
+                store_target()
+            ),
             async {
                 started.notified().await;
                 cancellation.cancel();

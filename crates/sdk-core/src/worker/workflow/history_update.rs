@@ -1,4 +1,5 @@
 use crate::{
+    abstractions::dbg_panic,
     internal_flags::CoreInternalFlags,
     protosext::ValidPollWFTQResponse,
     worker::{
@@ -73,6 +74,21 @@ impl Debug for HistoryUpdate {
 impl HistoryUpdate {
     pub(crate) fn get_events(&self) -> &[HistoryEvent] {
         self.events.as_slice()
+    }
+
+    /// Continues this update with the next update extracted by the same paginator. Events not yet
+    /// taken, such as a final sequence held back as lookahead, stay ahead of the new events.
+    pub(crate) fn extend_with_next_page(&mut self, next: HistoryUpdate) {
+        let mut events: Vec<_> = mem::take(&mut self.events).collect();
+        events.extend(next.events);
+        self.events = events.into_iter();
+        self.previous_wft_started_id = next.previous_wft_started_id;
+        self.wft_started_id = next.wft_started_id;
+        self.has_last_wft = next.has_last_wft;
+        self.wft_count = next.wft_count;
+        self.chunking_disabled |= next.chunking_disabled;
+        #[cfg(debug_assertions)]
+        self.assert_contiguous();
     }
 }
 
@@ -493,6 +509,31 @@ impl HistoryUpdate {
         <I as IntoIterator>::IntoIter: Send + 'static,
     {
         let mut all_events: Vec<_> = events.into_iter().collect();
+        if has_last_wft
+            && wft_started_id == 0
+            && !all_events
+                .last()
+                .is_some_and(HistoryEvent::is_final_wf_execution_event)
+        {
+            // If the next task hasn't started, processing its inputs would use the previous
+            // task's timestamp. We still need to initialize the Workflow and validate commands
+            // already recorded in history.
+            let boundary = all_events
+                .iter()
+                .enumerate()
+                .rfind(|&(ix, event)| match event.event_type() {
+                    EventType::WorkflowExecutionStarted | EventType::WorkflowTaskCompleted => true,
+                    EventType::WorkflowTaskStarted => !all_events.get(ix + 1).is_some_and(|next| {
+                        matches!(
+                            next.event_type(),
+                            EventType::WorkflowTaskFailed | EventType::WorkflowTaskTimedOut
+                        )
+                    }),
+                    _ => event.is_command_event(),
+                })
+                .map_or(0, |(ix, _)| ix + 1);
+            all_events.truncate(boundary);
+        }
         chunking_disabled |= all_events
             .iter()
             .find(|event| event.event_type() == EventType::WorkflowTaskCompleted)
@@ -605,23 +646,25 @@ impl HistoryUpdate {
             self.chunking_disabled,
         );
         match next_wft_ix {
-            NextWFTSeqEndIndex::Incomplete(siz) => {
-                if self.has_last_wft {
-                    if siz == 0 {
-                        NextWFT::ReplayOver
-                    } else {
-                        self.build_next_wft(siz)
-                    }
+            NextWFTSeqEndIndex::Incomplete(siz) if self.has_last_wft => {
+                if self.get_events().is_empty() {
+                    NextWFT::ReplayOver
                 } else {
-                    if siz != 0 {
-                        panic!(
-                            "HistoryUpdate was created with an incomplete WFT. This is an SDK bug."
-                        );
-                    }
-                    NextWFT::NeedFetch
+                    self.build_next_wft(siz)
                 }
             }
-            NextWFTSeqEndIndex::Complete(next_wft_ix) => self.build_next_wft(next_wft_ix),
+            NextWFTSeqEndIndex::Complete(ix)
+                if self.has_last_wft || ix + 1 < self.get_events().len() =>
+            {
+                self.build_next_wft(ix)
+            }
+            // Paginated updates always end on a task boundary. If one doesn't, fetching still
+            // recovers, because the next page extends these events instead of replacing them.
+            NextWFTSeqEndIndex::Incomplete(_) if !self.get_events().is_empty() => {
+                dbg_panic!("HistoryUpdate was created with an incomplete WFT. This is an SDK bug.");
+                NextWFT::NeedFetch
+            }
+            _ => NextWFT::NeedFetch,
         }
     }
 
@@ -661,12 +704,14 @@ impl HistoryUpdate {
             self.has_last_wft || self.ends_at_known_boundary(),
             self.chunking_disabled,
         );
-        if let NextWFTSeqEndIndex::Incomplete(_) = next_wft_ix
-            && !self.has_last_wft
-        {
-            return false;
+        // The last buffered task supplies lookahead for its predecessor. Its own markers may
+        // still be in the paginator, so it cannot run until more history arrives.
+        match next_wft_ix {
+            NextWFTSeqEndIndex::Complete(ix) => {
+                self.has_last_wft || ix + 1 < self.get_events().len()
+            }
+            NextWFTSeqEndIndex::Incomplete(_) => self.has_last_wft,
         }
-        true
     }
 
     /// Returns the next WFT completed event attributes, if any, starting at (inclusive) the
@@ -937,6 +982,91 @@ mod tests {
         seq
     }
 
+    #[rstest::rstest]
+    #[case::activity(EventType::ActivityTaskCompleted)]
+    #[case::timer(EventType::TimerFired)]
+    #[case::signal(EventType::WorkflowExecutionSignaled)]
+    fn legacy_query_does_not_deliver_inputs_before_workflow_task_started(#[case] input: EventType) {
+        let mut history = TestHistoryBuilder::default();
+        history.add_by_type(EventType::WorkflowExecutionStarted);
+        history.add_full_wf_task();
+        let mut events = history.get_full_history_info().unwrap().events().to_vec();
+        events.push(HistoryEvent {
+            event_id: 5,
+            event_type: input as i32,
+            ..Default::default()
+        });
+        events.push(HistoryEvent {
+            event_id: 6,
+            event_type: EventType::WorkflowTaskScheduled as i32,
+            ..Default::default()
+        });
+        let (mut query, remaining) = HistoryUpdate::from_events(events, 3, 0, true, false);
+        assert!(remaining.is_empty());
+        assert_eq!(
+            query
+                .take_next_wft_sequence(0)
+                .unwrap_events()
+                .last()
+                .unwrap()
+                .event_id,
+            3
+        );
+        assert_eq!(
+            query
+                .take_next_wft_sequence(3)
+                .unwrap_events()
+                .last()
+                .unwrap()
+                .event_id,
+            4
+        );
+        assert_matches!(query.take_next_wft_sequence(3), NextWFT::ReplayOver);
+
+        let mut events = history.get_full_history_info().unwrap().events().to_vec();
+        events.push(HistoryEvent {
+            event_id: 5,
+            event_type: input as i32,
+            ..Default::default()
+        });
+        events.push(HistoryEvent {
+            event_id: 6,
+            event_type: EventType::WorkflowTaskScheduled as i32,
+            ..Default::default()
+        });
+        events.push(HistoryEvent {
+            event_id: 7,
+            event_type: EventType::WorkflowTaskStarted as i32,
+            ..Default::default()
+        });
+        let (mut query, _) = HistoryUpdate::from_events(events, 3, 0, true, false);
+        query.take_next_wft_sequence(0).unwrap_events();
+        let next = query.take_next_wft_sequence(3).unwrap_events();
+        assert_eq!(next.last().unwrap().event_id, 7);
+        assert!(next.iter().any(|event| event.event_type() == input));
+    }
+
+    #[rstest::rstest]
+    fn legacy_query_preserves_initialization_without_a_successful_task(
+        #[values(false, true)] timed_out: bool,
+    ) {
+        let mut history = TestHistoryBuilder::default();
+        history.add_by_type(EventType::WorkflowExecutionStarted);
+        if timed_out {
+            history.add_workflow_task_scheduled_and_started();
+            history.add_workflow_task_timed_out();
+        }
+        history.add_we_signaled("pending", vec![]);
+        history.add_by_type(EventType::WorkflowTaskScheduled);
+        let events = history.get_full_history_info().unwrap().into_events();
+        let (mut query, _) = HistoryUpdate::from_events(events, 0, 0, true, false);
+
+        let init = next_check_peek(&mut query, 0);
+        assert_eq!(init.len(), 1);
+        assert_eq!(init[0].event_type(), EventType::WorkflowExecutionStarted);
+        assert_matches!(query.take_next_wft_sequence(0), NextWFT::ReplayOver);
+    }
+
     #[test]
     fn unchunked_history_preserves_boundaries_and_skips_failed_attempts() {
         let mut history = TestHistoryBuilder::default();
@@ -1077,8 +1207,8 @@ mod tests {
             );
             let mut from_id = 0;
             let mut boundaries = vec![];
+            let mut update = paginator.extract_next_update().await.unwrap();
             loop {
-                let mut update = paginator.extract_next_update().await.unwrap();
                 loop {
                     match update.take_next_wft_sequence(from_id) {
                         NextWFT::WFT(events, _) => {
@@ -1092,6 +1222,8 @@ mod tests {
                 if from_id == last_started_id {
                     break;
                 }
+                let next = paginator.extract_next_update().await.unwrap();
+                update.extend_with_next_page(next);
             }
             assert_eq!(boundaries, expected, "page size {page_size}");
         }
@@ -1268,7 +1400,8 @@ mod tests {
                 match update.take_next_wft_sequence(last_started_id) {
                     NextWFT::WFT(seq, _) => seq,
                     NextWFT::NeedFetch => {
-                        update = paginator.extract_next_update().await.unwrap();
+                        let next = paginator.extract_next_update().await.unwrap();
+                        update.extend_with_next_page(next);
                         update
                             .take_next_wft_sequence(last_started_id)
                             .unwrap_events()
@@ -1346,10 +1479,10 @@ mod tests {
         assert_eq!(seq.last().unwrap().event_id, 3);
         let seq = update.take_next_wft_sequence(3).unwrap_events();
         assert_eq!(seq.last().unwrap().event_id, 7);
-        let seq = update.take_next_wft_sequence(7).unwrap_events();
-        assert_eq!(seq.last().unwrap().event_id, 11);
-        let next = update.take_next_wft_sequence(11);
-        assert_matches!(next, NextWFT::NeedFetch);
+        assert!(!update.can_take_next_wft_sequence(7));
+        assert_matches!(update.take_next_wft_sequence(7), NextWFT::NeedFetch);
+        assert_eq!(update.get_events().first().unwrap().event_id, 8);
+        assert_eq!(update.get_events().last().unwrap().event_id, 11);
     }
 
     #[rstest::rstest]
@@ -1365,10 +1498,14 @@ mod tests {
             let seq = update.take_next_wft_sequence(last_id);
             match seq {
                 NextWFT::WFT(seq, _) => {
-                    last_id = seq.last().unwrap().event_id;
+                    for event in seq {
+                        assert_eq!(event.event_id, last_id + 1, "page size {chunk_size}");
+                        last_id = event.event_id;
+                    }
                 }
                 NextWFT::NeedFetch => {
-                    update = paginator.extract_next_update().await.unwrap();
+                    let next = paginator.extract_next_update().await.unwrap();
+                    update.extend_with_next_page(next);
                 }
                 NextWFT::ReplayOver => break,
             }

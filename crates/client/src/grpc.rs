@@ -8,6 +8,7 @@ use crate::{
     Client, Connection, LONG_POLL_TIMEOUT, PayloadErrorLimits, RequestExt, SharedReplaceableClient,
     TEMPORAL_NAMESPACE_HEADER_KEY, TemporalServiceClient,
     metrics::namespace_kv,
+    request_extensions::WORKER_COMMAND_REPLY,
     retry::make_future_retry,
     worker::{ClientWorkerSet, Slot},
 };
@@ -21,6 +22,7 @@ use temporalio_common::{
         grpc::health::v1::{health_client::HealthClient, *},
         temporal::api::{
             cloud::cloudservice::{v1 as cloudreq, v1::cloud_service_client::CloudServiceClient},
+            enums::v1::TaskQueueKind,
             operatorservice::v1::{operator_service_client::OperatorServiceClient, *},
             taskqueue::v1::TaskQueue,
             testservice::v1::{test_service_client::TestServiceClient, *},
@@ -514,6 +516,17 @@ impl AttachMetricLabels {
     pub(super) fn task_q_str(&mut self, tq: impl Into<String>) -> &mut Self {
         self.normal_task_queue = Some(tq.into());
         self
+    }
+
+    fn add_worker_command_label(&mut self) {
+        self.labels
+            .push(MetricKeyValue::new("worker_commands", true));
+    }
+
+    fn add_worker_command_reply_label(&mut self) {
+        if WORKER_COMMAND_REPLY.try_with(|_| ()).is_ok() {
+            self.add_worker_command_label();
+        }
     }
 }
 
@@ -1404,7 +1417,15 @@ proxier! {
         PollNexusTaskQueueResponse,
         |r| {
             let mut labels = namespaced_request!(r);
-            labels.task_q(r.get_ref().task_queue.clone());
+            let task_queue = &r.get_ref().task_queue;
+            if task_queue
+                .as_ref()
+                .is_some_and(|queue| queue.kind() == TaskQueueKind::WorkerCommands)
+            {
+                labels.add_worker_command_label();
+            } else {
+                labels.task_q(task_queue.clone());
+            }
             r.extensions_mut().insert(labels);
         }
     );
@@ -1413,7 +1434,8 @@ proxier! {
         RespondNexusTaskCompletedRequest,
         RespondNexusTaskCompletedResponse,
         |r| {
-            let labels = namespaced_request!(r);
+            let mut labels = namespaced_request!(r);
+            labels.add_worker_command_reply_label();
             r.extensions_mut().insert(labels);
         }
     );
@@ -1422,7 +1444,8 @@ proxier! {
         RespondNexusTaskFailedRequest,
         RespondNexusTaskFailedResponse,
         |r| {
-            let labels = namespaced_request!(r);
+            let mut labels = namespaced_request!(r);
+            labels.add_worker_command_reply_label();
             r.extensions_mut().insert(labels);
         }
     );

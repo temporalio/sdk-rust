@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crate::{ByteArray, ByteArrayRef, UserDataHandle, runtime::Runtime};
+use crate::{ByteArray, ByteArrayRef, UserDataHandle, catch_panic, runtime::Runtime};
 
 use temporalio_sdk_core::ephemeral_server;
 
@@ -82,27 +82,30 @@ pub extern "C" fn temporal_core_ephemeral_server_start_dev_server(
     // Spawn async call
     let user_data = UserDataHandle(user_data);
     runtime.core.tokio_handle().spawn(async move {
-        match config.start_server().await {
-            Ok(server) => {
-                let target = runtime.alloc_utf8(&server.target).into_raw();
-                let owned_server = Box::into_raw(Box::new(EphemeralServer {
-                    runtime: runtime.clone(),
-                    server: Some(server),
-                }));
-                unsafe {
-                    callback(user_data.into(), owned_server, target, std::ptr::null());
+        let (owned_server, target, fail) = catch_panic("Server start", async {
+            match config.start_server().await {
+                Ok(server) => {
+                    let target = runtime.alloc_utf8(&server.target).into_raw();
+                    let owned_server = Box::into_raw(Box::new(EphemeralServer {
+                        runtime: runtime.clone(),
+                        server: Some(server),
+                    }));
+                    (owned_server, target.cast_const(), std::ptr::null())
                 }
-            }
-            Err(err) => unsafe {
-                callback(
-                    user_data.into(),
+                Err(err) => (
                     std::ptr::null_mut(),
                     std::ptr::null(),
                     runtime
                         .alloc_utf8(&format!("Connection failed: {err}"))
-                        .into_raw(),
-                );
-            },
+                        .into_raw()
+                        .cast_const(),
+                ),
+            }
+        })
+        .await
+        .unwrap_or_else(|fail| (std::ptr::null_mut(), std::ptr::null(), fail));
+        unsafe {
+            callback(user_data.into(), owned_server, target, fail);
         }
     });
 }
@@ -138,27 +141,30 @@ pub extern "C" fn temporal_core_ephemeral_server_start_test_server(
     // Spawn async call
     let user_data = UserDataHandle(user_data);
     runtime.core.tokio_handle().spawn(async move {
-        match config.start_server().await {
-            Ok(server) => {
-                let target = runtime.alloc_utf8(&server.target).into_raw();
-                let owned_server = Box::into_raw(Box::new(EphemeralServer {
-                    runtime: runtime.clone(),
-                    server: Some(server),
-                }));
-                unsafe {
-                    callback(user_data.into(), owned_server, target, std::ptr::null());
+        let (owned_server, target, fail) = catch_panic("Server start", async {
+            match config.start_server().await {
+                Ok(server) => {
+                    let target = runtime.alloc_utf8(&server.target).into_raw();
+                    let owned_server = Box::into_raw(Box::new(EphemeralServer {
+                        runtime: runtime.clone(),
+                        server: Some(server),
+                    }));
+                    (owned_server, target.cast_const(), std::ptr::null())
                 }
-            }
-            Err(err) => unsafe {
-                callback(
-                    user_data.into(),
+                Err(err) => (
                     std::ptr::null_mut(),
                     std::ptr::null(),
                     runtime
                         .alloc_utf8(&format!("Connection failed: {err}"))
-                        .into_raw(),
-                );
-            },
+                        .into_raw()
+                        .cast_const(),
+                ),
+            }
+        })
+        .await
+        .unwrap_or_else(|fail| (std::ptr::null_mut(), std::ptr::null(), fail));
+        unsafe {
+            callback(user_data.into(), owned_server, target, fail);
         }
     });
 }
@@ -183,18 +189,22 @@ pub extern "C" fn temporal_core_ephemeral_server_shutdown(
     let eph_server = server.server.take();
     let user_data = UserDataHandle(user_data);
     server.runtime.core.tokio_handle().spawn(async move {
-        let fail = if let Some(mut eph_server) = eph_server {
-            if let Err(err) = eph_server.shutdown().await {
-                server
-                    .runtime
-                    .alloc_utf8(&format!("Failed shutting down server: {err}"))
-                    .into_raw()
+        let fail = catch_panic("Server shutdown", async {
+            if let Some(mut eph_server) = eph_server {
+                if let Err(err) = eph_server.shutdown().await {
+                    server
+                        .runtime
+                        .alloc_utf8(&format!("Failed shutting down server: {err}"))
+                        .into_raw()
+                } else {
+                    std::ptr::null_mut()
+                }
             } else {
                 std::ptr::null_mut()
             }
-        } else {
-            std::ptr::null_mut()
-        };
+        })
+        .await
+        .unwrap_or_else(|fail| fail.cast_mut());
         unsafe {
             callback(user_data.into(), fail);
         }

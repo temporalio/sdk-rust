@@ -98,6 +98,12 @@ pub enum InvalidHeaderError {
     },
 }
 
+/// The Nexus operation's request ID has already been used in this handler invocation.
+#[cfg(feature = "experimental")]
+#[derive(thiserror::Error, Debug)]
+#[error("The Nexus request ID has already been used in this handler invocation")]
+pub struct NexusRequestIdAlreadyUsed;
+
 /// Errors that can occur when starting a workflow.
 #[derive(thiserror::Error, Debug)]
 #[non_exhaustive]
@@ -114,6 +120,10 @@ pub enum WorkflowStartError {
     /// Error converting the input to a payload.
     #[error("Failed to serialize workflow input: {0}")]
     PayloadConversion(#[from] PayloadConversionError),
+    /// The Nexus operation's request ID has already been used.
+    #[cfg(feature = "experimental")]
+    #[error(transparent)]
+    NexusRequestIdAlreadyUsed(#[from] NexusRequestIdAlreadyUsed),
     /// An uncategorized rpc error from the server.
     #[error("Server error: {0}")]
     Rpc(#[from] tonic::Status),
@@ -336,7 +346,7 @@ impl From<WorkflowInteractionError> for WorkflowGetResultError {
             WorkflowInteractionError::Rpc(s) => Self::Rpc(s),
             WorkflowInteractionError::Other(e) => Self::Other(e),
             #[cfg(feature = "experimental")]
-            WorkflowInteractionError::NexusSignalRequestIdAlreadyUsed => Self::Other(Box::new(err)),
+            WorkflowInteractionError::NexusRequestIdAlreadyUsed(err) => Self::Other(Box::new(err)),
         }
     }
 }
@@ -378,10 +388,10 @@ pub enum WorkflowInteractionError {
     #[error("Workflow not found")]
     NotFound(#[source] tonic::Status),
 
-    /// A Nexus operation already used its request ID for a signal.
+    /// The Nexus operation's request ID has already been used.
     #[cfg(feature = "experimental")]
-    #[error("An additional signal from this Nexus operation requires an explicit request ID")]
-    NexusSignalRequestIdAlreadyUsed,
+    #[error(transparent)]
+    NexusRequestIdAlreadyUsed(#[from] NexusRequestIdAlreadyUsed),
 
     /// Error serializing input or deserializing output.
     #[error("Payload conversion error: {0}")]

@@ -36,11 +36,42 @@ relevant information.
 
 ## Unreleased
 
+### Added
+* [lang-internal] The `evict_cached_workflows_on_shutdown` worker option makes Core evict each cached workflow run after shutdown starts, when that run has no pending work. These evictions have the new `WORKER_SHUTDOWN` reason, and shutdown waits until lang completes them.
+* When a Child Workflow completes as cancelled with details, the parent's cancellation error now
+  carries them.
+
 ### Changed
 * [lang-internal] `StreamStore` methods borrow their request and request id, so a bridge's Store
   clones whatever it keeps past the call. `StreamRuntime` takes the same Store requests by
   reference, with the Stream id in place of the SDK request's Stream ref, and `create_stream`
   returns the Store's response.
+
+### Fixed
+* The internal worker-command worker hides worker, poller, and Nexus task metrics by default.
+  Set `TEMPORAL_ENABLE_WORKER_COMMAND_METRICS=true` at startup to export them with the full
+  control queue as the `task_queue` label. Command poll and reply RPC metrics use
+  `worker_commands=true` instead of the control queue label.
+* A panic inside Core during an asynchronous bridge call, such as polling, completing a task,
+  finalizing worker shutdown, or an RPC call, now fails that call with the panic message instead
+  of leaving it waiting forever.
+* Fix replay failures on paginated cache-miss reloads when history has advanced beyond the polled
+  Workflow Task. Replay preserves patch markers and continues through tasks with no activation
+  jobs. Ignore history reloads for expired workflow tasks when a newer task has already taken over,
+  preventing stale fetch errors from evicting the cached workflow.
+* Fetch additional history after replaying a Workflow Task with no activation jobs without delaying
+  delivery of ready activations for other runs on the worker.
+* Legacy Queries on running Workflows no longer process pending inputs before the next
+  Workflow Task starts. This keeps Workflow time consistent between live execution and replay.
+* Core can now replay histories in which a Child Workflow with `WAIT_CANCELLATION_REQUESTED`
+  resolved as canceled when the server acknowledged the cancellation request. Workflows adopt this
+  behavior starting with Core 0.15.
+* Worker shutdown now waits for Nexus task slots to be released, as it already did for workflow
+  and activity slots. Before, shutdown could finish while a Nexus poll or task completion still
+  held a slot, so a custom slot supplier could see that slot released after shutdown.
+* RPC calls with retries disabled no longer fail with `CANCELLED` ("operation was canceled") when
+  they race the server closing a connection, for example at its maximum connection age. Core now
+  sends a request again, up to 3 times, when the connection cancelled it before sending it.
 
 ## [0.13.0] - 2026-12-07
 
@@ -73,7 +104,6 @@ relevant information.
 ### Fixed
 * Task polls now measure the 60-second grace for non-retryable errors from the first such error,
   not from the start of the poll. An error ending a long poll no longer stops the worker at once.
-
 * A failed History fetch for an uncached legacy query no longer sends its token to the Workflow
   Task failure RPC, which the server rejects.
 * Avoid an extra task poll when shutdown races with a task slot becoming available.
