@@ -376,6 +376,9 @@ async fn query_failure_because_nondeterminism(#[values(true, false)] legacy: boo
     let tasks = [{
         let mut pr = hist_to_poll_resp(&t, wfid.to_owned(), ResponseType::AllHistory);
         if legacy {
+            // Deferring an unstarted task's inputs must not skip validation of the recorded timer.
+            pr.history.as_mut().unwrap().events.pop().unwrap();
+            pr.started_event_id = 0;
             pr.query = Some(WorkflowQuery {
                 query_type: "query-type".to_string(),
                 query_args: Some(b"hi".into()),

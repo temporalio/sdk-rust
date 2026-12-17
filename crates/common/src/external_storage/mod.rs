@@ -356,21 +356,24 @@ mod tests {
             }
         }
 
-        fn converter_storing_everything(encode_references: bool) -> DataConverter {
+        fn converter_storing_everything(plain_references: bool) -> DataConverter {
             let driver = Arc::new(runner::tests::RoundTripDriver {
                 stored: Arc::new(Mutex::new(HashMap::new())),
             });
+            let storage = ExternalStorage::new(driver)
+                .unwrap()
+                .with_payload_size_threshold(0);
+            let storage = if plain_references {
+                storage.with_encoded_references(false)
+            } else {
+                storage
+            };
             DataConverter::new(
                 PayloadConverter::default(),
                 DefaultFailureConverter::default(),
                 ReversingCodec,
             )
-            .with_external_storage(
-                ExternalStorage::new(driver)
-                    .unwrap()
-                    .with_payload_size_threshold(0)
-                    .with_encoded_references(encode_references),
-            )
+            .with_external_storage(storage)
         }
 
         fn workflow_context() -> SerializationContextData {
@@ -393,12 +396,12 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn references_are_written_plain_unless_encoding_them_is_enabled() {
-            let plain = stored(&converter_storing_everything(false), "value").await;
+        async fn references_are_encoded_unless_encoding_them_is_disabled() {
+            let plain = stored(&converter_storing_everything(true), "value").await;
             assert!(references::is_plain_reference(&plain.payloads[0]));
             assert!(!references::is_marked_reference(&plain.payloads[0]));
 
-            let encoded = stored(&converter_storing_everything(true), "value").await;
+            let encoded = stored(&converter_storing_everything(false), "value").await;
             assert!(references::is_marked_reference(&encoded.payloads[0]));
             assert_eq!(encoded.payloads[0].metadata["reversed"], b"1");
             let mut unreversed = encoded.payloads[0].data.clone();
@@ -412,7 +415,7 @@ mod tests {
 
         #[tokio::test]
         async fn encoded_references_are_read_whether_or_not_encoding_them_is_enabled() {
-            let writer = converter_storing_everything(true);
+            let writer = converter_storing_everything(false);
             let mut message = stored(&writer, "value").await;
             // The reader shares the writer's driver, but not its setting.
             let reader = DataConverter::new(
@@ -422,7 +425,8 @@ mod tests {
             )
             .with_external_storage(
                 ExternalStorage::new(Arc::clone(&writer.external_storage().unwrap().drivers()[0]))
-                    .unwrap(),
+                    .unwrap()
+                    .with_encoded_references(false),
             );
 
             retrieve_external_payloads(&mut message, &reader, &workflow_context())
@@ -438,7 +442,7 @@ mod tests {
 
         #[tokio::test]
         async fn an_encoded_reference_with_no_storage_to_retrieve_it_is_tmprl1105() {
-            let mut message = stored(&converter_storing_everything(true), "value").await;
+            let mut message = stored(&converter_storing_everything(false), "value").await;
             let without_storage = DataConverter::new(
                 PayloadConverter::default(),
                 DefaultFailureConverter::default(),
@@ -458,7 +462,7 @@ mod tests {
 
         #[tokio::test]
         async fn only_marked_references_reach_the_codec_on_retrieval() {
-            let writer = converter_storing_everything(false);
+            let writer = converter_storing_everything(true);
             let reader = DataConverter::new(
                 PayloadConverter::default(),
                 DefaultFailureConverter::default(),
