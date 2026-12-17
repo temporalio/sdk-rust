@@ -2311,6 +2311,7 @@ async fn a_replay_keeps_a_signal_and_a_local_activity_result_that_arrived_togeth
 // scheduled and started events, and an Update admitted meanwhile comes as a message with it.
 #[rstest::rstest]
 #[case::with_a_flush(true)]
+#[case::with_a_cancelled_activity(false)]
 #[tokio::test]
 async fn a_replay_keeps_an_update_and_a_local_activity_result_that_arrived_together(
     #[case] stream: bool,
