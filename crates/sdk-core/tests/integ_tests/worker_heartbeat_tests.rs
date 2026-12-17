@@ -23,7 +23,7 @@ use temporalio_common::{
     data_converters::{
         DataConverter, ExternalStorage, StorageDriver, StorageDriverClaim, StorageDriverError,
         StorageDriverRetrieveContext, StorageDriverSelectContext, StorageDriverSelector,
-        StorageDriverStoreContext,
+        StorageDriverSelectorError, StorageDriverStoreContext,
     },
     protos::{
         coresdk::AsJsonPayloadExt,
@@ -1374,8 +1374,8 @@ impl StorageDriverSelector for PassThroughSelector {
         &self,
         _context: &StorageDriverSelectContext,
         _payload: &Payload,
-    ) -> Option<Arc<dyn StorageDriver>> {
-        None
+    ) -> Result<Option<Arc<dyn StorageDriver>>, StorageDriverSelectorError> {
+        Ok(None)
     }
 }
 

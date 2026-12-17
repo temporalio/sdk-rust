@@ -312,14 +312,50 @@ pub trait StorageDriver: Send + Sync {
     ) -> BoxFuture<'static, Result<Vec<Payload>, StorageDriverError>>;
 }
 
+/// Returned as errors from storage driver selectors.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum StorageDriverSelectorError {
+    /// Any selector failure.
+    Other(anyhow::Error),
+}
+
+impl StorageDriverSelectorError {
+    /// The error the selector reported.
+    pub fn into_source(self) -> anyhow::Error {
+        match self {
+            Self::Other(source) => source,
+        }
+    }
+}
+
+impl<E> From<E> for StorageDriverSelectorError
+where
+    E: Into<anyhow::Error>,
+{
+    fn from(source: E) -> Self {
+        Self::Other(source.into())
+    }
+}
+
+impl From<StorageDriverSelectorError> for ExternalStorageError {
+    fn from(error: StorageDriverSelectorError) -> Self {
+        Self::Selector(error.into_source())
+    }
+}
+
 /// Chooses which driver stores a payload, or returns `None` to pass the payload through.
 pub trait StorageDriverSelector: Send + Sync {
     /// Select the driver for this payload.
+    ///
+    /// Return an error when no registered driver suits the payload and it must not stay inline.
+    /// The store then fails with [`ExternalStorageError::Selector`] instead of writing the payload
+    /// to history.
     fn select_driver(
         &self,
         context: &StorageDriverSelectContext,
         payload: &Payload,
-    ) -> Option<Arc<dyn StorageDriver>>;
+    ) -> Result<Option<Arc<dyn StorageDriver>>, StorageDriverSelectorError>;
 }
 
 /// Configuration for offloading large payloads to an external storage system instead of sending
@@ -489,8 +525,8 @@ impl StorageDriverSelector for SingleDriverSelector {
         &self,
         _context: &StorageDriverSelectContext,
         _payload: &Payload,
-    ) -> Option<Arc<dyn StorageDriver>> {
-        Some(Arc::clone(&self.0))
+    ) -> Result<Option<Arc<dyn StorageDriver>>, StorageDriverSelectorError> {
+        Ok(Some(Arc::clone(&self.0)))
     }
 }
 
@@ -531,8 +567,8 @@ mod tests {
             &self,
             _context: &StorageDriverSelectContext,
             _payload: &Payload,
-        ) -> Option<Arc<dyn StorageDriver>> {
-            None
+        ) -> Result<Option<Arc<dyn StorageDriver>>, StorageDriverSelectorError> {
+            Ok(None)
         }
     }
 

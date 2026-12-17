@@ -267,7 +267,7 @@ async fn store_payloads(
         }
         let Some(driver) = storage
             .driver_selector()
-            .select_driver(&select_context, payload)
+            .select_driver(&select_context, payload)?
         else {
             continue;
         };
@@ -364,6 +364,7 @@ pub(super) mod tests {
     };
     use temporalio_common_wasm::data_converters::{
         StorageDriver, StorageDriverError, StorageDriverPermit, StorageDriverSelector,
+        StorageDriverSelectorError,
     };
 
     /// Echoes each claim back as a payload (and each payload as a claim), recording the batch
@@ -461,8 +462,8 @@ pub(super) mod tests {
             &self,
             _context: &temporalio_common_wasm::data_converters::StorageDriverSelectContext,
             _payload: &Payload,
-        ) -> Option<Arc<dyn StorageDriver>> {
-            None
+        ) -> Result<Option<Arc<dyn StorageDriver>>, StorageDriverSelectorError> {
+            Ok(None)
         }
     }
 
@@ -720,12 +721,12 @@ pub(super) mod tests {
             &self,
             _context: &StorageDriverSelectContext,
             payload: &Payload,
-        ) -> Option<Arc<dyn StorageDriver>> {
-            payload
+        ) -> Result<Option<Arc<dyn StorageDriver>>, StorageDriverSelectorError> {
+            Ok(payload
                 .data
                 .first()
                 .and_then(|b| self.0.get(b))
-                .map(Arc::clone)
+                .map(Arc::clone))
         }
     }
 
@@ -736,8 +737,19 @@ pub(super) mod tests {
             &self,
             _context: &StorageDriverSelectContext,
             _payload: &Payload,
-        ) -> Option<Arc<dyn StorageDriver>> {
-            Some(Arc::clone(&self.0))
+        ) -> Result<Option<Arc<dyn StorageDriver>>, StorageDriverSelectorError> {
+            Ok(Some(Arc::clone(&self.0)))
+        }
+    }
+
+    struct FailingSelector;
+    impl StorageDriverSelector for FailingSelector {
+        fn select_driver(
+            &self,
+            _context: &StorageDriverSelectContext,
+            _payload: &Payload,
+        ) -> Result<Option<Arc<dyn StorageDriver>>, StorageDriverSelectorError> {
+            Err(std::io::Error::other("no bucket for this namespace"))?
         }
     }
 
@@ -882,6 +894,33 @@ pub(super) mod tests {
             assert!(source.downcast_ref::<std::io::Error>().is_some());
             assert_eq!(source.to_string(), "bucket unreachable");
         }
+    }
+
+    #[tokio::test]
+    async fn a_selector_failure_fails_the_store_with_the_selectors_error() {
+        let stored = Arc::new(Mutex::new(vec![]));
+        let driver: Arc<dyn StorageDriver> = Arc::new(StoringDriver {
+            name: "mem",
+            stored: Arc::clone(&stored),
+        });
+        let storage = ExternalStorage::with_selector(vec![driver], Arc::new(FailingSelector))
+            .unwrap()
+            .with_payload_size_threshold(1);
+        let mut payloads = vec![sized(50)];
+
+        let err = store_payloads(&mut payloads, &storage, None, None, &store_limiter())
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, ExternalStorageError::Selector(_)),
+            "got {err:?}"
+        );
+        let source = std::error::Error::source(&err).expect("the selector's error is the source");
+        assert!(source.downcast_ref::<std::io::Error>().is_some());
+        assert_eq!(source.to_string(), "no bucket for this namespace");
+        assert!(stored.lock().unwrap().is_empty());
+        assert_eq!(payloads, vec![sized(50)]);
     }
 
     #[tokio::test]

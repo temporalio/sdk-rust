@@ -362,6 +362,9 @@ pub enum ExternalStorageError {
     /// A reference names a driver that is not registered.
     #[error("No storage driver is registered under the name '{0}'")]
     UnregisteredDriver(String),
+    /// The driver selector failed.
+    #[error("Storage driver selector error: {0}")]
+    Selector(#[source] anyhow::Error),
     /// The selector returned a driver that is not one of the registered instances.
     #[error("Selector returned a driver that is not registered: '{0}'")]
     UnregisteredSelection(String),
