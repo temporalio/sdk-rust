@@ -10,8 +10,10 @@
 //!
 //! With chunking on, a Worker with no cached run applies Workflow Tasks that have no command and
 //! the next Workflow Task as one batch, and counts from the start of that batch. A Stream marker
-//! records whether its Worker counted that way. If it didn't, a replay of such a batch holds every
-//! result until the jobs of the earlier Workflow Tasks are delivered, and then restarts the count.
+//! records whether its Worker counted that way. If it didn't, that Worker applied the last Workflow
+//! Task alone. A replay of such a batch then holds every result and the jobs of the last Workflow
+//! Task until the jobs of the earlier Workflow Tasks are delivered. Then it restarts the count and
+//! delivers the held jobs with the results of activation 0, as that Worker did.
 //!
 //! When no job needs an activation, a replay looks at the results that it still holds. If the
 //! Workflow Task has a Stream marker or the History has chunking off, the replay raises the index
@@ -31,6 +33,7 @@
 //! so it ignores positions and queues Local Activity results in marker order. Markers from older
 //! Core versions have no position either.
 
+use super::OutgoingJob;
 use temporalio_common::protos::{
     coresdk::external_data::StreamFlushMarkerData,
     temporal::api::{enums::v1::EventType, history::v1::HistoryEvent},
@@ -51,6 +54,8 @@ pub(super) struct ActivationOrder {
     earlier_tasks: bool,
     /// Set while a replay holds every result for the last Workflow Task of the batch.
     holds_results: bool,
+    /// Jobs of the last Workflow Task of the batch, held with its results.
+    held_jobs: Vec<OutgoingJob>,
 }
 
 impl ActivationOrder {
@@ -69,11 +74,20 @@ impl ActivationOrder {
     }
 
     /// Restarts the count for the last Workflow Task of a batch, when no job of the earlier
-    /// Workflow Tasks is left.
-    pub(super) fn start_last_task(&mut self) {
+    /// Workflow Tasks is left. Returns the held jobs of the last Workflow Task.
+    pub(super) fn start_last_task(&mut self) -> Vec<OutgoingJob> {
         if std::mem::take(&mut self.holds_results) {
             self.index = 0;
         }
+        std::mem::take(&mut self.held_jobs)
+    }
+
+    pub(super) fn holds_results(&self) -> bool {
+        self.holds_results
+    }
+
+    pub(super) fn hold_jobs(&mut self, jobs: Vec<OutgoingJob>) {
+        self.held_jobs = jobs;
     }
 
     pub(super) fn observe_stream_marker(&mut self, marker: &StreamFlushMarkerData) {

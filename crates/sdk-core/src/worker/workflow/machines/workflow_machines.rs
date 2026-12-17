@@ -971,9 +971,13 @@ impl WorkflowMachines {
 
         let mut update_admitted_event_messages = HashMap::<String, IncomingProtocolMessage>::new();
         let mut do_handle_event = true;
+        // Jobs queued before this count belong to the Workflow Tasks before the last one in the
+        // batch.
+        let mut earlier_task_jobs = 0;
         let mut history = events.into_iter().peekable();
         while let Some(event) = history.next() {
             let eid = event.event_id;
+            let completes_task = event.event_type() == EventType::WorkflowTaskCompleted;
             if eid != self.last_processed_event + 1 {
                 return Err(fatal!(
                     "History is out of order. Last processed event: {}, event id: {}",
@@ -1064,6 +1068,9 @@ impl WorkflowMachines {
             } else {
                 do_handle_event = true;
             }
+            if completes_task {
+                earlier_task_jobs = self.drive_me.peek_pending_jobs().len();
+            }
             self.last_processed_event = eid;
         }
 
@@ -1152,6 +1159,16 @@ impl WorkflowMachines {
                     self.streams.peeked(data)?;
                 }
             }
+        }
+        // The Worker that wrote the markers applied the last Workflow Task alone, so its jobs wait
+        // for its activation 0.
+        if self.activation_order.holds_results() {
+            let mut jobs = self.drive_me.drain_jobs();
+            let held = jobs.split_off(earlier_task_jobs.min(jobs.len()));
+            for job in jobs {
+                self.drive_me.send_job(job);
+            }
+            self.activation_order.hold_jobs(held);
         }
         // A cached run that missed a Workflow Task would replay it with its own flushes and their
         // answers. Fail the Workflow Task, so that the run replays from History.
@@ -2095,7 +2112,14 @@ impl WorkflowMachines {
             if self.last_history_from_server.chunking_disabled
                 || self.activation_order.has_stream_marker()
             {
-                self.activation_order.start_last_task();
+                for job in self.activation_order.start_last_task() {
+                    self.drive_me.send_job(job);
+                }
+                // The Worker that wrote the markers delivered the held jobs in activation 0 of the
+                // last Workflow Task, with the results recorded there.
+                if self.activation_needed() {
+                    return self.apply_local_activity_peeked_resolutions(false);
+                }
                 // Advance to the next marker's activation index without sending an empty activation.
                 // Stop there so resolutions recorded in later activations remain separate.
                 if let Some(next) = self.local_activity_data.next_resolution()
