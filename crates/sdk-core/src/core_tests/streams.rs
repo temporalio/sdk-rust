@@ -2218,6 +2218,92 @@ async fn a_replay_keeps_the_activations_of_a_worker_that_starts_after_a_task_wit
     assert_eq!(with_events(&replayed), with_events(&first));
 }
 
+// Workflow Tasks 2 and 3 complete at their heartbeats with no command, and Local Activity 1
+// answers after that. The cached run delivers its result with the Signal of Workflow Task 4. With
+// chunking on, a replay applies Workflow Tasks 3 and 4 as one batch. Either way it must deliver
+// the two together, because Workflow code that races them can branch on which one comes first.
+#[rstest::rstest]
+#[case::with_a_timer(false, false)]
+#[tokio::test]
+async fn a_replay_keeps_a_signal_and_a_local_activity_result_that_arrived_together(
+    #[case] stream: bool,
+    #[case] chunking_off: bool,
+) {
+    let store = store(&["s"]).await;
+    let t = history(Duration::from_millis(200));
+    let first_task = task_of(&t);
+    let (tasks, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut opts = StartOpts::new(&store);
+    opts.tasks = Some(receiver);
+    opts.chunking_off = chunking_off;
+    let heartbeat = Arc::new(Notify::new());
+    let reported = heartbeat.clone();
+    let mut heartbeats = 0;
+    opts.eager = Some(Box::new(move |completion, t| {
+        if completion.force_create_new_workflow_task {
+            heartbeats += 1;
+            if heartbeats < 3 {
+                return Some(next_task(t));
+            }
+            // The test serves Workflow Task 4 after the Local Activity answers.
+            reported.notify_one();
+            return None;
+        }
+        let starts_timer = completion.commands.last()?.command_type() == CommandType::StartTimer;
+        starts_timer.then(|| {
+            t.add_timer_fired(t.current_event_id(), "2".to_string());
+            next_task(t)
+        })
+    }));
+    let run = start(t, opts);
+    tasks.send(first_task).unwrap();
+    // Workflow code takes the Local Activity result when both are ready.
+    let workflow = |activation: &WorkflowActivation| {
+        let local = activation.jobs.iter().any(
+            |job| matches!(&job.variant, Some(Job::ResolveActivity(result)) if result.is_local),
+        );
+        match &activation.jobs[0].variant {
+            Some(Job::InitializeWorkflow(_)) => vec![local_activity(1), timer(1)],
+            _ if local && stream => vec![append(1, "s"), flush(1, "s")],
+            _ if local => vec![timer(2)],
+            Some(Job::ResolveStreamFlush(_) | Job::FireTimer(_)) => vec![complete()],
+            _ => vec![],
+        }
+    };
+    let answer = async {
+        let task = run.worker.poll_activity_task().await.unwrap();
+        heartbeat.notified().await;
+        let done = ActivityTaskCompletion {
+            task_token: task.task_token,
+            result: Some(ActivityExecutionResult::ok(vec![1].into())),
+        };
+        run.worker.complete_activity_task(done).await.unwrap();
+        // The run takes its local inputs before a new Workflow Task, so it holds the result for
+        // Workflow Task 4. The Signal goes after the scheduled event, so that event directly
+        // follows the completion of Workflow Task 3.
+        {
+            let mut t = run.history.lock();
+            t.add_workflow_task_scheduled();
+            t.add_we_signaled("go", vec![]);
+            t.add_workflow_task_started();
+            tasks.send(task_of(&t)).unwrap();
+        }
+        std::future::pending::<()>().await
+    };
+    let first = tokio::select! {
+        jobs = run.drive(&workflow) => jobs,
+        () = answer => unreachable!(),
+    };
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    let sent = run.sent();
+    assert_eq!(command_types(&sent[0]), [CommandType::StartTimer]);
+    assert_eq!(command_types(&sent[1]), []);
+    assert_eq!(command_types(&sent[2]), []);
+    assert_eq!(with_events(&first)[1], ["SignalWorkflow", "local 1"]);
+    let replayed = run.replay(&workflow).await;
+    assert_eq!(with_events(&replayed), with_events(&first));
+}
+
 /// Generates Workflow code as the commands for each activation that has a job other than a query
 /// or an Update, in order. The last step completes the Workflow.
 fn script(rng: &mut StdRng) -> Vec<Vec<Command>> {
