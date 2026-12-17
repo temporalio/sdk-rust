@@ -7,7 +7,8 @@ mod well_known;
 
 pub use transfer_types::HasTransferType;
 
-/// Implementation details used by generated transfer-type adapters.
+/// Implementation details for when users derive transfer type converters;
+/// see [temporalio_macros::TemporalTransfer] for the public API.
 #[doc(hidden)]
 pub mod __private {
     pub use super::transfer_types::{TransferDecoder, TransferValue, to_transfer_value};

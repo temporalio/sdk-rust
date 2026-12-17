@@ -242,8 +242,8 @@ pub fn update_validator(_attr: TokenStream, item: TokenStream) -> TokenStream {
 /// The default SDK path is `::temporalio_common`. Use `#[temporal(crate = path)]` when that crate
 /// has been renamed or re-exported.
 ///
-/// Transfer conversion applies once per top-level payload value, including failure details.
-/// It does not recursively convert nested fields and is not applied to memo values.
+/// Transfer conversion applies once per top-level payload value, including failure details and
+/// memo values. It does not recursively convert nested fields.
 #[proc_macro_derive(TemporalTransfer, attributes(temporal))]
 pub fn temporal_transfer(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as syn::DeriveInput);

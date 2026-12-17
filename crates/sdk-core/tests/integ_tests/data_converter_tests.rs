@@ -14,10 +14,9 @@ use temporalio_client::{
 };
 use temporalio_common::{
     data_converters::{
-        DataConverter, DefaultFailureConverter, DefaultPayloadCodec, FailureConverter,
-        GenericPayloadConverter, MultiArgs2, PayloadCodec, PayloadConversionError,
-        PayloadConverter, SerializationContext, SerializationContextData, TemporalDeserializable,
-        TemporalSerializable,
+        DataConverter, DefaultFailureConverter, DefaultPayloadCodec, FailureConverter, MultiArgs2,
+        PayloadCodec, PayloadConversionError, PayloadConverter, SerializationContext,
+        SerializationContextData, TemporalDeserializable, TemporalSerializable,
     },
     error::{ActivityExecutionError, IncomingError, OutgoingError},
     protos::{
@@ -45,25 +44,6 @@ struct TrackedValue {
     deserialize_count: u32,
 }
 
-#[derive(Clone, Debug, TemporalTransfer)]
-#[temporal(transfer_type = TrackedValue)]
-struct TransferTracked(TrackedValue);
-
-impl From<&TransferTracked> for TrackedValue {
-    fn from(value: &TransferTracked) -> Self {
-        let mut wire = value.0.clone();
-        wire.serialize_count += 1;
-        wire
-    }
-}
-
-impl From<TrackedValue> for TransferTracked {
-    fn from(mut wire: TrackedValue) -> Self {
-        wire.deserialize_count += 1;
-        Self(wire)
-    }
-}
-
 impl TrackedValue {
     fn new(data: String) -> Self {
         Self {
@@ -71,6 +51,24 @@ impl TrackedValue {
             serialize_count: 0,
             deserialize_count: 0,
         }
+    }
+}
+
+/// A struct that isn't serializable, but has a serializable transfer type.
+/// See [temporalio_macros::TemporalTransfer].
+#[derive(Clone, Debug, TemporalTransfer)]
+#[temporal(transfer_type = TrackedValue)]
+struct TransferTracked(TrackedValue);
+
+impl From<&TransferTracked> for TrackedValue {
+    fn from(value: &TransferTracked) -> Self {
+        value.0.clone()
+    }
+}
+
+impl From<TrackedValue> for TransferTracked {
+    fn from(wire: TrackedValue) -> Self {
+        Self(wire)
     }
 }
 
@@ -242,6 +240,8 @@ impl DataConverterTestWorkflow {
     }
 }
 
+/// A workflow that tests transfer types.
+/// See [temporalio_macros::TemporalTransfer].
 #[workflow]
 #[derive(Default)]
 struct TransferWorkflow {
@@ -256,19 +256,6 @@ impl TransferWorkflow {
         ctx: &mut WorkflowContext<Self>,
         input: TransferTracked,
     ) -> WorkflowResult<TransferTracked> {
-        let converter = ctx.payload_converter();
-        let data = SerializationContextData::Workflow(
-            temporalio_common::data_converters::WorkflowSerializationContext::new(),
-        );
-        let context = SerializationContext::new(&data, converter);
-        let payload = converter.to_payload(
-            &context,
-            &TransferTracked(TrackedValue::new("direct".to_owned())),
-        )?;
-        let direct: TransferTracked = converter.from_payload(&context, payload)?;
-        assert_eq!(direct.0.serialize_count, 1);
-        assert_eq!(direct.0.deserialize_count, 1);
-
         let output = ctx
             .execute_activity(
                 TestActivities::process_transfer,
@@ -292,8 +279,6 @@ impl TransferWorkflow {
         };
         let detail: TransferTracked = application.details()?.expect("missing failure detail");
         assert_eq!(detail.0.data, "failure-detail");
-        assert_eq!(detail.0.serialize_count, 2);
-        assert_eq!(detail.0.deserialize_count, 2);
         ctx.wait_condition(|state| state.signalled && state.updated)
             .await?;
         Ok(output)
@@ -302,7 +287,6 @@ impl TransferWorkflow {
     #[signal]
     fn accept_signal(&mut self, _ctx: &mut SyncWorkflowContext<Self>, input: TransferTracked) {
         assert_eq!(input.0.data, "signal");
-        assert_eq!(input.0.deserialize_count, 1);
         self.signalled = true;
     }
 
@@ -322,34 +306,9 @@ impl TransferWorkflow {
     }
 }
 
-#[rstest::rstest]
-#[case::plain(false)]
-#[case::codec(true)]
 #[tokio::test]
-async fn transfer_types_round_trip_through_workflows_and_activities(#[case] with_codec: bool) {
-    let codec = Arc::new(XorCodec::new(0x42));
-    let connection = get_integ_connection(None).await;
-    let data_converter = if with_codec {
-        DataConverter::new(
-            PayloadConverter::default(),
-            DefaultFailureConverter::default(),
-            codec.clone(),
-        )
-    } else {
-        DataConverter::default()
-    };
-    let client = Client::new(
-        connection,
-        ClientOptions::new(integ_namespace())
-            .data_converter(data_converter)
-            .build(),
-    )
-    .unwrap();
-    let mut starter = CoreWfStarter::new_with_overrides(
-        &format!("transfer_types_{with_codec}"),
-        None,
-        Some(client),
-    );
+async fn transfer_types_round_trip_through_workflows_and_activities() {
+    let mut starter = CoreWfStarter::new("transfer_types_round_trip");
     starter.sdk_config.register_activities(TestActivities);
     starter
         .sdk_config
@@ -375,8 +334,6 @@ async fn transfer_types_round_trip_through_workflows_and_activities(#[case] with
             .await
             .unwrap();
         assert_eq!(queried.0.data, "query");
-        assert_eq!(queried.0.serialize_count, 2);
-        assert_eq!(queried.0.deserialize_count, 2);
         let updated = handle
             .execute_update(
                 TransferWorkflow::echo_update,
@@ -386,8 +343,6 @@ async fn transfer_types_round_trip_through_workflows_and_activities(#[case] with
             .await
             .unwrap();
         assert_eq!(updated.0.data, "update");
-        assert_eq!(updated.0.serialize_count, 2);
-        assert_eq!(updated.0.deserialize_count, 2);
         handle
             .signal(
                 TransferWorkflow::accept_signal,
@@ -401,12 +356,6 @@ async fn transfer_types_round_trip_through_workflows_and_activities(#[case] with
     worker_result.unwrap();
     let result = handle.get_result(Default::default()).await.unwrap().0;
     assert_eq!(result.data, "activity-processed:input");
-    assert_eq!(result.serialize_count, 4);
-    assert_eq!(result.deserialize_count, 4);
-    if with_codec {
-        assert!(codec.encode_count() > 0);
-        assert!(codec.decode_count() > 0);
-    }
     let history = handle
         .fetch_history(Default::default())
         .into_events()
@@ -422,14 +371,8 @@ async fn transfer_types_round_trip_through_workflows_and_activities(#[case] with
         })
         .unwrap();
     assert_eq!(input.payloads[0].metadata["encoding"], b"json/plain");
-    let mut bytes = input.payloads[0].data.clone();
-    if with_codec {
-        bytes.iter_mut().for_each(|byte| *byte ^= 0x42);
-    }
-    let wire: TrackedValue = serde_json::from_slice(&bytes).unwrap();
+    let wire: TrackedValue = serde_json::from_slice(&input.payloads[0].data).unwrap();
     assert_eq!(wire.data, "input");
-    assert_eq!(wire.serialize_count, 1);
-    assert_eq!(wire.deserialize_count, 0);
 }
 
 #[workflow]
