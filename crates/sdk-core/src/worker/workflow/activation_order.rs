@@ -61,7 +61,10 @@ pub(super) struct ActivationOrder {
 impl ActivationOrder {
     /// Restarts the count for a batch of events.
     pub(super) fn start_task(&mut self, events: &[HistoryEvent]) {
-        debug_assert!(self.held_jobs.is_empty(), "A new batch would lose held jobs");
+        debug_assert!(
+            self.held_jobs.is_empty(),
+            "A new batch would lose held jobs"
+        );
         // `local_result` stays, because queued Local Activity results keep their recorded index
         // until they're delivered.
         self.index = 0;
