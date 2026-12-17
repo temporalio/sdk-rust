@@ -2306,6 +2306,110 @@ async fn a_replay_keeps_a_signal_and_a_local_activity_result_that_arrived_togeth
     assert_eq!(with_events(&replayed), with_events(&first));
 }
 
+// As above, with an Update in place of the Signal. After a completion at the heartbeat, the
+// server starts the next Workflow Task in the same transaction, so no event goes between its
+// scheduled and started events, and an Update admitted meanwhile comes as a message with it.
+#[rstest::rstest]
+#[case::with_a_flush(true)]
+#[tokio::test]
+async fn a_replay_keeps_an_update_and_a_local_activity_result_that_arrived_together(
+    #[case] stream: bool,
+) {
+    let store = store(&["s"]).await;
+    let t = history(Duration::from_millis(200));
+    let first_task = task_of(&t);
+    let (tasks, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut opts = StartOpts::new(&store);
+    opts.tasks = Some(receiver);
+    let heartbeat = Arc::new(Notify::new());
+    let reported = heartbeat.clone();
+    let mut heartbeats = 0;
+    opts.eager = Some(Box::new(move |completion, t| {
+        if !completion.force_create_new_workflow_task {
+            return None;
+        }
+        heartbeats += 1;
+        if heartbeats < 3 {
+            return Some(next_task(t));
+        }
+        // The test serves Workflow Task 4 after the Local Activity answers.
+        reported.notify_one();
+        None
+    }));
+    let run = start(t, opts);
+    tasks.send(first_task).unwrap();
+    // Workflow code accepts the Update and takes the Local Activity result when both are ready.
+    // It completes the Update and the Workflow at the result that comes after it.
+    let workflow = |activation: &WorkflowActivation| {
+        let jobs = variants(activation);
+        let local = jobs
+            .iter()
+            .any(|job| matches!(job, Job::ResolveActivity(result) if result.is_local));
+        let mut commands = vec![];
+        for job in &jobs {
+            match job {
+                Job::InitializeWorkflow(_) => commands.extend([local_activity(1), timer(1)]),
+                Job::DoUpdate(_) => commands.push(update_response(
+                    activation,
+                    update_response::Response::Accepted(()),
+                )),
+                Job::ResolveStreamFlush(_) | Job::ResolveActivity(_) if !local => {
+                    let completed = UpdateResponse {
+                        protocol_instance_id: "u".to_string(),
+                        response: Some(update_response::Response::Completed(Payload::default())),
+                    };
+                    commands.extend([completed.into(), complete()]);
+                }
+                _ => {}
+            }
+        }
+        match (local, stream) {
+            (true, true) => commands.extend([append(1, "s"), flush(1, "s")]),
+            (true, false) => commands.extend(cancelled(2)),
+            _ => {}
+        }
+        commands
+    };
+    let answer = async {
+        let task = run.worker.poll_activity_task().await.unwrap();
+        heartbeat.notified().await;
+        let done = ActivityTaskCompletion {
+            task_token: task.task_token,
+            result: Some(ActivityExecutionResult::ok(vec![1].into())),
+        };
+        run.worker.complete_activity_task(done).await.unwrap();
+        // The run takes its local inputs before a new Workflow Task, so it holds the result for
+        // Workflow Task 4.
+        let mut task = {
+            let mut t = run.history.lock();
+            t.add_workflow_task_scheduled_and_started();
+            task_of(&t)
+        };
+        let scheduled = task.started_event_id - 1;
+        task.add_update_request("u", scheduled);
+        tasks.send(task).unwrap();
+        std::future::pending::<()>().await
+    };
+    let first = tokio::select! {
+        jobs = run.drive(&workflow) => jobs,
+        () = answer => unreachable!(),
+    };
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    let sent = run.sent();
+    assert_eq!(command_types(&sent[0]), [CommandType::StartTimer]);
+    assert_eq!(command_types(&sent[1]), []);
+    assert_eq!(command_types(&sent[2]), []);
+    let summaries = |jobs: &[Vec<Job>]| -> Vec<Vec<String>> {
+        let activations = jobs.iter();
+        activations
+            .map(|jobs| jobs.iter().map(summary).collect())
+            .collect()
+    };
+    assert_eq!(summaries(&first)[1], ["DoUpdate", "local 1"]);
+    let replayed = run.replay(&workflow).await;
+    assert_eq!(summaries(&replayed), summaries(&first));
+}
+
 /// Generates Workflow code as the commands for each activation that has a job other than a query
 /// or an Update, in order. The last step completes the Workflow.
 fn script(rng: &mut StdRng) -> Vec<Vec<Command>> {
