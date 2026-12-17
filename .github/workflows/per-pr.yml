@@ -34,6 +34,21 @@ jobs:
             exit 1
           fi
           rm dependencies.txt
+      - name: Reject incorrect nested lockfiles
+        # The WASM fixtures and examples are separate Cargo workspaces. Commands in the root
+        # workspace do not change their lockfiles. Without this check, an incorrect lockfile is
+        # visible only when the WASM tests change it on a local computer.
+        shell: bash
+        run: |
+          status=0
+          for lockfile in $(git ls-files -- '*/Cargo.lock'); do
+            manifest="${lockfile%.lock}.toml"
+            if ! cargo update --workspace --locked --manifest-path "$manifest"; then
+              echo "::error file=$lockfile::$lockfile is not correct. Use this command to make it correct: cargo update --workspace --manifest-path $manifest"
+              status=1
+            fi
+          done
+          exit $status
       - run: cargo doc --workspace --all-features --no-deps
         env:
           RUSTDOCFLAGS: "-D warnings"

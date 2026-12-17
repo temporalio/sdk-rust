@@ -5,10 +5,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-#[cfg(test)]
-use changelog_release_notes::git;
 use changelog_release_notes::{
-    CATEGORIES, PreparedChangelog, ReleaseOptions, collect_fragments,
+    CATEGORIES, PreparedChangelog, ReleaseOptions, collect_fragments, git,
     release::{ReleaseGroup, Workspace},
 };
 use chrono::{NaiveDate, Utc};
@@ -187,11 +185,30 @@ impl ReleasePlan {
 
     fn apply(self, root: &Path) -> Result<()> {
         self.update_versions(root, false)?;
+        refresh_nested_lockfiles(root)?;
         for changelog in self.changelogs {
             changelog.apply(root)?;
         }
         Ok(())
     }
+}
+
+// The WASM fixtures and examples are separate Cargo workspaces with path dependencies on the
+// workspace crates. `cargo set-version` changes only the root lockfile. Without this step, their
+// lockfiles continue to record the old versions until the WASM tests change them.
+fn refresh_nested_lockfiles(root: &Path) -> Result<()> {
+    for lockfile in git(root, &["ls-files", "--", "*/Cargo.lock"])?.lines() {
+        let status = Command::new("cargo")
+            .args(["update", "--workspace", "--manifest-path"])
+            .arg(Path::new(lockfile).with_file_name("Cargo.toml"))
+            .current_dir(root)
+            .status()
+            .with_context(|| format!("failed to refresh {lockfile}"))?;
+        if !status.success() {
+            bail!("cargo update for {lockfile} failed with {status}");
+        }
+    }
+    Ok(())
 }
 
 fn turn_over_core_changelog(changelog: &str, version: &Version, date: NaiveDate) -> Result<String> {
@@ -412,6 +429,34 @@ mod tests {
             )
             .contains("already contains")
         );
+    }
+
+    #[test]
+    fn refreshes_nested_lockfiles_after_version_bumps() {
+        let repo = Repo::new();
+        repo.write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/common\"]\nresolver = \"3\"\n",
+        );
+        repo.add_package("crates/common", "temporalio-common", "1.4.2", true);
+        repo.write("fixtures/wasm/src/lib.rs", "");
+        repo.write(
+            "fixtures/wasm/Cargo.toml",
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ntemporalio-common = { path = \"../../crates/common\" }\n\n[workspace]\n",
+        );
+        let status = Command::new("cargo")
+            .args(["generate-lockfile", "--offline", "--manifest-path"])
+            .arg(repo.root.join("fixtures/wasm/Cargo.toml"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        git(&repo.root, &["add", "."]).unwrap();
+        repo.add_package("crates/common", "temporalio-common", "1.5.0", true);
+
+        refresh_nested_lockfiles(&repo.root).unwrap();
+
+        let lockfile = fs::read_to_string(repo.root.join("fixtures/wasm/Cargo.lock")).unwrap();
+        assert!(lockfile.contains("name = \"temporalio-common\"\nversion = \"1.5.0\""));
     }
 
     #[test]
