@@ -663,7 +663,8 @@ impl ManagedRun {
                 EvictionReason::Unspecified | EvictionReason::PaginationOrHistoryFetch
             );
 
-        let rur = if is_no_report_query_fail {
+        // A broken run can't serve the query when the server retries it, so it leaves the cache.
+        let rur = if is_no_report_query_fail && !self.am_broken {
             None
         } else {
             // The eviction waits for the report, and no Store call may run until then.
@@ -1239,7 +1240,7 @@ impl ManagedRun {
             Err(fail) => {
                 self.am_broken = true;
                 // `failed_completion` stops the Stream work too, but an `AutoFail` reaches it only
-                // later, and a legacy query's auto-fail keeps the run cached.
+                // later.
                 self.stop_stream_work();
 
                 if let Some(resp_chan) = fail.complete_resp_chan {
