@@ -1,5 +1,5 @@
 use crate::{
-    PollError, WorkflowTaskCompletion, init_replay_worker,
+    PollError, Worker, init_replay_worker,
     replay::{HistoryForReplay, ReplayWorkerInput, TestHistoryBuilder},
     test_help::{
         MocksHolder, ResponseType, WorkerExt, hist_to_poll_resp, mock_worker, query_ok,
@@ -16,38 +16,38 @@ use temporalio_common::protos::{
         activity_task::activity_task,
         common::NamespacedWorkflowExecution,
         workflow_activation::{
-            WorkflowActivation, remove_from_cache::EvictionReason, workflow_activation_job,
+            WorkflowActivation, remove_from_cache::EvictionReason,
+            workflow_activation_job::Variant as Job,
         },
         workflow_commands::{
             ActivityCancellationType, CompleteWorkflowExecution, SignalExternalWorkflowExecution,
-            signal_external_workflow_execution, workflow_command,
+            signal_external_workflow_execution::Target, workflow_command,
         },
         workflow_completion::WorkflowActivationCompletion,
     },
     temporal::api::{
-        command::v1::command,
+        command::v1::command::Attributes::{
+            CompleteWorkflowExecutionCommandAttributes as CompleteWorkflow,
+            RecordMarkerCommandAttributes as RecordMarker,
+            SignalExternalWorkflowExecutionCommandAttributes as SignalExternal,
+            StartTimerCommandAttributes as StartTimer,
+        },
         common::v1::Payload,
-        enums::v1::CommandType,
-        history::v1::{MarkerRecordedEventAttributes, history_event},
+        history::v1::MarkerRecordedEventAttributes,
         query::v1::WorkflowQuery,
-        workflowservice::v1::PollWorkflowTaskQueueResponse,
     },
 };
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
-const WFID: &str = "la-eviction";
-
-/// Starts a timer, then schedules local activity 1 and signals another workflow in the same
-/// activation, and completes once the local activity resolves.
 fn workflow(activation: &WorkflowActivation) -> Vec<workflow_command::Variant> {
     let mut commands = vec![];
     for job in &activation.jobs {
         match job.variant.as_ref().unwrap() {
-            workflow_activation_job::Variant::InitializeWorkflow(_) => {
+            Job::InitializeWorkflow(_) => {
                 commands.push(start_timer_cmd(1, Duration::from_secs(1)));
             }
-            workflow_activation_job::Variant::FireTimer(_) => {
+            Job::FireTimer(_) => {
                 commands.push(schedule_local_activity_cmd(
                     1,
                     "1",
@@ -57,94 +57,36 @@ fn workflow(activation: &WorkflowActivation) -> Vec<workflow_command::Variant> {
                 commands.push(
                     SignalExternalWorkflowExecution {
                         seq: 1,
-                        target: Some(
-                            signal_external_workflow_execution::Target::WorkflowExecution(
-                                NamespacedWorkflowExecution {
-                                    namespace: "default".to_owned(),
-                                    workflow_id: "signal-target".to_owned(),
-                                    run_id: String::new(),
-                                },
-                            ),
-                        ),
+                        target: Some(Target::WorkflowExecution(NamespacedWorkflowExecution {
+                            namespace: "default".to_owned(),
+                            workflow_id: "signal-target".to_owned(),
+                            run_id: String::new(),
+                        })),
                         signal_name: "wake".to_owned(),
                         ..Default::default()
                     }
                     .into(),
                 );
             }
-            workflow_activation_job::Variant::ResolveActivity(_) => {
+            Job::ResolveActivity(_) => {
                 commands.push(CompleteWorkflowExecution { result: None }.into());
             }
-            workflow_activation_job::Variant::QueryWorkflow(q) => {
+            Job::QueryWorkflow(q) => {
                 commands.push(query_ok(q.query_id.clone(), "answer"));
             }
-            workflow_activation_job::Variant::ResolveSignalExternalWorkflow(_)
-            | workflow_activation_job::Variant::RemoveFromCache(_) => {}
+            Job::ResolveSignalExternalWorkflow(_) | Job::RemoveFromCache(_) => {}
             unexpected => panic!("Unexpected activation job: {unexpected:?}"),
         }
     }
     commands
 }
 
-fn task(history: &TestHistoryBuilder, query: bool) -> PollWorkflowTaskQueueResponse {
-    let mut task = hist_to_poll_resp(history, WFID, ResponseType::AllHistory).resp;
-    if query {
-        task.queries.insert(
-            "q".to_owned(),
-            WorkflowQuery {
-                query_type: "query-type".to_owned(),
-                ..Default::default()
-            },
-        );
-    }
-    task
-}
-
-/// Appends the events the server records for a workflow task completion.
-fn record_completion(t: &mut TestHistoryBuilder, completion: &WorkflowTaskCompletion) {
-    t.add_workflow_task_completed();
-    let wft_completed_id = t.current_event_id();
-    for command in &completion.commands {
-        match command.attributes.clone().unwrap() {
-            command::Attributes::StartTimerCommandAttributes(timer) => {
-                t.add_timer_started(timer.timer_id);
-            }
-            command::Attributes::RecordMarkerCommandAttributes(marker) => {
-                t.add(history_event::Attributes::MarkerRecordedEventAttributes(
-                    MarkerRecordedEventAttributes {
-                        marker_name: marker.marker_name,
-                        details: marker.details,
-                        header: marker.header,
-                        failure: marker.failure,
-                        workflow_task_completed_event_id: wft_completed_id,
-                    },
-                ));
-            }
-            command::Attributes::SignalExternalWorkflowExecutionCommandAttributes(signal) => {
-                t.add_signal_wf(
-                    signal.signal_name,
-                    signal.execution.map(|e| e.workflow_id).unwrap_or_default(),
-                    "",
-                );
-            }
-            command::Attributes::CompleteWorkflowExecutionCommandAttributes(_) => {
-                t.add_workflow_execution_completed();
-            }
-            unexpected => panic!("Unexpected command: {unexpected:?}"),
-        }
-    }
-}
-
-fn resolved_result(activation: &WorkflowActivation) -> Option<Vec<u8>> {
+fn resolved_result(activation: &WorkflowActivation) -> Option<&[u8]> {
     activation.jobs.iter().find_map(|j| match &j.variant {
-        Some(workflow_activation_job::Variant::ResolveActivity(r)) => {
-            match r.result.as_ref()?.status.as_ref()? {
-                activity_resolution::Status::Completed(ok) => {
-                    Some(ok.result.as_ref()?.data.clone())
-                }
-                other => panic!("Expected a completed local activity, got {other:?}"),
-            }
-        }
+        Some(Job::ResolveActivity(r)) => match r.result.as_ref()?.status.as_ref()? {
+            activity_resolution::Status::Completed(ok) => Some(ok.result.as_ref()?.data.as_slice()),
+            other => panic!("Expected a completed local activity, got {other:?}"),
+        },
         _ => None,
     })
 }
@@ -162,7 +104,10 @@ async fn local_activity_queued_before_eviction_runs_only_for_rebuilt_run(#[case]
     history.add_wfe_started_with_wft_timeout(Duration::from_secs(1));
     history.add_workflow_task_scheduled_and_started();
     let (tasks, next_tasks) = mpsc::unbounded_channel();
-    tasks.send(task(&history, false)).unwrap();
+    let task = |history: &TestHistoryBuilder| {
+        hist_to_poll_resp(history, "la-eviction", ResponseType::AllHistory).resp
+    };
+    tasks.send(task(&history)).unwrap();
     let (completion_tx, mut completions) = mpsc::unbounded_channel();
     let mut client = mock_worker_client();
     client
@@ -171,41 +116,66 @@ async fn local_activity_queued_before_eviction_runs_only_for_rebuilt_run(#[case]
             completion_tx.send(completion).unwrap();
             Ok(Default::default())
         });
+    let mut next_completion = async || {
+        let completion = completions.recv().await.unwrap();
+        (
+            completion.force_create_new_workflow_task,
+            completion
+                .commands
+                .into_iter()
+                .map(|c| c.attributes.unwrap()),
+        )
+    };
     let mut mock = MocksHolder::from_wft_stream(client, UnboundedReceiverStream::new(next_tasks));
     mock.worker_cfg(|wc| wc.max_cached_workflows = 1);
     let core = mock_worker(mock);
-    let complete = async |activation: &WorkflowActivation| {
-        core.complete_workflow_activation(WorkflowActivationCompletion::from_cmds(
-            activation.run_id.clone(),
-            workflow(activation),
-        ))
-        .await
-        .unwrap();
+    let complete = async |worker: &Worker, activation: &WorkflowActivation| {
+        worker
+            .complete_workflow_activation(WorkflowActivationCompletion::from_cmds(
+                activation.run_id.clone(),
+                workflow(activation),
+            ))
+            .await
+            .unwrap();
     };
 
     let activation = core.poll_workflow_activation().await.unwrap();
     let run_id = activation.run_id.clone();
-    complete(&activation).await;
-    record_completion(&mut history, &completions.recv().await.unwrap());
-    history.add_timer_fired(history.current_event_id(), "1".to_owned());
+    complete(&core, &activation).await;
+    let (_, mut commands) = next_completion().await;
+    let (Some(StartTimer(timer)), None) = (commands.next(), commands.next()) else {
+        panic!("Expected just a timer command");
+    };
+    history.add_workflow_task_completed();
+    let timer_event = history.add_timer_started(timer.timer_id.clone());
+    history.add_timer_fired(timer_event, timer.timer_id.clone());
     history.add_workflow_task_scheduled_and_started();
+    let original_wft = history.current_event_id();
     // Answering the attached query makes Core report this task without waiting on the local
     // activity, so the run gets past WFT 8 while the activity is never polled.
-    tasks.send(task(&history, true)).unwrap();
-    complete(&core.poll_workflow_activation().await.unwrap()).await;
-    complete(&core.poll_workflow_activation().await.unwrap()).await;
-    let completion = completions.recv().await.unwrap();
-    assert!(completion.force_create_new_workflow_task);
-    assert_eq!(
-        completion
-            .commands
-            .iter()
-            .map(|c| c.command_type())
-            .collect::<Vec<_>>(),
-        [CommandType::SignalExternalWorkflowExecution]
+    let mut queried_task = task(&history);
+    queried_task.queries.insert(
+        "q".to_owned(),
+        WorkflowQuery {
+            query_type: "query-type".to_owned(),
+            ..Default::default()
+        },
     );
-    record_completion(&mut history, &completion);
-    let initiated_id = history.current_event_id();
+    tasks.send(queried_task).unwrap();
+    for _ in 0..2 {
+        complete(&core, &core.poll_workflow_activation().await.unwrap()).await;
+    }
+    let (force_new_task, mut commands) = next_completion().await;
+    assert!(force_new_task);
+    let (Some(SignalExternal(signal)), None) = (commands.next(), commands.next()) else {
+        panic!("Expected just an external signal command");
+    };
+    history.add_workflow_task_completed();
+    let initiated_id = history.add_signal_wf(
+        signal.signal_name,
+        signal.execution.unwrap().workflow_id,
+        "",
+    );
     history.add_workflow_task_scheduled();
     history.add_external_signal_completed(initiated_id);
 
@@ -222,36 +192,29 @@ async fn local_activity_queued_before_eviction_runs_only_for_rebuilt_run(#[case]
             .unwrap();
     }
     history.add_workflow_task_started();
-    assert_eq!(history.current_event_id(), 13);
-    tasks.send(task(&history, false)).unwrap();
+    let next_wft = history.current_event_id();
+    tasks.send(task(&history)).unwrap();
     let mut rebuilt = false;
     loop {
         let activation = core.poll_workflow_activation().await.unwrap();
         assert_eq!(activation.run_id, run_id);
-        rebuilt |= activation.jobs.iter().any(|j| {
-            matches!(
-                j.variant,
-                Some(workflow_activation_job::Variant::InitializeWorkflow(_))
-            )
-        });
-        let acked = activation.jobs.iter().any(|j| {
-            matches!(
-                j.variant,
-                Some(workflow_activation_job::Variant::ResolveSignalExternalWorkflow(_))
-            )
-        });
-        complete(&activation).await;
+        rebuilt |= activation
+            .jobs
+            .iter()
+            .any(|j| matches!(j.variant, Some(Job::InitializeWorkflow(_))));
+        let acked = activation
+            .jobs
+            .iter()
+            .any(|j| matches!(j.variant, Some(Job::ResolveSignalExternalWorkflow(_))));
+        complete(&core, &activation).await;
         if acked {
             break;
         }
     }
     assert_eq!(rebuilt, evict);
 
-    let (requested_in, result) = if evict {
-        (13, b"from-WFT13".to_vec())
-    } else {
-        (8, b"from-WFT8".to_vec())
-    };
+    let requested_in = if evict { next_wft } else { original_wft };
+    let result = format!("from-WFT{requested_in}").into_bytes();
     let la = core.poll_activity_task().await.unwrap();
     let Some(activity_task::Variant::Start(start)) = &la.variant else {
         panic!("Expected a local activity start, got {la:?}");
@@ -273,19 +236,24 @@ async fn local_activity_queued_before_eviction_runs_only_for_rebuilt_run(#[case]
     .await
     .unwrap();
     let activation = core.poll_workflow_activation().await.unwrap();
-    assert_eq!(resolved_result(&activation), Some(result.clone()));
-    complete(&activation).await;
-    let completion = completions.recv().await.unwrap();
-    let marker = completion
-        .commands
-        .iter()
-        .find_map(|c| match c.attributes.as_ref() {
-            Some(command::Attributes::RecordMarkerCommandAttributes(m)) => Some(m),
-            _ => None,
-        })
-        .expect("local activity marker");
+    assert_eq!(resolved_result(&activation), Some(result.as_slice()));
+    complete(&core, &activation).await;
+    let (_, mut commands) = next_completion().await;
+    let (Some(RecordMarker(marker)), Some(CompleteWorkflow(_)), None) =
+        (commands.next(), commands.next(), commands.next())
+    else {
+        panic!("Expected the local activity marker and workflow completion");
+    };
     assert_eq!(marker.details["result"].payloads[0].data, result);
-    record_completion(&mut history, &completion);
+    history.add_workflow_task_completed();
+    history.add(MarkerRecordedEventAttributes {
+        marker_name: marker.marker_name,
+        details: marker.details,
+        header: marker.header,
+        failure: marker.failure,
+        workflow_task_completed_event_id: history.current_event_id(),
+    });
+    history.add_workflow_execution_completed();
     // Shutdown fails if any other local activity start is still waiting to be polled
     core.drain_pollers_and_shutdown().await;
 
@@ -294,7 +262,7 @@ async fn local_activity_queued_before_eviction_runs_only_for_rebuilt_run(#[case]
         stream::iter([HistoryForReplay::from(history)]),
     ))
     .unwrap();
-    let mut replayed_result = None;
+    let mut resolved_on_replay = false;
     loop {
         let activation = match replay.poll_workflow_activation().await {
             Ok(activation) => activation,
@@ -306,14 +274,11 @@ async fn local_activity_queued_before_eviction_runs_only_for_rebuilt_run(#[case]
             Some(EvictionReason::Nondeterminism),
             "Replay diverged: {activation:?}"
         );
-        replayed_result = replayed_result.or(resolved_result(&activation));
-        replay
-            .complete_workflow_activation(WorkflowActivationCompletion::from_cmds(
-                activation.run_id.clone(),
-                workflow(&activation),
-            ))
-            .await
-            .unwrap();
+        if let Some(replayed_result) = resolved_result(&activation) {
+            assert_eq!(replayed_result, result.as_slice());
+            resolved_on_replay = true;
+        }
+        complete(&replay, &activation).await;
     }
-    assert_eq!(replayed_result, Some(result));
+    assert!(resolved_on_replay);
 }

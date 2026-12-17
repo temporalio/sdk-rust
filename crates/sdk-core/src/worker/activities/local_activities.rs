@@ -1170,10 +1170,7 @@ mod tests {
     use super::*;
     use crate::{prost_dur, protosext::LACloseTimeouts, retry_logic::ValidatedRetryPolicy};
     use futures_util::FutureExt;
-    use std::{
-        collections::HashSet,
-        panic::{AssertUnwindSafe, catch_unwind},
-    };
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use temporalio_common::protos::temporal::api::{
         common::v1::RetryPolicy,
         failure::v1::{ApplicationFailureInfo, Failure, failure::FailureInfo},
@@ -1955,13 +1952,6 @@ mod tests {
             .clone()
     }
 
-    fn evict(lam: &LocalActivityManager, run_id: &str) {
-        lam.enqueue([
-            LocalActRequest::CancelAllInRun(run_id.to_string()),
-            LocalActRequest::InvalidateRun(run_id.to_string()),
-        ]);
-    }
-
     async fn next_start(lam: &LocalActivityManager) -> ActivityTask {
         tokio::time::timeout(Duration::from_secs(5), lam.next_pending())
             .await
@@ -1970,82 +1960,67 @@ mod tests {
             .unwrap()
     }
 
-    /// Evicting a run forgets a start still waiting for a slot, but the request stays queued. When
-    /// the rebuilt run schedules the same seq again, that request must not be dispatched in place of
-    /// the rebuilt run's own, under the token issued to it.
-    #[tokio::test]
-    async fn queued_start_of_evicted_run_is_not_dispatched_for_rebuilt_run() {
-        let lam = LocalActivityManager::test(1);
-        lam.enqueue([la_in_wft("other_run", 3).into()]);
-        let slot_holder = next_start(&lam).await;
-        lam.enqueue([la_in_wft("run_id", 8).into()]);
-        let evicted_token = registered_token(&lam, "run_id");
-        evict(&lam, "run_id");
-        lam.enqueue([la_in_wft("run_id", 13).into()]);
-        let token = registered_token(&lam, "run_id");
-        assert_ne!(evicted_token, token);
-
-        lam.complete(
-            &slot_holder.task_token.into(),
-            LocalActivityExecutionResult::Completed(Default::default()),
-        );
-        let start = next_start(&lam).await;
-        assert_eq!(
-            start_origin(&start),
-            ("run_id", 13, 1),
-            "dispatched {start:?} under the rebuilt registration's token {token:?}, the evicted \
-             one being {evicted_token:?}"
-        );
-        assert_eq!(TaskToken::from(start.task_token), token);
-        assert_eq!(lam.num_outstanding(), 1);
-        assert_matches!(
-            lam.complete(&token, LocalActivityExecutionResult::Completed(Default::default())),
-            LACompleteAction::Report { run_id, resolution, .. }
-                if run_id == "run_id" && resolution.seq == 1
-        );
-        assert!(lam.dat.lock().la_info.is_empty());
-
-        // Skipping the stale request gave back its slot
-        lam.enqueue([la_in_wft("later_run", 21).into()]);
-        assert_eq!(start_origin(&next_start(&lam).await), ("later_run", 21, 1));
-    }
-
-    /// Like starts, a retry the backoff already queued must not outlive the eviction of its run.
+    #[rstest::rstest]
+    #[case::start(false, false)]
+    #[case::retry(true, false)]
+    #[case::retry_across_old_token_limit(true, true)]
     #[tokio::test(start_paused = true)]
-    async fn queued_retry_of_evicted_run_is_not_dispatched_for_rebuilt_run() {
+    async fn queued_request_does_not_survive_eviction(
+        #[case] retry: bool,
+        #[case] cross_u32: bool,
+    ) {
         let lam = LocalActivityManager::test(1);
-        lam.enqueue([retryable_la_in_wft("run_id", 8).into()]);
-        let failed = next_start(&lam).await;
-        assert_matches!(
-            lam.complete(
-                &failed.task_token.into(),
-                LocalActivityExecutionResult::Failed(Default::default())
-            ),
-            LACompleteAction::WillBeRetried(None)
-        );
+        let completed = || LocalActivityExecutionResult::Completed(Default::default());
+        if retry {
+            lam.enqueue([retryable_la_in_wft("run_id", 8).into()]);
+            let failed = next_start(&lam).await;
+            assert_matches!(
+                lam.complete(
+                    &failed.task_token.into(),
+                    LocalActivityExecutionResult::Failed(Default::default())
+                ),
+                LACompleteAction::WillBeRetried(None)
+            );
+        }
+        if cross_u32 {
+            // With a wrapping u32 counter the next three allocations would be 0, 1, and 2,
+            // giving the rebuilt run the same token as the retry.
+            lam.dat.lock().next_tt_num = u32::MAX.into();
+            lam.enqueue([la_in_wft("unrelated", 3).into()]);
+            lam.complete(&next_start(&lam).await.task_token.into(), completed());
+        }
         lam.enqueue([la_in_wft("other_run", 3).into()]);
         let slot_holder = next_start(&lam).await;
-        let retry_queued = || {
-            lam.dat.lock().la_info[&ExecutingLAId {
+        if retry {
+            // Wait until the retry has been sent; otherwise eviction just aborts the backoff.
+            let backoff = lam.dat.lock().la_info[&ExecutingLAId {
                 run_id: "run_id".to_string(),
                 seq_num: 1,
             }]
                 .backing_off_task
                 .as_ref()
-                .is_some_and(|backoff| backoff.is_finished())
-        };
-        while !retry_queued() {
-            tokio::time::advance(Duration::from_millis(1)).await;
-            yield_now().await;
+                .unwrap()
+                .abort_handle();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while !backoff.is_finished() {
+                    tokio::time::advance(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("retry did not finish queuing");
+        } else {
+            lam.enqueue([la_in_wft("run_id", 8).into()]);
         }
-        evict(&lam, "run_id");
+        let evicted_token = registered_token(&lam, "run_id");
+        lam.enqueue([
+            LocalActRequest::CancelAllInRun("run_id".to_owned()),
+            LocalActRequest::InvalidateRun("run_id".to_owned()),
+        ]);
         lam.enqueue([la_in_wft("run_id", 13).into()]);
         let token = registered_token(&lam, "run_id");
+        assert_ne!(evicted_token, token);
 
-        lam.complete(
-            &slot_holder.task_token.into(),
-            LocalActivityExecutionResult::Completed(Default::default()),
-        );
+        lam.complete(&slot_holder.task_token.into(), completed());
         let start = next_start(&lam).await;
         assert_eq!(
             start_origin(&start),
@@ -2054,6 +2029,16 @@ mod tests {
         );
         assert_eq!(TaskToken::from(start.task_token), token);
         assert_eq!(lam.num_outstanding(), 1);
+        assert_matches!(
+            lam.complete(&token, completed()),
+            LACompleteAction::Report { run_id, resolution, .. }
+                if run_id == "run_id" && resolution.seq == 1 && resolution.attempt == 1
+        );
+        assert!(lam.dat.lock().la_info.is_empty());
+
+        // A discarded request must not leave the only slot occupied.
+        lam.enqueue([la_in_wft("later_run", 21).into()]);
+        assert_eq!(start_origin(&next_start(&lam).await), ("later_run", 21, 1));
     }
 
     #[tokio::test(start_paused = true)]
@@ -2085,26 +2070,25 @@ mod tests {
         assert_eq!(lam.num_outstanding(), 0);
     }
 
-    /// Queued requests are told apart from their replacements by token alone, so tokens must stay
-    /// unique and keep their encoding past `u32::MAX`, where a 32-bit counter would wrap.
+    /// Queued requests are told apart from their replacements by token alone, so crossing what used
+    /// to be the 32-bit limit must neither repeat an earlier token nor change how tokens encode.
     #[tokio::test]
     async fn local_activity_tokens_stay_unique_past_u32_max() {
         let lam = LocalActivityManager::test(1);
         let mut dat = lam.dat.lock();
-        let early: Vec<_> = (0..3).map(|_| dat.gen_next_token()).collect();
-        dat.next_tt_num = (u32::MAX - 2).into();
-        let crossing: Vec<_> = (0..6).map(|_| dat.gen_next_token()).collect();
-
-        let distinct: HashSet<_> = early.iter().chain(&crossing).collect();
+        let early = dat.gen_next_token();
+        assert!(early.is_local_activity_task());
         assert_eq!(
-            distinct.len(),
-            early.len() + crossing.len(),
-            "tokens repeated across the u32 boundary: early {early:?}, crossing {crossing:?}"
+            early,
+            TaskToken::new_local_activity_token(1_u64.to_le_bytes())
         );
-        let expected = (1..=3).chain(u64::from(u32::MAX) - 1..=u64::from(u32::MAX) + 4);
-        for (token, n) in early.iter().chain(&crossing).zip(expected) {
+        dat.next_tt_num = (u32::MAX - 1).into();
+        let old_max = u64::from(u32::MAX);
+        for n in old_max..=old_max + 2 {
+            let token = dat.gen_next_token();
             assert!(token.is_local_activity_task());
-            assert_eq!(*token, TaskToken::new_local_activity_token(n.to_le_bytes()));
+            assert_ne!(token, early);
+            assert_eq!(token, TaskToken::new_local_activity_token(n.to_le_bytes()));
         }
     }
 
@@ -2128,78 +2112,5 @@ mod tests {
             );
             assert_eq!(dat.next_tt_num, !0);
         }
-    }
-
-    /// A retry can sit in its backoff while the rest of the worker keeps allocating tokens. Even
-    /// once allocation passes `u32::MAX`, the queued retry of an evicted run must not be taken for
-    /// the rebuilt run's request.
-    #[tokio::test(start_paused = true)]
-    async fn queued_retry_of_evicted_run_is_not_dispatched_after_tokens_pass_u32_max() {
-        let lam = LocalActivityManager::test(1);
-        lam.enqueue([retryable_la_in_wft("run_id", 8).into()]);
-        let failed = next_start(&lam).await;
-        assert_matches!(
-            lam.complete(
-                &failed.task_token.into(),
-                LocalActivityExecutionResult::Failed(Default::default())
-            ),
-            LACompleteAction::WillBeRetried(None)
-        );
-        let retry_token = registered_token(&lam, "run_id");
-        // Stands in for the allocations of every other activity that ran during the backoff. The
-        // retry holds token 2, so after the three starts below the rebuilt run is issued 2^32 + 2,
-        // which a 32-bit counter would wrap back to `retry_token`.
-        lam.dat.lock().next_tt_num = (u32::MAX - 1).into();
-        for other in ["other_run_1", "other_run_2"] {
-            lam.enqueue([la_in_wft(other, 3).into()]);
-            let start = next_start(&lam).await;
-            assert_matches!(
-                lam.complete(
-                    &start.task_token.into(),
-                    LocalActivityExecutionResult::Completed(Default::default())
-                ),
-                LACompleteAction::Report { .. }
-            );
-        }
-        lam.enqueue([la_in_wft("other_run_3", 3).into()]);
-        let slot_holder = next_start(&lam).await;
-        let retry_queued = || {
-            lam.dat.lock().la_info[&ExecutingLAId {
-                run_id: "run_id".to_string(),
-                seq_num: 1,
-            }]
-                .backing_off_task
-                .as_ref()
-                .is_some_and(|backoff| backoff.is_finished())
-        };
-        while !retry_queued() {
-            tokio::time::advance(Duration::from_millis(1)).await;
-            yield_now().await;
-        }
-        evict(&lam, "run_id");
-        lam.enqueue([la_in_wft("run_id", 13).into()]);
-        let token = registered_token(&lam, "run_id");
-        lam.enqueue([la_in_wft("marker_run", 21).into()]);
-
-        lam.complete(
-            &slot_holder.task_token.into(),
-            LocalActivityExecutionResult::Completed(Default::default()),
-        );
-        let start = next_start(&lam).await;
-        assert_eq!(
-            start_origin(&start),
-            ("run_id", 13, 1),
-            "dispatched {start:?}; the queued retry holds {retry_token:?}, the rebuilt run's \
-             registration {token:?}"
-        );
-        assert_eq!(TaskToken::from(start.task_token), token);
-        assert_ne!(token, retry_token);
-        assert_matches!(
-            lam.complete(&token, LocalActivityExecutionResult::Completed(Default::default())),
-            LACompleteAction::Report { run_id, resolution, .. }
-                if run_id == "run_id" && resolution.seq == 1 && resolution.attempt == 1
-        );
-        // Nothing else was waiting ahead of the request queued after the replacement
-        assert_eq!(start_origin(&next_start(&lam).await), ("marker_run", 21, 1));
     }
 }
