@@ -2552,6 +2552,57 @@ async fn a_nondeterminism_failure_fails_the_workflow_once_while_a_replay_holds_j
     );
 }
 
+// A chunked replay applies Workflow Tasks 1 and 2 as one batch. It delivers the job of Workflow
+// Task 1 first, and holds the Update until Workflow code completes that activation.
+#[tokio::test]
+async fn a_replay_keeps_an_update_with_a_local_activity_result_after_an_earlier_activation() {
+    let store = store(&["s"]).await;
+    let workflow: Workflow = |activation| {
+        let mut commands = vec![];
+        for job in variants(activation) {
+            match job {
+                Job::InitializeWorkflow(_) => commands.push(local_activity(1)),
+                Job::DoUpdate(_) => {
+                    let accepted = UpdateResponse {
+                        protocol_instance_id: "u".to_string(),
+                        response: Some(update_response::Response::Accepted(())),
+                    };
+                    commands.push(accepted.into());
+                }
+                Job::ResolveActivity(result) if result.is_local => {
+                    commands.extend([append(1, "s"), flush(1, "s")])
+                }
+                Job::ResolveStreamFlush(_) => {
+                    let completed = UpdateResponse {
+                        protocol_instance_id: "u".to_string(),
+                        response: Some(update_response::Response::Completed(Payload::default())),
+                    };
+                    commands.extend([completed.into(), complete()]);
+                }
+                _ => {}
+            }
+        }
+        commands
+    };
+    let (run, first) = an_update_after_a_task_with_no_command(&store, workflow).await;
+    let summaries = |jobs: &[Vec<Job>]| -> Vec<Vec<String>> {
+        let activations = jobs.iter();
+        activations
+            .map(|jobs| jobs.iter().map(summary).collect())
+            .collect()
+    };
+    assert_eq!(
+        summaries(&first),
+        [
+            vec!["InitializeWorkflow"],
+            vec!["DoUpdate", "local 1"],
+            vec!["flush 1"]
+        ]
+    );
+    let replayed = run.replay(workflow).await;
+    assert_eq!(summaries(&replayed), summaries(&first));
+}
+
 /// Generates Workflow code as the commands for each activation that has a job other than a query
 /// or an Update, in order. The last step completes the Workflow.
 fn script(rng: &mut StdRng) -> Vec<Vec<Command>> {
