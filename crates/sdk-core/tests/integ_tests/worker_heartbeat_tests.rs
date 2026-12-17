@@ -1355,7 +1355,9 @@ impl StorageDriver for HeartbeatDriver {
         _context: &StorageDriverStoreContext,
         _payloads: Vec<Payload>,
     ) -> BoxFuture<'static, Result<Vec<StorageDriverClaim>, StorageDriverError>> {
-        Box::pin(future::ready(Err(anyhow!("not used").into())))
+        Box::pin(future::ready(Err(StorageDriverError::Other(
+            "not used".into(),
+        ))))
     }
 
     fn retrieve(
@@ -1363,7 +1365,9 @@ impl StorageDriver for HeartbeatDriver {
         _context: &StorageDriverRetrieveContext,
         _claims: Vec<StorageDriverClaim>,
     ) -> BoxFuture<'static, Result<Vec<Payload>, StorageDriverError>> {
-        Box::pin(future::ready(Err(anyhow!("not used").into())))
+        Box::pin(future::ready(Err(StorageDriverError::Other(
+            "not used".into(),
+        ))))
     }
 }
 

@@ -353,7 +353,6 @@ pub(super) mod tests {
             workflowservice::v1::SignalWithStartWorkflowExecutionRequest,
         },
     };
-    use anyhow::anyhow;
     use futures::future::{self, BoxFuture};
     use std::{
         collections::BTreeSet,
@@ -654,12 +653,14 @@ pub(super) mod tests {
         }
     }
 
-    /// Fails every request with an I/O error, converted with `?` as a real driver would.
+    /// Fails every request with an I/O error.
     struct FailingDriver;
 
     impl FailingDriver {
         async fn fail<T>() -> Result<T, StorageDriverError> {
-            Err(std::io::Error::other("bucket unreachable"))?
+            Err(StorageDriverError::Other(
+                std::io::Error::other("bucket unreachable").into(),
+            ))
         }
     }
 
@@ -749,7 +750,9 @@ pub(super) mod tests {
             _context: &StorageDriverSelectContext,
             _payload: &Payload,
         ) -> Result<Option<Arc<dyn StorageDriver>>, StorageDriverSelectorError> {
-            Err(std::io::Error::other("no bucket for this namespace"))?
+            Err(StorageDriverSelectorError::Other(
+                std::io::Error::other("no bucket for this namespace").into(),
+            ))
         }
     }
 
@@ -886,11 +889,9 @@ pub(super) mod tests {
             .unwrap_err();
 
         for err in [store_err, retrieve_err] {
-            assert!(
-                matches!(err, ExternalStorageError::Driver(_)),
-                "got {err:?}"
-            );
-            let source = std::error::Error::source(&err).expect("the driver's error is the source");
+            let ExternalStorageError::Driver(StorageDriverError::Other(source)) = &err else {
+                panic!("got {err:?}");
+            };
             assert!(source.downcast_ref::<std::io::Error>().is_some());
             assert_eq!(source.to_string(), "bucket unreachable");
         }
@@ -912,11 +913,9 @@ pub(super) mod tests {
             .await
             .unwrap_err();
 
-        assert!(
-            matches!(err, ExternalStorageError::Selector(_)),
-            "got {err:?}"
-        );
-        let source = std::error::Error::source(&err).expect("the selector's error is the source");
+        let ExternalStorageError::Selector(StorageDriverSelectorError::Other(source)) = &err else {
+            panic!("got {err:?}");
+        };
         assert!(source.downcast_ref::<std::io::Error>().is_some());
         assert_eq!(source.to_string(), "no bucket for this namespace");
         assert!(stored.lock().unwrap().is_empty());
@@ -1112,9 +1111,9 @@ pub(super) mod tests {
                 claims
                     .into_iter()
                     .map(|c| {
-                        held.get(&c.claim_data["key"])
-                            .cloned()
-                            .ok_or_else(|| anyhow!("stored payload not found").into())
+                        held.get(&c.claim_data["key"]).cloned().ok_or_else(|| {
+                            StorageDriverError::Other("stored payload not found".into())
+                        })
                     })
                     .collect()
             })

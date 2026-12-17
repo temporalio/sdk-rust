@@ -354,8 +354,9 @@ pub enum ExternalStorageError {
     #[error("Invalid external storage reference: {0}")]
     InvalidReference(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// A driver failed to store or retrieve.
+    #[cfg(feature = "experimental")]
     #[error("Storage driver error: {0}")]
-    Driver(#[source] anyhow::Error),
+    Driver(#[from] StorageDriverError),
     /// Walking the message's payloads failed, outside any storage operation.
     #[error("External storage payload walk failed: {0}")]
     Walk(#[source] Box<dyn std::error::Error + Send + Sync>),
@@ -363,8 +364,9 @@ pub enum ExternalStorageError {
     #[error("No storage driver is registered under the name '{0}'")]
     UnregisteredDriver(String),
     /// The driver selector failed.
+    #[cfg(feature = "experimental")]
     #[error("Storage driver selector error: {0}")]
-    Selector(#[source] anyhow::Error),
+    Selector(#[from] StorageDriverSelectorError),
     /// The selector returned a driver that is not one of the registered instances.
     #[error("Selector returned a driver that is not registered: '{0}'")]
     UnregisteredSelection(String),
