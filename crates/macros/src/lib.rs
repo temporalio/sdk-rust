@@ -196,6 +196,9 @@ pub fn update_validator(_attr: TokenStream, item: TokenStream) -> TokenStream {
 
 /// Declares a model's transfer type and implements its Temporal serialization traits.
 ///
+/// This API is experimental and requires the `experimental` feature of `temporalio-sdk` or
+/// `temporalio-common`.
+///
 /// Supply `From<&Model>` or `TryFrom<&Model>` for the transfer type, and `From<Transfer>` or
 /// `TryFrom<Transfer>` for the model. If you use `TryFrom`, its error type must implement
 /// `std::error::Error + Send + Sync + 'static` so the error can be reported as a

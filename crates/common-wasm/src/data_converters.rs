@@ -2,13 +2,16 @@
 //! serialization related functionality.
 
 mod failure_converter;
+#[cfg(feature = "experimental")]
 mod transfer_types;
 mod well_known;
 
+#[cfg(feature = "experimental")]
 pub use transfer_types::HasTransferType;
 
 /// Implementation details for when users derive transfer type converters;
 /// see [temporalio_macros::TemporalTransfer] for the public API.
+#[cfg(feature = "experimental")]
 #[doc(hidden)]
 pub mod __private {
     pub use super::transfer_types::{TransferDecoder, TransferValue, to_transfer_value};
@@ -448,6 +451,7 @@ pub trait TemporalSerializable {
     ) -> Result<Vec<Payload>, PayloadConversionError> {
         Ok(vec![self.to_payload(ctx)?])
     }
+    #[cfg(feature = "experimental")]
     #[doc(hidden)]
     fn to_transfer_value(
         &self,
@@ -487,6 +491,7 @@ pub trait TemporalDeserializable: Sized {
         }
         Self::from_payload(ctx, payloads.into_iter().next().unwrap())
     }
+    #[cfg(feature = "experimental")]
     #[doc(hidden)]
     fn transfer_decoder() -> Option<__private::TransferDecoder<Self>> {
         None
@@ -653,10 +658,11 @@ impl GenericPayloadConverter for PayloadConverter {
         context: &SerializationContext<'_>,
         val: &T,
     ) -> Result<Payload, PayloadConversionError> {
-        match val.to_transfer_value()? {
-            Some(transfer) => transfer.to_payload(self, context),
-            None => self.to_payload_without_transfer(context, val),
+        #[cfg(feature = "experimental")]
+        if let Some(transfer) = val.to_transfer_value()? {
+            return transfer.to_payload(self, context);
         }
+        self.to_payload_without_transfer(context, val)
     }
 
     fn from_payload<T: TemporalDeserializable + 'static>(
@@ -664,10 +670,11 @@ impl GenericPayloadConverter for PayloadConverter {
         context: &SerializationContext<'_>,
         payload: Payload,
     ) -> Result<T, PayloadConversionError> {
-        match T::transfer_decoder() {
-            Some(decoder) => decoder.decode(self, context, payload),
-            None => self.from_payload_without_transfer(context, payload),
+        #[cfg(feature = "experimental")]
+        if let Some(decoder) = T::transfer_decoder() {
+            return decoder.decode(self, context, payload);
         }
+        self.from_payload_without_transfer(context, payload)
     }
 
     fn to_payloads<T: TemporalSerializable + 'static>(
@@ -675,10 +682,11 @@ impl GenericPayloadConverter for PayloadConverter {
         context: &SerializationContext<'_>,
         val: &T,
     ) -> Result<Vec<Payload>, PayloadConversionError> {
-        match val.to_transfer_value()? {
-            Some(transfer) => transfer.to_payloads(self, context),
-            None => self.to_payloads_without_transfer(context, val),
+        #[cfg(feature = "experimental")]
+        if let Some(transfer) = val.to_transfer_value()? {
+            return transfer.to_payloads(self, context);
         }
+        self.to_payloads_without_transfer(context, val)
     }
 
     fn from_payloads<T: TemporalDeserializable + 'static>(
@@ -686,10 +694,11 @@ impl GenericPayloadConverter for PayloadConverter {
         context: &SerializationContext<'_>,
         payloads: Vec<Payload>,
     ) -> Result<T, PayloadConversionError> {
-        match T::transfer_decoder() {
-            Some(decoder) => decoder.decode_payloads(self, context, payloads),
-            None => self.from_payloads_without_transfer(context, payloads),
+        #[cfg(feature = "experimental")]
+        if let Some(decoder) = T::transfer_decoder() {
+            return decoder.decode_payloads(self, context, payloads);
         }
+        self.from_payloads_without_transfer(context, payloads)
     }
 }
 
