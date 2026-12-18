@@ -385,14 +385,20 @@ async fn appends_keep_their_order_and_replay_with_no_store() {
     for record in [store.records("s"), store.records("t")].concat() {
         assert_eq!(record.producer.as_ref(), Some(&producer));
     }
-    // Each flush has a marker with the index of the activation that delivered its result. The
-    // flushes cover every append, so the completion records no marker with `seq` 0.
-    let mut expected: Vec<(u32, u64)> = vec![];
+    // Each flush has a marker with the activation that delivered its result and the result's
+    // position in it. The four consumers answer in any order, so the markers are compared by
+    // `seq`. The flushes cover every append, so the completion records no marker with `seq` 0.
+    let mut expected: Vec<(u32, u64, u32)> = vec![];
     for (index, results) in live.iter().enumerate() {
-        expected.extend(results.iter().map(|result| (result.seq, index as u64)));
+        for (position, result) in results.iter().enumerate() {
+            expected.push((result.seq, index as u64, position as u32));
+        }
     }
-    let place = |data: &StreamFlushMarkerData| (data.seq, data.activation_index);
-    let recorded: Vec<_> = flush_markers(&history).iter().map(place).collect();
+    expected.sort();
+    let place =
+        |data: &StreamFlushMarkerData| (data.seq, data.activation_index, data.activation_sub_index);
+    let mut recorded: Vec<_> = flush_markers(&history).iter().map(place).collect();
+    recorded.sort();
     assert_eq!(recorded, expected);
     assert_eq!(markers_by_task(&history).into_iter().flatten().count(), 4);
     assert_eq!(count_of(&history, EventType::WorkflowExecutionCompleted), 1);
@@ -928,7 +934,8 @@ async fn local_activity_and_flush_results_keep_their_order(#[case] results: Loca
         ),
     };
     assert_eq!(live, activations);
-    // Each flush marker records its activation and position, in the order of delivery.
+    // Each flush marker records its activation and position. The markers of one activation come
+    // in `seq` order.
     let place =
         |data: &StreamFlushMarkerData| (data.seq, data.activation_index, data.activation_sub_index);
     let recorded: Vec<_> = flush_markers(&history).iter().map(place).collect();
