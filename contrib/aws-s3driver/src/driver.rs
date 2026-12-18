@@ -146,18 +146,13 @@ pub enum S3StorageDriverError {
     },
     /// A retrieved object does not match the hash in its claim.
     #[error(
-        "S3StorageDriver integrity check failed [bucket={bucket}, key={key}]: expected \
-         sha256:{expected}, got sha256:{actual}"
+        "S3StorageDriver integrity check failed [bucket={bucket}, key={key}]: retrieved object does not match the hash in its claim"
     )]
     IntegrityCheck {
         /// Bucket of the object.
         bucket: String,
         /// Key of the object.
         key: String,
-        /// Hash from the claim.
-        expected: String,
-        /// Hash of the retrieved data.
-        actual: String,
     },
 }
 
@@ -356,14 +351,10 @@ async fn download(
                 source,
             })?
     };
-    let expected = &claim.claim_data[CLAIM_HASH_VALUE];
-    let actual = sha256_hex(&data);
-    if actual != *expected {
+    if sha256_hex(&data) != claim.claim_data[CLAIM_HASH_VALUE] {
         return Err(S3StorageDriverError::IntegrityCheck {
             bucket: bucket.clone(),
             key: key.clone(),
-            expected: expected.clone(),
-            actual,
         }
         .into());
     }
