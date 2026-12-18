@@ -793,6 +793,39 @@ async fn a_stream_command_fails_its_task_when_only_a_later_completion_turns_chun
     assert_eq!(store.requests(), []);
 }
 
+// Workflow code issues an append in a Workflow Task that History completed with chunking on. The
+// append leaves no event for replay to check, so the refusal fails the Workflow Task.
+#[tokio::test]
+async fn a_stream_command_fails_its_task_in_the_replay_of_a_run_with_chunking_on() {
+    let store = store(&["s"]).await;
+    let mut t = history(Duration::from_secs(60));
+    t.add_workflow_task_completed();
+    t.add_we_signaled("go", vec![]);
+    t.add_workflow_task_scheduled_and_started();
+    t.add_workflow_task_completed();
+    t.add_we_signaled("later", vec![]);
+    t.add_workflow_task_scheduled_and_started();
+    let mut opts = StartOpts::new(&store);
+    opts.fails = 1;
+    let run = start(t, opts);
+    let mut replaying = vec![];
+    run.drive(|activation| match &activation.jobs[0].variant {
+        Some(Job::SignalWorkflow(signal)) if signal.signal_name == "go" => {
+            replaying.push(activation.is_replaying);
+            vec![append(1, "s")]
+        }
+        Some(Job::SignalWorkflow(_)) => vec![complete()],
+        _ => vec![],
+    })
+    .await;
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    assert_eq!(replaying, [true]);
+    let failed = run.failed.lock().clone();
+    let cause = WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure;
+    assert_eq!(failed, [(cause, CHUNKING_ON.to_string())]);
+    assert_eq!(store.requests(), []);
+}
+
 // A server with no SDK metadata can't record that a new run turns chunking off, so the run keeps
 // it on from its first Workflow Task.
 #[tokio::test]
