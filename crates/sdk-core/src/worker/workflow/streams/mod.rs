@@ -910,8 +910,26 @@ impl RunStreams {
     }
 
     /// Pushes `items` into their queues, in order, and opens a queue at the first item of its
-    /// Stream.
+    /// Stream. Each queue learns the position of its last `FlushStream` in `items` before any item
+    /// is pushed, so Core's consumer counts that `FlushStream` as waiting from the first try of
+    /// each append before it.
     pub(super) fn push(&mut self, items: Vec<StreamItem>) {
+        // The flushes of each Stream so far, and their number at its last `FlushStream`. Each item
+        // pushes one flush.
+        let mut ahead = HashMap::<StreamKey, (&StreamRef, u64, u64)>::new();
+        for item in &items {
+            let (StreamItem::Append { stream, .. } | StreamItem::Flush { stream, .. }) = item;
+            let (_, flushes, last) = ahead.entry(key(stream)).or_insert((stream, 0, 0));
+            *flushes += 1;
+            if matches!(item, StreamItem::Flush { .. }) {
+                *last = *flushes;
+            }
+        }
+        for (stream, _, last) in ahead.into_values() {
+            if last > 0 {
+                self.appender(stream).flush_stream_ahead(last);
+            }
+        }
         for item in items {
             match item {
                 StreamItem::Append {

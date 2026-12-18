@@ -214,8 +214,9 @@ pub struct StreamSettings {
     /// How long an append is resent through an outage before Core may refuse it, 1 minute by
     /// default. The outage starts when the first failed try of the append ends. A failed try after
     /// this long refuses the append with `StoreUnavailable` if a `FlushStream` of its Stream waits
-    /// for an answer, since that `FlushStream` reports the refusal to Workflow code. With none
-    /// waiting, the append is resent until the Store answers. The later appends up to that
+    /// for an answer, since that `FlushStream` reports the refusal to Workflow code. A
+    /// `FlushStream` waits from the completion that issues it. With none waiting, the append is
+    /// resent until the Store answers. The later appends up to that
     /// `FlushStream` receive the same refusal, and the appends after it wait until History has the
     /// refusal. Zero refuses an append at its first failed try while a `FlushStream` waits.
     #[builder(default = Duration::from_secs(60))]

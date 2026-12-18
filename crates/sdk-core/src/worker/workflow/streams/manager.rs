@@ -146,7 +146,8 @@ type Pending = (u64, PendingFlush, Option<AppendError>);
 /// consumer of the queue.
 #[derive(Clone, Copy, Debug, Default)]
 struct FlushPositions {
-    /// The last flush of a `FlushStream`.
+    /// The last flush of a `FlushStream`. The run publishes it before it pushes the appends before
+    /// that flush, so it may be past the pushed flushes for a moment.
     last_flush_stream: u64,
     /// The last flush whose answer History has. The run took that answer before a completion, and
     /// a Workflow Task started after that completion.
@@ -179,13 +180,19 @@ impl RunAppender {
         self.push_flush(flush_id, refused);
     }
 
-    /// Pushes the flush of a `FlushStream`. While it waits, Core's consumer may refuse an append
-    /// before it for an outage.
+    /// Pushes the flush of a `FlushStream`, whose position [`Self::flush_stream_ahead`] published.
     pub(super) fn flush(&mut self, flush_id: u64) {
         self.push_flush(flush_id, None);
-        let pushed = self.pushed;
+    }
+
+    /// Publishes the position of a `FlushStream` that comes `ahead` flushes after the pushed ones,
+    /// before the appends before it are pushed. From then on Core's consumer may refuse any of
+    /// those appends for an outage. It reads the queue in order, so it reaches no item past that
+    /// position before the `FlushStream`.
+    pub(super) fn flush_stream_ahead(&self, ahead: u64) {
+        let position = self.pushed + ahead;
         self.positions
-            .send_modify(|positions| positions.last_flush_stream = pushed);
+            .send_modify(|positions| positions.last_flush_stream = position);
     }
 
     /// Notes, at the commit of a completion, how many flushes have an answer that the run took.
@@ -469,6 +476,7 @@ mod tests {
             let StreamResolution { flush_id, flushed } = resolution;
             (flush_id, flushed.refusal, start.elapsed())
         };
+        s.flush_stream_ahead(3);
         s.append(request("s"), "1".to_string(), 1);
         s.append(request("s"), "2".to_string(), 2);
         s.flush(3);
@@ -493,6 +501,7 @@ mod tests {
         // Append 5 is past the deadline too, so its next failed try refuses it once a
         // `FlushStream` waits.
         let pushed = start.elapsed();
+        u.flush_stream_ahead(1);
         u.flush(6);
         let (fifth, flushed) = (answer().await, answer().await);
         assert!(fifth.2 <= pushed + longest_wait, "{fifth:?}");

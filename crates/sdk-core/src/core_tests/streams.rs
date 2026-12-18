@@ -1267,6 +1267,8 @@ async fn a_completion_ends_the_stopped_queue_of_one_stream_while_another_waits()
     store.fail(AnyError::store_unavailable("The Store is down"), 1);
     store.hold_stream("t");
     let mut opts = StartOpts::new(&store);
+    // `FlushStream` 1 comes in the same completion as append 1, so the first failed try of
+    // append 1 refuses it.
     opts.configure = |wc| {
         let settings = StreamSettings {
             try_deadline: Duration::from_secs(600),
