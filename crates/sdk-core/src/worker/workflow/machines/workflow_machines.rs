@@ -670,8 +670,9 @@ impl WorkflowMachines {
     /// The job list may be empty, in which case it is expected the caller handles what to do in a
     /// "no work" situation. Possibly, it may know about some work the machines don't, like queries.
     pub(crate) fn get_wf_activation(&mut self) -> WorkflowActivation {
-        let due = self.result_activation();
-        let results = due.map_or(vec![], |at| self.streams.take_results(at));
+        let results = self
+            .streams
+            .take_results(self.activation_order.current_index());
         for data in results {
             let job = OutgoingJob::at(Some(data.activation_sub_index), flush_job(&data));
             self.drive_me.send_job(job);
@@ -740,15 +741,6 @@ impl WorkflowMachines {
         }
     }
 
-    fn result_activation(&self) -> Option<u64> {
-        let local = self
-            .local_activity_data
-            .next_resolution()
-            .and_then(|marker| marker.activation_index);
-        self.activation_order
-            .result_activation(local, self.streams.next_ready_activation())
-    }
-
     pub(crate) fn activation_needed(&self) -> bool {
         self.drive_me.peek_pending_jobs().iter().any(|job| {
             // Avoid sending activations containing only patch notifications: they exist only on
@@ -759,9 +751,7 @@ impl WorkflowMachines {
                     job.variant,
                     workflow_activation_job::Variant::NotifyHasPatch(_)
                 )
-        }) || self
-            .result_activation()
-            .is_some_and(|at| self.streams.has_jobs(at))
+        }) || self.streams.has_jobs(self.activation_order.current_index())
     }
 
     fn has_non_update_jobs(jobs: &[OutgoingJob]) -> bool {
@@ -1617,7 +1607,7 @@ impl WorkflowMachines {
                     // cancels the activity during an earlier one.
                     if self
                         .local_activity_data
-                        .has_held_preresolution(seq, self.result_activation())
+                        .has_held_preresolution(seq, self.activation_order.current_index())
                     {
                         continue;
                     }
@@ -2153,11 +2143,11 @@ impl WorkflowMachines {
     /// activation in this WFT. Older markers lack grouping information and retain the historical
     /// batching behavior.
     fn apply_local_activity_peeked_resolutions(&mut self, include_held: bool) -> Result<()> {
-        let activation = self.result_activation();
+        let activation = self.activation_order.current_index();
         while let Some(marker) = self.local_activity_data.next_resolution() {
             let held = marker
                 .activation_index
-                .is_some_and(|index| activation.is_none_or(|due| index > due));
+                .is_some_and(|index| index > activation);
             if held && !include_held {
                 break;
             }
@@ -2170,8 +2160,6 @@ impl WorkflowMachines {
                 .take_preresolution(seq)
                 .expect("The next local resolution is still queued");
             let dat = self.replayed_resolution(dat);
-            self.activation_order
-                .queue_local_result(dat.activation_index);
             if let Machines::LocalActivityMachine(lam) = self.machine_mut(mk) {
                 let responses = lam.try_resolve_with_dat(dat)?;
                 self.process_machine_responses(mk, responses)?;

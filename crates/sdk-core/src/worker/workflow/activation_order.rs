@@ -32,18 +32,13 @@ pub(super) struct ActivationOrder {
     /// Index of the next activation in the current Workflow Task.
     index: u64,
     /// Set if History has a Stream marker in the current Workflow Task, even one without results.
-    /// Replay then delivers every result of the task in its recorded activation.
+    /// Replay then puts each Local Activity result at its recorded position.
     has_stream_marker: bool,
-    /// Lowest recorded activation index among the Local Activity results queued for the next
-    /// activation.
-    local_result: Option<u64>,
 }
 
 impl ActivationOrder {
     /// Restarts the count for a batch of events.
     pub(super) fn start_task(&mut self) {
-        // `local_result` stays, because queued Local Activity results keep their recorded index
-        // until they're delivered.
         self.index = 0;
         self.has_stream_marker = false;
     }
@@ -61,11 +56,9 @@ impl ActivationOrder {
     }
 
     pub(super) fn activation_emitted(&mut self, all_query: bool) {
-        // Query-only activations are never recorded in history, so replay can't count them. Any
-        // other activation delivers every queued result.
+        // Query-only activations are never recorded in history, so replay can't count them.
         if !all_query {
             self.index += 1;
-            self.local_result = None;
         }
     }
 
@@ -75,29 +68,6 @@ impl ActivationOrder {
         if let Some(next) = local.into_iter().chain(stream).min() {
             self.index = self.index.max(next);
         }
-    }
-
-    /// Index of the activation that delivers the next results. Results recorded for a later
-    /// activation keep waiting.
-    pub(super) fn result_activation(
-        &self,
-        next_local_marker: Option<u64>,
-        ready_stream: Option<u64>,
-    ) -> Option<u64> {
-        if !self.has_stream_marker {
-            return Some(self.index);
-        }
-        // One chunk of History can raise the index past several recorded activations. Only the
-        // earliest one's results go in this activation.
-        let earliest = [next_local_marker, ready_stream, self.local_result]
-            .into_iter()
-            .flatten()
-            .fold(self.index, u64::min);
-        Some(earliest)
-    }
-
-    pub(super) fn queue_local_result(&mut self, index: Option<u64>) {
-        self.local_result = self.local_result.into_iter().chain(index).min();
     }
 }
 

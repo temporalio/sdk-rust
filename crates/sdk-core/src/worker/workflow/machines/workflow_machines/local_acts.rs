@@ -102,14 +102,10 @@ impl LocalActivityData {
     }
 
     /// True if History has a result for `seq` that belongs to an activation after `activation`.
-    /// With no `activation`, every result with a recorded index does.
-    pub(super) fn has_held_preresolution(&self, seq: u32, activation: Option<u64>) -> bool {
+    pub(super) fn has_held_preresolution(&self, seq: u32, activation: u64) -> bool {
         self.preresolutions.iter().any(|item| {
             let marker = &item.marker_dat;
-            marker.seq == seq
-                && marker
-                    .activation_index
-                    .is_some_and(|at| activation.is_none_or(|due| at > due))
+            marker.seq == seq && marker.activation_index.is_some_and(|at| at > activation)
         })
     }
 
