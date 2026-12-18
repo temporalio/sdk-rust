@@ -7,7 +7,7 @@
 //! WASM, by the worker and client, never from workflow code. The reference wire format lives in
 //! `temporalio-common`, alongside the payload visitor and the proto JSON support it needs.
 
-use crate::protos::temporal::api::common::v1::Payload;
+use crate::{data_converters::NamespacedPayloadCache, protos::temporal::api::common::v1::Payload};
 use futures::future::BoxFuture;
 use std::{
     collections::{HashMap, HashSet},
@@ -345,6 +345,7 @@ pub struct ExternalStorage {
     payload_size_threshold: usize,
     concurrency: ExternalStorageConcurrency,
     encode_references: bool,
+    payload_cache: Option<NamespacedPayloadCache>,
 }
 
 impl fmt::Debug for ExternalStorage {
@@ -402,6 +403,7 @@ impl ExternalStorage {
             payload_size_threshold: DEFAULT_PAYLOAD_SIZE_THRESHOLD,
             concurrency: ExternalStorageConcurrency::default(),
             encode_references: true,
+            payload_cache: None,
         })
     }
 
@@ -454,6 +456,21 @@ impl ExternalStorage {
     #[doc(hidden)]
     pub fn max_operations_per_message(&self) -> usize {
         self.concurrency.max_operations_per_message
+    }
+
+    #[must_use]
+    pub(crate) fn with_payload_cache(
+        mut self,
+        payload_cache: Option<NamespacedPayloadCache>,
+    ) -> Self {
+        self.payload_cache = payload_cache;
+        self
+    }
+
+    /// The payload cache the runner reads and writes, if one is bound.
+    #[doc(hidden)]
+    pub fn payload_cache(&self) -> Option<&NamespacedPayloadCache> {
+        self.payload_cache.as_ref()
     }
 
     /// The registered drivers.
