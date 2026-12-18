@@ -123,8 +123,9 @@ bumped too; `publish = false` still prevents publication. Patch bumps reject the
 Preparation creates dated sections in the SDK and each independent crate's
 changelog and consumes their respective fragments; empty releases are allowed.
 Core continues to turn over its existing `Unreleased` section. Use `--dry-run` to validate notes
-and preview version/dependency updates without writing files. Review and commit
-the manifests, lockfile, changelogs, and fragment deletions together. If preparation
+and preview version/dependency updates without writing files. Preparation also records
+the new versions in the tracked lockfiles of the nested Cargo workspaces, for example the WASM fixtures.
+Review and commit the manifests, lockfiles, changelogs, and fragment deletions together. If preparation
 fails after version updates, inspect the working tree before retrying.
 
 The Create Release workflow validates and generates SDK, Core, and publishable
