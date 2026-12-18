@@ -494,7 +494,7 @@ message AppendToStream {
 //   original run. A `FlushStream` for another Stream or Store than History records, or with
 //   another last append to its Stream before it, is a nondeterminism error.
 // * End of Workflow: A result that isn't delivered when the Workflow ends is dropped, with the
-//   refusal that it would have reported.
+//   refusal that it would have reported. Core logs that refusal.
 message FlushStream {
     // Lang's incremental sequence number for flushes, starting at 1. The Workflow Task fails if a
     // `seq` isn't greater than the previous one.

@@ -875,7 +875,7 @@ impl ManagedRun {
                     run_id=%self.run_id(),
                     unanswered_appends=?dropped,
                     "The Workflow ended at the Workflow Task heartbeat with Stream appends that \
-                     the Store hasn't answered; those appends may be missing from their Streams"
+                     the Store hasn't answered. Those appends may be missing from their Streams."
                 );
             }
             let outstanding = self.wfm.machines.outstanding_local_work() > 0;

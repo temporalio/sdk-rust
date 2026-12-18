@@ -33,7 +33,8 @@
 //! them, so the run keeps only that one. Otherwise it returns the last offset that the Store
 //! returned for an append of the run to the Stream. Replay restores the refusals and that offset
 //! from the markers. A refusal fails no Workflow Task. Workflow code learns of it only from a
-//! `FlushStream`, and Core logs one that no waiting `FlushStream` covers.
+//! `FlushStream`, and Core logs one that no waiting `FlushStream` covers or that the end of the
+//! Workflow leaves unreported.
 //!
 //! # Activation index
 //!
@@ -264,6 +265,9 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     held: Vec<Held>,
     /// Maps `seq` to its `FlushStream`, until Workflow code receives its result.
     flushes: BTreeMap<u32, Flush>,
+    /// The `FlushStream` results that the end of the Workflow dropped. After the end, the run still
+    /// keeps only the first refusal among the appends of each one.
+    dropped: Vec<Flush>,
     streams: BTreeMap<StreamKey, StreamProgress>,
     /// Maps the id of each pushed flush to its Stream, until the answer arrives.
     unanswered: BTreeMap<u64, Unanswered>,
@@ -295,6 +299,7 @@ impl WorkflowStreamState {
             last_flush: 0,
             held: vec![],
             flushes: BTreeMap::new(),
+            dropped: vec![],
             streams: BTreeMap::new(),
             unanswered: BTreeMap::new(),
             items: vec![],
@@ -428,7 +433,8 @@ impl WorkflowStreamState {
             // A `FlushStream` reports only the first refusal among its appends, and a marker
             // with `seq` 0 would grow with each one that the run keeps.
             let reported = progress.refusals.last().is_some_and(|(kept, _)| {
-                let mut flushes = self.flushes.values().filter(|flush| flush.is_for(&stream));
+                let flushes = self.flushes.values().chain(&self.dropped);
+                let mut flushes = flushes.filter(|flush| flush.is_for(&stream));
                 flushes.all(|flush| flush.covers(*kept) == flush.covers(covers))
             });
             if !reported {
@@ -445,9 +451,9 @@ impl WorkflowStreamState {
                         seq = covers,
                         reason = %failure.reason,
                         failure = %failure.message,
-                        "The Store refused a Stream append that no FlushStream waits for; its \
+                        "The Store refused a Stream append that no FlushStream waits for. Its \
                          Records may be missing from the Stream, and the next FlushStream of the \
-                         Stream reports the refusal"
+                         Stream reports the refusal."
                     );
                 }
                 progress.refusals.push((covers, failure));
@@ -620,13 +626,36 @@ impl WorkflowStreamState {
     }
 
     /// Stops the deliveries when a command ends the Workflow. A `FlushStream` result that Workflow
-    /// code hasn't received is dropped.
+    /// code hasn't received is dropped, and Core logs each kept refusal that it would report.
     pub(crate) fn end_workflow(&mut self) {
         if self.work != Work::Running {
             return;
         }
         self.work = Work::Ended;
-        self.flushes.clear();
+        for flush in self.flushes.values() {
+            // A flush that replay holds has no live result to drop.
+            if !matches!(flush.state, FlushState::Queued | FlushState::Answered(_)) {
+                continue;
+            }
+            let Some(progress) = self.streams.get(&key(&flush.stream)) else {
+                continue;
+            };
+            let refusals = progress.refusals.iter();
+            for (seq, failure) in refusals.filter(|(seq, _)| flush.covers(*seq)) {
+                warn!(
+                    run_id = %self.producer.run_id,
+                    store = %flush.stream.store,
+                    stream_id = %flush.stream.id,
+                    seq,
+                    reason = %failure.reason,
+                    failure = %failure.message,
+                    "The Workflow ended before it received the FlushStream result that reports a \
+                     refused Stream append. The Records of that append may be missing from the \
+                     Stream."
+                );
+            }
+        }
+        self.dropped = mem::take(&mut self.flushes).into_values().collect();
         self.unmatched.clear();
         self.held.retain(|held| matches!(held, Held::Append { .. }));
     }
@@ -637,6 +666,7 @@ impl WorkflowStreamState {
         self.work = Work::Abandoned;
         self.held.clear();
         self.flushes.clear();
+        self.dropped.clear();
         self.streams.clear();
         self.unanswered.clear();
         self.items.clear();
@@ -1058,7 +1088,10 @@ mod tests {
     };
     use prost::Message;
     use rand::{RngExt, SeedableRng, rngs::StdRng};
-    use std::{collections::VecDeque, time::Duration};
+    use std::{
+        collections::{BTreeSet, VecDeque},
+        time::Duration,
+    };
     use temporalio_streams::{
         AnyError, AppendError, Flushed, StreamRuntime, StreamStore,
         proto::{CreateStreamRequest, StreamErrorDetails},
@@ -1437,5 +1470,118 @@ mod tests {
                 "seed {seed}"
             );
         }
+    }
+
+    // Appends to Stream "s", with `FlushStream` commands among them, are answered written or
+    // refused, and a command ends the Workflow at some point. The end drops each `FlushStream`
+    // result that Workflow code hasn't received, and the answers go on. For the first refusal
+    // among the appends of each `FlushStream`, and among those after the last one, Core warns
+    // when no `FlushStream` waits for it, and when the end drops the result that reports it. A
+    // `FlushStream` that replay holds drops no result, so its end warns for nothing.
+    #[test]
+    fn the_end_of_the_workflow_warns_for_each_refusal_that_it_leaves_unreported() {
+        for seed in 0..300 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let warnings = Warnings::default();
+            let _default = tracing::subscriber::set_default(warnings.clone());
+            let mut state = live_state(runtimes(Arc::new(MemoryStore::default())));
+            // The number of `FlushStream` commands before each refused append.
+            let mut refused = HashMap::new();
+            let (mut appends, mut flushes, mut delivered) = (0, 0, BTreeSet::new());
+            // The numbers of `FlushStream` commands before the refusals that the run kept.
+            let mut kept = BTreeSet::new();
+            let mut pending: VecDeque<(u64, Option<u32>)> = VecDeque::new();
+            let (mut steps, mut activation, mut ended) = (rng.random_range(1..30u32), 0, false);
+            let mut expected_warnings = 0;
+            loop {
+                let step = match steps {
+                    0 if ended && pending.is_empty() => break,
+                    0 if ended => 6,
+                    0 => 10,
+                    _ => rng.random_range(0..11),
+                };
+                steps = steps.saturating_sub(1);
+                match step {
+                    0..=3 if !ended => {
+                        appends += 1;
+                        if rng.random_bool(0.5) {
+                            refused.insert(appends, flushes);
+                        }
+                        state.append(append(appends), false).unwrap();
+                    }
+                    4..=5 if !ended => {
+                        flushes += 1;
+                        state.flush(flush(flushes), false).unwrap();
+                    }
+                    6..=8 => {
+                        let Some((flush_id, seq)) = pending.pop_front() else {
+                            continue;
+                        };
+                        let before = seq.and_then(|seq| refused.get(&seq).copied());
+                        if let Some(before) = before
+                            && kept.insert(before)
+                        {
+                            expected_warnings += u64::from(ended || flushes == before);
+                        }
+                        let refusal = before.map(|_| AnyError::store_corrupt("broken").into());
+                        let flushed = Flushed::new(None, refusal);
+                        state
+                            .answered(StreamResolution { flush_id, flushed }, 0)
+                            .unwrap();
+                    }
+                    9 if !ended => {
+                        let results = state.take_results(activation);
+                        delivered.extend(results.iter().map(|data| data.seq));
+                        activation += 1;
+                    }
+                    10 if !ended => {
+                        // Each `FlushStream` that the end drops covers the appends after the
+                        // previous one.
+                        let dropped = (1..=flushes).filter(|seq| !delivered.contains(seq));
+                        let dropped = dropped.filter(|seq| kept.contains(&(seq - 1)));
+                        expected_warnings += dropped.count() as u64;
+                        state.end_workflow();
+                        ended = true;
+                    }
+                    _ => {}
+                }
+                pending.extend(state.take_items().into_iter().map(|item| match item {
+                    StreamItem::Append {
+                        request_id,
+                        flush_id,
+                        ..
+                    } => {
+                        let seq = request_id.rsplit('/').next();
+                        (flush_id, seq.and_then(|seq| seq.parse().ok()))
+                    }
+                    StreamItem::Flush { flush_id, .. } => (flush_id, None),
+                }));
+            }
+            assert_eq!(
+                warnings.0.load(Ordering::Relaxed),
+                expected_warnings,
+                "seed {seed}"
+            );
+        }
+
+        let warnings = Warnings::default();
+        let _default = tracing::subscriber::set_default(warnings.clone());
+        let mut replayed = live_state(runtimes(Arc::new(MemoryStore::default())));
+        let failure = recorded(&AppendError::from(AnyError::store_corrupt("broken")));
+        replayed
+            .peeked(StreamFlushMarkerData {
+                stream_id: "s".to_string(),
+                appended_through: 1,
+                refusals: vec![StreamRefusal {
+                    seq: 1,
+                    failure: Some(failure),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        replayed.append(append(1), true).unwrap();
+        replayed.flush(flush(1), true).unwrap();
+        replayed.end_workflow();
+        assert_eq!(warnings.0.load(Ordering::Relaxed), 0);
     }
 }
