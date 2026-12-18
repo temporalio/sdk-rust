@@ -104,6 +104,7 @@ access to the other side's `v0/ns/{namespace}/` prefix.
 - Dynamic path segments are percent-encoded (rules below).
 - Missing values (including a missing `run-id`) are encoded as `null`.
 - `hex-digest` is lower-case SHA-256 hex (64 characters).
+- Keys over 1,024 bytes fall back to `v0/ns/{namespace}/d/{hash-algorithm}/{hex-digest}`, or `v0/ep/{endpoint}/d/{hash-algorithm}/{hex-digest}` for a Nexus operation, retaining the namespace or endpoint for access policies.
 
 ### Percent-encoding rules
 
