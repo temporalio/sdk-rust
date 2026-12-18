@@ -160,6 +160,12 @@ pub enum S3StorageDriverError {
     },
 }
 
+impl From<S3StorageDriverError> for StorageDriverError {
+    fn from(error: S3StorageDriverError) -> Self {
+        Self::Other(error.into())
+    }
+}
+
 /// Storage driver that stores and retrieves payloads in Amazon S3.
 ///
 /// Payloads are content addressed by a SHA-256 hash of their serialized bytes, so storing the same
@@ -352,7 +358,7 @@ async fn download(
         }
         .into());
     }
-    Ok(Payload::decode(data.as_slice())?)
+    Payload::decode(data.as_slice()).map_err(|error| StorageDriverError::Other(error.into()))
 }
 
 fn validate_claim(claim: &StorageDriverClaim) -> Result<(), S3StorageDriverError> {
@@ -880,7 +886,10 @@ mod tests {
     }
 
     fn driver_error(err: StorageDriverError) -> S3StorageDriverError {
-        err.into_source().downcast().unwrap()
+        let StorageDriverError::Other(source) = err else {
+            panic!("unexpected storage driver error: {err:?}");
+        };
+        *source.downcast().unwrap()
     }
 
     #[test]

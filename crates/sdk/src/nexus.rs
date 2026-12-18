@@ -2912,7 +2912,7 @@ mod tests {
                 ))
             );
             self.0.fetch_add(1, Ordering::SeqCst);
-            async { Err(StorageDriverError::Other(anyhow::anyhow!("store outage"))) }.boxed()
+            async { Err(StorageDriverError::Other("store outage".into())) }.boxed()
         }
 
         fn retrieve(

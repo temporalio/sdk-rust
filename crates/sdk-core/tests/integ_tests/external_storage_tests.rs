@@ -5,7 +5,6 @@ use crate::{
     },
     integ_tests::{metrics_tests::get_text, mk_nexus_endpoint_for_client},
 };
-use anyhow::anyhow;
 use futures::{
     TryStreamExt,
     future::{self, BoxFuture},
@@ -146,10 +145,9 @@ impl StorageDriver for InMemoryDriver {
                     .get(&claim.claim_data["key"])
                     .cloned()
                     .ok_or_else(|| {
-                        StorageDriverError::from(anyhow!(
-                            "nothing stored for {:?}",
-                            claim.claim_data
-                        ))
+                        StorageDriverError::Other(
+                            format!("nothing stored for {:?}", claim.claim_data).into(),
+                        )
                     })
             })
             .collect();
@@ -173,7 +171,9 @@ impl StorageDriver for UnreachableDriver {
         _context: &StorageDriverStoreContext,
         _payloads: Vec<Payload>,
     ) -> BoxFuture<'static, Result<Vec<StorageDriverClaim>, StorageDriverError>> {
-        Box::pin(future::ready(Err(anyhow!("bucket unreachable").into())))
+        Box::pin(future::ready(Err(StorageDriverError::Other(
+            "bucket unreachable".into(),
+        ))))
     }
 
     fn retrieve(
@@ -181,7 +181,9 @@ impl StorageDriver for UnreachableDriver {
         _context: &StorageDriverRetrieveContext,
         _claims: Vec<StorageDriverClaim>,
     ) -> BoxFuture<'static, Result<Vec<Payload>, StorageDriverError>> {
-        Box::pin(future::ready(Err(anyhow!("bucket unreachable").into())))
+        Box::pin(future::ready(Err(StorageDriverError::Other(
+            "bucket unreachable".into(),
+        ))))
     }
 }
 
@@ -214,7 +216,9 @@ impl StorageDriver for FailingDriver {
     ) -> BoxFuture<'static, Result<Vec<StorageDriverClaim>, StorageDriverError>> {
         let call = self.stores.fetch_add(1, Ordering::SeqCst) + 1;
         if self.fail_store == Some(call) {
-            return Box::pin(future::ready(Err(anyhow!(INJECTED_FAILURE).into())));
+            return Box::pin(future::ready(Err(StorageDriverError::Other(
+                INJECTED_FAILURE.into(),
+            ))));
         }
         self.inner.store(context, payloads)
     }
@@ -226,7 +230,9 @@ impl StorageDriver for FailingDriver {
     ) -> BoxFuture<'static, Result<Vec<Payload>, StorageDriverError>> {
         let call = self.retrieves.fetch_add(1, Ordering::SeqCst) + 1;
         if self.fail_retrieve == Some(call) {
-            return Box::pin(future::ready(Err(anyhow!(INJECTED_FAILURE).into())));
+            return Box::pin(future::ready(Err(StorageDriverError::Other(
+                INJECTED_FAILURE.into(),
+            ))));
         }
         self.inner.retrieve(context, claims)
     }

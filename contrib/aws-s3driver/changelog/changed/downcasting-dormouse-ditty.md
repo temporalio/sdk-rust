@@ -1,0 +1,1 @@
+**Experimental**: A `StorageDriverError` from the S3 storage driver now holds the `S3StorageDriverError` as a `Box<dyn std::error::Error + Send + Sync>` instead of an `anyhow::Error`, so match `StorageDriverError::Other(error)` and downcast `error` instead of calling `into_source`.

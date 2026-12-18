@@ -1,0 +1,1 @@
+Experimental `StorageDriverSelector::select_driver` (requires the `experimental` feature) now returns `Result<Option<Arc<dyn StorageDriver>>, StorageDriverSelectorError>`, so a selector that finds no suitable driver can fail the store with the new `ExternalStorageError::Selector` instead of leaving the payload inline or panicking. Wrap existing return values in `Ok`.
