@@ -3037,32 +3037,33 @@ async fn legacy_query_must_not_execute_local_activity(
     let scheduled = history.add_activity_task_scheduled("remote");
     let started = history.add_activity_task_started(scheduled);
     history.add_activity_task_completed(scheduled, started, vec![1].into());
-    history.add_workflow_task_scheduled();
-    if task_started {
-        history.add_workflow_task_started();
+    history.add_workflow_task_scheduled_and_started();
+    for event_id in 1..=history.current_event_id() {
+        history.modify_event(event_id, |event| {
+            event.event_time = Some(prost_types::Timestamp {
+                seconds: 100 + event_id,
+                nanos: 0,
+            });
+        });
     }
-    // A replacement worker can receive a legacy query with the activity completion in its
-    // history, before the workflow task that will commit the resulting local activity.
-    let mut query = hist_to_poll_resp(
-        &history,
-        "legacy_query_local_activity",
-        ResponseType::AllHistory,
-    )
-    .resp;
-    query.query = Some(WorkflowQuery {
-        query_type: "query-type".to_owned(),
-        ..Default::default()
-    });
-    query.started_event_id = 0;
-    if !task_started {
-        history.add_workflow_task_started();
-    }
+    let next_task_time = history.last_event().unwrap().event_time;
     let workflow_task = hist_to_poll_resp(
         &history,
         "legacy_query_local_activity",
         ResponseType::AllHistory,
     )
     .resp;
+    // A replacement worker can receive a legacy query with the activity completion in its
+    // history, before the workflow task that will commit the resulting local activity.
+    let mut query = workflow_task.clone();
+    if !task_started {
+        query.history.as_mut().unwrap().events.pop().unwrap();
+    }
+    query.query = Some(WorkflowQuery {
+        query_type: "query-type".to_owned(),
+        ..Default::default()
+    });
+    query.started_event_id = 0;
     let (send_workflow_task, workflow_task_ready) = oneshot::channel::<()>();
     let tasks = stream::iter([query])
         .chain(stream::once(async move {
@@ -3102,6 +3103,7 @@ async fn legacy_query_must_not_execute_local_activity(
     let core = mock_worker(mock);
 
     let activation = core.poll_workflow_activation().await.unwrap();
+    let first_task_time = activation.timestamp;
     assert!(activation.is_replaying);
     assert_matches!(
         activation.jobs.as_slice(),
@@ -3122,29 +3124,41 @@ async fn legacy_query_must_not_execute_local_activity(
     ))
     .await
     .unwrap();
-    let activation = core.poll_workflow_activation().await.unwrap();
-    assert!(activation.is_replaying);
-    assert_matches!(
-        activation.jobs.as_slice(),
-        [WorkflowActivationJob {
-            variant: Some(workflow_activation_job::Variant::ResolveActivity(_)),
-        }]
-    );
-    core.complete_workflow_activation(WorkflowActivationCompletion::from_cmd(
-        activation.run_id,
-        schedule_local_activity_cmd(
-            2,
-            "local",
-            ProtoActivityCancellationType::TryCancel,
-            Duration::from_secs(60),
-        ),
-    ))
-    .await
-    .unwrap();
+    let resolve_remote_and_schedule_local = |replaying| {
+        let core = &core;
+        async move {
+            let activation = core.poll_workflow_activation().await.unwrap();
+            assert_eq!(activation.is_replaying, replaying);
+            assert_eq!(activation.timestamp, next_task_time);
+            assert_matches!(
+                activation.jobs.as_slice(),
+                [WorkflowActivationJob {
+                    variant: Some(workflow_activation_job::Variant::ResolveActivity(_)),
+                }]
+            );
+            core.complete_workflow_activation(WorkflowActivationCompletion::from_cmd(
+                activation.run_id,
+                schedule_local_activity_cmd(
+                    2,
+                    "local",
+                    ProtoActivityCancellationType::TryCancel,
+                    Duration::from_secs(60),
+                ),
+            ))
+            .await
+            .unwrap();
+        }
+    };
+    if task_started {
+        resolve_remote_and_schedule_local(true).await;
+    }
 
     // Dispatch must lose to query handling without relying on a timing window.
     let query_and_eviction = async {
         let activation = core.poll_workflow_activation().await.unwrap();
+        if !task_started {
+            assert_eq!(activation.timestamp, first_task_time);
+        }
         assert_matches!(
             activation.jobs.as_slice(),
             [WorkflowActivationJob {
@@ -3180,6 +3194,9 @@ async fn legacy_query_must_not_execute_local_activity(
     }
     if cached {
         send_workflow_task.send(()).unwrap();
+        if !task_started {
+            resolve_remote_and_schedule_local(false).await;
+        }
         let execute_activity = async {
             let activity = core.poll_activity_task().await.unwrap();
             assert_matches!(

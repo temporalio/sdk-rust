@@ -163,9 +163,9 @@ pub enum S3StorageDriverError {
 /// Storage driver that stores and retrieves payloads in Amazon S3.
 ///
 /// Payloads are content addressed by a SHA-256 hash of their serialized bytes, so storing the same
-/// payload twice for the same execution uploads it once. Object keys are built from the namespace
-/// and the workflow or activity the payload is stored for, percent-encoded to S3's safe character
-/// set.
+/// payload twice for the same execution uploads it once. Object keys are built from the workflow,
+/// activity or Nexus operation the payload is stored for, percent-encoded to S3's safe character
+/// set. A Nexus operation is keyed by its endpoint rather than a namespace.
 ///
 /// This API is experimental and may change in the future.
 #[derive(Clone)]
@@ -403,6 +403,20 @@ fn context_key_segments(
             encode_key_segment(activity.id.as_deref()),
             encode_key_segment(activity.run_id.as_deref()),
         ),
+        // Without an endpoint there is no authorization scope to key by.
+        Some(StorageDriverTargetInfo::Nexus(nexus))
+            if nexus
+                .endpoint
+                .as_deref()
+                .is_some_and(|endpoint| !endpoint.is_empty()) =>
+        {
+            format!(
+                "/ep/{}/sv/{}/op/{}",
+                encode_key_segment(nexus.endpoint.as_deref()),
+                encode_key_segment(nexus.service.as_deref()),
+                encode_key_segment(nexus.operation.as_deref()),
+            )
+        }
         _ => format!("/ns/{}", encode_key_segment(namespace)),
     }
 }
@@ -445,7 +459,8 @@ mod tests {
         },
     };
     use temporalio_common::data_converters::{
-        StorageDriverActivityInfo, StorageDriverPermit, StorageDriverWorkflowInfo,
+        StorageDriverActivityInfo, StorageDriverNexusInfo, StorageDriverPermit,
+        StorageDriverWorkflowInfo,
     };
     use tokio::{
         sync::{OwnedSemaphorePermit, Semaphore, watch},
@@ -953,6 +968,37 @@ mod tests {
                 hash_of("one")
             )
         );
+    }
+
+    fn nexus_target(endpoint: Option<&str>) -> StorageDriverTargetInfo {
+        StorageDriverTargetInfo::Nexus(
+            StorageDriverNexusInfo::builder()
+                .maybe_endpoint(endpoint.map(str::to_owned))
+                .service("Payment Service".to_owned())
+                .operation("charge/card".to_owned())
+                .build(),
+        )
+    }
+
+    #[tokio::test]
+    async fn store_nexus_target_is_keyed_by_its_endpoint_not_a_namespace() {
+        assert_eq!(
+            store_key_in_namespace(Some(nexus_target(Some("payments+prod"))), "my-ns", "one").await,
+            format!(
+                "v0/ep/payments%2Bprod/sv/Payment%20Service/op/charge%2Fcard/d/sha256/{}",
+                hash_of("one")
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn store_nexus_target_without_an_endpoint_uses_the_context_namespace() {
+        for endpoint in [None, Some("")] {
+            assert_eq!(
+                store_key_in_namespace(Some(nexus_target(endpoint)), "my ns", "one").await,
+                format!("v0/ns/my%20ns/d/sha256/{}", hash_of("one"))
+            );
+        }
     }
 
     #[tokio::test]

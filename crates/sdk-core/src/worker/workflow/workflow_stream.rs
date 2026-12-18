@@ -36,6 +36,7 @@ pub(super) struct WFStream {
 
     history_fetch_refcounter: Arc<HistfetchRC>,
     shutdown_token: CancellationToken,
+    evict_cached_workflows_on_shutdown: bool,
 
     metrics: MetricsContext,
 }
@@ -89,6 +90,9 @@ impl WFStream {
         streams: Arc<StreamManager>,
     ) -> impl Stream<Item = Result<WFStreamOutput, PollError>> {
         let mut state = WFStream {
+            evict_cached_workflows_on_shutdown: basics
+                .worker_config
+                .evict_cached_workflows_on_shutdown,
             buffered_polls_need_cache_slot: Default::default(),
             runs: RunCache::new(
                 basics.worker_config.clone(),
@@ -114,6 +118,19 @@ impl WFStream {
                     WFStreamInput::NewWft(pwft) => {
                         debug!(run_id=%pwft.work.execution.run_id, "New WFT");
                         state.instantiate_or_update(*pwft)
+                    }
+                    WFStreamInput::FullHistoryReload(pwft) => {
+                        let work = &pwft.work;
+                        if work.legacy_query.is_none()
+                            && state.reload_is_superseded(
+                                &work.execution.run_id,
+                                work.update.wft_started_id,
+                            )
+                        {
+                            None
+                        } else {
+                            state.instantiate_or_update(*pwft)
+                        }
                     }
                     WFStreamInput::Local(local_input) => {
                         let _span_g = local_input.span.enter();
@@ -169,7 +186,13 @@ impl WFStream {
                         auto_reply_fail,
                     } => {
                         let message = format!("Fetching history failed: {err:?}");
-                        if !state.runs.has_run(&run_id)
+                        if auto_reply_fail
+                            .as_ref()
+                            .and_then(|info| info.full_reload_started_event_id)
+                            .is_some_and(|id| state.reload_is_superseded(&run_id, id))
+                        {
+                            None
+                        } else if !state.runs.has_run(&run_id)
                             && let Some(info) = auto_reply_fail.clone()
                         {
                             actions.push(WorkflowStreamAction::FailUnstoredWft {
@@ -210,6 +233,7 @@ impl WFStream {
 
                 activations.extend(maybe_act);
                 activations.extend(state.reconcile_buffered());
+                activations.extend(state.evict_idle_runs_on_shutdown());
                 actions.extend(
                     activations
                         .into_iter()
@@ -238,6 +262,17 @@ impl WFStream {
             })
             // Stop the stream once we have shut down
             .take_while(|o| future::ready(!matches!(o, Err(PollError::ShutDown))))
+    }
+
+    fn reload_is_superseded(&self, run_id: &str, started_event_id: i64) -> bool {
+        let superseded = self
+            .runs
+            .peek(run_id)
+            .is_some_and(|run| run.has_advanced_past_failed_task(started_event_id));
+        if superseded {
+            debug!(%run_id, started_event_id, "Discarding superseded history reload");
+        }
+        superseded
     }
 
     /// Instantiate or update run machines with a new WFT
@@ -608,6 +643,34 @@ impl WFStream {
         acts
     }
 
+    /// Runs that still have work at shutdown are not evicted yet, so that their current workflow
+    /// task can complete. This runs after every input, so each of those runs is evicted after the
+    /// input that completes its work.
+    fn evict_idle_runs_on_shutdown(&mut self) -> Vec<ActivationOrAuto> {
+        if !self.evict_cached_workflows_on_shutdown || !self.shutdown_token.is_cancelled() {
+            return vec![];
+        }
+        let idle_runs: Vec<String> = self
+            .runs
+            .runs_lru_order()
+            .filter(|(_, rh)| !rh.has_any_pending_work(false))
+            .map(|(run_id, _)| run_id.to_string())
+            .collect();
+        let mut acts = vec![];
+        for run_id in idle_runs {
+            acts.extend(
+                self.request_eviction(RequestEvictMsg {
+                    run_id,
+                    message: "Worker is shutting down".to_string(),
+                    reason: EvictionReason::WorkerShutdown,
+                    auto_reply_fail: None,
+                })
+                .into_run_update_resp(),
+            );
+        }
+        acts
+    }
+
     fn shutdown_done(&self) -> bool {
         if self.shutdown_token.is_cancelled() {
             if Arc::strong_count(&self.history_fetch_refcounter) > 1 {
@@ -643,6 +706,8 @@ impl WFStream {
 #[derive(derive_more::From, Debug)]
 enum WFStreamInput {
     NewWft(Box<PermittedWFT>),
+    #[from(skip)]
+    FullHistoryReload(Box<PermittedWFT>),
     Local(Box<LocalInput>),
     /// The stream given to us which represents the poller (or a mock) terminated.
     PollerDead,
@@ -739,7 +804,9 @@ impl From<ExternalPollerInputs> for WFStreamInput {
             ExternalPollerInputs::NewWft(v) => WFStreamInput::NewWft(Box::new(v)),
             ExternalPollerInputs::PollerDead => WFStreamInput::PollerDead,
             ExternalPollerInputs::PollerError(e) => WFStreamInput::PollerError(e),
-            ExternalPollerInputs::FetchedUpdate(wft) => WFStreamInput::NewWft(Box::new(wft)),
+            ExternalPollerInputs::FetchedUpdate(wft) => {
+                WFStreamInput::FullHistoryReload(Box::new(wft))
+            }
             ExternalPollerInputs::FailedFetch {
                 run_id,
                 err,

@@ -98,8 +98,8 @@ impl<Item: Sync> StorageDriverLimiter<Item> for UnboundedLimiter {
 /// Drives external storage for the payloads reachable from one activation or request.
 ///
 /// A worker completion holds many commands that offload to different targets, so the caller
-/// matches on the command and calls `store_in` once per command with that command's target. A
-/// uniform message, such as a client request, is a single call.
+/// matches on the command and calls `store_in` once for each part of a command that has its own
+/// target. A uniform message, such as a client request, is a single call.
 pub(crate) struct ExternalStorageRunner<'a> {
     storage: &'a ExternalStorage,
     namespace: Option<&'a str>,

@@ -420,7 +420,14 @@ impl WorkflowMachines {
         Ok(())
     }
 
-    pub(crate) fn new_history_from_server(&mut self, mut update: HistoryUpdate) -> Result<()> {
+    /// Continues the current history with the next page fetched by this run's paginator. Unlike a
+    /// new task's history, the page does not replace events that have not been applied yet.
+    pub(crate) fn add_history_page(&mut self, update: HistoryUpdate) {
+        self.note_wft_events(update.get_events());
+        self.last_history_from_server.extend_with_next_page(update);
+    }
+
+    fn new_history_from_server(&mut self, mut update: HistoryUpdate) -> Result<()> {
         self.note_wft_events(update.get_events());
         update.chunking_disabled |= self.last_history_from_server.chunking_disabled;
         self.last_history_from_server = update;
@@ -552,6 +559,10 @@ impl WorkflowMachines {
 
     pub(crate) fn failed_wft_started_ids(&self) -> Vec<i64> {
         self.failed_wft_started_ids.iter().copied().collect()
+    }
+
+    pub(crate) fn has_failed_wft(&self, started_event_id: i64) -> bool {
+        self.failed_wft_started_ids.contains(&started_event_id)
     }
 
     pub(crate) fn completed_wft(&self) -> Option<WftAttempt> {
@@ -1891,13 +1902,15 @@ impl WorkflowMachines {
                     );
                 }
                 WFCommandVariant::CancelChild(attrs) => {
+                    let replaying = self.replaying;
                     cancel_machine!(
                         self,
                         CommandID::ChildWorkflowStart(attrs.child_workflow_seq),
                         ChildWorkflowMachine,
                         cancel,
                         attrs.reason,
-                        annotations
+                        annotations,
+                        replaying
                     );
                 }
                 WFCommandVariant::RequestCancelExternalWorkflow(attrs) => {

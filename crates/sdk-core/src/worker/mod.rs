@@ -306,6 +306,13 @@ pub struct WorkerConfig {
     /// NOTE: Experimental
     #[builder(default = false)]
     pub disable_payload_error_limit: bool,
+
+    /// If set, after shutdown starts, core requests an eviction of each cached workflow run when
+    /// that run has no pending work. These evictions have the `WorkerShutdown` reason. Shutdown
+    /// does not complete until lang completes each eviction. Lang can then tear down its cached
+    /// workflow instances before the worker stops.
+    #[builder(default = false)]
+    pub evict_cached_workflows_on_shutdown: bool,
 }
 
 impl WorkerConfig {
@@ -587,6 +594,7 @@ struct AllPermitsTracker {
     wft_permits: watch::Receiver<usize>,
     act_permits: watch::Receiver<usize>,
     la_permits: watch::Receiver<usize>,
+    nexus_permits: watch::Receiver<usize>,
 }
 
 impl AllPermitsTracker {
@@ -594,6 +602,7 @@ impl AllPermitsTracker {
         let _ = self.wft_permits.wait_for(|x| *x == 0).await;
         let _ = self.act_permits.wait_for(|x| *x == 0).await;
         let _ = self.la_permits.wait_for(|x| *x == 0).await;
+        let _ = self.nexus_permits.wait_for(|x| *x == 0).await;
     }
 }
 
@@ -823,6 +832,7 @@ impl Worker {
             slot_context_data.clone(),
             meter.clone(),
         );
+        let nexus_permits = nexus_slots.get_extant_count_rcv();
         let la_permit_dealer = MeteredPermitDealer::new(
             tuner.local_activity_slot_supplier(),
             metrics.with_new_attrs([local_activity_worker_type()]),
@@ -1165,6 +1175,7 @@ impl Worker {
                 wft_permits,
                 act_permits,
                 la_permits,
+                nexus_permits,
             }),
             client_worker_registrator,
             status: worker_status,
@@ -1237,11 +1248,12 @@ impl Worker {
             let tracker = self.all_permits_tracker.lock().await;
             dbg_panic!(
                 "Waiting for all slot permits to release took too long! Task queue: {}, still \
-                 held: {} workflow, {} activity, {} local activity slots",
+                 held: {} workflow, {} activity, {} local activity, {} nexus slots",
                 self.config.task_queue,
                 *tracker.wft_permits.borrow(),
                 *tracker.act_permits.borrow(),
                 *tracker.la_permits.borrow(),
+                *tracker.nexus_permits.borrow(),
             );
         }
     }

@@ -317,7 +317,7 @@ impl CancelledChildGetsReasonParent {
                 (),
                 ChildWorkflowOptions::builder()
                     .workflow_id(format!("{}-child", ctx.task_queue()))
-                    .cancel_type(ChildWorkflowCancellationType::WaitCancellationRequested)
+                    .cancel_type(ChildWorkflowCancellationType::WaitCancellationCompleted)
                     .build(),
             )
             .await
@@ -559,6 +559,86 @@ async fn cancel_child_workflow_runtime_shape() {
         .await
         .unwrap();
     worker.run_until_done().await.unwrap();
+}
+
+#[workflow]
+#[derive(Default)]
+struct ChildCancelledWithDetails;
+
+#[workflow_methods]
+impl ChildCancelledWithDetails {
+    #[run(name = "child_cancelled_with_details")]
+    async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
+        ctx.cancelled().await;
+        Err(WorkflowTermination::cancelled_with_details(
+            "cleaned up".to_string(),
+        ))
+    }
+}
+
+#[workflow]
+#[derive(Default)]
+struct ParentReadsChildCancelDetailsWf;
+
+#[workflow_methods]
+impl ParentReadsChildCancelDetailsWf {
+    #[run(name = "parent_reads_child_cancel_details")]
+    async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<Option<String>> {
+        let started = ctx
+            .start_child_workflow(
+                ChildCancelledWithDetails::run,
+                (),
+                ChildWorkflowOptions::builder()
+                    .workflow_id(format!("{}-child", ctx.task_queue()))
+                    .cancel_type(ChildWorkflowCancellationType::WaitCancellationCompleted)
+                    .build(),
+            )
+            .await
+            .expect("child should start");
+        started.cancel("child cancel".to_string());
+        let err = started
+            .result()
+            .await
+            .expect_err("child should be cancelled");
+        let ChildWorkflowExecutionError::Failed(failure) = err else {
+            panic!("started child cancellation should stay wrapper-shaped");
+        };
+        let Some(cancelled) = failure.as_cancelled() else {
+            panic!("child failure should retain cancelled reason");
+        };
+        Ok(cancelled
+            .details::<String>()
+            .expect("cancellation details should decode"))
+    }
+}
+
+#[tokio::test]
+async fn cancel_child_workflow_with_details() {
+    let mut starter = CoreWfStarter::new("cancel-child-workflow-with-details");
+    starter
+        .sdk_config
+        .register_workflow::<ParentReadsChildCancelDetailsWf>()
+        .unwrap();
+    starter
+        .sdk_config
+        .register_workflow::<ChildCancelledWithDetails>()
+        .unwrap();
+    let mut worker = starter.worker().await;
+
+    let task_queue = starter.get_task_queue().to_owned();
+    let handle = worker
+        .submit_workflow(
+            ParentReadsChildCancelDetailsWf::run,
+            (),
+            WorkflowStartOptions::new(task_queue.clone(), task_queue).build(),
+        )
+        .await
+        .unwrap();
+    worker.run_until_done().await.unwrap();
+    assert_eq!(
+        handle.get_result(Default::default()).await.unwrap(),
+        Some("cleaned up".to_string())
+    );
 }
 
 #[workflow]
@@ -1703,7 +1783,7 @@ impl CancelExternalThenChildParent {
                 (),
                 ChildWorkflowOptions::builder()
                     .workflow_id(format!("{}-child", ctx.task_queue()))
-                    .cancel_type(ChildWorkflowCancellationType::WaitCancellationRequested)
+                    .cancel_type(ChildWorkflowCancellationType::WaitCancellationCompleted)
                     .build(),
             )
             .await

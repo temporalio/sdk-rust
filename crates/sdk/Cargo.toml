@@ -54,6 +54,7 @@ url = { version = "2.5", optional = true }
 path = "../sdk-core"
 version = "=0.13.0"
 default-features = false
+features = ["disable_workflow_task_chunking"]
 
 [dependencies.temporalio-workflow]
 path = "../workflow"

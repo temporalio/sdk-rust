@@ -66,7 +66,21 @@ pub struct StorageDriverActivityInfo {
     pub activity_type: Option<String>,
 }
 
-/// The execution a payload is being stored on behalf of.
+/// Identity of a Nexus operation a payload is being stored on behalf of. It has no namespace, since
+/// the caller and the handler of an operation can be in different namespaces.
+#[derive(Clone, Debug, Default, PartialEq, Eq, bon::Builder)]
+#[builder(state_mod(vis = "pub"))]
+#[non_exhaustive]
+pub struct StorageDriverNexusInfo {
+    /// Endpoint name, when known. A handler may not be given the endpoint it was called through.
+    pub endpoint: Option<String>,
+    /// Service name, when known.
+    pub service: Option<String>,
+    /// Operation name, when known.
+    pub operation: Option<String>,
+}
+
+/// The workflow, standalone activity or Nexus operation a payload is being stored on behalf of.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StorageDriverTargetInfo {
@@ -74,6 +88,8 @@ pub enum StorageDriverTargetInfo {
     Workflow(StorageDriverWorkflowInfo),
     /// Stored on behalf of a standalone activity.
     Activity(StorageDriverActivityInfo),
+    /// Stored on behalf of a Nexus operation.
+    Nexus(StorageDriverNexusInfo),
 }
 
 /// Held for the duration of one storage request. The limit is released when this is dropped.
@@ -181,8 +197,9 @@ impl ExternalStorageConcurrency {
 #[builder(state_mod(vis = "pub"))]
 #[non_exhaustive]
 pub struct StorageDriverStoreContext {
-    /// The execution the payloads are being stored on behalf of. `None` when the SDK cannot tell,
-    /// such as when an activity is completed through the client by its task token.
+    /// The workflow, standalone activity or Nexus operation the payloads are being stored on behalf
+    /// of. `None` when the SDK cannot tell, such as when an activity is completed through the
+    /// client by its task token.
     pub target: Option<StorageDriverTargetInfo>,
     /// The namespace of the client or worker performing the store. `None` when it is not known.
     pub namespace: Option<String>,
@@ -204,8 +221,9 @@ impl fmt::Debug for StorageDriverStoreContext {
 #[builder(state_mod(vis = "pub"))]
 #[non_exhaustive]
 pub struct StorageDriverSelectContext {
-    /// The execution the payload is being stored on behalf of. `None` when the SDK cannot tell,
-    /// such as when an activity is completed through the client by its task token.
+    /// The workflow, standalone activity or Nexus operation the payload is being stored on behalf
+    /// of. `None` when the SDK cannot tell, such as when an activity is completed through the
+    /// client by its task token.
     pub target: Option<StorageDriverTargetInfo>,
     /// The namespace of the client or worker performing the store. `None` when it is not known.
     pub namespace: Option<String>,
@@ -310,7 +328,8 @@ pub trait StorageDriverSelector: Send + Sync {
 /// A payload at or above [`Self::payload_size_threshold`] is handed to a [`StorageDriver`] and
 /// replaced on the wire by a small reference to what the driver stored. Workers and clients swap
 /// references back for the payloads they point at when they read them, except that a workflow's
-/// fetched history is returned as stored, references included. Configure it with
+/// fetched history is returned as stored, references included. References are encoded with the
+/// payload codec, like any other payload. Configure it with
 /// [`DataConverter::with_external_storage`](crate::data_converters::DataConverter::with_external_storage).
 /// Drivers are called by the worker and the client, never from workflow code.
 ///
@@ -323,8 +342,6 @@ pub trait StorageDriverSelector: Send + Sync {
 ///
 /// - Up to 8 of a message's payload fields are stored or retrieved at once. Storage requests are not
 ///   otherwise limited.
-/// - References are written without passing through the payload codec, so the
-///   [`claim_data`](StorageDriverClaim::claim_data) they carry is written to history unencrypted.
 /// - Replaying a workflow stores its payloads again.
 #[derive(Clone)]
 pub struct ExternalStorage {
@@ -389,7 +406,7 @@ impl ExternalStorage {
             driver_selector,
             payload_size_threshold: DEFAULT_PAYLOAD_SIZE_THRESHOLD,
             concurrency: ExternalStorageConcurrency::default(),
-            encode_references: false,
+            encode_references: true,
         })
     }
 
@@ -411,12 +428,12 @@ impl ExternalStorage {
     }
 
     /// Set whether the references that replace offloaded payloads are encoded with the payload
-    /// codec. Defaults to off.
+    /// codec. Defaults to on. SDK releases that predate encoded references cannot read them: Rust
+    /// before v1.4.0, Go before v1.53.0, Java before v1.42.0, Python before 1.38.0, TypeScript
+    /// before v1.28.0, .NET before 1.23.0 and Ruby before v1.13.0.
     ///
-    /// For testing only, and may be removed without notice. Workers running a release that cannot
-    /// read encoded references fail on any reference written this way.
-    // Writing stays off until releases that can read encoded references have been out long enough
-    // for workers to upgrade, since an older worker cannot find an encoded reference at all.
+    /// For testing only, and may be removed without notice. Turning it off writes the plain,
+    /// unmarked references that histories written by earlier releases hold.
     #[doc(hidden)]
     #[must_use]
     pub fn with_encoded_references(mut self, encode_references: bool) -> Self {

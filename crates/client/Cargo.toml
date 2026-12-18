@@ -76,6 +76,7 @@ features = ["serde_serialize"]
 
 [dev-dependencies]
 assert_matches = "1"
+h2 = "0.4"
 hyper = { version = "1.7.0", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1.16", features = ["http1", "http2", "server", "tokio"] }
 mockall = "0.14"

@@ -162,11 +162,12 @@ use temporalio_common::{
         coresdk::{
             ActivityTaskCompletion,
             activity_result::{self, ActivityExecutionResult, activity_execution_result},
-            activity_task::{ActivityTask, activity_task},
+            activity_task::{ActivityTask, Start, activity_task},
             common::{ExternalStorageMetrics, NamespacedWorkflowExecution},
             workflow_activation::{WorkflowActivation, workflow_activation_job::Variant},
             workflow_commands::{
-                WorkflowCommand, signal_external_workflow_execution, workflow_command,
+                WorkflowCommand, signal_external_workflow_execution, update_response,
+                workflow_command,
             },
             workflow_completion::{WorkflowActivationCompletion, workflow_activation_completion},
         },
@@ -904,9 +905,9 @@ struct WorkflowData {
     store_targets: Arc<RunStoreTargets>,
 }
 
-/// Decides which execution each command in a run's completions stores its payloads on behalf of.
-/// Holds the run's identity, captured when the run starts since a completion carries only its run
-/// id.
+/// Decides which workflow or Nexus operation each command in a run's completions stores its
+/// payloads on behalf of. Holds the run's identity, captured when the run starts since a completion
+/// carries only its run id.
 #[derive(Debug)]
 struct RunStoreTargets {
     namespace: String,
@@ -915,6 +916,19 @@ struct RunStoreTargets {
     workflow_type: String,
     /// Set for a child that was not continued from another run.
     parent: Option<NamespacedWorkflowExecution>,
+    /// Set for a run that a Nexus handler started, whose caller reads the run's result.
+    nexus_caller: Option<StoreTarget>,
+    /// The Nexus operations whose callers read the outcomes of this run's unfinished updates, by
+    /// protocol instance id.
+    nexus_update_callers: Mutex<HashMap<String, StoreTarget>>,
+}
+
+/// What a command's payloads are stored on behalf of. Its Event Group markers stay with the
+/// current run.
+#[derive(Debug, PartialEq)]
+struct CommandStoreTargets {
+    variant_target: StoreTarget,
+    user_metadata_target: StoreTarget,
 }
 
 impl RunStoreTargets {
@@ -935,14 +949,28 @@ impl RunStoreTargets {
         }
     }
 
-    /// A command that hands payloads to another execution stores them on behalf of that execution.
+    fn record_nexus_updates(&self, activation: &WorkflowActivation) {
+        for job in &activation.jobs {
+            if let Some(Variant::DoUpdate(update)) = &job.variant
+                && let Some(caller) = &update.propagated_nexus_serialization_context
+            {
+                self.nexus_update_callers.lock().insert(
+                    update.protocol_instance_id.clone(),
+                    StoreTarget::nexus(&caller.endpoint, &caller.service, &caller.operation),
+                );
+            }
+        }
+    }
+
+    /// A command that hands payloads to another workflow or a Nexus operation stores them on
+    /// behalf of it. An update is forgotten once its outcome is targeted.
     ///
     /// Every command is listed, with no catch-all, so that a command added to the API fails to
     /// compile until someone decides its target. Falling back to the current run would give it a
     /// target that looks right and may not be.
-    fn for_command(&self, command: &WorkflowCommand) -> Option<StoreTarget> {
+    fn for_command(&self, command: &WorkflowCommand) -> Option<CommandStoreTargets> {
         let variant = command.variant.as_ref()?;
-        Some(match variant {
+        let variant_target = match variant {
             workflow_command::Variant::StartChildWorkflowExecution(child) => StoreTarget::workflow(
                 self.namespace_or_current(&child.namespace),
                 &child.workflow_id,
@@ -972,24 +1000,49 @@ impl RunStoreTargets {
                 };
                 StoreTarget::workflow(&self.namespace, &self.workflow_id, "", workflow_type)
             }
-            workflow_command::Variant::CompleteWorkflowExecution(_) => match &self.parent {
-                Some(parent) => StoreTarget::workflow(
-                    self.namespace_or_current(&parent.namespace),
-                    &parent.workflow_id,
-                    &parent.run_id,
-                    "",
-                ),
-                None => self.current(),
-            },
-            // The handler reads the operation's input, but there is no Nexus operation target yet.
-            workflow_command::Variant::ScheduleNexusOperation(_) => self.current(),
+            workflow_command::Variant::CompleteWorkflowExecution(_) => {
+                match (&self.nexus_caller, &self.parent) {
+                    (Some(caller), _) => caller.clone(),
+                    (None, Some(parent)) => StoreTarget::workflow(
+                        self.namespace_or_current(&parent.namespace),
+                        &parent.workflow_id,
+                        &parent.run_id,
+                        "",
+                    ),
+                    (None, None) => self.current(),
+                }
+            }
+            workflow_command::Variant::FailWorkflowExecution(_) => {
+                self.nexus_caller.clone().unwrap_or_else(|| self.current())
+            }
+            workflow_command::Variant::UpdateResponse(response) => {
+                let mut callers = self.nexus_update_callers.lock();
+                let caller = match response.response {
+                    Some(update_response::Response::Accepted(_)) => {
+                        callers.get(&response.protocol_instance_id).cloned()
+                    }
+                    _ => callers.remove(&response.protocol_instance_id),
+                };
+                caller.unwrap_or_else(|| self.current())
+            }
+            // No registered endpoint stands behind a System Nexus operation, so its payloads stay
+            // with this run.
+            workflow_command::Variant::ScheduleNexusOperation(operation)
+                if operation.endpoint == SYSTEM_NEXUS_ENDPOINT =>
+            {
+                self.current()
+            }
+            workflow_command::Variant::ScheduleNexusOperation(operation) => StoreTarget::nexus(
+                &operation.endpoint,
+                &operation.service,
+                &operation.operation,
+            ),
             // Every other command's payloads belong to this run.
             workflow_command::Variant::StartTimer(_)
             | workflow_command::Variant::ScheduleActivity(_)
             | workflow_command::Variant::RespondToQuery(_)
             | workflow_command::Variant::RequestCancelActivity(_)
             | workflow_command::Variant::CancelTimer(_)
-            | workflow_command::Variant::FailWorkflowExecution(_)
             | workflow_command::Variant::CancelWorkflowExecution(_)
             | workflow_command::Variant::SetPatchMarker(_)
             | workflow_command::Variant::CancelChildWorkflowExecution(_)
@@ -999,13 +1052,24 @@ impl RunStoreTargets {
             | workflow_command::Variant::RequestCancelLocalActivity(_)
             | workflow_command::Variant::UpsertWorkflowSearchAttributes(_)
             | workflow_command::Variant::ModifyWorkflowProperties(_)
-            | workflow_command::Variant::UpdateResponse(_)
             | workflow_command::Variant::RequestCancelNexusOperation(_)
             | workflow_command::Variant::AppendToStream(_)
             | workflow_command::Variant::FlushStream(_) => self.current(),
+        };
+        // A command's summary is written to this run's history. Only a child start also hands it to
+        // the child.
+        let user_metadata_target = match variant {
+            workflow_command::Variant::StartChildWorkflowExecution(_) => variant_target.clone(),
+            _ => self.current(),
+        };
+        Some(CommandStoreTargets {
+            variant_target,
+            user_metadata_target,
         })
     }
 }
+
+const SYSTEM_NEXUS_ENDPOINT: &str = "__temporal_system";
 
 struct WorkflowFutureHandle<F: Future> {
     join_handle: F,
@@ -1072,17 +1136,55 @@ async fn encode_workflow_completion(
         match &mut completion.status {
             Some(workflow_activation_completion::Status::Successful(success)) => {
                 for command in &mut success.commands {
-                    let target = run.and_then(|run| run.for_command(command));
+                    let targets = run.and_then(|run| run.for_command(command));
+                    let (variant_target, user_metadata_target) = targets
+                        .map(|targets| (targets.variant_target, targets.user_metadata_target))
+                        .unzip();
+                    // Every field is named so that a field added to the API fails to compile until
+                    // someone decides its target.
+                    let WorkflowCommand {
+                        user_metadata,
+                        event_group_markers,
+                        variant: _,
+                    } = command;
+                    let mut user_metadata = user_metadata.take();
+                    let mut event_group_markers = std::mem::take(event_group_markers);
                     uploads.push(
                         store_external_payloads(
                             command,
                             data_converter,
                             &context,
                             namespace,
-                            target,
+                            variant_target,
                         )
                         .await?,
                     );
+                    if let Some(user_metadata) = &mut user_metadata {
+                        uploads.push(
+                            store_external_payloads(
+                                user_metadata,
+                                data_converter,
+                                &context,
+                                namespace,
+                                user_metadata_target,
+                            )
+                            .await?,
+                        );
+                    }
+                    for marker in &mut event_group_markers {
+                        uploads.push(
+                            store_external_payloads(
+                                marker,
+                                data_converter,
+                                &context,
+                                namespace,
+                                run.map(RunStoreTargets::current),
+                            )
+                            .await?,
+                        );
+                    }
+                    command.user_metadata = user_metadata;
+                    command.event_group_markers = event_group_markers;
                 }
             }
             Some(workflow_activation_completion::Status::Failed(failed)) => {
@@ -1143,6 +1245,30 @@ fn activity_processing_failure(
             },
         )),
     }
+}
+
+/// Returns the targets of an activity's heartbeat details and of its result. The caller of the
+/// Nexus operation that started an activity reads its result.
+fn activity_store_targets(namespace: &str, start: &Start) -> (StoreTarget, StoreTarget) {
+    let heartbeat = match &start.workflow_execution {
+        Some(execution) if !execution.workflow_id.is_empty() => StoreTarget::workflow(
+            namespace,
+            &execution.workflow_id,
+            &execution.run_id,
+            &start.workflow_type,
+        ),
+        _ => StoreTarget::activity(
+            namespace,
+            &start.activity_id,
+            &start.run_id,
+            &start.activity_type,
+        ),
+    };
+    let result = match &start.propagated_nexus_serialization_context {
+        Some(caller) => StoreTarget::nexus(&caller.endpoint, &caller.service, &caller.operation),
+        None => heartbeat.clone(),
+    };
+    (heartbeat, result)
 }
 
 async fn encode_activity_completion(
@@ -1595,27 +1721,16 @@ impl Worker {
                             message: "activity polling failed".to_owned(),
                             source: Box::new(source),
                         })?;
-                        let store_target = match &activity.variant {
+                        let (heartbeat_store_target, result_store_target) = match &activity.variant
+                        {
                             Some(activity_task::Variant::Start(start)) => {
-                                let namespace = &common.worker.get_config().namespace;
-                                Some(match &start.workflow_execution {
-                                    Some(execution) if !execution.workflow_id.is_empty() => {
-                                        StoreTarget::workflow(
-                                            namespace,
-                                            &execution.workflow_id,
-                                            &execution.run_id,
-                                            &start.workflow_type,
-                                        )
-                                    }
-                                    _ => StoreTarget::activity(
-                                        namespace,
-                                        &start.activity_id,
-                                        &start.run_id,
-                                        &start.activity_type,
-                                    ),
-                                })
+                                let (heartbeat, result) = activity_store_targets(
+                                    &common.worker.get_config().namespace,
+                                    start,
+                                );
+                                (Some(heartbeat), Some(result))
                             }
-                            _ => None,
+                            _ => (None, None),
                         };
                         let context =
                             SerializationContextData::Activity(ActivitySerializationContext::new());
@@ -1644,7 +1759,7 @@ impl Worker {
                                 &mut completion,
                                 &common.data_converter,
                                 &common.worker.get_config().namespace,
-                                store_target,
+                                result_store_target,
                             )
                             .await;
                             common
@@ -1664,7 +1779,8 @@ impl Worker {
                             common.data_converter.clone(),
                             common.activity_inbound_interceptors.clone(),
                             activity,
-                            store_target.clone(),
+                            heartbeat_store_target,
+                            result_store_target.clone(),
                         ) {
                             Ok(()) => {}
                             Err(ActivityTaskHandlerError::UnregisteredActivity {
@@ -1690,7 +1806,7 @@ impl Worker {
                                     &mut completion,
                                     &common.data_converter,
                                     &common.worker.get_config().namespace,
-                                    store_target,
+                                    result_store_target,
                                 )
                                 .await;
                                 common
@@ -1789,6 +1905,13 @@ impl WorkflowHalf {
                     .parent_workflow_info
                     .clone()
                     .filter(|_| sw.continued_from_execution_run_id.is_empty()),
+                nexus_caller: sw
+                    .propagated_nexus_serialization_context
+                    .as_ref()
+                    .map(|caller| {
+                        StoreTarget::nexus(&caller.endpoint, &caller.service, &caller.operation)
+                    }),
+                nexus_update_callers: Mutex::default(),
             });
             let (wff, activations) = {
                 if let Some(factory) = self.workflow_definitions.get_workflow(&workflow_type) {
@@ -1870,6 +1993,7 @@ impl WorkflowHalf {
         // The activation is expected to apply to some workflow we know about. Use it to
         // unblock things and advance the workflow.
         if let Some(dat) = self.workflows.borrow_mut().get_mut(&run_id) {
+            dat.store_targets.record_nexus_updates(&activation);
             dat.activation_chan
                 .send(activation)
                 .expect("Workflow should exist if we're sending it an activation");
@@ -1911,7 +2035,8 @@ impl ActivityHalf {
         data_converter: DataConverter,
         activity_inbound_interceptors: Vec<Arc<dyn ActivityInboundInterceptor>>,
         activity: ActivityTask,
-        store_target: Option<StoreTarget>,
+        heartbeat_store_target: Option<StoreTarget>,
+        result_store_target: Option<StoreTarget>,
     ) -> Result<(), ActivityTaskHandlerError> {
         match activity.variant {
             Some(activity_task::Variant::Start(start)) => {
@@ -1946,7 +2071,7 @@ impl ActivityHalf {
                     task_queue,
                     task_token.clone(),
                     start,
-                    store_target.clone(),
+                    heartbeat_store_target,
                 );
                 let codec_data_converter = data_converter.clone();
 
@@ -1990,7 +2115,7 @@ impl ActivityHalf {
                         &mut completion,
                         &codec_data_converter,
                         &worker.get_config().namespace,
-                        store_target,
+                        result_store_target,
                     )
                     .await;
                     worker.complete_activity_task(completion).await?;
@@ -2067,10 +2192,7 @@ mod tests {
         protos::coresdk::{
             activity_result::activity_execution_result,
             activity_task::{Cancel, Start},
-            workflow_commands::{
-                CompleteWorkflowExecution, SignalExternalWorkflowExecution,
-                StartChildWorkflowExecution, workflow_command,
-            },
+            workflow_commands::{CompleteWorkflowExecution, workflow_command},
             workflow_completion::workflow_activation_completion,
         },
     };
@@ -2305,6 +2427,7 @@ mod tests {
                         task_token: task_token.clone(),
                         variant: Some(variant),
                     },
+                    None,
                     None,
                 )
                 .unwrap();
@@ -2775,76 +2898,421 @@ mod tests {
     }
 
     #[cfg(feature = "experimental")]
-    fn run_store_targets() -> RunStoreTargets {
-        RunStoreTargets {
-            namespace: "this-ns".to_owned(),
-            workflow_id: "parent-id".to_owned(),
-            run_id: "parent-run".to_owned(),
-            workflow_type: "Parent".to_owned(),
-            parent: None,
-        }
-    }
+    mod external_storage {
+        use super::*;
+        use temporalio_common::{
+            data_converters::{
+                ExternalStorage, StorageDriver, StorageDriverClaim, StorageDriverError,
+                StorageDriverNexusInfo, StorageDriverRetrieveContext, StorageDriverStoreContext,
+                StorageDriverTargetInfo, StorageDriverWorkflowInfo,
+            },
+            protos::{
+                coresdk::{
+                    workflow_activation::{DoUpdate, WorkflowActivationJob},
+                    workflow_commands::{
+                        ScheduleNexusOperation, SignalExternalWorkflowExecution,
+                        StartChildWorkflowExecution, UpdateResponse,
+                    },
+                    workflow_completion::Success,
+                },
+                temporal::api::{
+                    common::v1::WorkflowExecution,
+                    nexus::v1::PropagatedSerializationContext,
+                    sdk::v1::{EventGroupMarker, UserMetadata, event_group_marker},
+                },
+            },
+        };
 
-    #[cfg(feature = "experimental")]
-    #[rstest::rstest]
-    #[case::named_namespace("other-ns", "other-ns")]
-    #[case::empty_namespace("", "this-ns")]
-    fn child_start_targets_the_child_in_its_namespace(
-        #[case] namespace: &str,
-        #[case] expected_namespace: &str,
-    ) {
-        let command: WorkflowCommand =
-            workflow_command::Variant::StartChildWorkflowExecution(StartChildWorkflowExecution {
-                namespace: namespace.to_owned(),
-                workflow_id: "child-id".to_owned(),
-                workflow_type: "Child".to_owned(),
-                ..Default::default()
-            })
+        fn run_store_targets() -> RunStoreTargets {
+            RunStoreTargets {
+                namespace: "this-ns".to_owned(),
+                workflow_id: "parent-id".to_owned(),
+                run_id: "parent-run".to_owned(),
+                workflow_type: "Parent".to_owned(),
+                parent: None,
+                nexus_caller: None,
+                nexus_update_callers: Mutex::default(),
+            }
+        }
+
+        fn this_run() -> StoreTarget {
+            StoreTarget::workflow("this-ns", "parent-id", "parent-run", "Parent")
+        }
+
+        fn caller() -> PropagatedSerializationContext {
+            PropagatedSerializationContext {
+                endpoint: "caller-endpoint".to_owned(),
+                service: "CallerService".to_owned(),
+                operation: "callerOperation".to_owned(),
+            }
+        }
+
+        fn caller_target() -> StoreTarget {
+            StoreTarget::nexus("caller-endpoint", "CallerService", "callerOperation")
+        }
+
+        #[rstest::rstest]
+        #[case::named_namespace("other-ns", "other-ns")]
+        #[case::empty_namespace("", "this-ns")]
+        fn child_start_targets_the_child_in_its_namespace(
+            #[case] namespace: &str,
+            #[case] expected_namespace: &str,
+        ) {
+            let command: WorkflowCommand = workflow_command::Variant::StartChildWorkflowExecution(
+                StartChildWorkflowExecution {
+                    namespace: namespace.to_owned(),
+                    workflow_id: "child-id".to_owned(),
+                    workflow_type: "Child".to_owned(),
+                    ..Default::default()
+                },
+            )
             .into();
 
-        assert_eq!(
-            run_store_targets().for_command(&command),
-            Some(StoreTarget::workflow(
-                expected_namespace,
-                "child-id",
-                "",
-                "Child"
-            ))
-        );
-    }
+            let child = StoreTarget::workflow(expected_namespace, "child-id", "", "Child");
+            assert_eq!(
+                run_store_targets().for_command(&command),
+                Some(CommandStoreTargets {
+                    variant_target: child.clone(),
+                    user_metadata_target: child,
+                })
+            );
+        }
 
-    #[cfg(feature = "experimental")]
-    #[rstest::rstest]
-    #[case::named_namespace("other-ns", "other-ns")]
-    #[case::empty_namespace("", "this-ns")]
-    fn external_signal_targets_the_signalled_workflow_in_its_namespace(
-        #[case] namespace: &str,
-        #[case] expected_namespace: &str,
-    ) {
-        let command: WorkflowCommand = workflow_command::Variant::SignalExternalWorkflowExecution(
-            SignalExternalWorkflowExecution {
-                target: Some(
-                    signal_external_workflow_execution::Target::WorkflowExecution(
-                        NamespacedWorkflowExecution {
-                            namespace: namespace.to_owned(),
-                            workflow_id: "target-id".to_owned(),
-                            run_id: "target-run".to_owned(),
-                        },
+        #[rstest::rstest]
+        #[case::named_namespace("other-ns", "other-ns")]
+        #[case::empty_namespace("", "this-ns")]
+        fn external_signal_targets_the_signalled_workflow_in_its_namespace(
+            #[case] namespace: &str,
+            #[case] expected_namespace: &str,
+        ) {
+            let command: WorkflowCommand =
+                workflow_command::Variant::SignalExternalWorkflowExecution(
+                    SignalExternalWorkflowExecution {
+                        target: Some(
+                            signal_external_workflow_execution::Target::WorkflowExecution(
+                                NamespacedWorkflowExecution {
+                                    namespace: namespace.to_owned(),
+                                    workflow_id: "target-id".to_owned(),
+                                    run_id: "target-run".to_owned(),
+                                },
+                            ),
+                        ),
+                        ..Default::default()
+                    },
+                )
+                .into();
+
+            assert_eq!(
+                run_store_targets().for_command(&command),
+                Some(CommandStoreTargets {
+                    variant_target: StoreTarget::workflow(
+                        expected_namespace,
+                        "target-id",
+                        "target-run",
+                        ""
                     ),
-                ),
-                ..Default::default()
-            },
-        )
-        .into();
+                    user_metadata_target: this_run(),
+                })
+            );
+        }
 
-        assert_eq!(
-            run_store_targets().for_command(&command),
-            Some(StoreTarget::workflow(
-                expected_namespace,
-                "target-id",
-                "target-run",
-                ""
-            ))
-        );
+        #[rstest::rstest]
+        #[case::named_endpoint("payments", StoreTarget::nexus("payments", "Payments", "charge"))]
+        #[case::empty_endpoint("", StoreTarget::nexus("", "Payments", "charge"))]
+        #[case::system_endpoint(SYSTEM_NEXUS_ENDPOINT, this_run())]
+        fn nexus_operation_targets_the_operation_but_not_its_summary(
+            #[case] endpoint: &str,
+            #[case] expected: StoreTarget,
+        ) {
+            let command: WorkflowCommand =
+                workflow_command::Variant::ScheduleNexusOperation(ScheduleNexusOperation {
+                    endpoint: endpoint.to_owned(),
+                    service: "Payments".to_owned(),
+                    operation: "charge".to_owned(),
+                    ..Default::default()
+                })
+                .into();
+
+            assert_eq!(
+                run_store_targets().for_command(&command),
+                Some(CommandStoreTargets {
+                    variant_target: expected,
+                    user_metadata_target: this_run(),
+                })
+            );
+        }
+
+        #[rstest::rstest]
+        #[case::complete(workflow_command::Variant::CompleteWorkflowExecution(Default::default()))]
+        #[case::fail(workflow_command::Variant::FailWorkflowExecution(Default::default()))]
+        fn a_run_started_by_a_nexus_handler_returns_its_result_to_the_caller(
+            #[case] variant: workflow_command::Variant,
+        ) {
+            let run = RunStoreTargets {
+                nexus_caller: Some(caller_target()),
+                ..run_store_targets()
+            };
+
+            assert_eq!(
+                run.for_command(&variant.clone().into()),
+                Some(CommandStoreTargets {
+                    variant_target: caller_target(),
+                    user_metadata_target: this_run(),
+                })
+            );
+            assert_eq!(
+                run_store_targets()
+                    .for_command(&variant.into())
+                    .map(|targets| targets.variant_target),
+                Some(this_run())
+            );
+        }
+
+        #[test]
+        fn an_update_sent_by_a_nexus_handler_returns_its_outcome_to_the_caller() {
+            let run = run_store_targets();
+            let update = |protocol_instance_id: &str, caller| WorkflowActivationJob {
+                variant: Some(Variant::DoUpdate(DoUpdate {
+                    protocol_instance_id: protocol_instance_id.to_owned(),
+                    propagated_nexus_serialization_context: caller,
+                    ..Default::default()
+                })),
+            };
+            run.record_nexus_updates(&WorkflowActivation {
+                jobs: vec![
+                    update("completed", Some(caller())),
+                    update("rejected", Some(caller())),
+                    update("from-client", None),
+                ],
+                ..Default::default()
+            });
+            let response_target = |protocol_instance_id: &str, response| {
+                let command: WorkflowCommand =
+                    workflow_command::Variant::UpdateResponse(UpdateResponse {
+                        protocol_instance_id: protocol_instance_id.to_owned(),
+                        response: Some(response),
+                    })
+                    .into();
+                run.for_command(&command)
+                    .map(|targets| targets.variant_target)
+            };
+            let completed = || update_response::Response::Completed(Payload::default());
+            let rejected = || update_response::Response::Rejected(Failure::default());
+
+            assert_eq!(
+                response_target("completed", update_response::Response::Accepted(())),
+                Some(caller_target())
+            );
+            assert_eq!(
+                response_target("completed", completed()),
+                Some(caller_target())
+            );
+            assert_eq!(
+                response_target("rejected", rejected()),
+                Some(caller_target())
+            );
+            assert_eq!(
+                response_target("from-client", completed()),
+                Some(this_run())
+            );
+            // An update is forgotten once its outcome is sent.
+            assert!(run.nexus_update_callers.lock().is_empty());
+        }
+
+        #[rstest::rstest]
+        #[case::workflow_activity(
+            Some(WorkflowExecution {
+                workflow_id: "parent-id".to_owned(),
+                run_id: "parent-run".to_owned(),
+            }),
+            StoreTarget::workflow("this-ns", "parent-id", "parent-run", "Parent")
+        )]
+        #[case::standalone_activity(
+            None,
+            StoreTarget::activity("this-ns", "activity-id", "activity-run", "Charge")
+        )]
+        fn an_activity_started_by_a_nexus_handler_returns_its_result_to_the_caller(
+            #[case] workflow_execution: Option<WorkflowExecution>,
+            #[case] heartbeat: StoreTarget,
+        ) {
+            let start = Start {
+                workflow_type: "Parent".to_owned(),
+                workflow_execution,
+                activity_id: "activity-id".to_owned(),
+                activity_type: "Charge".to_owned(),
+                run_id: "activity-run".to_owned(),
+                ..Default::default()
+            };
+
+            assert_eq!(
+                activity_store_targets("this-ns", &start),
+                (heartbeat.clone(), heartbeat.clone())
+            );
+            assert_eq!(
+                activity_store_targets(
+                    "this-ns",
+                    &Start {
+                        propagated_nexus_serialization_context: Some(caller()),
+                        ..start
+                    }
+                ),
+                (heartbeat, caller_target())
+            );
+        }
+
+        #[derive(Default)]
+        struct TargetRecordingDriver {
+            targets: Mutex<HashMap<Vec<u8>, Option<StorageDriverTargetInfo>>>,
+        }
+
+        impl StorageDriver for TargetRecordingDriver {
+            fn name(&self) -> &str {
+                "recording"
+            }
+
+            fn driver_type(&self) -> &str {
+                "test.recording"
+            }
+
+            fn store(
+                &self,
+                context: &StorageDriverStoreContext,
+                payloads: Vec<Payload>,
+            ) -> BoxFuture<'static, Result<Vec<StorageDriverClaim>, StorageDriverError>>
+            {
+                let mut targets = self.targets.lock();
+                for payload in &payloads {
+                    targets.insert(payload.data.clone(), context.target.clone());
+                }
+                let claims = payloads
+                    .iter()
+                    .map(|_| StorageDriverClaim::new(HashMap::new()))
+                    .collect();
+                async move { Ok(claims) }.boxed()
+            }
+
+            fn retrieve(
+                &self,
+                _: &StorageDriverRetrieveContext,
+                _: Vec<StorageDriverClaim>,
+            ) -> BoxFuture<'static, Result<Vec<Payload>, StorageDriverError>> {
+                unreachable!("this test only stores completions");
+            }
+        }
+
+        #[tokio::test]
+        async fn summaries_stay_with_this_run_except_a_child_starts_and_markers_always_do() {
+            let payload = |data: &str| Payload {
+                data: data.as_bytes().to_vec(),
+                ..Default::default()
+            };
+            let annotate = |variant: workflow_command::Variant, prefix: &str| WorkflowCommand {
+                user_metadata: Some(UserMetadata {
+                    summary: Some(payload(&format!("{prefix}-summary"))),
+                    details: None,
+                }),
+                event_group_markers: vec![EventGroupMarker {
+                    variant: Some(event_group_marker::Variant::Label(
+                        event_group_marker::Label {
+                            id: format!("{prefix}-marker"),
+                            label: Some(payload(&format!("{prefix}-label"))),
+                        },
+                    )),
+                }],
+                variant: Some(variant),
+            };
+            let mut completion = WorkflowActivationCompletion {
+                run_id: "parent-run".to_owned(),
+                status: Some(workflow_activation_completion::Status::Successful(
+                    Success {
+                        commands: vec![
+                            annotate(
+                                workflow_command::Variant::ScheduleNexusOperation(
+                                    ScheduleNexusOperation {
+                                        endpoint: "payments".to_owned(),
+                                        service: "Payments".to_owned(),
+                                        operation: "charge".to_owned(),
+                                        input: Some(payload("nexus-input")),
+                                        ..Default::default()
+                                    },
+                                ),
+                                "nexus",
+                            ),
+                            annotate(
+                                workflow_command::Variant::StartChildWorkflowExecution(
+                                    StartChildWorkflowExecution {
+                                        workflow_id: "child-id".to_owned(),
+                                        workflow_type: "Child".to_owned(),
+                                        input: vec![payload("child-input")],
+                                        ..Default::default()
+                                    },
+                                ),
+                                "child",
+                            ),
+                        ],
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            };
+            let driver = Arc::new(TargetRecordingDriver::default());
+            let data_converter = DataConverter::default().with_external_storage(
+                ExternalStorage::new(driver.clone())
+                    .unwrap()
+                    .with_payload_size_threshold(0),
+            );
+
+            encode_workflow_completion(
+                &mut completion,
+                &data_converter,
+                "this-ns",
+                Some(&run_store_targets()),
+            )
+            .await;
+
+            let workflow = |id: &str, run_id: Option<&str>, workflow_type: &str| {
+                Some(StorageDriverTargetInfo::Workflow(
+                    StorageDriverWorkflowInfo::builder()
+                        .namespace("this-ns".to_owned())
+                        .id(id.to_owned())
+                        .maybe_run_id(run_id.map(str::to_owned))
+                        .workflow_type(workflow_type.to_owned())
+                        .build(),
+                ))
+            };
+            let this_run = workflow("parent-id", Some("parent-run"), "Parent");
+            let child = workflow("child-id", None, "Child");
+            let nexus = Some(StorageDriverTargetInfo::Nexus(
+                StorageDriverNexusInfo::builder()
+                    .endpoint("payments".to_owned())
+                    .service("Payments".to_owned())
+                    .operation("charge".to_owned())
+                    .build(),
+            ));
+            assert_eq!(
+                *driver.targets.lock(),
+                HashMap::from([
+                    (b"nexus-input".to_vec(), nexus),
+                    (b"nexus-summary".to_vec(), this_run.clone()),
+                    (b"nexus-label".to_vec(), this_run.clone()),
+                    (b"child-input".to_vec(), child.clone()),
+                    (b"child-summary".to_vec(), child),
+                    (b"child-label".to_vec(), this_run),
+                ])
+            );
+            let Some(workflow_activation_completion::Status::Successful(success)) =
+                completion.status
+            else {
+                panic!("expected a successful completion")
+            };
+            for command in success.commands {
+                assert!(
+                    command
+                        .user_metadata
+                        .is_some_and(|metadata| metadata.summary.is_some())
+                );
+                assert_eq!(command.event_group_markers.len(), 1);
+            }
+        }
     }
 }
