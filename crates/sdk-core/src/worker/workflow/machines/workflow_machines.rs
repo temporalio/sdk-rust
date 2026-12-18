@@ -791,15 +791,20 @@ impl WorkflowMachines {
         // current build ID, so that if we get a query before any new history, we properly can
         // report that our ID was the one used for the completion.
         self.current_wft_deployment_info = self.worker_config.computed_deployment_version();
-        let mut flags = (*self.observed_internal_flags).borrow_mut();
-        if cfg!(feature = "disable_workflow_task_chunking")
+        // The first completion commits the replay mode even if this task needs no chunking.
+        self.chunking_off();
+        (*self.observed_internal_flags)
+            .borrow_mut()
+            .gather_for_wft_complete()
+    }
+
+    /// Returns whether this run has Workflow Task chunking off. In the first Workflow Task of a new
+    /// run, turns it off when this SDK and the server allow it.
+    fn chunking_off(&self) -> bool {
+        let first_task = cfg!(feature = "disable_workflow_task_chunking")
             && !self.replaying
-            && self.last_history_from_server.previous_wft_started_id == 0
-        {
-            // The first completion commits the replay mode even if this task needs no chunking.
-            flags.try_use(CoreInternalFlags::DisableWorkflowTaskChunking, true);
-        }
-        flags.gather_for_wft_complete()
+            && self.last_history_from_server.previous_wft_started_id == 0;
+        self.try_use_flag(CoreInternalFlags::DisableWorkflowTaskChunking, first_task)
     }
 
     pub(crate) fn add_lang_used_flags(&self, flags: Vec<u32>) {
@@ -1730,6 +1735,21 @@ impl WorkflowMachines {
                 variant,
                 annotations,
             } = cmd;
+            let stream_command = matches!(
+                variant,
+                WFCommandVariant::AppendToStream(_) | WFCommandVariant::FlushStream(_)
+            );
+            // Replay gives Stream results the activations of the first run only when it applies
+            // each Workflow Task on its own.
+            if stream_command && !self.chunking_off() {
+                return Err(WFMachinesError::Stream(
+                    "Streams need a Workflow run with Workflow Task chunking off, and this run has \
+                     it on. A run keeps the mode of its first completed Workflow Task. A run has \
+                     chunking off when it starts on an SDK that turns it off and a server that \
+                     supports SDK metadata."
+                        .to_string(),
+                ));
+            }
             match variant {
                 WFCommandVariant::AddTimer(attrs) => {
                     let seq = attrs.seq;

@@ -52,6 +52,10 @@ relevant information.
 * [lang-internal] `StreamStore::consume_appends` lets a Store take the append queue of a Stream,
   to batch and retry the appends itself. By default a Store gives the queue back, and Core writes
   each append with `append_records`.
+* [lang-internal] Streams need a Workflow run with Workflow Task chunking off. A Stream command in
+  a run that has it on fails the Workflow Task. A run has chunking off when its first Workflow Task
+  completes on a Core built with the `disable_workflow_task_chunking` feature and a server that
+  supports SDK metadata.
 * [lang-internal] The `evict_cached_workflows_on_shutdown` worker option makes Core evict each cached workflow run after shutdown starts, when that run has no pending work. These evictions have the new `WORKER_SHUTDOWN` reason, and shutdown waits until lang completes them.
 * When a Child Workflow completes as cancelled with details, the parent's cancellation error now
   carries them.

@@ -1889,11 +1889,11 @@ pub(crate) enum WFMachinesError {
     Nondeterminism(String),
     #[error("Fatal error in workflow machines: {0}")]
     Fatal(String),
-    /// A Stream command this Worker can't serve, a consumer of an append queue that ended before
-    /// the Workflow Task heartbeat, an append that the command ending the Workflow still waits for
-    /// at the heartbeat, or a refusal that no `FlushStream` result reported. The Workflow Task
-    /// fails with this message unwrapped, so it still starts with a prefix such as
-    /// `StreamStoreUnavailable:`.
+    /// A Stream command this Worker can't serve or that comes in a run with Workflow Task chunking
+    /// on, a consumer of an append queue that ended before the Workflow Task heartbeat, an append
+    /// that the command ending the Workflow still waits for at the heartbeat, or a refusal that no
+    /// `FlushStream` result reported. The Workflow Task fails with this message unwrapped, so it
+    /// still starts with a prefix such as `StreamStoreUnavailable:`.
     #[error("{0}")]
     Stream(String),
 }

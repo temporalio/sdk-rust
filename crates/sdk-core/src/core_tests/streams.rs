@@ -3,7 +3,7 @@
 //! server writes each completion into History, so a replay Worker can replay the same run.
 
 use crate::{
-    StreamRuntimes, StreamSettings, Worker, WorkerConfig, WorkflowErrorType, init_replay_worker,
+    StreamRuntimes, StreamSettings, Worker, WorkerConfig, init_replay_worker,
     internal_flags::CoreInternalFlags,
     replay::{HistoryForReplay, ReplayWorkerInput, TestHistoryBuilder, default_act_sched},
     test_help::{
@@ -14,8 +14,8 @@ use crate::{
     },
     worker::{
         client::{
-            WorkflowTaskCompletion,
-            mocks::{mock_manual_worker_client, mock_worker_client},
+            MockWorkerClient, WorkflowTaskCompletion,
+            mocks::{DEFAULT_TEST_CAPABILITIES, mock_manual_worker_client, mock_worker_client},
         },
         streams::marker_details,
     },
@@ -25,10 +25,11 @@ use parking_lot::Mutex;
 use prost::Message;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
+use temporalio_client::worker::ClientWorkerSet;
 use temporalio_common::protos::{
     constants::STREAM_FLUSH_MARKER_NAME,
     coresdk::{
@@ -65,6 +66,7 @@ use temporalio_common::protos::{
         update::v1::{Acceptance, Response as UpdateOutcome},
         workflowservice::v1::{
             PollWorkflowTaskQueueResponse, RespondWorkflowTaskCompletedResponse,
+            ShutdownWorkerResponse, get_system_info_response::Capabilities,
         },
     },
 };
@@ -77,8 +79,15 @@ use temporalio_streams::{
 };
 use tokio::sync::{Notify, mpsc::UnboundedReceiver};
 use tokio_stream::wrappers::UnboundedReceiverStream;
+use uuid::Uuid;
 
 const STORE: &str = "mem";
+
+/// The failure of a Stream command in a run with Workflow Task chunking on.
+const CHUNKING_ON: &str = "Streams need a Workflow run with Workflow Task chunking off, and this \
+                           run has it on. A run keeps the mode of its first completed Workflow \
+                           Task. A run has chunking off when it starts on an SDK that turns it \
+                           off and a server that supports SDK metadata.";
 
 async fn store(ids: &[&str]) -> Arc<MemoryStore> {
     let store = Arc::new(MemoryStore::default());
@@ -728,6 +737,122 @@ async fn a_live_append_that_history_settles_fails_as_nondeterministic() {
     };
     assert!(received.contains(message), "{received}");
     assert_eq!(store.requests(), []);
+}
+
+// The first completion of this run left chunking on, as on an SDK that keeps it on. The first
+// Stream command fails the Workflow Task, and nothing reaches the Store.
+#[rstest::rstest]
+#[case::an_append(append(1, "s"))]
+#[case::a_flush(flush(1, "s"))]
+#[tokio::test]
+async fn a_stream_command_fails_its_task_in_a_run_with_chunking_on(#[case] command: Command) {
+    let store = store(&["s"]).await;
+    let mut t = history(Duration::from_secs(60));
+    t.add_workflow_task_completed();
+    t.add_we_signaled("go", vec![]);
+    t.add_workflow_task_scheduled_and_started();
+    let mut opts = StartOpts::new(&store);
+    opts.fails = 1;
+    let run = start(t, opts);
+    run.drive(|activation| match &activation.jobs[0].variant {
+        Some(Job::SignalWorkflow(_)) => vec![command.clone(), complete()],
+        _ => vec![],
+    })
+    .await;
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    let failed = run.failed.lock().clone();
+    let cause = WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure;
+    assert_eq!(failed, [(cause, CHUNKING_ON.to_string())]);
+    assert_eq!(store.requests(), []);
+}
+
+// A server with no SDK metadata can't record that a new run turns chunking off, so the run keeps
+// it on from its first Workflow Task.
+#[tokio::test]
+async fn a_stream_command_fails_its_task_on_a_server_with_no_sdk_metadata() {
+    let store = store(&["s"]).await;
+    // Built by hand, because mockall matches expectations in creation order, so the capabilities
+    // of `mock_worker_client` can't be overridden.
+    let mut client = MockWorkerClient::new();
+    let workers = Arc::new(ClientWorkerSet::new());
+    let capabilities = Capabilities {
+        sdk_metadata: false,
+        ..*DEFAULT_TEST_CAPABILITIES
+    };
+    client
+        .expect_capabilities()
+        .returning(move || Some(capabilities));
+    client.expect_payload_error_limits().returning(|| None);
+    client.expect_workers().returning(move || workers.clone());
+    client.expect_is_mock().returning(|| true);
+    client
+        .expect_shutdown_worker()
+        .returning(|_, _, _, _| Ok(ShutdownWorkerResponse {}));
+    client
+        .expect_sdk_name_and_version()
+        .returning(|| ("test-core".to_string(), "0.0.0".to_string()));
+    client
+        .expect_identity()
+        .returning(|| "test-identity".to_string());
+    client.expect_worker_grouping_key().returning(Uuid::new_v4);
+    client.expect_worker_instance_key().returning(Uuid::new_v4);
+    client
+        .expect_set_heartbeat_client_fields()
+        .returning(|_| {});
+    let t = history(Duration::from_secs(60));
+    let mut cfg =
+        MockPollCfg::from_resp_batches("fake_wf_id", t, [ResponseType::AllHistory], client);
+    cfg.make_poll_stream_interminable = true;
+    cfg.num_expected_fails = 1;
+    let failed = Arc::new(Mutex::new(vec![]));
+    let kept = failed.clone();
+    cfg.expect_fail_wft_matcher = Box::new(move |_, cause, failure| {
+        let message = failure.as_ref().map(|f| f.message.clone());
+        kept.lock().push((*cause, message.unwrap_or_default()));
+        true
+    });
+    let mut mock = build_mock_pollers(cfg);
+    mock.worker_cfg(|wc| {
+        wc.max_cached_workflows = 1;
+        wc.stream_runtimes = runtimes(store.clone());
+    });
+    let worker = mock_worker(mock);
+    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![append(1, "s"), complete()],
+        _ => vec![],
+    };
+    drive_until_evicted(&worker, workflow).await;
+    worker.drain_pollers_and_shutdown_ref().await;
+    let cause = WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure;
+    assert_eq!(*failed.lock(), [(cause, CHUNKING_ON.to_string())]);
+    assert_eq!(store.requests(), []);
+}
+
+// A run that started with chunking off keeps it off in replay, so its Stream commands in a later
+// Workflow Task replay with no failure.
+#[tokio::test]
+async fn a_run_with_chunking_off_replays_its_stream_commands() {
+    let store = store(&["s"]).await;
+    let mut opts = StartOpts::new(&store);
+    opts.eager = Some(Box::new(|completion, t| {
+        let types = command_types(completion);
+        (!types.contains(&CommandType::CompleteWorkflowExecution)).then(|| {
+            t.add_we_signaled("go", vec![]);
+            next_task(t)
+        })
+    }));
+    let run = start(history(Duration::from_secs(60)), opts);
+    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::SignalWorkflow(_)) => vec![append(1, "s"), flush(1, "s")],
+        Some(Job::ResolveStreamFlush(_)) => vec![complete()],
+        _ => vec![],
+    };
+    let first = run.drive(workflow).await;
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    assert_eq!(first.len(), 3, "{first:?}");
+    let replayed = run.replay(workflow).await;
+    assert_eq!(replayed, first);
+    assert_eq!(bodies(&store, "s"), [1]);
 }
 
 // A Store may answer an append with no offset. The flush of appends 1 and 2 returns the offset
@@ -2198,53 +2323,6 @@ async fn a_task_that_completes_at_its_heartbeat_replays_its_appends_once() {
     );
 }
 
-// Workflow Task 1 completes at its heartbeat with no command, so a chunked replay applies it
-// together with Workflow Task 2. The replay gives each result the activation of the first run.
-#[tokio::test]
-async fn a_chunked_replay_keeps_the_activation_of_a_flush_after_a_task_with_no_command() {
-    let store = store(&["s"]).await;
-    store.hold_stream("s");
-    let mut opts = StartOpts::new(&store);
-    let heartbeat = Arc::new(Notify::new());
-    let reported = heartbeat.clone();
-    opts.eager = Some(Box::new(move |completion, t| {
-        let forced = completion.force_create_new_workflow_task;
-        forced.then(|| {
-            reported.notify_one();
-            next_task(t)
-        })
-    }));
-    let run = start(history(Duration::from_millis(200)), opts);
-    // The Store answers the flush only after the cancelled Activity resolved, so the first run
-    // delivers the two results in two activations.
-    let workflow = |activation: &WorkflowActivation| match &activation.jobs[0].variant {
-        _ if flushes(activation, 1) => vec![complete()],
-        Some(Job::InitializeWorkflow(_)) => vec![local_activity(1)],
-        Some(Job::ResolveActivity(result)) if result.is_local => {
-            let [activity, cancel] = cancelled(1);
-            vec![append(1, "s"), flush(1, "s"), activity, cancel]
-        }
-        Some(Job::ResolveActivity(_)) => {
-            store.release_stream("s");
-            vec![]
-        }
-        _ => vec![],
-    };
-    // The Local Activity completes in Workflow Task 2.
-    let complete_local_activity = async {
-        heartbeat.notified().await;
-        complete_local_activities(&run.worker, &mut StdRng::seed_from_u64(0)).await
-    };
-    let first = tokio::select! {
-        jobs = run.drive(&workflow) => jobs,
-        () = complete_local_activity => unreachable!(),
-    };
-    run.worker.drain_pollers_and_shutdown_ref().await;
-    assert_eq!(command_types(&run.sent()[0]), []);
-    let replayed = run.replay(&workflow).await;
-    assert_eq!(with_events(&replayed), with_events(&first));
-}
-
 // Workflow Tasks 2 and 3 complete at their heartbeats with no command, and Local Activity 1
 // answers after that. The cached run delivers its result with the Signal of Workflow Task 4. A
 // replay must deliver the two together, because Workflow code that races them can branch on which
@@ -2435,198 +2513,6 @@ async fn a_replay_keeps_an_update_and_a_local_activity_result_that_arrived_toget
     assert_eq!(summaries(&replayed), summaries(&first));
 }
 
-/// Runs `workflow` until Workflow Task 2 completes. Workflow Task 1 completes at its heartbeat
-/// with no command, and Local Activity 1 answers before Workflow Task 2, which has Update "u".
-/// Returns the run, evicted, and the jobs of each activation.
-async fn an_update_after_a_task_with_no_command(
-    store: &Arc<MemoryStore>,
-    workflow: Workflow,
-) -> (Run, Vec<Vec<Job>>) {
-    let t = history(Duration::from_millis(200));
-    let first_task = task_of(&t);
-    let (tasks, receiver) = tokio::sync::mpsc::unbounded_channel();
-    let mut opts = StartOpts::new(store);
-    opts.tasks = Some(receiver);
-    let (heartbeat, completed) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let (at_heartbeat, at_completion) = (heartbeat.clone(), completed.clone());
-    opts.eager = Some(Box::new(move |completion, _| {
-        match completion.force_create_new_workflow_task {
-            true => at_heartbeat.notify_one(),
-            false => at_completion.notify_one(),
-        }
-        None
-    }));
-    let run = start(t, opts);
-    let run_id = run.history.lock().get_orig_run_id().to_string();
-    tasks.send(first_task).unwrap();
-    let answer = async {
-        let task = run.worker.poll_activity_task().await.unwrap();
-        heartbeat.notified().await;
-        let done = ActivityTaskCompletion {
-            task_token: task.task_token,
-            result: Some(ActivityExecutionResult::ok(vec![1].into())),
-        };
-        run.worker.complete_activity_task(done).await.unwrap();
-        // The run takes its local inputs before a new Workflow Task, so it holds the result for
-        // Workflow Task 2.
-        let mut task = {
-            let mut t = run.history.lock();
-            t.add_workflow_task_scheduled_and_started();
-            task_of(&t)
-        };
-        let scheduled = task.started_event_id - 1;
-        task.add_update_request("u", scheduled);
-        tasks.send(task).unwrap();
-        completed.notified().await;
-        run.worker.request_workflow_eviction(&run_id);
-        std::future::pending::<()>().await
-    };
-    let first = tokio::select! {
-        jobs = run.drive(workflow) => jobs,
-        () = answer => unreachable!(),
-    };
-    run.worker.drain_pollers_and_shutdown_ref().await;
-    assert_eq!(command_types(&run.sent()[0]), []);
-    (run, first)
-}
-
-// A Worker that takes over applies Workflow Tasks 1 and 2 as one batch and holds the Update for
-// activation 0 of Workflow Task 2. When lang fails the activation before it with a nondeterminism
-// error, the Workflow fails once with that error, and lang receives no further activation.
-#[tokio::test]
-async fn a_nondeterminism_failure_fails_the_workflow_once_while_a_replay_holds_jobs() {
-    let store = store(&["s"]).await;
-    let workflow: Workflow = |activation| {
-        let mut commands = vec![];
-        for job in variants(activation) {
-            match job {
-                Job::InitializeWorkflow(_) => commands.push(local_activity(1)),
-                Job::DoUpdate(_) => commands.push(update_response(
-                    activation,
-                    update_response::Response::Accepted(()),
-                )),
-                Job::ResolveActivity(result) if result.is_local => {
-                    commands.extend([append(1, "s"), flush(1, "s")])
-                }
-                _ => {}
-            }
-        }
-        commands
-    };
-    let (run, first) = an_update_after_a_task_with_no_command(&store, workflow).await;
-    let summaries: Vec<_> = first[1].iter().map(summary).collect();
-    assert_eq!(summaries, ["DoUpdate", "local 1"]);
-
-    let mut t = run.history.lock().clone();
-    t.add_we_signaled("go", vec![]);
-    let task = next_task(&mut t);
-    let sent = Arc::new(Mutex::new(vec![]));
-    let kept = sent.clone();
-    let mut mh = MockPollCfg::from_resps(t, vec![ResponseType::Raw(task)]);
-    mh.make_poll_stream_interminable = true;
-    mh.num_expected_completions = Some((0..).into());
-    mh.completion_mock_fn = Some(Box::new(move |completion| {
-        kept.lock().push(command_types(completion));
-        Ok(Default::default())
-    }));
-    let mut mock = build_mock_pollers(mh);
-    mock.worker_cfg(|wc| {
-        wc.max_cached_workflows = 1;
-        wc.stream_runtimes = runtimes(store.clone());
-        wc.workflow_failure_errors = HashSet::from([WorkflowErrorType::Nondeterminism]);
-    });
-    let worker = mock_worker(mock);
-    let mut jobs = vec![];
-    let lang = async {
-        loop {
-            let activation = worker.poll_workflow_activation().await.unwrap();
-            if activation.is_only_eviction() {
-                let run_id = activation.run_id;
-                let done = WorkflowActivationCompletion::empty(run_id);
-                worker.complete_workflow_activation(done).await.unwrap();
-                break;
-            }
-            jobs.push(variants(&activation));
-            // Lang fails the first activation, and has no command for a later one.
-            let completion = match jobs.len() {
-                1 => WorkflowActivationCompletion::fail(
-                    activation.run_id,
-                    "changed".into(),
-                    Some(WorkflowTaskFailedCause::NonDeterministicError),
-                ),
-                _ => WorkflowActivationCompletion::empty(activation.run_id),
-            };
-            worker
-                .complete_workflow_activation(completion)
-                .await
-                .unwrap();
-        }
-    };
-    let ended = tokio::time::timeout(Duration::from_secs(10), lang).await;
-    assert!(ended.is_ok(), "The run wasn't evicted: {jobs:?}");
-    worker.drain_pollers_and_shutdown_ref().await;
-    assert!(
-        matches!(&jobs[..], [init] if matches!(init[..], [Job::InitializeWorkflow(_)])),
-        "{jobs:?}"
-    );
-    assert_eq!(
-        *sent.lock(),
-        [vec![CommandType::FailWorkflowExecution]],
-        "Expected one completion, with only the failure"
-    );
-}
-
-// A chunked replay applies Workflow Tasks 1 and 2 as one batch. It delivers the job of Workflow
-// Task 1 first, and holds the Update until Workflow code completes that activation.
-#[tokio::test]
-async fn a_replay_keeps_an_update_with_a_local_activity_result_after_an_earlier_activation() {
-    let store = store(&["s"]).await;
-    let workflow: Workflow = |activation| {
-        let mut commands = vec![];
-        for job in variants(activation) {
-            match job {
-                Job::InitializeWorkflow(_) => commands.push(local_activity(1)),
-                Job::DoUpdate(_) => {
-                    let accepted = UpdateResponse {
-                        protocol_instance_id: "u".to_string(),
-                        response: Some(update_response::Response::Accepted(())),
-                    };
-                    commands.push(accepted.into());
-                }
-                Job::ResolveActivity(result) if result.is_local => {
-                    commands.extend([append(1, "s"), flush(1, "s")])
-                }
-                Job::ResolveStreamFlush(_) => {
-                    let completed = UpdateResponse {
-                        protocol_instance_id: "u".to_string(),
-                        response: Some(update_response::Response::Completed(Payload::default())),
-                    };
-                    commands.extend([completed.into(), complete()]);
-                }
-                _ => {}
-            }
-        }
-        commands
-    };
-    let (run, first) = an_update_after_a_task_with_no_command(&store, workflow).await;
-    let summaries = |jobs: &[Vec<Job>]| -> Vec<Vec<String>> {
-        let activations = jobs.iter();
-        activations
-            .map(|jobs| jobs.iter().map(summary).collect())
-            .collect()
-    };
-    assert_eq!(
-        summaries(&first),
-        [
-            vec!["InitializeWorkflow"],
-            vec!["DoUpdate", "local 1"],
-            vec!["flush 1"]
-        ]
-    );
-    let replayed = run.replay(workflow).await;
-    assert_eq!(summaries(&replayed), summaries(&first));
-}
-
 /// Generates Workflow code as the commands for each activation that has a job other than a query
 /// or an Update, in order. The last step completes the Workflow.
 fn script(rng: &mut StdRng) -> Vec<Vec<Command>> {
@@ -2703,8 +2589,8 @@ struct Earlier {
 ///
 /// The last step waits until every Local Activity has its result. See [`script`] for why.
 ///
-/// On a Worker that takes the run over, an activation that repeats activations from the `earlier`
-/// Worker takes the same steps they took.
+/// On a Worker that takes the run over, an activation that repeats one from the `earlier` Worker
+/// takes the same steps it took.
 fn scripted(
     script: &[Vec<Command>],
     progress: &mut Progress,
@@ -2742,12 +2628,9 @@ fn scripted(
     let steps = match earlier {
         Some(earlier) if earlier.at < earlier.first.len() => {
             let jobs = with_events(&[variants(activation)]).concat();
-            let count = joined(&earlier.first, earlier.at, &jobs);
-            let again = &earlier.first[earlier.at..];
-            assert!(count > 0, "{jobs:?} doesn't give {again:?} again");
-            let steps = earlier.taken[earlier.at..earlier.at + count].concat();
-            earlier.at += count;
-            steps
+            assert_eq!(jobs, earlier.first[earlier.at]);
+            earlier.at += 1;
+            earlier.taken[earlier.at - 1].clone()
         }
         _ => {
             let last = progress.step + 1 == script.len();
@@ -2770,36 +2653,13 @@ fn scripted(
     commands
 }
 
-/// Returns how many first-run activations in `first`, starting at `at`, concatenate to the jobs of
-/// a single replay activation (`jobs`), or 0 if none do.
-fn joined(first: &[Vec<String>], at: usize, jobs: &[String]) -> usize {
-    let mut rest = jobs;
-    for (count, activation) in (1..).zip(&first[at.min(first.len())..]) {
-        let Some(after) = rest.strip_prefix(&activation[..]) else {
-            return 0;
-        };
-        rest = after;
-        if rest.is_empty() {
-            return count;
-        }
-    }
-    0
-}
-
-/// Returns the replay's commands for an activation with `jobs`. For an activation that merges
-/// several first-run activations, Workflow code takes the `script` steps the first run took in
-/// each of them (`taken`).
-fn replayed(
-    first: &[Vec<String>],
-    script: &[Vec<Command>],
-    taken: &[Vec<usize>],
-    at: &mut usize,
-    jobs: &[String],
-) -> Vec<Command> {
-    let count = joined(first, *at, jobs).max(1);
-    let steps = taken.iter().skip(*at).take(count).flatten();
-    *at += count;
+/// Returns the replay's commands for the next activation, which takes the `script` steps that the
+/// first run took in its activation `at` (`taken`).
+fn replayed(script: &[Vec<Command>], taken: &[Vec<usize>], at: &mut usize) -> Vec<Command> {
+    let steps = &taken[*at];
+    *at += 1;
     steps
+        .iter()
         .flat_map(|step| script[*step].iter().cloned())
         .collect()
 }
@@ -3011,10 +2871,7 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
         let requests = store.requests().len();
         let first = with_events(&live);
         let mut at = 0;
-        let workflow = |activation: &WorkflowActivation| {
-            let jobs = with_events(&[variants(activation)]).concat();
-            replayed(&first, &script, &progress.taken, &mut at, &jobs)
-        };
+        let workflow = |_: &WorkflowActivation| replayed(&script, &progress.taken, &mut at);
         let replayed = with_events(&run.replay(workflow).await);
         assert_eq!(store.requests().len(), requests, "seed {seed}");
         assert_eq!(replayed, first, "seed {seed}");
