@@ -144,9 +144,6 @@ struct StartOpts {
     eager: Option<Eager>,
     /// Runs a replay Worker over the History instead of a live one.
     replay: bool,
-    /// Has the mock server write the flag that disables chunking into the first completion, as
-    /// Core does for a run with chunking off.
-    chunking_off: bool,
     /// Number of Workflow Task failures the test expects.
     fails: usize,
     /// Runs on each Workflow Task failure before the mock server answers it. It blocks the report,
@@ -167,7 +164,6 @@ impl StartOpts {
             served: Some(Box::new(|_, t| Some(next_task(t)))),
             eager: None,
             replay: false,
-            chunking_off: false,
             fails: 0,
             on_fail: |_| {},
             legacy_queries: 0,
@@ -195,7 +191,6 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
         mut served,
         mut eager,
         replay,
-        mut chunking_off,
         fails,
         on_fail,
         legacy_queries,
@@ -225,14 +220,6 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
         let number = kept.lock().len();
         let mut history = written.lock();
         write(&mut history, completion);
-        if std::mem::take(&mut chunking_off) {
-            let used = &completion.sdk_metadata.core_used_flags;
-            let off = CoreInternalFlags::DisableWorkflowTaskChunking;
-            let core: Vec<_> = enum_iterator::all::<CoreInternalFlags>()
-                .filter(|flag| *flag == off || used.contains(&(*flag as u32)))
-                .collect();
-            history.set_flags_first_wft(&core, &completion.sdk_metadata.lang_used_flags);
-        }
         let forced = completion.force_create_new_workflow_task;
         let workflow_task = match eager.as_mut() {
             Some(eager) => eager(completion, &mut history),
@@ -381,6 +368,12 @@ fn flush_marker(
 /// Adds the events the server writes for `completion` to `history`.
 fn write(history: &mut TestHistoryBuilder, completion: &WorkflowTaskCompletion) {
     history.add_workflow_task_completed();
+    if let Some(history_event::Attributes::WorkflowTaskCompletedEventAttributes(event)) = history
+        .last_event()
+        .and_then(|event| event.attributes.as_mut())
+    {
+        event.sdk_metadata = Some(completion.sdk_metadata.clone());
+    }
     let completed = history.current_event_id();
     let mut accepted = HashMap::new();
     for command in &completion.commands {
@@ -671,6 +664,7 @@ async fn a_replay_worker_makes_no_store_call_in_a_task_that_never_completed() {
     let store = store(&["a"]).await;
     let mut t = history(Duration::from_secs(60));
     t.add_workflow_task_completed();
+    t.set_flags_first_wft(&[CoreInternalFlags::DisableWorkflowTaskChunking], &[]);
     t.add_we_signaled("go", vec![]);
     t.add_workflow_task_scheduled_and_started();
     let mut config = test_worker_cfg().build().unwrap();
@@ -712,6 +706,7 @@ async fn a_live_append_that_history_settles_fails_as_nondeterministic() {
     let store = store(&["s"]).await;
     let mut t = history(Duration::from_secs(60));
     t.add_workflow_task_completed();
+    t.set_flags_first_wft(&[CoreInternalFlags::DisableWorkflowTaskChunking], &[]);
     let completed = t.current_event_id();
     add_marker(&mut t, completed, &flush_marker(0, "s", vec![7], 0, 1));
     t.add_we_signaled("go", vec![]);
@@ -1732,10 +1727,10 @@ async fn a_legacy_query_evicts_a_cached_run_that_missed_a_flush_result() {
 async fn held_commands_go_live_in_order_before_a_new_one() {
     let store = store(&["s"]).await;
     // Core never writes a completed Workflow Task with appends and no marker, so this History is
-    // built by hand. Its timer keeps a chunked replay from merging Workflow Task 1 into task 2.
+    // built by hand.
     let mut t = history(Duration::from_secs(60));
     t.add_workflow_task_completed();
-    t.add_timer_started("1".to_string());
+    t.set_flags_first_wft(&[CoreInternalFlags::DisableWorkflowTaskChunking], &[]);
     t.add_workflow_task_scheduled_and_started();
     let mut task = task_of(&t);
     task.add_update_request("u", t.current_event_id() - 1);
@@ -1744,7 +1739,7 @@ async fn held_commands_go_live_in_order_before_a_new_one() {
     let run = start(t, opts);
     let workflow: Workflow = |activation| match &activation.jobs[0].variant {
         Some(Job::InitializeWorkflow(_)) => {
-            vec![append(1, "s"), append(2, "s"), append(3, "s"), timer(1)]
+            vec![append(1, "s"), append(2, "s"), append(3, "s")]
         }
         Some(Job::DoUpdate(_)) => vec![
             update_response(activation, update_response::Response::Accepted(())),
@@ -2066,6 +2061,7 @@ async fn a_refusal_from_history_goes_to_the_flush_that_covers_its_append() {
     let offset = 43u64.to_be_bytes().to_vec();
     let mut t = history(Duration::from_secs(60));
     t.add_workflow_task_completed();
+    t.set_flags_first_wft(&[CoreInternalFlags::DisableWorkflowTaskChunking], &[]);
     let completed = t.current_event_id();
     let not_found = StreamFailure {
         reason: "STREAM_ERROR_REASON_NOT_FOUND".to_string(),
@@ -2143,15 +2139,11 @@ async fn a_flush_issued_in_a_later_activation_than_in_history_fails_the_replay()
 }
 
 // Without its marker with `seq` 0, a Workflow Task that completes at its heartbeat with only an
-// append has no command in History, and a replay, chunked or not, would push the append again.
-#[rstest::rstest]
-#[case::chunking_on(false)]
-#[case::chunking_off(true)]
+// append has no command in History, and a replay would push the append again.
 #[tokio::test]
-async fn a_task_that_completes_at_its_heartbeat_replays_its_appends_once(#[case] off: bool) {
+async fn a_task_that_completes_at_its_heartbeat_replays_its_appends_once() {
     let store = store(&["s"]).await;
     let mut opts = StartOpts::new(&store);
-    opts.chunking_off = off;
     let heartbeat = Arc::new(Notify::new());
     let reported = heartbeat.clone();
     opts.eager = Some(Box::new(move |completion, t| {
@@ -2253,84 +2245,16 @@ async fn a_chunked_replay_keeps_the_activation_of_a_flush_after_a_task_with_no_c
     assert_eq!(with_events(&replayed), with_events(&first));
 }
 
-// The first Worker leaves after Workflow Task 1 completes with no command. The new Worker applies
-// both Workflow Tasks as one batch, so a live result arrives with a job of Workflow Task 1.
-#[tokio::test]
-async fn a_replay_keeps_the_activations_of_a_worker_that_starts_after_a_task_with_no_command() {
-    let store = store(&["s"]).await;
-    let reported = Arc::new(Notify::new());
-    let report = reported.clone();
-    let mut opts = StartOpts::new(&store);
-    // The mock server keeps Workflow Task 2 for the new Worker.
-    opts.eager = Some(Box::new(move |_, t| {
-        t.add_workflow_task_scheduled_and_started();
-        report.notify_one();
-        None
-    }));
-    let run = start(history(Duration::from_millis(200)), opts);
-    let run_id = run.history.lock().get_orig_run_id().to_string();
-    let workflow: Workflow = |activation| {
-        let commands = activation.jobs.iter().flat_map(|job| match &job.variant {
-            Some(Job::InitializeWorkflow(_)) => {
-                let [activity, cancel] = cancelled(1);
-                vec![local_activity(1), activity, cancel]
-            }
-            Some(Job::ResolveActivity(result)) if result.is_local => {
-                vec![append(1, "s"), flush(1, "s")]
-            }
-            Some(Job::ResolveActivity(result)) if result.seq == 1 => cancelled(2).to_vec(),
-            Some(Job::ResolveStreamFlush(_)) => vec![complete()],
-            _ => vec![],
-        });
-        commands.collect()
-    };
-    // No one runs the Local Activity on the first Worker.
-    let leave = async {
-        reported.notified().await;
-        run.worker.request_workflow_eviction(&run_id);
-        std::future::pending::<()>().await
-    };
-    tokio::select! {
-        _ = run.drive(workflow) => {}
-        () = leave => unreachable!(),
-    }
-    run.worker.drain_pollers_and_shutdown_ref().await;
-    assert_eq!(command_types(&run.sent()[0]), []);
-
-    let t = run.history.lock().clone();
-    let taken_over = start(t, StartOpts::new(&store));
-    let worker = &taken_over.worker;
-    let init = worker.poll_workflow_activation().await.unwrap();
-    respond(worker, &init, workflow).await;
-    let cancelled_1 = worker.poll_workflow_activation().await.unwrap();
-    // The Local Activity completes while Workflow code holds this activation.
-    let task = worker.poll_activity_task().await.unwrap();
-    let done = ActivityTaskCompletion {
-        task_token: task.task_token,
-        result: Some(ActivityExecutionResult::ok(vec![1].into())),
-    };
-    worker.complete_activity_task(done).await.unwrap();
-    respond(worker, &cancelled_1, workflow).await;
-    let mut first = vec![variants(&init), variants(&cancelled_1)];
-    first.extend(taken_over.drive(workflow).await);
-    worker.drain_pollers_and_shutdown_ref().await;
-    assert_eq!(with_events(&first)[2], ["activity 2 cancelled", "local 1"]);
-    let replayed = taken_over.replay(workflow).await;
-    assert_eq!(with_events(&replayed), with_events(&first));
-}
-
 // Workflow Tasks 2 and 3 complete at their heartbeats with no command, and Local Activity 1
-// answers after that. The cached run delivers its result with the Signal of Workflow Task 4. With
-// chunking on, a replay applies Workflow Tasks 3 and 4 as one batch. Either way it must deliver
-// the two together, because Workflow code that races them can branch on which one comes first.
+// answers after that. The cached run delivers its result with the Signal of Workflow Task 4. A
+// replay must deliver the two together, because Workflow code that races them can branch on which
+// one comes first.
 #[rstest::rstest]
-#[case::with_a_timer(false, false)]
-#[case::with_a_flush(true, false)]
-#[case::with_a_flush_and_chunking_off(true, true)]
+#[case::with_a_timer(false)]
+#[case::with_a_flush(true)]
 #[tokio::test]
 async fn a_replay_keeps_a_signal_and_a_local_activity_result_that_arrived_together(
     #[case] stream: bool,
-    #[case] chunking_off: bool,
 ) {
     let store = store(&["s"]).await;
     let t = history(Duration::from_millis(200));
@@ -2338,7 +2262,6 @@ async fn a_replay_keeps_a_signal_and_a_local_activity_result_that_arrived_togeth
     let (tasks, receiver) = tokio::sync::mpsc::unbounded_channel();
     let mut opts = StartOpts::new(&store);
     opts.tasks = Some(receiver);
-    opts.chunking_off = chunking_off;
     let heartbeat = Arc::new(Notify::new());
     let reported = heartbeat.clone();
     let mut heartbeats = 0;
@@ -2946,8 +2869,8 @@ struct Reached {
     taken_over: usize,
 }
 
-// A replay of generated Workflow code delivers the jobs of the first run in the same order. With
-// chunking on, one activation may hold the jobs of several. Each Stream has each append once.
+// A replay of generated Workflow code delivers the jobs of the first run in the same order. Each
+// Stream has each append once.
 #[tokio::test]
 async fn a_replay_gives_the_activations_of_the_first_run() {
     let ids = ["s0", "s1", "s2"];
@@ -2957,7 +2880,6 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
         let mut rng = StdRng::seed_from_u64(seed);
         let script = script(&mut rng);
         let store = store(&ids).await;
-        let chunking = seed % 2 == 0;
         // Each Workflow Task has a Signal, and some a query or an Update. A task that a completion
         // asks for has no new event. Once per run, the next task may go to a new Worker.
         let (handover, handed_over) = (Arc::new(Notify::new()), Arc::new(Mutex::new(false)));
@@ -2994,9 +2916,8 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
                 },
             ))
         };
-        let opts = |chunking_off| {
+        let opts = || {
             let mut opts = StartOpts::new(&store);
-            opts.chunking_off = chunking_off;
             opts.configure = long_try_deadline;
             let server = server.clone();
             opts.eager = Some(Box::new(move |completion, t| {
@@ -3004,7 +2925,7 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
             }));
             opts
         };
-        let mut run = start(history(Duration::from_secs(60)), opts(!chunking));
+        let mut run = start(history(Duration::from_secs(60)), opts());
         let (mut locals_rng, mut store_rng) = (
             StdRng::seed_from_u64(seed + 1),
             StdRng::seed_from_u64(seed + 2),
@@ -3066,9 +2987,8 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
                 at: 0,
             });
             (progress, made) = (Progress::default(), HashMap::new());
-            // The History already has the flags from the first completion.
             let history = run.history.lock().clone();
-            run = start(history, opts(false));
+            run = start(history, opts());
         };
         for id in ids {
             store.release_stream(id);
@@ -3097,17 +3017,7 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
         };
         let replayed = with_events(&run.replay(workflow).await);
         assert_eq!(store.requests().len(), requests, "seed {seed}");
-        if chunking {
-            let mut at = 0;
-            for jobs in &replayed {
-                let count = joined(&first, at, jobs);
-                assert!(count > 0, "seed {seed}: {replayed:?} {first:?}");
-                at += count;
-            }
-            assert_eq!(at, first.len(), "seed {seed}: {replayed:?} {first:?}");
-        } else {
-            assert_eq!(replayed, first, "seed {seed}");
-        }
+        assert_eq!(replayed, first, "seed {seed}");
 
         for (at, jobs) in live.iter().enumerate() {
             let summaries: Vec<String> = jobs.iter().map(summary).collect();
