@@ -1595,8 +1595,10 @@ async fn a_refusal_after_a_heartbeat_goes_to_the_next_flush_stream() {
     let next = async {
         heartbeat.notified().await;
         store.release();
-        // The run takes its local inputs before a new Workflow Task, so the refusal comes first.
         batching.wait_for_answers(1).await;
+        // The request of `cached_workflows` follows the refusal through the run's local inputs,
+        // so the run holds the refusal before Workflow Task 2 arrives.
+        run.worker.cached_workflows().await;
         let task = {
             let mut t = run.history.lock();
             t.add_we_signaled("go", vec![]);
@@ -2771,9 +2773,10 @@ async fn a_replay_keeps_a_signal_and_a_local_activity_result_that_arrived_togeth
             result: Some(ActivityExecutionResult::ok(vec![1].into())),
         };
         run.worker.complete_activity_task(done).await.unwrap();
-        // The run takes its local inputs before a new Workflow Task, so it holds the result for
-        // Workflow Task 4. The Signal goes after the scheduled event, so that event directly
-        // follows the completion of Workflow Task 3.
+        // The request of `cached_workflows` follows the result through the run's local inputs,
+        // so the run holds the result before Workflow Task 4 arrives. The Signal goes after the
+        // scheduled event, so that event directly follows the completion of Workflow Task 3.
+        run.worker.cached_workflows().await;
         {
             let mut t = run.history.lock();
             t.add_workflow_task_scheduled();
@@ -2870,8 +2873,9 @@ async fn a_replay_keeps_an_update_and_a_local_activity_result_that_arrived_toget
             result: Some(ActivityExecutionResult::ok(vec![1].into())),
         };
         run.worker.complete_activity_task(done).await.unwrap();
-        // The run takes its local inputs before a new Workflow Task, so it holds the result for
-        // Workflow Task 4.
+        // The request of `cached_workflows` follows the result through the run's local inputs,
+        // so the run holds the result before Workflow Task 4 arrives.
+        run.worker.cached_workflows().await;
         let mut task = {
             let mut t = run.history.lock();
             t.add_workflow_task_scheduled_and_started();
