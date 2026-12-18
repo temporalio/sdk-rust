@@ -671,10 +671,7 @@ impl WorkflowMachines {
     /// "no work" situation. Possibly, it may know about some work the machines don't, like queries.
     pub(crate) fn get_wf_activation(&mut self) -> WorkflowActivation {
         let due = self.result_activation();
-        let counts_earlier_tasks = self.activation_order.counts_earlier_tasks();
-        let results = due.map_or(vec![], |at| {
-            self.streams.take_results(at, counts_earlier_tasks)
-        });
+        let results = due.map_or(vec![], |at| self.streams.take_results(at));
         for data in results {
             let job = OutgoingJob::at(Some(data.activation_sub_index), flush_job(&data));
             self.drive_me.send_job(job);
@@ -918,7 +915,7 @@ impl WorkflowMachines {
         };
         let num_events_to_process = events.len();
         if num_events_to_process > 0 {
-            self.activation_order.start_task(&events);
+            self.activation_order.start_task();
         }
 
         // Process any WFT completed events in the next sequence, as well as peek ahead to the
@@ -2231,12 +2228,7 @@ impl WFTResponsePreview<'_> {
     pub(crate) fn commit(self) -> CommittedWFTResponse {
         // `prepare_commands` runs after every activation, even when the task stays open. Only a
         // completion that will be sent to the server needs these markers.
-        let counts_earlier_tasks = self.me.activation_order.counts_earlier_tasks();
-        for data in self
-            .me
-            .streams
-            .take_completion_markers(counts_earlier_tasks)
-        {
+        for data in self.me.streams.take_completion_markers() {
             let marker = self
                 .me
                 .add_new_command_machine(stream_marker(data), Default::default());

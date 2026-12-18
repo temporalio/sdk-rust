@@ -370,7 +370,6 @@ fn flush_marker(
         )),
         appended_through: appended,
         refusals: vec![],
-        counts_earlier_tasks: false,
     }
 }
 

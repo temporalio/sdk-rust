@@ -181,10 +181,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "coresdk.external_data.StreamFlushMarkerData.refusals",
             "#[serde(default, skip_serializing_if = \"Vec::is_empty\")]",
         )
-        .field_attribute(
-            "coresdk.external_data.StreamFlushMarkerData.counts_earlier_tasks",
-            "#[serde(default, skip_serializing_if = \"std::ops::Not::not\")]",
-        )
         .skip_debug(["temporal.api.common.v1.Payload"]);
 
     for prefix in SERDE_DERIVE_PREFIXES {

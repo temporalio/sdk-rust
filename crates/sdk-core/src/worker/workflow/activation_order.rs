@@ -8,10 +8,6 @@
 //! result, the marker of that result records the index. A replay holds each result until the
 //! activation with that index.
 //!
-//! With chunking on, a Worker with no cached run applies Workflow Tasks that have no command and
-//! the next Workflow Task as one batch, and counts from the start of that batch. A Stream marker
-//! records whether its Worker counted that way.
-//!
 //! When no job needs an activation, a replay looks at the results that it still holds. If the
 //! History has chunking off, the replay raises the index to the next held result, so Workflow code
 //! receives the same results together as in the first run. It doesn't send any empty activation.
@@ -30,8 +26,6 @@
 //! so it ignores positions and queues Local Activity results in marker order. Markers from older
 //! Core versions have no position either.
 
-use temporalio_common::protos::temporal::api::{enums::v1::EventType, history::v1::HistoryEvent};
-
 /// Counts the activations of the current Workflow Task. See the module docs.
 #[derive(Default)]
 pub(super) struct ActivationOrder {
@@ -43,31 +37,19 @@ pub(super) struct ActivationOrder {
     /// Lowest recorded activation index among the Local Activity results queued for the next
     /// activation.
     local_result: Option<u64>,
-    /// Set if the current batch of events has Workflow Tasks before its last one.
-    earlier_tasks: bool,
 }
 
 impl ActivationOrder {
     /// Restarts the count for a batch of events.
-    pub(super) fn start_task(&mut self, events: &[HistoryEvent]) {
+    pub(super) fn start_task(&mut self) {
         // `local_result` stays, because queued Local Activity results keep their recorded index
         // until they're delivered.
         self.index = 0;
         self.has_stream_marker = false;
-        // A Workflow Task that completes inside the batch isn't the last one.
-        self.earlier_tasks = events.windows(2).any(|pair| {
-            pair[0].event_type() == EventType::WorkflowTaskStarted
-                && pair[1].event_type() == EventType::WorkflowTaskCompleted
-        });
     }
 
     pub(super) fn observe_stream_marker(&mut self) {
         self.has_stream_marker = true;
-    }
-
-    /// True if the indexes that this Workflow Task records count earlier Workflow Tasks too.
-    pub(super) fn counts_earlier_tasks(&self) -> bool {
-        self.earlier_tasks
     }
 
     pub(super) fn has_stream_marker(&self) -> bool {

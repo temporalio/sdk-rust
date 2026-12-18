@@ -465,7 +465,6 @@ impl WorkflowStreamState {
             result: Some(result),
             appended_through: flush.appended_through,
             refusals: vec![],
-            counts_earlier_tasks: false,
         });
         Ok(())
     }
@@ -495,7 +494,6 @@ impl WorkflowStreamState {
     pub(in crate::worker::workflow) fn take_results(
         &mut self,
         activation: u64,
-        counts_earlier_tasks: bool,
     ) -> Vec<StreamFlushMarkerData> {
         // Other jobs can still cause activations after a command ends the Workflow.
         if self.work != Work::Running {
@@ -506,7 +504,6 @@ impl WorkflowStreamState {
             let data = match flush.state {
                 FlushState::Answered(data) => StreamFlushMarkerData {
                     activation_index: activation,
-                    counts_earlier_tasks,
                     ..data
                 },
                 FlushState::Recorded(data) if data.activation_index <= activation => data,
@@ -716,10 +713,7 @@ impl WorkflowStreamState {
     /// Takes the `core_stream_flush` markers with `seq` 0 of a completion, one for each Stream
     /// with an append above its recorded mark. A marker is written also when the mark didn't
     /// change. With no event in History, a chunked replay merges the Workflow Task into the next.
-    pub(crate) fn take_completion_markers(
-        &mut self,
-        counts_earlier_tasks: bool,
-    ) -> Vec<StreamFlushMarkerData> {
+    pub(crate) fn take_completion_markers(&mut self) -> Vec<StreamFlushMarkerData> {
         if self.work != Work::Running {
             return vec![];
         }
@@ -748,7 +742,6 @@ impl WorkflowStreamState {
                     result: Some(stream_flush_marker_data::Result::Flushed(flushed)),
                     appended_through: progress.recorded,
                     refusals: refusals.collect(),
-                    counts_earlier_tasks,
                 });
             }
         }
