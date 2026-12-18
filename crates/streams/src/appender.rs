@@ -94,9 +94,10 @@ impl fmt::Debug for StreamAppender {
 /// - goes on with the later appends after a refusal,
 /// - may resend an append through an outage, and when it stops, refuses that append and every
 ///   later append of the queue with the same [`StoreUnavailable`](AnyReason::StoreUnavailable)
-///   refusal, with no request to the Store. A later Worker sends the refused append again, so a
-///   later append written now would come before it in the Stream. The refusal doesn't say that the
-///   Records are absent, since the Store can still write a try that it didn't answer in time,
+///   refusal, with no request to the Store. Until History has the refusal, a later Worker sends
+///   the refused append again, so a later append written now would come before it in the Stream.
+///   The refusal doesn't say that the Records are absent, since the Store can still write a try
+///   that it didn't answer in time,
 /// - never holds an append with no end if a Store owns it, since a `FlushStream` of Workflow code
 ///   may wait behind it and only Core can tell that flush from its own. Core doesn't bound the
 ///   resends of such a consumer,

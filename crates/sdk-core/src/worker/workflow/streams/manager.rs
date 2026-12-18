@@ -257,8 +257,9 @@ async fn write_appends(
                     Some((refused, through)) if answered < *through => Err(refused.clone()),
                     _ => {
                         if let Some((_, through)) = gave_up.take() {
-                            // A later Worker sends a refused append again, so an append written
-                            // before History has the refusal would come before it in the Stream.
+                            // Until History has the refusal, a later Worker sends the refused
+                            // append again, so an append written now would come before it in the
+                            // Stream.
                             let recorded = run.wait_for(|run| run.recorded >= through).await;
                             // Only the run's end drops the sender, and it stops this consumer.
                             if recorded.is_err() {
