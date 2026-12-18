@@ -2322,6 +2322,74 @@ async fn a_task_that_completes_at_its_heartbeat_replays_its_appends_once() {
     );
 }
 
+// The first Worker leaves after Workflow Task 1 completes with no command, and a new Worker takes
+// Workflow Task 2. With chunking off, the new Worker replays Workflow Task 1 on its own and starts
+// the Local Activity only once Workflow Task 2 is live, so its result comes after the activations
+// of Workflow Task 1. A replay gives the activations of the run on the new Worker.
+#[tokio::test]
+async fn a_replay_keeps_the_activations_of_a_worker_that_starts_after_a_task_with_no_command() {
+    let store = store(&["s"]).await;
+    let reported = Arc::new(Notify::new());
+    let report = reported.clone();
+    let mut opts = StartOpts::new(&store);
+    // The mock server keeps Workflow Task 2 for the new Worker.
+    opts.eager = Some(Box::new(move |_, t| {
+        t.add_workflow_task_scheduled_and_started();
+        report.notify_one();
+        None
+    }));
+    let run = start(history(Duration::from_millis(200)), opts);
+    let run_id = run.history.lock().get_orig_run_id().to_string();
+    let workflow: Workflow = |activation| {
+        let commands = activation.jobs.iter().flat_map(|job| match &job.variant {
+            Some(Job::InitializeWorkflow(_)) => {
+                let [activity, cancel] = cancelled(1);
+                vec![local_activity(1), activity, cancel]
+            }
+            Some(Job::ResolveActivity(result)) if result.is_local => {
+                vec![append(1, "s"), flush(1, "s")]
+            }
+            Some(Job::ResolveActivity(result)) if result.seq == 1 => cancelled(2).to_vec(),
+            Some(Job::ResolveStreamFlush(_)) => vec![complete()],
+            _ => vec![],
+        });
+        commands.collect()
+    };
+    // No one runs the Local Activity on the first Worker.
+    let leave = async {
+        reported.notified().await;
+        run.worker.request_workflow_eviction(&run_id);
+        std::future::pending::<()>().await
+    };
+    tokio::select! {
+        _ = run.drive(workflow) => {}
+        () = leave => unreachable!(),
+    }
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    assert_eq!(command_types(&run.sent()[0]), []);
+
+    let t = run.history.lock().clone();
+    let taken_over = start(t, StartOpts::new(&store));
+    let mut rng = StdRng::seed_from_u64(0);
+    let first = tokio::select! {
+        jobs = taken_over.drive(workflow) => jobs,
+        () = complete_local_activities(&taken_over.worker, &mut rng) => unreachable!(),
+    };
+    taken_over.worker.drain_pollers_and_shutdown_ref().await;
+    assert_eq!(
+        with_events(&first),
+        [
+            vec!["InitializeWorkflow"],
+            vec!["activity 1 cancelled"],
+            vec!["activity 2 cancelled"],
+            vec!["local 1"],
+            vec!["flush 1"],
+        ]
+    );
+    let replayed = taken_over.replay(workflow).await;
+    assert_eq!(with_events(&replayed), with_events(&first));
+}
+
 // Workflow Tasks 2 and 3 complete at their heartbeats with no command, and Local Activity 1
 // answers after that. The cached run delivers its result with the Signal of Workflow Task 4. A
 // replay must deliver the two together, because Workflow code that races them can branch on which
