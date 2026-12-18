@@ -27,7 +27,7 @@ pub use nexus::{
     NexusOperationCountOptions, NexusOperationListOptions, NexusOperationStartOptions,
 };
 mod options_structs;
-#[cfg(feature = "payload-cache")]
+#[cfg(feature = "experimental")]
 mod payload_cache_metrics;
 #[cfg(feature = "experimental")]
 /// Experimental APIs for configuring clients with reusable plugins.
@@ -170,7 +170,7 @@ pub use interceptors::{
 };
 pub use metrics::{LONG_REQUEST_LATENCY_HISTOGRAM_NAME, REQUEST_LATENCY_HISTOGRAM_NAME};
 pub use options_structs::*;
-#[cfg(feature = "payload-cache")]
+#[cfg(feature = "experimental")]
 #[doc(hidden)]
 pub use payload_cache_metrics::bind_payload_cache;
 #[cfg(feature = "experimental")]
@@ -244,7 +244,7 @@ use std::{
     task::{Context, Poll},
     time::{Duration, SystemTime},
 };
-#[cfg(feature = "payload-cache")]
+#[cfg(feature = "experimental")]
 use temporalio_common::telemetry::metrics::TemporalMeter;
 use temporalio_common::{
     ActivityDefinition, HasWorkflowDefinition, SignalDefinition, UntypedActivity, UpdateDefinition,
@@ -340,7 +340,7 @@ struct ConnectionInner {
     /// Configured payload/memo size warning thresholds (bytes); `0` disables that warning.
     payloads_warn_size: usize,
     memo_warn_size: usize,
-    #[cfg(feature = "payload-cache")]
+    #[cfg(feature = "experimental")]
     metrics_meter: Option<TemporalMeter>,
 }
 
@@ -566,7 +566,7 @@ impl Connection {
                     payloads_warn_size,
                 ),
                 memo_warn_size: resolve_warn_threshold("memo_warn_size", memo_warn_size),
-                #[cfg(feature = "payload-cache")]
+                #[cfg(feature = "experimental")]
                 metrics_meter: options.metrics_meter.clone(),
             }),
         })
@@ -1214,7 +1214,7 @@ impl Client {
         let mut options = options;
         #[cfg(feature = "experimental")]
         plugins::apply_client_plugins(&mut options)?;
-        #[cfg(feature = "payload-cache")]
+        #[cfg(feature = "experimental")]
         {
             options.data_converter = bind_payload_cache(
                 options.data_converter.clone(),
@@ -3233,7 +3233,7 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 
-    #[cfg(feature = "payload-cache")]
+    #[cfg(feature = "experimental")]
     mod payload_cache {
         use super::*;
         use futures_util::future::BoxFuture;

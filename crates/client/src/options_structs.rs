@@ -5,7 +5,7 @@ use crate::{
 use crate::{ClientPlugin, ErasedClientPlugin};
 use http::Uri;
 use std::{collections::HashMap, sync::Arc, time::Duration};
-#[cfg(feature = "payload-cache")]
+#[cfg(feature = "experimental")]
 use temporalio_common::data_converters::PayloadCache;
 use temporalio_common::{
     ActivityCloseTimeouts, MemoValues, RetryPolicy, VersioningOverride,
@@ -226,7 +226,7 @@ pub struct ClientOptions {
     /// at that point, so replacing `data_converter` there turns caching off.
     ///
     /// **Experimental:** This API may change or be removed.
-    #[cfg(feature = "payload-cache")]
+    #[cfg(feature = "experimental")]
     #[builder(required, default = None)]
     #[debug(skip)]
     pub payload_cache: Option<Arc<dyn PayloadCache>>,

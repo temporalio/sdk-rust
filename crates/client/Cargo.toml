@@ -13,14 +13,13 @@ categories = ["development-tools"]
 readme = "README.md"
 
 [package.metadata.docs.rs]
-features = ["experimental", "payload-cache"]
+features = ["experimental"]
 
 [features]
 default = ["envconfig"]
 # Preserve existing feature selections now that AWS-LC is unconditional.
 tls-aws-lc = []
-experimental = ["dep:nexus-rpc", "temporalio-common/experimental"]
-payload-cache = ["experimental", "dep:prost", "temporalio-common/payload-cache"]
+experimental = ["dep:nexus-rpc", "dep:prost", "temporalio-common/experimental"]
 telemetry = ["dep:opentelemetry"]
 core-based-sdk = []
 envconfig = ["temporalio-common/envconfig"]

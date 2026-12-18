@@ -17,7 +17,7 @@ pub use failure_converter::{
 // client, never from workflow code.
 #[cfg(feature = "experimental")]
 pub use crate::external_storage::*;
-#[cfg(feature = "payload-cache")]
+#[cfg(feature = "experimental")]
 pub use crate::payload_cache::*;
 use well_known::{BINARY_NULL_ENCODING_VAL, WellKnownType, binary_null_payload};
 
@@ -81,7 +81,7 @@ impl DataConverter {
 
     /// Bind a payload cache, replacing any bound before. `None` turns caching off. External
     /// storage is currently the cache's only user, so this does nothing without external storage.
-    #[cfg(feature = "payload-cache")]
+    #[cfg(feature = "experimental")]
     #[doc(hidden)]
     #[must_use]
     pub fn with_payload_cache(mut self, payload_cache: Option<NamespacedPayloadCache>) -> Self {
@@ -94,7 +94,7 @@ impl DataConverter {
     }
 
     /// The payload cache bound with [`Self::with_payload_cache`], if any.
-    #[cfg(feature = "payload-cache")]
+    #[cfg(feature = "experimental")]
     #[doc(hidden)]
     pub fn payload_cache(&self) -> Option<&NamespacedPayloadCache> {
         self.external_storage

@@ -17,12 +17,10 @@ use futures::{
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use prost::Message;
-#[cfg(feature = "payload-cache")]
-use temporalio_common_wasm::data_converters::NamespacedPayloadCache;
 use temporalio_common_wasm::data_converters::{
-    ExternalStorage, StorageDriver, StorageDriverClaim, StorageDriverError, StorageDriverLimiter,
-    StorageDriverPermit, StorageDriverRetrieveContext, StorageDriverSelectContext,
-    StorageDriverStoreContext, StorageDriverTargetInfo,
+    ExternalStorage, NamespacedPayloadCache, StorageDriver, StorageDriverClaim, StorageDriverError,
+    StorageDriverLimiter, StorageDriverPermit, StorageDriverRetrieveContext,
+    StorageDriverSelectContext, StorageDriverStoreContext, StorageDriverTargetInfo,
 };
 
 use crate::{
@@ -127,58 +125,37 @@ fn claim_cache_key(
 /// failed lookup is a miss and a failed write is ignored.
 #[derive(Clone, Copy)]
 struct BoundCache<'a> {
-    #[cfg(feature = "payload-cache")]
     cache: Option<&'a NamespacedPayloadCache>,
-    #[cfg(not(feature = "payload-cache"))]
-    _storage: std::marker::PhantomData<&'a ExternalStorage>,
 }
 
 impl<'a> BoundCache<'a> {
     fn new(storage: &'a ExternalStorage) -> Self {
-        #[cfg(feature = "payload-cache")]
-        return Self {
+        Self {
             cache: storage.payload_cache(),
-        };
-        #[cfg(not(feature = "payload-cache"))]
-        {
-            let _ = storage;
-            Self {
-                _storage: std::marker::PhantomData,
-            }
         }
     }
 
     fn is_enabled(&self) -> bool {
-        #[cfg(feature = "payload-cache")]
-        return self.cache.is_some();
-        #[cfg(not(feature = "payload-cache"))]
-        false
+        self.cache.is_some()
     }
 
     /// The cache key for a claim, or `None` when there is no cache to look it up in.
     fn key(&self, driver_name: &str, claim_data: &HashMap<String, String>) -> Option<String> {
-        #[cfg(feature = "payload-cache")]
-        let namespace = self.cache.map(|cache| cache.namespace.as_str());
-        #[cfg(not(feature = "payload-cache"))]
-        let namespace: Option<&str> = None;
-        namespace.map(|namespace| claim_cache_key(namespace, driver_name, claim_data))
+        self.cache
+            .map(|cache| claim_cache_key(&cache.namespace, driver_name, claim_data))
     }
 
     async fn get(&self, key: &str) -> Option<Payload> {
-        #[cfg(feature = "payload-cache")]
-        if let Some(cache) = self.cache {
-            return cache.cache.get(key).await.ok().flatten();
+        match self.cache {
+            Some(cache) => cache.cache.get(key).await.ok().flatten(),
+            None => None,
         }
-        let _ = key;
-        None
     }
 
     async fn set(&self, key: &str, payload: &Payload) {
-        #[cfg(feature = "payload-cache")]
         if let Some(cache) = self.cache {
             let _ = cache.cache.set(key, payload).await;
         }
-        let _ = (key, payload);
     }
 }
 
@@ -266,8 +243,14 @@ impl<'a> ExternalStorageRunner<'a> {
     }
 }
 
-/// One driver's references: each payload's index and cache key, and the claims to retrieve.
-type ReferenceGroup = (Vec<(usize, Option<String>)>, Vec<StorageDriverClaim>);
+/// One driver's references.
+#[derive(Default)]
+struct ReferenceGroup {
+    /// Each reference's payload index and cache key.
+    entries: Vec<(usize, Option<String>)>,
+    /// The claims to retrieve, in the same order as `entries`.
+    claims: Vec<StorageDriverClaim>,
+}
 
 /// Replace every reference with the payload the cache or the driver returns for it. Only cache
 /// misses are requested from drivers, and only those count toward the returned totals.
@@ -284,9 +267,11 @@ async fn retrieve_payloads(
         }
         let reference = parse_reference(payload)?;
         let cache_key = cache.key(&reference.driver_name, &reference.claim_data);
-        let (indices, claims) = by_driver.entry(reference.driver_name).or_default();
-        indices.push((index, cache_key));
-        claims.push(StorageDriverClaim::new(reference.claim_data));
+        let group = by_driver.entry(reference.driver_name).or_default();
+        group.entries.push((index, cache_key));
+        group
+            .claims
+            .push(StorageDriverClaim::new(reference.claim_data));
     }
 
     // Resolve every driver first, so an unregistered name fails before any request is made.
@@ -298,8 +283,8 @@ async fn retrieve_payloads(
         work.push((driver_name, driver, group));
     }
 
-    let cache_hits = future::join_all(work.iter().map(|(_, _, (indices, _))| {
-        future::join_all(indices.iter().map(|(_, cache_key)| async move {
+    let cache_hits = future::join_all(work.iter().map(|(_, _, group)| {
+        future::join_all(group.entries.iter().map(|(_, cache_key)| async move {
             match cache_key {
                 Some(key) => cache.get(key).await,
                 None => None,
@@ -307,10 +292,15 @@ async fn retrieve_payloads(
         }))
     }))
     .await;
-    for ((_, _, (indices, claims)), group_hits) in work.iter_mut().zip(cache_hits) {
-        let mut misses = Vec::with_capacity(indices.len());
-        let mut missed_claims = Vec::with_capacity(claims.len());
-        for ((entry, claim), hit) in indices.drain(..).zip(claims.drain(..)).zip(group_hits) {
+    for ((_, _, group), group_hits) in work.iter_mut().zip(cache_hits) {
+        let mut misses = Vec::with_capacity(group.entries.len());
+        let mut missed_claims = Vec::with_capacity(group.claims.len());
+        for ((entry, claim), hit) in group
+            .entries
+            .drain(..)
+            .zip(group.claims.drain(..))
+            .zip(group_hits)
+        {
             match hit {
                 Some(payload) => payloads[entry.0] = payload,
                 None => {
@@ -319,10 +309,10 @@ async fn retrieve_payloads(
                 }
             }
         }
-        *indices = misses;
-        *claims = missed_claims;
+        group.entries = misses;
+        group.claims = missed_claims;
     }
-    work.retain(|(_, _, (indices, _))| !indices.is_empty());
+    work.retain(|(_, _, group)| !group.entries.is_empty());
 
     let mut totals = StorageOperationTotals {
         driver_names: work
@@ -334,32 +324,37 @@ async fn retrieve_payloads(
 
     let mut pending: FuturesUnordered<_> = work
         .into_iter()
-        .map(|(driver_name, driver, (indices, claims))| {
-            let context = StorageDriverRetrieveContext::builder()
-                .limiter(Arc::clone(limiter))
-                .build();
-            async move {
-                let retrieved = driver
-                    .retrieve(&context, claims)
-                    .await
-                    .map_err(ExternalStorageError::from)?;
-                if retrieved.len() != indices.len() {
-                    return Err(ExternalStorageError::DriverContract {
-                        driver: driver_name,
-                        requested: indices.len(),
-                        returned: retrieved.len(),
-                    });
-                }
-                let mut placed = Vec::with_capacity(indices.len());
-                for ((index, cache_key), payload) in indices.into_iter().zip(retrieved) {
-                    if let Some(key) = cache_key {
-                        cache.set(&key, &payload).await;
+        .map(
+            |(driver_name, driver, ReferenceGroup { entries, claims })| {
+                let context = StorageDriverRetrieveContext::builder()
+                    .limiter(Arc::clone(limiter))
+                    .build();
+                async move {
+                    let retrieved = driver
+                        .retrieve(&context, claims)
+                        .await
+                        .map_err(ExternalStorageError::from)?;
+                    if retrieved.len() != entries.len() {
+                        return Err(ExternalStorageError::DriverContract {
+                            driver: driver_name,
+                            requested: entries.len(),
+                            returned: retrieved.len(),
+                        });
                     }
-                    placed.push((index, payload));
+                    future::join_all(entries.iter().zip(&retrieved).filter_map(
+                        |((_, cache_key), payload)| {
+                            cache_key.as_deref().map(|key| cache.set(key, payload))
+                        },
+                    ))
+                    .await;
+                    Ok(entries
+                        .into_iter()
+                        .map(|(index, _)| index)
+                        .zip(retrieved)
+                        .collect::<Vec<_>>())
                 }
-                Ok(placed)
-            }
-        })
+            },
+        )
         .collect();
 
     while let Some(retrieved) = pending.try_next().await? {
@@ -460,16 +455,23 @@ async fn store_payloads(
                     });
                 }
                 let mut replaced = Vec::with_capacity(group.len());
+                let mut cache_writes = Vec::new();
                 for (((index, size), claim), cache_copy) in
                     group.into_iter().zip(claims).zip(cache_copies)
                 {
                     let cache_key = cache.key(&driver_name, &claim.claim_data);
                     let reference = create_reference_payload(&driver_name, claim.claim_data, size)?;
                     if let (Some(key), Some(payload)) = (cache_key, cache_copy) {
-                        cache.set(&key, &payload).await;
+                        cache_writes.push((key, payload));
                     }
                     replaced.push((index, reference));
                 }
+                future::join_all(
+                    cache_writes
+                        .iter()
+                        .map(|(key, payload)| cache.set(key, payload)),
+                )
+                .await;
                 Ok::<_, ExternalStorageError>(replaced)
             }
         })
@@ -1460,7 +1462,6 @@ pub(super) mod tests {
         );
     }
 
-    #[cfg(feature = "payload-cache")]
     mod payload_cache {
         use super::*;
         use crate::data_converters::DataConverter;

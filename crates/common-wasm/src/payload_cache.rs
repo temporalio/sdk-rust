@@ -1,7 +1,5 @@
 //! A payload cache contract and an in-memory implementation. External storage is currently the
 //! cache's only user.
-//!
-//! Published from [`crate::data_converters`]. Compiled only with the `payload-cache` feature.
 
 use crate::protos::temporal::api::common::v1::Payload;
 use futures::future::{self, BoxFuture};
@@ -14,11 +12,12 @@ const DEFAULT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_MAX_ENTRIES: usize = 10_000;
 
 /// Returned as errors from payload caches.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum PayloadCacheError {
     /// Any cache failure.
-    Other(anyhow::Error),
+    #[error(transparent)]
+    Other(#[from] anyhow::Error),
 }
 
 impl PayloadCacheError {
@@ -27,15 +26,6 @@ impl PayloadCacheError {
         match self {
             Self::Other(source) => source,
         }
-    }
-}
-
-impl<E> From<E> for PayloadCacheError
-where
-    E: Into<anyhow::Error>,
-{
-    fn from(source: E) -> Self {
-        Self::Other(source.into())
     }
 }
 
@@ -57,8 +47,7 @@ pub trait PayloadCache: Send + Sync {
     fn get<'a>(&'a self, key: &'a str)
     -> BoxFuture<'a, Result<Option<Payload>, PayloadCacheError>>;
 
-    /// Store `payload` under `key`, returning whether the cache accepted it. An implementation
-    /// that keeps the payload must copy it.
+    /// Store `payload` under `key`, returning whether the cache accepted it.
     fn set<'a>(
         &'a self,
         key: &'a str,
@@ -137,7 +126,7 @@ impl PayloadCache for InMemoryPayloadCache {
         let result = match encoded {
             Some(encoded) => Payload::decode(&*encoded)
                 .map(Some)
-                .map_err(PayloadCacheError::from),
+                .map_err(|error| PayloadCacheError::Other(error.into())),
             None => Ok(None),
         };
         Box::pin(future::ready(result))
