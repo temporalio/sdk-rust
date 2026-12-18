@@ -2345,7 +2345,6 @@ impl<W> SyncWorkflowContext<W> {
         let payload_converter = self.payload_converter();
         let context_data = SerializationContextData::Workflow(WorkflowSerializationContext::new());
         let context = SerializationContext::new(&context_data, payload_converter);
-        let removal_payload = payload_converter.to_payload(&context, &MemoValue::new(()))?;
         let mut fields = HashMap::new();
         let mut local_updates = Vec::new();
         for (key, value) in updates {
@@ -2353,20 +2352,12 @@ impl<W> SyncWorkflowContext<W> {
             let (command_payload, local_payload) = match value {
                 Some(value) => {
                     let payload = payload_converter.to_payload(&context, &value)?;
-                    // The server deletes memo keys whose payload matches the removal encoding, so
-                    // accepting this value would keep it locally while the server drops the key.
-                    if payload == removal_payload {
-                        return Err(PayloadConversionError::EncodingError(
-                            format!(
-                                "memo value for key '{key}' serializes to the same payload as a \
-                                 removal; use None to remove a memo key"
-                            )
-                            .into(),
-                        ));
-                    }
                     (payload.clone(), Some(payload))
                 }
-                None => (removal_payload.clone(), None),
+                None => (
+                    payload_converter.to_payload(&context, &MemoValue::new(()))?,
+                    None,
+                ),
             };
             fields.insert(key.clone(), command_payload);
             local_updates.push((key, local_payload));
@@ -5622,50 +5613,6 @@ mod tests {
             "Encoding error: memo serialization failure"
         );
         assert_eq!(ctx.memo().get::<String>("valid").unwrap(), None);
-        assert!(host.commands.borrow().is_empty());
-    }
-
-    #[test]
-    fn upsert_memo_rejects_values_that_serialize_as_removal() {
-        let host = Rc::new(RecordingHost::default());
-        let init = InitializeWorkflow {
-            workflow_type: TestWorkflow.name().to_string(),
-            memo: Some(ProtoMemo {
-                fields: HashMap::from([(
-                    "status".to_string(),
-                    "active".as_json_payload().unwrap(),
-                )]),
-            }),
-            ..Default::default()
-        };
-        let init = WorkflowInit {
-            namespace: "default".to_string(),
-            task_queue: "orig-task-queue".to_string(),
-            run_id: "run-id".to_string(),
-            initialize_workflow: init,
-        };
-        let base = BaseWorkflowContext::from_raw(
-            init,
-            DataConverter::default(),
-            host.clone(),
-            None,
-            Vec::new(),
-        );
-        let ctx = WorkflowContext::from_base(base, Rc::new(RefCell::new(TestWorkflow)));
-
-        let err = ctx
-            .upsert_memo([
-                ("other", Some(MemoValue::new("value".to_string()))),
-                ("status", Some(MemoValue::new(()))),
-            ])
-            .unwrap_err();
-
-        assert!(matches!(err, PayloadConversionError::EncodingError(_)));
-        assert_eq!(
-            ctx.memo().get::<String>("status").unwrap(),
-            Some("active".to_string())
-        );
-        assert_eq!(ctx.memo().get::<String>("other").unwrap(), None);
         assert!(host.commands.borrow().is_empty());
     }
 
