@@ -193,9 +193,10 @@ impl StreamRuntimes {
 /// [`AnyReason::StoreUnavailable`](temporalio_streams::AnyReason::StoreUnavailable) or doesn't
 /// respond within `try_deadline`, until the Store answers or Core refuses it at `outage_deadline`.
 /// As for a running Local Activity, the Workflow Task completes at its heartbeat while an append
-/// is unanswered, and the appends continue in the next one. The Workflow Task with the command
-/// that ends the Workflow fails at its heartbeat while its appends are unanswered, since its
-/// completion would send that command first.
+/// is unanswered, and the appends continue in the next one. The command that ends the Workflow
+/// waits for the appends before it until the heartbeat. The Workflow then ends, and the appends
+/// that the Store hasn't answered may be missing from their Streams, as a running Local Activity
+/// is given up there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, bon::Builder)]
 #[non_exhaustive]
 pub struct StreamSettings {

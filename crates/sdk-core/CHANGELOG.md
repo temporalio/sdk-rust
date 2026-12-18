@@ -48,7 +48,9 @@ relevant information.
   builder. As for a running Local Activity, a Workflow Task completes at its heartbeat while an
   append is unanswered, also in a Store outage. Core resends an append until the Store answers,
   and refuses it with `StoreUnavailable` only when a `FlushStream` waits for it and the outage has
-  lasted `outage_deadline`, 1 minute by default.
+  lasted `outage_deadline`, 1 minute by default. The command that ends the Workflow waits for the
+  appends before it until the heartbeat, and the Workflow then ends without the appends that have
+  no answer. Workflow code that needs them awaits a `FlushStream` before it ends.
 * [lang-internal] `StreamStore::consume_appends` lets a Store take the append queue of a Stream,
   to batch and retry the appends itself. By default a Store gives the queue back, and Core writes
   each append with `append_records`.

@@ -13,8 +13,10 @@
 //! Core pushes a flush after each append. Lang receives no job for that flush, and its answer
 //! raises the mark of the Stream. Like a running Local Activity, an unanswered flush is
 //! outstanding work, so a normal completion waits until the Store has answered every append, and
-//! the Workflow Task completes at its heartbeat with a forced new one. [`StreamSettings`] says how
-//! long an append is resent through an outage, and when Core refuses it.
+//! the Workflow Task completes at its heartbeat with a forced new one. The command that ends the
+//! Workflow waits for the appends before it only until the heartbeat, and the Workflow then ends
+//! without the ones that have no answer. [`StreamSettings`] says how long an append is resent
+//! through an outage, and when Core refuses it.
 //!
 //! # Marks
 //!
@@ -245,8 +247,8 @@ impl Flush {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Work {
     Running,
-    /// A command ended the Workflow. The appends before it still get their flushes, and no
-    /// result is delivered.
+    /// A command ended the Workflow. The appends before it get their flushes until the heartbeat
+    /// of the Workflow Task, and no result is delivered.
     Ended,
     /// The run stopped its Stream work. Nothing is pushed or delivered.
     Abandoned,
@@ -607,7 +609,8 @@ impl WorkflowStreamState {
     }
 
     /// Stops the deliveries when a command ends the Workflow. A `FlushStream` result that Workflow
-    /// code hasn't received is dropped, so the refusals that it covers fail the completion.
+    /// code hasn't received is dropped, so the refusals that it covers fail the completion, unless
+    /// they are for a Store outage.
     pub(crate) fn end_workflow(&mut self) {
         if self.work != Work::Running {
             return;
@@ -638,9 +641,9 @@ impl WorkflowStreamState {
 
     /// Whether a completion must force another Workflow Task for the run's Stream work. That holds
     /// while a flush is unanswered, Workflow code waits for a `FlushStream` result, or an append
-    /// isn't settled.
+    /// isn't settled, until a command ends the Workflow.
     pub(crate) fn needs_next_task(&self) -> bool {
-        self.work != Work::Abandoned
+        self.work == Work::Running
             && (!self.unanswered.is_empty()
                 || !self.flushes.is_empty()
                 || self
@@ -649,22 +652,41 @@ impl WorkflowStreamState {
                     .any(|progress| progress.issued > progress.mark()))
     }
 
-    /// Whether the command that ends the Workflow waits for the appends before it. No completion
-    /// can be reported then, since it would send that command.
+    /// Whether the command that ends the Workflow waits for the appends before it. A completion
+    /// would send that command first, so the run reports none until the heartbeat of the Workflow
+    /// Task, which drops those appends.
     pub(crate) fn last_command_waits(&self) -> bool {
         self.work == Work::Ended && !self.unanswered.is_empty()
     }
 
+    /// Drops the appends that the Store hasn't answered when the Workflow ends at the heartbeat of
+    /// its Workflow Task, as the run gives up a running Local Activity there. Returns the number
+    /// of those appends for each Stream.
+    pub(crate) fn drop_unanswered(&mut self) -> BTreeMap<StreamKey, usize> {
+        let mut dropped = BTreeMap::new();
+        for unanswered in mem::take(&mut self.unanswered).into_values() {
+            if unanswered.command.is_none() {
+                *dropped.entry(unanswered.stream).or_default() += 1;
+            }
+        }
+        self.items.clear();
+        dropped
+    }
+
     /// The failure of the Workflow Task for a refusal that no delivered `FlushStream` result
     /// reports and no waiting `FlushStream` covers, if there is one. A normal completion fails
-    /// with it.
+    /// with it. After the command that ends the Workflow, a refusal for a Store outage fails
+    /// nothing, as an append that the heartbeat drops doesn't.
     pub(crate) fn unreported_refusal(&self) -> Option<String> {
+        let outage = StreamErrorReason::StoreUnavailable.as_str_name();
+        let ended = self.work == Work::Ended;
         let mut refusals = self.streams.iter().flat_map(|(stream, progress)| {
             let refusals = progress.refusals.iter();
             refusals.map(move |(appended, failure)| (stream, *appended, failure))
         });
-        let ((store, id), _, failure) =
-            refusals.find(|(stream, appended, _)| !self.covered(stream, *appended))?;
+        let ((store, id), _, failure) = refusals.find(|(stream, appended, failure)| {
+            !self.covered(stream, *appended) && !(ended && failure.reason == outage)
+        })?;
         Some(format!(
             "StreamAppendRefused: The Store \"{store}\" refused an append to Stream \"{id}\", and \
              no FlushStream result reported it: {}: {}",
@@ -673,8 +695,12 @@ impl WorkflowStreamState {
     }
 
     /// The failure of a completion that would record a refusal for a Store outage, if the run
-    /// holds one that no waiting `FlushStream` covers.
+    /// holds one that no waiting `FlushStream` covers. The completion that ends the Workflow
+    /// records no refusal.
     pub(crate) fn unreceived_outage_refusal(&self) -> Option<String> {
+        if self.work != Work::Running {
+            return None;
+        }
         let outage = StreamErrorReason::StoreUnavailable.as_str_name();
         self.streams.iter().find_map(|(stream, progress)| {
             let mut refusals = progress.refusals.iter();
@@ -1278,5 +1304,40 @@ mod tests {
         state.answered(answer(flush_ids[2], outage()), 0).unwrap();
         let failure = state.unreceived_outage_refusal().unwrap();
         assert!(failure.starts_with("StreamStoreUnavailable:"), "{failure}");
+    }
+
+    // After the command that ends the Workflow, a refusal for a Store outage fails no completion,
+    // as an append that the heartbeat drops doesn't. Any other refusal that no `FlushStream`
+    // result reported still does.
+    #[test]
+    fn after_the_workflow_ends_only_a_refusal_that_is_not_an_outage_fails_a_completion() {
+        let refusals = [
+            (AnyError::store_unavailable("down"), false),
+            (AnyError::store_corrupt("broken"), true),
+        ];
+        for (refused, fails) in refusals {
+            let mut state = live_state(runtimes(Arc::new(MemoryStore::default())));
+            state.append(append(1), false).unwrap();
+            state.flush(flush(1), false).unwrap();
+            state.end_workflow();
+            let flush_ids: Vec<u64> = state
+                .take_items()
+                .into_iter()
+                .map(|item| match item {
+                    StreamItem::Append { flush_id, .. } | StreamItem::Flush { flush_id, .. } => {
+                        flush_id
+                    }
+                })
+                .collect();
+            for (flush_id, refusal) in flush_ids.into_iter().zip([Some(refused.into()), None]) {
+                let flushed = Flushed::new(None, refusal);
+                state
+                    .answered(StreamResolution { flush_id, flushed }, 0)
+                    .unwrap();
+            }
+            assert_eq!(state.unreceived_outage_refusal(), None);
+            let failure = state.unreported_refusal();
+            assert_eq!(failure.is_some(), fails, "{failure:?}");
+        }
     }
 }

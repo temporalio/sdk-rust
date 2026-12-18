@@ -1369,12 +1369,15 @@ async fn a_slow_store_makes_the_task_complete_at_its_heartbeat() {
     assert_eq!((flush.seq, flush.appended_through), (1, appends));
 }
 
-// A completion at the heartbeat would send the command that ends the Workflow before its appends
-// are written. So the heartbeat fails the task, and the retry writes the append again.
+// A Workflow that awaits no flush ends while the Store is down. Core waits for the append until
+// the heartbeat, then completes the Workflow Task with the command that ends the Workflow and
+// drops the append, so the Store has no Record of it once it is back.
 #[tokio::test]
-async fn the_last_command_fails_its_task_at_the_heartbeat_while_its_appends_wait() {
+async fn the_workflow_ends_at_the_heartbeat_without_the_appends_that_wait() {
     let (store, runtimes) = store(&["s"]).await;
-    store.hold();
+    // The first try fails, and the Store holds the next one with no answer.
+    store.fail(StreamError::store_unavailable("The Store is down"), 1);
+    store.hold_from(2);
     let runtimes = long_try_deadline(runtimes);
     let mut starter = CoreWfStarter::new("last_command_at_heartbeat");
     starter.workflow_options.task_timeout = Some(HEARTBEAT_TASK_TIMEOUT);
@@ -1387,26 +1390,16 @@ async fn the_last_command_fails_its_task_at_the_heartbeat_while_its_appends_wait
             other => panic!("unexpected job {other:?}"),
         }
     };
-    let evicted = async |core: &Worker| {
+    let run = async {
+        let init = core.poll_workflow_activation().await.unwrap();
+        let completion = WorkflowActivationCompletion::from_cmds(run_id.clone(), workflow(&init));
+        core.complete_workflow_activation(completion).await.unwrap();
+        // Core evicts the run once it has reported the completion.
         let evicted = core.poll_workflow_activation().await.unwrap();
         let eviction = matches!(evicted.jobs[0].variant, Some(Job::RemoveFromCache(_)));
         assert!(eviction, "{evicted:?}");
         let completion = WorkflowActivationCompletion::empty(evicted.run_id);
         core.complete_workflow_activation(completion).await.unwrap();
-    };
-    let run = async {
-        for attempt in 1..=2 {
-            let init = core.poll_workflow_activation().await.unwrap();
-            let completion =
-                WorkflowActivationCompletion::from_cmds(run_id.clone(), workflow(&init));
-            core.complete_workflow_activation(completion).await.unwrap();
-            // Core evicts the run after the heartbeat fails the first attempt, and after the
-            // retry ends the Workflow.
-            evicted(&core).await;
-            if attempt == 1 {
-                store.release();
-            }
-        }
         let history = starter.get_history().await;
         let (replayed, evicted) = replay_with_no_store(&history, &workflow).await;
         (history, replayed, evicted)
@@ -1415,7 +1408,6 @@ async fn the_last_command_fails_its_task_at_the_heartbeat_while_its_appends_wait
         .await
         .unwrap();
 
-    assert_eq!(bodies(&store, "s"), [1]);
     let types: Vec<_> = history
         .events
         .iter()
@@ -1425,26 +1417,15 @@ async fn the_last_command_fails_its_task_at_the_heartbeat_while_its_appends_wait
         EventType::WorkflowExecutionStarted,
         EventType::WorkflowTaskScheduled,
         EventType::WorkflowTaskStarted,
-        EventType::WorkflowTaskFailed,
-        EventType::WorkflowTaskScheduled,
-        EventType::WorkflowTaskStarted,
         EventType::WorkflowTaskCompleted,
         EventType::WorkflowExecutionCompleted,
     ];
     assert_eq!(types, expected);
-    let Some(Attributes::WorkflowTaskFailedEventAttributes(failed)) = &history.events[3].attributes
-    else {
-        panic!("{history:?}");
-    };
-    let message = "StreamStoreUnavailable: The Store didn't answer the appends before the command \
-                   that ends the Workflow by the Workflow Task heartbeat";
-    assert_eq!(failed.failure.as_ref().unwrap().message, message);
-    // The first attempt's request ended with its consumer, and the retry sent its own.
-    let requests = store.requests();
-    let [(_, first), (_, retry)] = &requests[..] else {
-        panic!("{requests:?}");
-    };
-    assert_ne!(first, retry);
+    // The held try ended with the consumer, and nothing writes the append once the Store is back.
+    store.wait_until(|store| store.pending_calls() == 0).await;
+    store.release();
+    assert_eq!(store.records("s"), []);
+    assert_eq!(store.requests().len(), 2);
     let replayed: Vec<_> = replayed.iter().map(summary).collect();
     assert_eq!(replayed, [["init"]]);
     assert_eq!(evicted, EvictionReason::LangRequested);
@@ -1543,8 +1524,9 @@ async fn stores_keep_their_own_queues_and_request_limits() {
     assert_eq!(count_of(&history, EventType::WorkflowTaskFailed), 0);
 }
 
-// The server sees the completion that ends the Workflow only once the Store has every Record of
-// the task. A flush result that Workflow code hasn't received is dropped, with no job or marker.
+// Before the heartbeat, the server sees the completion that ends the Workflow only once the Store
+// has every Record of the task. A flush result that Workflow code hasn't received is dropped,
+// with no job or marker.
 #[tokio::test]
 async fn the_last_command_waits_for_the_appends_before_it() {
     let (store, runtimes) = store(&["a", "before", "after"]).await;

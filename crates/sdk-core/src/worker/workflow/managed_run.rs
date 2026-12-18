@@ -413,7 +413,7 @@ impl ManagedRun {
             }))
         } else {
             // The answers to queries complete the Workflow Task, which would send the command that
-            // ends the Workflow before its appends are answered.
+            // ends the Workflow before its appends are answered or dropped at the heartbeat.
             if !self.am_broken && !self.wfm.machines.streams().last_command_waits() {
                 let has_pending_queries = self
                     .wft
@@ -867,6 +867,18 @@ impl ManagedRun {
             let mut new_local_acts = self.wfm.drain_queued_local_activities();
             self.stamp_dispatching_task(&mut new_local_acts);
             self.sink_la_requests(new_local_acts)?;
+            // At the heartbeat the Workflow ends without the appends that the Store hasn't
+            // answered, as it ends without a running Local Activity.
+            if heartbeat_timeout_pending && self.wfm.machines.streams().last_command_waits() {
+                let dropped = self.wfm.machines.streams_mut().drop_unanswered();
+                self.run_streams.close();
+                warn!(
+                    run_id=%self.run_id(),
+                    unanswered_appends=?dropped,
+                    "The Workflow ended at the Workflow Task heartbeat with Stream appends that \
+                     the Store hasn't answered; those appends may be missing from their Streams"
+                );
+            }
             // The checks come before the dispatch, so a completion that fails pushes nothing. Its
             // new Local Activities may run again on the retry.
             let outstanding = self.wfm.machines.outstanding_local_work() > 0;
@@ -878,19 +890,12 @@ impl ManagedRun {
             {
                 return Err(WFMachinesError::Stream(refusal));
             }
-            // A consumer that ended never answers, and a completion at the heartbeat would send the
-            // last command before its appends.
-            if heartbeat_timeout_pending && streams.outstanding() > 0 {
-                if let Some(ended) = self.run_streams.ended_consumer() {
-                    return Err(WFMachinesError::Stream(ended));
-                }
-                if streams.last_command_waits() {
-                    return Err(WFMachinesError::Stream(
-                        "StreamStoreUnavailable: The Store didn't answer the appends before the \
-                         command that ends the Workflow by the Workflow Task heartbeat"
-                            .to_string(),
-                    ));
-                }
+            // A consumer that ended never answers.
+            if heartbeat_timeout_pending
+                && streams.outstanding() > 0
+                && let Some(ended) = self.run_streams.ended_consumer()
+            {
+                return Err(WFMachinesError::Stream(ended));
             }
             // Workflow code must learn of a refusal. A completion at the heartbeat keeps it for a
             // later `FlushStream`, and a normal completion fails for it.
@@ -926,10 +931,12 @@ impl ManagedRun {
                 if let Some(waiting) = self.waiting_on_la.take() {
                     waiting.hb_timeout_handle.abort();
                 }
+                // No Workflow Task follows the one that ends the Workflow.
+                let forced = completing_heartbeat_autocomplete && !self.workflow_is_finished();
                 Ok(Some(self.prepare_complete_resp(
                     completion.resp_chan,
                     data,
-                    completing_heartbeat_autocomplete,
+                    forced,
                 )))
             }
             Ok(Some((start_t, wft_timeout))) => {
@@ -1336,7 +1343,8 @@ impl ManagedRun {
         let workflow_id = self.wfm.machines.workflow_id.clone();
         let broken_eviction = data.activation_was_eviction && self.am_broken;
         // A completion would send the command that ends the Workflow before its appends are
-        // answered, so the server times the Workflow Task out instead.
+        // answered. Core waits for them until the heartbeat, so an eviction reports nothing, and
+        // the server times the Workflow Task out instead.
         let last_command_waits = self.wfm.machines.streams().last_command_waits();
         // A marker would keep an outage refusal in History, so the server times the Workflow Task
         // out instead, and the retry sends the append again.
