@@ -780,13 +780,16 @@ impl WorkflowMachines {
             .gather_for_wft_complete()
     }
 
-    /// Returns whether this run has Workflow Task chunking off. In the first Workflow Task of a new
-    /// run, turns it off when this SDK and the server allow it.
+    /// Returns whether this run has Workflow Task chunking off. Reads the mode that splits History
+    /// into Workflow Tasks, so a Stream refusal and the replay of a run can't disagree. In the first
+    /// Workflow Task of a new run, turns chunking off when this SDK and the server allow it.
     fn chunking_off(&self) -> bool {
         let first_task = cfg!(feature = "disable_workflow_task_chunking")
             && !self.replaying
             && self.last_history_from_server.previous_wft_started_id == 0;
-        self.try_use_flag(CoreInternalFlags::DisableWorkflowTaskChunking, first_task)
+        self.last_history_from_server.chunking_disabled
+            || (first_task
+                && self.try_use_flag(CoreInternalFlags::DisableWorkflowTaskChunking, true))
     }
 
     pub(crate) fn add_lang_used_flags(&self, flags: Vec<u32>) {

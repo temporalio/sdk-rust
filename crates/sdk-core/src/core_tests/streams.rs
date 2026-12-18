@@ -765,6 +765,34 @@ async fn a_stream_command_fails_its_task_in_a_run_with_chunking_on(#[case] comma
     assert_eq!(store.requests(), []);
 }
 
+// The first completion of this run left chunking on, and only the second one has the flag that
+// turns it off. The run keeps the mode of its first completion, as History splitting does, so the
+// Stream command in the next Workflow Task fails it.
+#[tokio::test]
+async fn a_stream_command_fails_its_task_when_only_a_later_completion_turns_chunking_off() {
+    let store = store(&["s"]).await;
+    let mut t = history(Duration::from_secs(60));
+    t.add_workflow_task_completed();
+    t.add_workflow_task_scheduled_and_started();
+    t.add_workflow_task_completed();
+    t.set_flags_last_wft(&[CoreInternalFlags::DisableWorkflowTaskChunking], &[]);
+    t.add_we_signaled("go", vec![]);
+    t.add_workflow_task_scheduled_and_started();
+    let mut opts = StartOpts::new(&store);
+    opts.fails = 1;
+    let run = start(t, opts);
+    run.drive(|activation| match &activation.jobs[0].variant {
+        Some(Job::SignalWorkflow(_)) => vec![append(1, "s"), complete()],
+        _ => vec![],
+    })
+    .await;
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    let failed = run.failed.lock().clone();
+    let cause = WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure;
+    assert_eq!(failed, [(cause, CHUNKING_ON.to_string())]);
+    assert_eq!(store.requests(), []);
+}
+
 // A server with no SDK metadata can't record that a new run turns chunking off, so the run keeps
 // it on from its first Workflow Task.
 #[tokio::test]
