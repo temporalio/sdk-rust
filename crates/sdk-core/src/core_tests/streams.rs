@@ -86,8 +86,8 @@ const STORE: &str = "mem";
 /// The failure of a Stream command in a run with Workflow Task chunking on.
 const CHUNKING_ON: &str = "Streams need a Workflow run with Workflow Task chunking off, and this \
                            run has it on. A run keeps the mode of its first completed Workflow \
-                           Task. A run has chunking off when it starts on an SDK that turns it \
-                           off and a server that supports SDK metadata.";
+                           Task. It has chunking off when an SDK that turns chunking off \
+                           completes that Workflow Task on a server that supports SDK metadata.";
 
 async fn store(ids: &[&str]) -> Arc<MemoryStore> {
     let store = Arc::new(MemoryStore::default());

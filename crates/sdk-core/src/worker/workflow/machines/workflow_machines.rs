@@ -1712,9 +1712,9 @@ impl WorkflowMachines {
             if stream_command && !self.chunking_off() {
                 return Err(WFMachinesError::Stream(
                     "Streams need a Workflow run with Workflow Task chunking off, and this run has \
-                     it on. A run keeps the mode of its first completed Workflow Task. A run has \
-                     chunking off when it starts on an SDK that turns it off and a server that \
-                     supports SDK metadata."
+                     it on. A run keeps the mode of its first completed Workflow Task. It has \
+                     chunking off when an SDK that turns chunking off completes that Workflow Task \
+                     on a server that supports SDK metadata."
                         .to_string(),
                 ));
             }

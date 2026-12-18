@@ -434,6 +434,10 @@ message RequestCancelNexusOperation {
 //
 // * Store: A `stream` with an empty Store name uses the Stream runtime the Worker registered under
 //   the empty name. If there is none, the Workflow Task fails.
+// * Chunking: In a run with Workflow Task chunking on, the command fails the Workflow Task, also
+//   in replay. A run keeps the mode of its first completed Workflow Task. It has chunking off when
+//   a Core built with the `disable_workflow_task_chunking` feature completes that Workflow Task on
+//   a server that supports SDK metadata.
 // * Workflow Task: Core reports a normal completion only once the Store has answered every
 //   append. At the Workflow Task heartbeat, as for a running Local Activity, Core completes the
 //   Workflow Task with a forced new one, which waits for the appends that are still unanswered,
@@ -480,6 +484,8 @@ message AppendToStream {
 // `core_stream_flush` marker records it, so replay delivers it with no Store call. After a
 // completion at the Workflow Task heartbeat, the result comes in a later Workflow Task.
 //
+// * Chunking: In a run with Workflow Task chunking on, the command fails the Workflow Task, as
+//   `AppendToStream` does.
 // * Result: It fails with the first refusal among the appends to the Stream between the previous
 //   `FlushStream` of that Stream and this one. Otherwise it succeeds, also when it covers no
 //   append, with the last offset that the Store returned for an append of the run to the Stream,
