@@ -2383,6 +2383,61 @@ async fn a_task_that_completes_at_its_heartbeat_replays_its_appends_once() {
     );
 }
 
+// Workflow Task 1 completes at its heartbeat with no command, and the Local Activity completes in
+// Workflow Task 2. The Store answers the flush only after the cancelled Activity resolved, so the
+// two results arrive in separate activations. A replay gives the activations of the first run.
+#[tokio::test]
+async fn a_replay_keeps_the_activation_of_a_flush_after_a_task_with_no_command() {
+    let store = store(&["s"]).await;
+    store.hold_stream("s");
+    let mut opts = StartOpts::new(&store);
+    let heartbeat = Arc::new(Notify::new());
+    let reported = heartbeat.clone();
+    opts.eager = Some(Box::new(move |completion, t| {
+        let forced = completion.force_create_new_workflow_task;
+        forced.then(|| {
+            reported.notify_one();
+            next_task(t)
+        })
+    }));
+    let run = start(history(Duration::from_millis(200)), opts);
+    let workflow = |activation: &WorkflowActivation| match &activation.jobs[0].variant {
+        _ if flushes(activation, 1) => vec![complete()],
+        Some(Job::InitializeWorkflow(_)) => vec![local_activity(1)],
+        Some(Job::ResolveActivity(result)) if result.is_local => {
+            let [activity, cancel] = cancelled(1);
+            vec![append(1, "s"), flush(1, "s"), activity, cancel]
+        }
+        Some(Job::ResolveActivity(_)) => {
+            store.release_stream("s");
+            vec![]
+        }
+        _ => vec![],
+    };
+    // The Local Activity completes in Workflow Task 2.
+    let complete_local_activity = async {
+        heartbeat.notified().await;
+        complete_local_activities(&run.worker, &mut StdRng::seed_from_u64(0)).await
+    };
+    let first = tokio::select! {
+        jobs = run.drive(&workflow) => jobs,
+        () = complete_local_activity => unreachable!(),
+    };
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    assert_eq!(command_types(&run.sent()[0]), []);
+    assert_eq!(
+        with_events(&first),
+        [
+            vec!["InitializeWorkflow"],
+            vec!["local 1"],
+            vec!["activity 1 cancelled"],
+            vec!["flush 1"],
+        ]
+    );
+    let replayed = run.replay(&workflow).await;
+    assert_eq!(with_events(&replayed), with_events(&first));
+}
+
 // The first Worker leaves after Workflow Task 1 completes with no command, and a new Worker takes
 // Workflow Task 2. With chunking off, the new Worker replays Workflow Task 1 on its own and starts
 // the Local Activity only once Workflow Task 2 is live, so its result comes after the activations
