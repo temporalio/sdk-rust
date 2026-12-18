@@ -350,7 +350,7 @@ impl StreamStore for MemoryStore {
 /// A Store that takes its append queues, for tests of a Store that consumes its own queues. It
 /// writes the appends of one Producer that are ready together in one request to a [`MemoryStore`],
 /// which keeps the Records and can hold or fail the requests. It doesn't retry an outage, and
-/// refuses the rest of the queue after one, as the consumer contract asks.
+/// refuses the rest of the queue after one, as the consumer contract allows.
 pub struct BatchingStore {
     pub inner: Arc<MemoryStore>,
     /// The most items that the Store reads from a queue at once.

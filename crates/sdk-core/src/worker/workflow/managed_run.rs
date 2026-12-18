@@ -240,6 +240,7 @@ impl ManagedRun {
             });
         }
         let was_legacy_query = legacy_query_from_poll.is_some();
+        let legacy_query_task = was_legacy_query && work.update.wft_started_id == 0;
         if let Some(lq) = legacy_query_from_poll {
             pending_queries.push(lq);
         }
@@ -286,6 +287,12 @@ impl ManagedRun {
             }
             r
         };
+        // Core evicts a run whose completion it couldn't report, so the server recorded the last
+        // completion of a run that receives a new Workflow Task. A legacy query has a task of its
+        // own, which follows no completion.
+        if !legacy_query_task {
+            self.run_streams.task_started();
+        }
         self.dispatch_store_requests();
 
         if activation.jobs.is_empty() {
@@ -1396,9 +1403,8 @@ impl ManagedRun {
                     .is_some_and(|t| t.info.previous_started_event_id == 0)
                 && preview.only_rejects_updates();
             let committed = preview.commit();
-            // An unanswered flush keeps its queue open after a completion. Each other queue ends,
-            // so the next append to its Stream reaches the Store also after an outage refusal.
-            self.run_streams.close_answered(self.wfm.machines.streams());
+            self.run_streams
+                .completion_committed(self.wfm.machines.streams());
             self.wfm.hold_local_resolutions_until_next_wft();
             let mut commands = committed.commands;
             // The server already has the replayed task that lang's queued commands came from,

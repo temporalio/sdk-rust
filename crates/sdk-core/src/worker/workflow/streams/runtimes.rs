@@ -191,11 +191,11 @@ impl StreamRuntimes {
 ///
 /// An append is retried when the Store returns
 /// [`AnyReason::StoreUnavailable`](temporalio_streams::AnyReason::StoreUnavailable) or doesn't
-/// respond within `try_deadline`, for at most `outage_deadline`. As for a running Local Activity,
-/// the Workflow Task completes at its heartbeat while an append is unanswered, and the appends
-/// continue in the next one. The Workflow Task with the command that ends the Workflow fails at
-/// its heartbeat while its appends are unanswered, since its completion would send that command
-/// first.
+/// respond within `try_deadline`, until the Store answers or Core refuses it at `outage_deadline`.
+/// As for a running Local Activity, the Workflow Task completes at its heartbeat while an append
+/// is unanswered, and the appends continue in the next one. The Workflow Task with the command
+/// that ends the Workflow fails at its heartbeat while its appends are unanswered, since its
+/// completion would send that command first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, bon::Builder)]
 #[non_exhaustive]
 pub struct StreamSettings {
@@ -210,12 +210,13 @@ pub struct StreamSettings {
     /// How long each try waits for the Store, 5 s by default. Must be nonzero.
     #[builder(default = Duration::from_secs(5))]
     pub try_deadline: Duration,
-    /// How long an append is resent through an outage, 1 minute by default. The outage starts when
-    /// the first failed try of the append ends. The first failed try after this long refuses the
-    /// append with `StoreUnavailable`, and the consumer then refuses the rest of the queue at once.
-    /// The queue lasts until a completion leaves none of its flushes unanswered, so Workflow code
-    /// that appends to the Stream again before that receives the same refusal. Zero refuses an
-    /// append at its first failed try.
+    /// How long an append is resent through an outage before Core may refuse it, 1 minute by
+    /// default. The outage starts when the first failed try of the append ends. A failed try after
+    /// this long refuses the append with `StoreUnavailable` if a `FlushStream` of its Stream waits
+    /// for an answer, since that `FlushStream` reports the refusal to Workflow code. With none
+    /// waiting, the append is resent until the Store answers. The later appends up to that
+    /// `FlushStream` receive the same refusal, and the appends after it wait until History has the
+    /// refusal. Zero refuses an append at its first failed try while a `FlushStream` waits.
     #[builder(default = Duration::from_secs(60))]
     pub outage_deadline: Duration,
     /// The most requests that the Worker has in flight to one Store at once, 100 by default. A try

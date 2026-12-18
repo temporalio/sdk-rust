@@ -1130,6 +1130,8 @@ async fn a_stream_command_that_is_not_valid_fails_its_workflow_task(
 
 // A Worker with no Local Activity manager runs the Workflow Task heartbeat timer itself. A Store
 // outage still completes the Workflow Task at its heartbeat, and the flush returns the refusal.
+// Workflow code catches it and appends again, and that append is written once a Workflow Task
+// after the refusal has started.
 #[tokio::test]
 async fn a_store_outage_completes_the_task_at_its_heartbeat_with_no_local_activity_manager() {
     let (store, runtimes) = store(&["s"]).await;
@@ -1161,7 +1163,7 @@ async fn a_store_outage_completes_the_task_at_its_heartbeat_with_no_local_activi
                     vec![append(1, "s", STORE), flush(1, "s", STORE)]
                 }
                 Some(Job::RemoveFromCache(_)) => vec![],
-                Some(Job::ResolveStreamFlush(result)) => {
+                Some(Job::ResolveStreamFlush(result)) if result.seq == 1 => {
                     let Some(resolve_stream_flush::Status::Failed(failure)) = &result.status else {
                         panic!("{result:?}");
                     };
@@ -1173,6 +1175,11 @@ async fn a_store_outage_completes_the_task_at_its_heartbeat_with_no_local_activi
                     // An outage can end, so its refusal is retryable.
                     assert!(!info.non_retryable);
                     tries = Some(store.requests().len());
+                    vec![append(2, "s", STORE), flush(2, "s", STORE)]
+                }
+                Some(Job::ResolveStreamFlush(result)) => {
+                    let offset = store.records("s")[0].offset.clone();
+                    assert_eq!(*result, flushed(2, offset));
                     vec![complete()]
                 }
                 other => panic!("unexpected job {other:?}"),
@@ -1203,18 +1210,102 @@ async fn a_store_outage_completes_the_task_at_its_heartbeat_with_no_local_activi
     .unwrap();
 
     let requests = store.requests();
-    // Each try resends the same request.
-    assert_eq!(requests.len(), tries);
-    assert!(tries > 1 && requests.iter().all(|request| *request == requests[0]));
-    assert_eq!(store.records("s"), []);
-    // Workflow Task 1 completed at its heartbeat, and Workflow Task 2 ends the Workflow.
+    // Each try of append 1 resends the same request, and append 2 is written at its first try.
+    assert_eq!(requests.len(), tries + 1);
+    let refused = &requests[..tries];
+    assert!(tries > 1 && refused.iter().all(|request| *request == requests[0]));
+    assert_eq!(bodies(&store, "s"), [2]);
+    // Workflow Tasks 1 and 2 completed at their heartbeat, and Workflow Task 3 ends the Workflow.
     let history = starter.get_history().await;
     assert_eq!(count_of(&history, EventType::WorkflowTaskFailed), 0);
-    assert_eq!(count_of(&history, EventType::WorkflowTaskCompleted), 2);
+    assert_eq!(count_of(&history, EventType::WorkflowTaskCompleted), 3);
     assert_eq!(
         markers_by_task(&history)[0],
         [core_flush_marker("s", 0, &[])]
     );
+}
+
+// While no `FlushStream` waits, Core resends an append through a Store outage that lasts longer
+// than `outage_deadline`. The Workflow Task completes at its heartbeat, and the append is written
+// once the Store is back.
+#[tokio::test]
+async fn an_append_that_no_flush_stream_waits_for_outlasts_a_store_outage() {
+    let (store, runtimes) = store(&["s"]).await;
+    let down = || StreamError::store_unavailable("The Store is down");
+    store.fail(down(), usize::MAX);
+    let settings = StreamSettings::builder()
+        .retry_initial_interval(Duration::from_millis(50))
+        .retry_max_interval(Duration::from_millis(50))
+        .outage_deadline(Duration::from_millis(10))
+        .build();
+    let runtimes = runtimes.with_settings(settings).unwrap();
+    let mut starter = CoreWfStarter::new("store_outage_with_no_flush");
+    starter.workflow_options.task_timeout = Some(HEARTBEAT_TASK_TIMEOUT);
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    starter.set_core_task_types(WorkerTaskTypes::workflow_only());
+    let core = starter.get_core_worker().await;
+    let client = starter.get_core_client().await;
+    let run_id = starter.start_wf().await;
+    let workflow_id = starter.get_wf_id().to_string();
+    let drive = async {
+        loop {
+            let activation = core.poll_workflow_activation().await.unwrap();
+            let commands = match &activation.jobs[0].variant {
+                Some(Job::InitializeWorkflow(_)) => vec![append(1, "s", STORE)],
+                Some(Job::SignalWorkflow(_)) => vec![complete()],
+                Some(Job::RemoveFromCache(_)) => vec![],
+                other => panic!("unexpected job {other:?}"),
+            };
+            let done = commands.contains(&complete());
+            let completion = WorkflowActivationCompletion::from_cmds(run_id.clone(), commands);
+            core.complete_workflow_activation(completion).await.unwrap();
+            if done {
+                break;
+            }
+        }
+    };
+    let outage = async {
+        wait_for_events(&client, &workflow_id, EventType::WorkflowTaskCompleted, 1).await;
+        store.fail(down(), 0);
+        wait_for_events(&client, &workflow_id, EventType::WorkflowTaskCompleted, 2).await;
+        let handle = client.get_workflow_handle::<UntypedWorkflow>(&workflow_id);
+        let options = WorkflowSignalOptions::default();
+        handle
+            .signal(UntypedSignal::new("go"), RawValue::empty(), options)
+            .await
+            .unwrap();
+        std::future::pending::<()>().await
+    };
+    tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::select! {
+            () = drive => {}
+            () = outage => unreachable!(),
+        }
+        wait_for_events(
+            &client,
+            &workflow_id,
+            EventType::WorkflowExecutionCompleted,
+            1,
+        )
+        .await;
+    })
+    .await
+    .unwrap();
+
+    let requests = store.requests();
+    // Each try resends the same request.
+    assert!(requests.len() > 1 && requests.iter().all(|request| *request == requests[0]));
+    assert_eq!(bodies(&store, "s"), [1]);
+    // Workflow Task 1 completed at its heartbeat, and Workflow Task 2 recorded the append.
+    let history = starter.get_history().await;
+    assert_eq!(count_of(&history, EventType::WorkflowTaskFailed), 0);
+    let offset = store.records("s")[0].offset.clone();
+    let expected = vec![
+        vec![core_flush_marker("s", 0, &[])],
+        vec![core_flush_marker("s", 1, &offset)],
+        vec![],
+    ];
+    assert_eq!(markers_by_task(&history), expected);
 }
 
 // A slow Store makes the Workflow Task complete at its heartbeat, as a running Local Activity

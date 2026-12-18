@@ -980,7 +980,8 @@ async fn a_completion_that_fails_at_the_heartbeat_pushes_nothing() {
 }
 
 // A Store outage completes Workflow Task 1 at its heartbeat, as a running Local Activity does.
-// Past `outage_deadline` Core refuses append 1, and a normal completion then ends the queue.
+// Past `outage_deadline` Core refuses append 1 for the `FlushStream` that waits behind it, and a
+// normal completion then ends the queue.
 #[tokio::test]
 async fn a_store_outage_keeps_the_workflow_going_until_the_append_is_refused() {
     let store = store(&["s"]).await;
@@ -1076,8 +1077,9 @@ enum CompletedBy {
     Heartbeat,
 }
 
-// A completion that recorded an outage refusal would make every retry fail with it. So a query
-// answer or the heartbeat fails the Workflow Task, and an eviction reports no completion.
+// A completion that recorded an outage refusal that no `FlushStream` covers would make every
+// retry fail with it. So a query answer or the heartbeat fails the Workflow Task, and an eviction
+// reports no completion.
 #[rstest::rstest]
 #[case::at_a_query_with_nothing_outstanding(CompletedBy::QueryWithNothingOutstanding)]
 #[case::at_an_eviction(CompletedBy::Eviction)]

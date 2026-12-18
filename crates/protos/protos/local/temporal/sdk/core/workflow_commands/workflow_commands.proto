@@ -441,13 +441,13 @@ message RequestCancelNexusOperation {
 // * Workflow Task: Core reports a normal completion only once the Store has answered every
 //   append. At the Workflow Task heartbeat, as for a running Local Activity, Core completes the
 //   Workflow Task with a forced new one, which waits for the appends that are still unanswered,
-//   also through a Store outage. Core's consumer refuses an append that is still in an outage
-//   after the outage deadline of the Worker's Stream settings, and the later appends to its Stream
-//   with the same refusal, until a Workflow Task completes with every append to that Stream
-//   answered. History never records such a refusal. The Workflow Task fails instead in three
-//   cases, and the server retries it.
+//   also through a Store outage. Core's consumer resends an append through an outage until the
+//   Store answers. It refuses the append only once the outage has lasted the outage deadline of
+//   the Worker's Stream settings and a `FlushStream` of its Stream waits for an answer. The later
+//   appends up to that `FlushStream` receive the same refusal, and the appends after it wait until
+//   History has the refusal. The Workflow Task fails in three cases, and the server retries it.
 //   * At the heartbeat or at a query answer, the completion would record the refusal of an
-//     append for an outage.
+//     append for an outage, and no `FlushStream` that waits for its result covers that append.
 //   * At the heartbeat, the command that ends the Workflow still waits for an append.
 //   * At a normal completion, the Store refused an append, and no `FlushStream` result has
 //     reported the refusal.

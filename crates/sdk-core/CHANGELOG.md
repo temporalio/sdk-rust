@@ -46,9 +46,9 @@ relevant information.
   its own, and `StreamRuntimes::with_store_settings` sets them for one Store. Each Store has its
   own request limit, `max_concurrent_requests`, 100 by default. Build `StreamSettings` with its
   builder. As for a running Local Activity, a Workflow Task completes at its heartbeat while an
-  append is unanswered, also in a Store outage. Core refuses an append with `StoreUnavailable`
-  after `outage_deadline`, 1 minute by default, and the later appends of its queue with it. A
-  completion that would record such a refusal fails while Workflow code hasn't received it.
+  append is unanswered, also in a Store outage. Core resends an append until the Store answers,
+  and refuses it with `StoreUnavailable` only when a `FlushStream` waits for it and the outage has
+  lasted `outage_deadline`, 1 minute by default.
 * [lang-internal] `StreamStore::consume_appends` lets a Store take the append queue of a Stream,
   to batch and retry the appends itself. By default a Store gives the queue back, and Core writes
   each append with `append_records`.

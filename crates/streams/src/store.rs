@@ -39,8 +39,9 @@ use futures_util::future::BoxFuture;
 ///
 /// Return [`AnyReason::StoreUnavailable`](crate::AnyReason::StoreUnavailable) for an outage that
 /// a later try may resolve. For a Store that declines [`Self::consume_appends`], Core resends the
-/// appends of Workflow code through an outage up to a deadline, and then refuses the append. A
-/// read outage at the read limit or final check fails the Workflow Task.
+/// appends of Workflow code through an outage, and refuses an append only once the outage has
+/// lasted a deadline and a `FlushStream` of Workflow code waits for it. A read outage at the read
+/// limit or final check fails the Workflow Task.
 ///
 /// # Runtime checks
 ///

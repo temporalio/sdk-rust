@@ -1,9 +1,10 @@
 //! Opens the append queues of a Worker's runs, and runs the consumer of each queue in its own
 //! tokio task. A Store that gives the queue back has Core's consumer write it.
 //!
-//! Core's consumer writes one append at a time, and resends an append through a Store outage up to
-//! a deadline. Then it refuses that append and every later one of the queue. [`StreamSettings`]
-//! has the retry and outage rules, and the limit of requests in flight to each Store.
+//! Core's consumer writes one append at a time, and resends an append through a Store outage until
+//! the Store answers. It refuses the append only when a `FlushStream` waits behind it, since only
+//! that flush reports the refusal to Workflow code. [`StreamSettings`] has the retry and outage
+//! rules, and the limit of requests in flight to each Store.
 //!
 //! # Order of answers
 //!
@@ -27,7 +28,7 @@ use temporalio_streams::{
 };
 use tokio::{
     runtime::Handle,
-    sync::{Semaphore, mpsc, mpsc::UnboundedSender},
+    sync::{Semaphore, mpsc, mpsc::UnboundedSender, watch},
     task::AbortHandle,
     time::Instant,
 };
@@ -90,6 +91,7 @@ impl StreamManager {
         let slots = self.slots[store].clone();
         let (appender, queue) = runtime.open_appender();
         let (pending, mut flushes) = mpsc::unbounded_channel::<Pending>();
+        let (positions, run) = watch::channel(FlushPositions::default());
         let local_tx = self.local_tx.clone();
         let run_id = run_id.to_string();
         let task = self.handle.spawn(async move {
@@ -97,7 +99,7 @@ impl StreamManager {
                 match runtime.consume_appends(queue) {
                     AppendConsumer::Taken(consumer) => consumer.await,
                     AppendConsumer::Declined(queue) => {
-                        write_appends(queue, &runtime, settings, &slots).await
+                        write_appends(queue, &runtime, settings, &slots, run).await
                     }
                 }
             };
@@ -129,6 +131,9 @@ impl StreamManager {
         RunAppender {
             appender,
             pending,
+            positions,
+            pushed: 0,
+            committed: 0,
             task: task.abort_handle(),
         }
     }
@@ -137,27 +142,68 @@ impl StreamManager {
 /// A pushed flush with its id, and the refusal of the check of the append before it, if any.
 type Pending = (u64, PendingFlush, Option<AppendError>);
 
+/// Positions among the flushes of one queue, counted from 1, that the run shares with Core's
+/// consumer of the queue.
+#[derive(Clone, Copy, Debug, Default)]
+struct FlushPositions {
+    /// The last flush of a `FlushStream`.
+    last_flush_stream: u64,
+    /// The last flush whose answer History has. The run took that answer before a completion, and
+    /// a Workflow Task started after that completion.
+    recorded: u64,
+}
+
 /// The caller's end of one append queue of a run, and the tokio task that consumes the queue and
 /// forwards its answers. Dropping it ends the queue and stops the tokio task.
 pub(super) struct RunAppender {
     appender: StreamAppender,
     pending: mpsc::UnboundedSender<Pending>,
+    positions: watch::Sender<FlushPositions>,
+    /// The number of flushes pushed.
+    pushed: u64,
+    /// The number of flushes whose answer the run took before the last committed completion.
+    committed: u64,
     task: AbortHandle,
 }
 
 impl RunAppender {
+    /// Pushes an append and the flush that Core pushes after it. That flush's answer reports the
+    /// refusal of the check before the push, if the append fails it.
     pub(super) fn append(
-        &self,
+        &mut self,
         request: AppendRecordsRequest,
         request_id: String,
-    ) -> Result<(), AppendError> {
-        self.appender.append(request, request_id)
+        flush_id: u64,
+    ) {
+        let refused = self.appender.append(request, request_id).err();
+        self.push_flush(flush_id, refused);
     }
 
-    /// Pushes flush `flush_id`. Its answer reports `refused` unless the Store refused an append
-    /// first.
-    pub(super) fn flush(&self, flush_id: u64, refused: Option<AppendError>) {
+    /// Pushes the flush of a `FlushStream`. While it waits, Core's consumer may refuse an append
+    /// before it for an outage.
+    pub(super) fn flush(&mut self, flush_id: u64) {
+        self.push_flush(flush_id, None);
+        let pushed = self.pushed;
+        self.positions
+            .send_modify(|positions| positions.last_flush_stream = pushed);
+    }
+
+    /// Notes, at the commit of a completion, how many flushes have an answer that the run took.
+    /// `unanswered` is the number of the others.
+    pub(super) fn committed(&mut self, unanswered: usize) {
+        self.committed = self.pushed.saturating_sub(unanswered as u64);
+    }
+
+    /// Tells Core's consumer that History has the answers that the last committed completion took.
+    pub(super) fn recorded(&self) {
+        let committed = self.committed;
+        self.positions
+            .send_modify(|positions| positions.recorded = committed);
+    }
+
+    fn push_flush(&mut self, flush_id: u64, refused: Option<AppendError>) {
         let pending = self.appender.flush();
+        self.pushed += 1;
         // A send fails only once the tokio task has ended. The run then fails the Workflow Task
         // at its heartbeat.
         let _ = self.pending.send((flush_id, pending, refused));
@@ -178,25 +224,43 @@ impl Drop for RunAppender {
 
 /// Core's consumer of an append queue, for a Store that declines the queue. It writes one append
 /// at a time with [`StreamRuntime::append_records`], and resends an append through an outage,
-/// under `settings`. After it refuses an append for an outage, it refuses the rest of the queue
-/// with no request. `slots` limits the requests in flight to the Store.
+/// under `settings`. `slots` limits the requests in flight to the Store.
+///
+/// After it refuses an append for an outage, it refuses each later append up to the last
+/// `FlushStream` that waited then, with no request. It writes the appends after that `FlushStream`
+/// only once `run` says that History has the refusals.
 async fn write_appends(
     mut queue: AppendQueue,
     runtime: &StreamRuntime,
     settings: StreamSettings,
     slots: &Semaphore,
+    mut run: watch::Receiver<FlushPositions>,
 ) {
     let (mut last_offset, mut refusal) = (None, None);
-    let mut stopped: Option<AppendError> = None;
+    let mut answered = 0;
+    // The outage refusal, and the position of the last `FlushStream` that waited when it came.
+    let mut gave_up: Option<(AppendError, u64)> = None;
     while let Some(item) = queue.next().await {
         match item {
             AppendItem::Append {
                 request,
                 request_id,
             } => {
-                let answer = match &stopped {
-                    Some(refused) => Err(refused.clone()),
-                    None => tries(settings, slots, runtime, &request, &request_id).await,
+                let answer = match &gave_up {
+                    Some((refused, through)) if answered < *through => Err(refused.clone()),
+                    _ => {
+                        if let Some((_, through)) = gave_up.take() {
+                            // A later Worker sends a refused append again, so an append written
+                            // before History has the refusal would come before it in the Stream.
+                            let recorded = run.wait_for(|run| run.recorded >= through).await;
+                            // Only the run's end drops the sender, and it stops this consumer.
+                            if recorded.is_err() {
+                                return;
+                            }
+                        }
+                        let flush_waits = || run.borrow().last_flush_stream > answered;
+                        tries(settings, slots, runtime, &request, &request_id, flush_waits).await
+                    }
                 };
                 match answer {
                     // An empty offset keeps the last one, so a flush returns the offset the Store
@@ -206,10 +270,9 @@ async fn write_appends(
                     }
                     Ok(_) => {}
                     Err(refused) => {
-                        // A later Worker sends a refused append again, so a later append written
-                        // now would come before it in the Stream.
-                        if is_outage(&refused) {
-                            stopped = Some(refused.clone());
+                        if is_outage(&refused) && gave_up.is_none() {
+                            let through = run.borrow().last_flush_stream;
+                            gave_up = Some((refused.clone(), through));
                         }
                         _ = refusal.get_or_insert(refused);
                     }
@@ -217,20 +280,24 @@ async fn write_appends(
             }
             AppendItem::Flush(answer) => {
                 answer.answer(Flushed::new(last_offset.take(), refusal.take()));
+                answered += 1;
             }
         }
     }
 }
 
 /// Sends the request, and resends it while the Store reports an outage or doesn't answer. The
-/// outage starts when the first try fails, and the first failed try after `outage_deadline`
-/// returns its failure as the refusal. The request id lets the Store recognize a resend.
+/// outage starts when the first try fails. A failed try returns its failure as the refusal once
+/// the outage has lasted `outage_deadline` and `flush_waits` holds, so an append that no
+/// `FlushStream` waits for is resent until the Store answers. The request id lets the Store
+/// recognize a resend.
 async fn tries(
     settings: StreamSettings,
     slots: &Semaphore,
     runtime: &StreamRuntime,
     request: &AppendRecordsRequest,
     request_id: &str,
+    flush_waits: impl Fn() -> bool,
 ) -> Result<AppendRecordsResponse, AppendError> {
     let mut waits = ExponentialBuilder::new()
         .with_min_delay(settings.retry_initial_interval)
@@ -254,7 +321,8 @@ async fn tries(
                 settings.try_deadline
             )),
         };
-        if outage.get_or_insert_with(Instant::now).elapsed() >= settings.outage_deadline {
+        let lasted = outage.get_or_insert_with(Instant::now).elapsed();
+        if lasted >= settings.outage_deadline && flush_waits() {
             return Err(error);
         }
         // Jitter keeps many runs from retrying in lockstep.
@@ -337,9 +405,8 @@ mod tests {
                 id: id.to_string(),
                 store: String::new(),
             };
-            let appender = manager.open(id, &stream);
-            appender.append(request(id), id.to_string()).unwrap();
-            appender.flush(flush_id, None);
+            let mut appender = manager.open(id, &stream);
+            appender.append(request(id), id.to_string(), flush_id);
             appender
         };
         let start = Instant::now();
@@ -358,57 +425,84 @@ mod tests {
         assert_eq!(answered[0].1, Duration::ZERO, "{answered:?}");
     }
 
-    // The first failed try after `outage_deadline` refuses its append, and every later append of
-    // the queue receives the same refusal with no request. A new queue of the Stream writes again.
+    // Core's consumer resends an append through an outage until the Store answers, and refuses it
+    // only once the outage has lasted `outage_deadline` and a `FlushStream` waits behind it. Each
+    // append between the refused one and that `FlushStream` receives the same refusal with no
+    // request.
     #[tokio::test(start_paused = true)]
-    async fn an_outage_refusal_refuses_the_rest_of_its_queue() {
-        let store = store(&["s"]).await;
-        let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
-        // Each wait takes 8 to 12 s, so the tries of the first append come at 0 s, 8 to 12 s and
-        // 16 to 24 s, and only the third is past the deadline.
-        let deadline = Duration::from_secs(14);
+    async fn an_outage_refuses_an_append_only_while_a_flush_stream_waits_behind_it() {
+        let store = store(&["s", "t", "u"]).await;
+        let down = || AnyError::store_unavailable("down");
+        store.fail(down(), usize::MAX);
+        let runtime = Arc::new(StreamRuntime::new(store.clone(), StoreLimits::default()));
+        // Each wait between tries takes 8 to 12 s.
+        let (longest_wait, deadline) = (Duration::from_secs(12), Duration::from_secs(30));
         let settings = StreamSettings::builder()
             .retry_initial_interval(Duration::from_secs(10))
             .retry_max_interval(Duration::from_secs(10))
             .outage_deadline(deadline)
             .build();
-        let slots = Semaphore::new(1);
-        let down = || AnyError::store_unavailable("down");
-        let refused = || Some(down().into());
-        // Returns the refusal in the answer of the flush after append `seq`, how long the answer
-        // took, and the number of requests that the Store has received.
-        let appended = async |appender: &StreamAppender, seq: u32| {
-            let start = Instant::now();
-            appender.append(request("s"), seq.to_string()).unwrap();
-            let flushed = appender.flush().await.unwrap();
-            (flushed.refusal, start.elapsed(), store.requests().len())
+        let runtimes = StreamRuntimes::new([(String::new(), runtime)])
+            .unwrap()
+            .with_settings(settings)
+            .unwrap();
+        let (local_tx, mut local_rx) = mpsc::unbounded_channel();
+        let manager = StreamManager::new(runtimes, local_tx);
+        let open = |id: &str| {
+            let stream = StreamRef {
+                id: id.to_string(),
+                store: String::new(),
+            };
+            manager.open(id, &stream)
         };
-        let (appender, queue) = runtime.open_appender();
-        let first_queue = async {
-            store.fail(down(), 3);
-            let (refusal, after, tries) = appended(&appender, 1).await;
-            assert!(after >= deadline, "{after:?}");
-            assert_eq!((refusal, tries), (refused(), 3));
-            // The Store is up again.
-            assert_eq!(appended(&appender, 2).await, (refused(), Duration::ZERO, 3));
+        let (mut s, mut t, mut u) = (open("s"), open("t"), open("u"));
+        let start = Instant::now();
+        // Returns the flush id and the refusal of the next answer, and when it came.
+        let mut answer = async || {
+            let LocalInputs::LocalResolution(LocalResolutionMsg {
+                res: LocalResolution::Stream(resolution),
+                ..
+            }) = local_rx.recv().await.unwrap().input
+            else {
+                panic!("The manager sends only flush answers");
+            };
+            let StreamResolution { flush_id, flushed } = resolution;
+            (flush_id, flushed.refusal, start.elapsed())
         };
-        tokio::select! {
-            () = write_appends(queue, &runtime, settings, &slots) => unreachable!(),
-            () = first_queue => {}
-        }
-        let (appender, queue) = runtime.open_appender();
-        let zero = StreamSettings {
-            outage_deadline: Duration::ZERO,
-            ..settings
-        };
-        let second_queue = async {
-            assert_eq!(appended(&appender, 3).await, (None, Duration::ZERO, 4));
-            store.fail(down(), 1);
-            assert_eq!(appended(&appender, 4).await, (refused(), Duration::ZERO, 5));
-        };
-        tokio::select! {
-            () = write_appends(queue, &runtime, zero, &slots) => unreachable!(),
-            () = second_queue => {}
-        }
+        s.append(request("s"), "1".to_string(), 1);
+        s.append(request("s"), "2".to_string(), 2);
+        s.flush(3);
+        t.append(request("t"), "4".to_string(), 4);
+        u.append(request("u"), "5".to_string(), 5);
+        let refused: Option<AppendError> = Some(down().into());
+        let (first, second, flushed) = (answer().await, answer().await, answer().await);
+        assert!(
+            deadline <= first.2 && first.2 <= deadline + longest_wait,
+            "{first:?}"
+        );
+        assert_eq!(
+            [first.0, second.0, flushed.0],
+            [1, 2, 3],
+            "Only the append that a `FlushStream` waits for is refused"
+        );
+        assert_eq!(
+            [first.1, second.1, flushed.1],
+            [refused.clone(), refused.clone(), None]
+        );
+        assert!(store.requests().iter().all(|(_, id)| id != "2"));
+        // Append 5 is past the deadline too, so its next failed try refuses it once a
+        // `FlushStream` waits.
+        let pushed = start.elapsed();
+        u.flush(6);
+        let (fifth, flushed) = (answer().await, answer().await);
+        assert!(fifth.2 <= pushed + longest_wait, "{fifth:?}");
+        assert_eq!(
+            [(fifth.0, fifth.1), (flushed.0, flushed.1)],
+            [(5, refused), (6, None)]
+        );
+        store.fail(down(), 0);
+        let fourth = answer().await;
+        assert_eq!((fourth.0, fourth.1), (4, None));
+        assert_eq!(store.records("t").len(), 1);
     }
 }

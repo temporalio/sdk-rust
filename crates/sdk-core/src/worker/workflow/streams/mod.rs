@@ -14,7 +14,7 @@
 //! raises the mark of the Stream. Like a running Local Activity, an unanswered flush is
 //! outstanding work, so a normal completion waits until the Store has answered every append, and
 //! the Workflow Task completes at its heartbeat with a forced new one. [`StreamSettings`] says how
-//! long an append is resent through an outage.
+//! long an append is resent through an outage, and when Core refuses it.
 //!
 //! # Marks
 //!
@@ -23,8 +23,10 @@
 //! mark of each Stream with an append above the mark that History has, in a `core_stream_flush`
 //! marker with `seq` 0, with the refusals that the next `FlushStream` results report. The marks are
 //! per Stream because the answer of one Stream's flush says nothing about the appends to another.
-//! A refusal for a Store outage is never recorded. A completion that would record one fails, and
-//! an eviction reports nothing, so the retry sends the append again.
+//! A refusal for a Store outage is recorded only while a `FlushStream` that waits for its result
+//! covers it, since a later Worker restores it and the replayed `FlushStream` reports it. A
+//! completion that would record any other outage refusal fails, and an eviction reports nothing,
+//! so the retry sends the append again.
 //!
 //! # `FlushStream` results
 //!
@@ -661,10 +663,8 @@ impl WorkflowStreamState {
             let refusals = progress.refusals.iter();
             refusals.map(move |(appended, failure)| (stream, *appended, failure))
         });
-        let ((store, id), _, failure) = refusals.find(|(stream, appended, _)| {
-            let mut flushes = self.flushes.values();
-            !flushes.any(|flush| flush.is_for(stream) && flush.covers(*appended))
-        })?;
+        let ((store, id), _, failure) =
+            refusals.find(|(stream, appended, _)| !self.covered(stream, *appended))?;
         Some(format!(
             "StreamAppendRefused: The Store \"{store}\" refused an append to Stream \"{id}\", and \
              no FlushStream result reported it: {}: {}",
@@ -673,12 +673,15 @@ impl WorkflowStreamState {
     }
 
     /// The failure of a completion that would record a refusal for a Store outage, if the run
-    /// holds one that no delivered `FlushStream` result covers.
+    /// holds one that no waiting `FlushStream` covers.
     pub(crate) fn unreceived_outage_refusal(&self) -> Option<String> {
         let outage = StreamErrorReason::StoreUnavailable.as_str_name();
-        self.streams.iter().find_map(|((store, id), progress)| {
+        self.streams.iter().find_map(|(stream, progress)| {
             let mut refusals = progress.refusals.iter();
-            let (_, failure) = refusals.find(|(_, failure)| failure.reason == outage)?;
+            let (_, failure) = refusals.find(|(appended, failure)| {
+                failure.reason == outage && !self.covered(stream, *appended)
+            })?;
+            let (store, id) = stream;
             Some(format!(
                 "StreamStoreUnavailable: Workflow code hasn't received the refusal of an append to \
                  Stream \"{id}\" on Store \"{store}\", and a completion would record it: {}: {}",
@@ -716,7 +719,8 @@ impl WorkflowStreamState {
         if self.work != Work::Running {
             return vec![];
         }
-        // The run fails or drops each completion that would record an outage refusal.
+        // The run fails or drops each completion that would record an outage refusal that no
+        // `FlushStream` covers.
         if let Some(failure) = self.unreceived_outage_refusal() {
             dbg_panic!("A marker with seq 0 would record: {failure}");
         }
@@ -749,6 +753,13 @@ impl WorkflowStreamState {
 
     pub(crate) fn take_items(&mut self) -> Vec<StreamItem> {
         mem::take(&mut self.items)
+    }
+
+    /// Whether a `FlushStream` whose result Workflow code hasn't received covers append `appended`
+    /// to `stream`.
+    fn covered(&self, stream: &StreamKey, appended: u32) -> bool {
+        let mut flushes = self.flushes.values();
+        flushes.any(|flush| flush.is_for(stream) && flush.covers(appended))
     }
 
     fn push_append(
@@ -882,14 +893,8 @@ impl RunStreams {
                     request,
                     request_id,
                     flush_id,
-                } => {
-                    let appender = self.appender(&stream);
-                    let refused = appender.append(request, request_id).err();
-                    appender.flush(flush_id, refused);
-                }
-                StreamItem::Flush { stream, flush_id } => {
-                    self.appender(&stream).flush(flush_id, None);
-                }
+                } => self.appender(&stream).append(request, request_id, flush_id),
+                StreamItem::Flush { stream, flush_id } => self.appender(&stream).flush(flush_id),
             }
         }
     }
@@ -900,13 +905,25 @@ impl RunStreams {
         self.appenders.clear();
     }
 
-    /// Ends each queue whose flushes are all answered. Every pushed item has its flush in
-    /// `unanswered`, so such a queue is empty, and the next append to its Stream opens a new one.
-    pub(super) fn close_answered(&mut self, state: &WorkflowStreamState) {
-        self.appenders.retain(|stream, _| {
-            let mut unanswered = state.unanswered.values();
-            unanswered.any(|unanswered| unanswered.stream == *stream)
+    /// Ends each queue whose flushes are all answered, at the commit of a completion. Every pushed
+    /// item has its flush in `unanswered`, so such a queue is empty, and the next append to its
+    /// Stream opens a new one. Each other queue notes how many of its answers the run took.
+    pub(super) fn completion_committed(&mut self, state: &WorkflowStreamState) {
+        self.appenders.retain(|stream, appender| {
+            let unanswered = state.unanswered.values();
+            let unanswered = unanswered.filter(|unanswered| unanswered.stream == *stream);
+            let unanswered = unanswered.count();
+            appender.committed(unanswered);
+            unanswered > 0
         });
+    }
+
+    /// Tells the consumer of each queue that History has the answers that the last committed
+    /// completion took.
+    pub(super) fn task_started(&self) {
+        for appender in self.appenders.values() {
+            appender.recorded();
+        }
     }
 
     /// The failure of the Workflow Task at its heartbeat, if the consumer of a queue of the run
@@ -922,7 +939,7 @@ impl RunStreams {
         })
     }
 
-    fn appender(&mut self, stream: &StreamRef) -> &RunAppender {
+    fn appender(&mut self, stream: &StreamRef) -> &mut RunAppender {
         let manager = &self.manager;
         let run_id = &self.run_id;
         self.appenders
@@ -1033,9 +1050,53 @@ fn failure_of(recorded: &StreamFailure) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        test_help::stream_store::MemoryStore,
+        worker::workflow::{LocalResolution, LocalResolutionMsg},
+    };
     use prost::Message;
     use rand::{RngExt, SeedableRng, rngs::StdRng};
-    use temporalio_streams::proto::StreamErrorDetails;
+    use std::time::Duration;
+    use temporalio_streams::{
+        AnyError, Flushed, StreamRuntime, StreamStore,
+        proto::{CreateStreamRequest, StreamErrorDetails},
+        record::StoreLimits,
+    };
+    use tokio::sync::mpsc;
+
+    fn runtimes(store: Arc<MemoryStore>) -> StreamRuntimes {
+        let runtime = StreamRuntime::new(store, StoreLimits::default());
+        StreamRuntimes::new([(String::new(), Arc::new(runtime))]).unwrap()
+    }
+
+    /// The state of a run whose commands are live, in Workflow Task 1.
+    fn live_state(runtimes: StreamRuntimes) -> WorkflowStreamState {
+        let mut state = WorkflowStreamState::new("n", "w", "r", runtimes);
+        state.history_task_started(WorkflowTask::from_history(0, 3, 1, SystemTime::UNIX_EPOCH));
+        state
+    }
+
+    fn stream() -> Option<StreamRef> {
+        Some(StreamRef {
+            id: "s".to_string(),
+            store: String::new(),
+        })
+    }
+
+    fn append(seq: u32) -> AppendToStream {
+        AppendToStream {
+            seq,
+            stream: stream(),
+            bodies: vec![Payload::default()],
+        }
+    }
+
+    fn flush(seq: u32) -> FlushStream {
+        FlushStream {
+            seq,
+            stream: stream(),
+        }
+    }
 
     /// A failure message of at least `bytes` bytes, mixing 1- to 4-byte characters so a cut can
     /// fall inside one.
@@ -1116,5 +1177,106 @@ mod tests {
             };
             assert_eq!(read_back, expected, "seed {seed}: {reason:?}");
         }
+    }
+
+    // Appends 1 and 2, `FlushStream` 1 and append 3, through an outage. Core refuses 1 and 2 for
+    // `FlushStream` 1, and writes 3 only once a Workflow Task has started after a completion that
+    // took the answer of `FlushStream` 1. A Worker that takes the run over before then would send
+    // 1 and 2 again, after 3.
+    #[tokio::test(start_paused = true)]
+    async fn an_append_after_an_outage_refusal_waits_until_history_has_the_refusal() {
+        let store = Arc::new(MemoryStore::default());
+        let create = CreateStreamRequest {
+            stream_id: "s".to_string(),
+            ..Default::default()
+        };
+        store.create_stream(&create, "s").await.unwrap();
+        let down = || AnyError::store_unavailable("down");
+        store.fail(down(), usize::MAX);
+        let runtimes = runtimes(store.clone());
+        let (local_tx, mut local_rx) = mpsc::unbounded_channel();
+        let mut streams = RunStreams {
+            manager: Arc::new(StreamManager::new(runtimes.clone(), local_tx)),
+            run_id: "r".to_string(),
+            appenders: HashMap::new(),
+        };
+        let mut state = live_state(runtimes);
+        state.append(append(1), false).unwrap();
+        state.append(append(2), false).unwrap();
+        state.flush(flush(1), false).unwrap();
+        state.append(append(3), false).unwrap();
+        streams.push(state.take_items());
+        let mut answer = async || {
+            let LocalInputs::LocalResolution(LocalResolutionMsg {
+                res: LocalResolution::Stream(resolution),
+                ..
+            }) = local_rx.recv().await.unwrap().input
+            else {
+                panic!("The manager sends only flush answers");
+            };
+            resolution
+        };
+        let answers = [answer().await, answer().await, answer().await];
+        store.fail(down(), 0);
+        // The paused clock moves only once every task is idle, so an answer that doesn't come
+        // within an hour never comes.
+        let hour = Duration::from_secs(3600);
+        // A completion that was in flight when the answers came, as the run defers them until
+        // the next Workflow Task.
+        streams.completion_committed(&state);
+        for answered in answers {
+            state.answered(answered, 0).unwrap();
+        }
+        streams.task_started();
+        assert!(tokio::time::timeout(hour, answer()).await.is_err());
+        assert_eq!(store.records("s"), []);
+        let [result] = &state.take_results(1)[..] else {
+            panic!("`FlushStream` 1 has no result");
+        };
+        let Some(stream_flush_marker_data::Result::Failure(failure)) = &result.result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(failure.reason, "STREAM_ERROR_REASON_STORE_UNAVAILABLE");
+        // This completion records the refusal, and a Workflow Task after it releases append 3.
+        streams.completion_committed(&state);
+        assert!(tokio::time::timeout(hour, answer()).await.is_err());
+        assert_eq!(store.records("s"), []);
+        streams.task_started();
+        let written = answer().await;
+        assert_eq!(written.flushed.refusal, None);
+        let requests = store.requests();
+        let (_, request_id) = requests.last().unwrap();
+        assert!(request_id.ends_with("/3"), "{request_id}");
+        assert_eq!(store.records("s").len(), 1);
+    }
+
+    // A completion may record an outage refusal that a `FlushStream` covers, since the replayed
+    // `FlushStream` reports it. A Store that consumes its own queue can also refuse an append
+    // after the last `FlushStream`, and a completion must not record that refusal.
+    #[test]
+    fn only_an_outage_refusal_that_no_flush_stream_covers_fails_a_completion() {
+        let mut state = live_state(runtimes(Arc::new(MemoryStore::default())));
+        state.append(append(1), false).unwrap();
+        state.flush(flush(1), false).unwrap();
+        state.append(append(2), false).unwrap();
+        let flush_ids: Vec<u64> = state
+            .take_items()
+            .into_iter()
+            .map(|item| match item {
+                StreamItem::Append { flush_id, .. } | StreamItem::Flush { flush_id, .. } => {
+                    flush_id
+                }
+            })
+            .collect();
+        let outage = || Flushed::new(None, Some(AnyError::store_unavailable("down").into()));
+        let answer = |flush_id, flushed| StreamResolution { flush_id, flushed };
+        state.answered(answer(flush_ids[0], outage()), 0).unwrap();
+        state
+            .answered(answer(flush_ids[1], Flushed::default()), 0)
+            .unwrap();
+        assert_eq!(state.unreceived_outage_refusal(), None);
+        state.answered(answer(flush_ids[2], outage()), 0).unwrap();
+        let failure = state.unreceived_outage_refusal().unwrap();
+        assert!(failure.starts_with("StreamStoreUnavailable:"), "{failure}");
     }
 }
