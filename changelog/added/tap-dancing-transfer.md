@@ -1,0 +1,1 @@
+**Experimental:** Added a transfer conversion API, allowing you to make a non-serializable type serializable by implicitly converting it to its associated transfer type. Make a type transfer-convertible by deriving `TemporalTransfer`, adding `#[temporal(transfer_type = T)]`, and implementing `From`/`TryFrom` conversions to-and-from `T`.

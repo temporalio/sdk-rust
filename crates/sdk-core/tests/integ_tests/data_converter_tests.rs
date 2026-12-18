@@ -18,7 +18,7 @@ use temporalio_common::{
         PayloadCodec, PayloadConversionError, PayloadConverter, SerializationContext,
         SerializationContextData, TemporalDeserializable, TemporalSerializable,
     },
-    error::{IncomingError, OutgoingError},
+    error::{ActivityExecutionError, IncomingError, OutgoingError},
     protos::{
         coresdk::AsJsonPayloadExt,
         temporal::api::{
@@ -28,7 +28,7 @@ use temporalio_common::{
         },
     },
 };
-use temporalio_macros::{activities, workflow, workflow_methods};
+use temporalio_macros::{TemporalTransfer, activities, workflow, workflow_methods};
 use temporalio_sdk::{
     ActivityOptions, ApplicationFailure, CancellableFuture, MemoValue, SyncWorkflowContext,
     WorkflowContext, WorkflowContextView, WorkflowResult,
@@ -51,6 +51,24 @@ impl TrackedValue {
             serialize_count: 0,
             deserialize_count: 0,
         }
+    }
+}
+
+/// A struct that isn't serializable, but has a serializable transfer type.
+/// See [temporalio_macros::TemporalTransfer].
+#[derive(Clone, Debug, TemporalTransfer)]
+#[temporal(transfer_type = TrackedValue)]
+struct TransferTracked(TrackedValue);
+
+impl From<&TransferTracked> for TrackedValue {
+    fn from(value: &TransferTracked) -> Self {
+        value.0.clone()
+    }
+}
+
+impl From<TrackedValue> for TransferTracked {
+    fn from(wire: TrackedValue) -> Self {
+        Self(wire)
     }
 }
 
@@ -95,6 +113,29 @@ impl TestActivities {
     ) -> Result<TrackedWrapper, ActivityError> {
         input.0.data = format!("activity-processed:{}", input.0.data);
         Ok(input)
+    }
+
+    #[activity]
+    async fn process_transfer(
+        _ctx: ActivityContext,
+        mut input: TransferTracked,
+    ) -> Result<TransferTracked, ActivityError> {
+        input.0.data = format!("activity-processed:{}", input.0.data);
+        Ok(input)
+    }
+
+    #[activity]
+    async fn fail_with_transfer_detail(
+        _ctx: ActivityContext,
+        input: TransferTracked,
+    ) -> Result<(), ActivityError> {
+        Err(
+            ApplicationFailure::builder(std::io::Error::other("transfer failure"))
+                .details(input)
+                .non_retryable(true)
+                .build()
+                .into(),
+        )
     }
 }
 
@@ -197,6 +238,141 @@ impl DataConverterTestWorkflow {
 
         Ok(output)
     }
+}
+
+/// A workflow that tests transfer types.
+/// See [temporalio_macros::TemporalTransfer].
+#[workflow]
+#[derive(Default)]
+struct TransferWorkflow {
+    signalled: bool,
+    updated: bool,
+}
+
+#[workflow_methods]
+impl TransferWorkflow {
+    #[run]
+    async fn run(
+        ctx: &mut WorkflowContext<Self>,
+        input: TransferTracked,
+    ) -> WorkflowResult<TransferTracked> {
+        let output = ctx
+            .execute_activity(
+                TestActivities::process_transfer,
+                input,
+                ActivityOptions::start_to_close_timeout(Duration::from_secs(5)),
+            )
+            .await?;
+        let error = ctx
+            .execute_activity(
+                TestActivities::fail_with_transfer_detail,
+                TransferTracked(TrackedValue::new("failure-detail".to_owned())),
+                ActivityOptions::start_to_close_timeout(Duration::from_secs(5)),
+            )
+            .await
+            .expect_err("activity must fail");
+        let ActivityExecutionError::Failed(failure) = error else {
+            panic!("expected activity failure");
+        };
+        let Some(IncomingError::Application(application)) = failure.cause() else {
+            panic!("expected application failure");
+        };
+        let detail: TransferTracked = application.details()?.expect("missing failure detail");
+        assert_eq!(detail.0.data, "failure-detail");
+        ctx.wait_condition(|state| state.signalled && state.updated)
+            .await?;
+        Ok(output)
+    }
+
+    #[signal]
+    fn accept_signal(&mut self, _ctx: &mut SyncWorkflowContext<Self>, input: TransferTracked) {
+        assert_eq!(input.0.data, "signal");
+        self.signalled = true;
+    }
+
+    #[query]
+    fn echo_query(&self, _ctx: &WorkflowContextView, input: TransferTracked) -> TransferTracked {
+        input
+    }
+
+    #[update]
+    fn echo_update(
+        &mut self,
+        _ctx: &mut SyncWorkflowContext<Self>,
+        input: TransferTracked,
+    ) -> TransferTracked {
+        self.updated = true;
+        input
+    }
+}
+
+#[tokio::test]
+async fn transfer_types_round_trip_through_workflows_and_activities() {
+    let mut starter = CoreWfStarter::new("transfer_types_round_trip");
+    starter.sdk_config.register_activities(TestActivities);
+    starter
+        .sdk_config
+        .register_workflow::<TransferWorkflow>()
+        .unwrap();
+    let mut worker = starter.worker().await;
+    let handle = worker
+        .submit_workflow(
+            TransferWorkflow::run,
+            TransferTracked(TrackedValue::new("input".to_owned())),
+            WorkflowStartOptions::new(starter.get_task_queue(), starter.get_task_queue()).build(),
+        )
+        .await
+        .unwrap();
+
+    let interact = async {
+        let queried = handle
+            .query(
+                TransferWorkflow::echo_query,
+                TransferTracked(TrackedValue::new("query".to_owned())),
+                WorkflowQueryOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(queried.0.data, "query");
+        let updated = handle
+            .execute_update(
+                TransferWorkflow::echo_update,
+                TransferTracked(TrackedValue::new("update".to_owned())),
+                WorkflowExecuteUpdateOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.0.data, "update");
+        handle
+            .signal(
+                TransferWorkflow::accept_signal,
+                TransferTracked(TrackedValue::new("signal".to_owned())),
+                WorkflowSignalOptions::default(),
+            )
+            .await
+            .unwrap();
+    };
+    let (_, worker_result) = tokio::join!(interact, worker.run_until_done());
+    worker_result.unwrap();
+    let result = handle.get_result(Default::default()).await.unwrap().0;
+    assert_eq!(result.data, "activity-processed:input");
+    let history = handle
+        .fetch_history(Default::default())
+        .into_events()
+        .await
+        .unwrap();
+    let input = history
+        .iter()
+        .find_map(|event| match &event.attributes {
+            Some(Attributes::WorkflowExecutionStartedEventAttributes(attrs)) => {
+                attrs.input.as_ref()
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(input.payloads[0].metadata["encoding"], b"json/plain");
+    let wire: TrackedValue = serde_json::from_slice(&input.payloads[0].data).unwrap();
+    assert_eq!(wire.data, "input");
 }
 
 #[workflow]

@@ -2,7 +2,20 @@
 //! serialization related functionality.
 
 mod failure_converter;
+#[cfg(feature = "experimental")]
+mod transfer_types;
 mod well_known;
+
+#[cfg(feature = "experimental")]
+pub use transfer_types::HasTransferType;
+
+/// Implementation details for when users derive transfer type converters;
+/// see `temporalio_macros::TemporalTransfer` for the public API.
+#[cfg(feature = "experimental")]
+#[doc(hidden)]
+pub mod __private {
+    pub use super::transfer_types::{TransferDecoder, TransferValue, to_transfer_value};
+}
 
 #[cfg(feature = "experimental")]
 pub use failure_converter::NexusOperationDecodeHint;
@@ -443,6 +456,13 @@ pub trait TemporalSerializable {
     ) -> Result<Vec<Payload>, PayloadConversionError> {
         Ok(vec![self.to_payload(ctx)?])
     }
+    #[cfg(feature = "experimental")]
+    #[doc(hidden)]
+    fn to_transfer_value(
+        &self,
+    ) -> Result<Option<__private::TransferValue>, PayloadConversionError> {
+        Ok(None)
+    }
 }
 
 /// Indicates some type can be deserialized for use with Temporal.
@@ -475,6 +495,11 @@ pub trait TemporalDeserializable: Sized {
             return Err(PayloadConversionError::WrongEncoding);
         }
         Self::from_payload(ctx, payloads.into_iter().next().unwrap())
+    }
+    #[cfg(feature = "experimental")]
+    #[doc(hidden)]
+    fn transfer_decoder() -> Option<__private::TransferDecoder<Self>> {
+        None
     }
 }
 
@@ -638,6 +663,56 @@ impl GenericPayloadConverter for PayloadConverter {
         context: &SerializationContext<'_>,
         val: &T,
     ) -> Result<Payload, PayloadConversionError> {
+        #[cfg(feature = "experimental")]
+        if let Some(transfer) = val.to_transfer_value()? {
+            return transfer.to_payload(self, context);
+        }
+        self.to_payload_without_transfer(context, val)
+    }
+
+    fn from_payload<T: TemporalDeserializable + 'static>(
+        &self,
+        context: &SerializationContext<'_>,
+        payload: Payload,
+    ) -> Result<T, PayloadConversionError> {
+        #[cfg(feature = "experimental")]
+        if let Some(decoder) = T::transfer_decoder() {
+            return decoder.decode(self, context, payload);
+        }
+        self.from_payload_without_transfer(context, payload)
+    }
+
+    fn to_payloads<T: TemporalSerializable + 'static>(
+        &self,
+        context: &SerializationContext<'_>,
+        val: &T,
+    ) -> Result<Vec<Payload>, PayloadConversionError> {
+        #[cfg(feature = "experimental")]
+        if let Some(transfer) = val.to_transfer_value()? {
+            return transfer.to_payloads(self, context);
+        }
+        self.to_payloads_without_transfer(context, val)
+    }
+
+    fn from_payloads<T: TemporalDeserializable + 'static>(
+        &self,
+        context: &SerializationContext<'_>,
+        payloads: Vec<Payload>,
+    ) -> Result<T, PayloadConversionError> {
+        #[cfg(feature = "experimental")]
+        if let Some(decoder) = T::transfer_decoder() {
+            return decoder.decode_payloads(self, context, payloads);
+        }
+        self.from_payloads_without_transfer(context, payloads)
+    }
+}
+
+impl PayloadConverter {
+    pub(crate) fn to_payload_without_transfer<T: TemporalSerializable + 'static>(
+        &self,
+        context: &SerializationContext<'_>,
+        val: &T,
+    ) -> Result<Payload, PayloadConversionError> {
         match self {
             PayloadConverter::Serde(pc) => {
                 if let Some(well_known_type) = WellKnownType::of::<T>() {
@@ -649,7 +724,7 @@ impl GenericPayloadConverter for PayloadConverter {
             PayloadConverter::UseWrappers => T::to_payload(val, context),
             PayloadConverter::Composite(composite) => {
                 for converter in &composite.converters {
-                    match converter.to_payload(context, val) {
+                    match converter.to_payload_without_transfer(context, val) {
                         Ok(payload) => return Ok(payload),
                         Err(PayloadConversionError::WrongEncoding) => continue,
                         Err(e) => return Err(e),
@@ -660,7 +735,8 @@ impl GenericPayloadConverter for PayloadConverter {
         }
     }
 
-    fn from_payload<T: TemporalDeserializable + 'static>(
+    #[allow(clippy::wrong_self_convention)]
+    pub(crate) fn from_payload_without_transfer<T: TemporalDeserializable + 'static>(
         &self,
         context: &SerializationContext<'_>,
         mut payload: Payload,
@@ -678,7 +754,7 @@ impl GenericPayloadConverter for PayloadConverter {
             PayloadConverter::UseWrappers => T::from_payload(context, payload),
             PayloadConverter::Composite(composite) => {
                 for converter in &composite.converters {
-                    match converter.from_payload(context, payload.clone()) {
+                    match converter.from_payload_without_transfer(context, payload.clone()) {
                         Ok(value) => return Ok(value),
                         Err(PayloadConversionError::WrongEncoding) => continue,
                         Err(e) => return Err(e),
@@ -689,7 +765,7 @@ impl GenericPayloadConverter for PayloadConverter {
         }
     }
 
-    fn to_payloads<T: TemporalSerializable + 'static>(
+    pub(crate) fn to_payloads_without_transfer<T: TemporalSerializable + 'static>(
         &self,
         context: &SerializationContext<'_>,
         val: &T,
@@ -705,7 +781,7 @@ impl GenericPayloadConverter for PayloadConverter {
             PayloadConverter::UseWrappers => T::to_payloads(val, context),
             PayloadConverter::Composite(composite) => {
                 for converter in &composite.converters {
-                    match converter.to_payloads(context, val) {
+                    match converter.to_payloads_without_transfer(context, val) {
                         Ok(payloads) => return Ok(payloads),
                         Err(PayloadConversionError::WrongEncoding) => continue,
                         Err(e) => return Err(e),
@@ -716,7 +792,8 @@ impl GenericPayloadConverter for PayloadConverter {
         }
     }
 
-    fn from_payloads<T: TemporalDeserializable + 'static>(
+    #[allow(clippy::wrong_self_convention)]
+    pub(crate) fn from_payloads_without_transfer<T: TemporalDeserializable + 'static>(
         &self,
         context: &SerializationContext<'_>,
         mut payloads: Vec<Payload>,
@@ -738,7 +815,7 @@ impl GenericPayloadConverter for PayloadConverter {
             PayloadConverter::UseWrappers => T::from_payloads(context, payloads),
             PayloadConverter::Composite(composite) => {
                 for converter in &composite.converters {
-                    match converter.from_payloads(context, payloads.clone()) {
+                    match converter.from_payloads_without_transfer(context, payloads.clone()) {
                         Ok(val) => return Ok(val),
                         Err(PayloadConversionError::WrongEncoding) => continue,
                         Err(e) => return Err(e),
