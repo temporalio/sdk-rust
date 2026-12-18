@@ -63,6 +63,11 @@ message PatchedMarkerData {
 //   has the refusals that the next `FlushStream` results report. Its `activation_index` and
 //   `activation_sub_index` are 0, and lang receives no job for it. Replay drops the appends up to
 //   the mark.
+//
+// A marker doesn't count the appends of each activation, so replay doesn't detect an append that
+// Workflow code added or removed with no `FlushStream` after it. Such a count was considered. Its
+// only gain is that nondeterminism error, and a later field can add it, checked only when History
+// has it.
 message StreamFlushMarkerData {
   // The `seq` of the `FlushStream` command, or 0 for the flushes that Core made.
   uint32 seq = 1;
