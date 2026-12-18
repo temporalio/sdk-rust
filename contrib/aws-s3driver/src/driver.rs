@@ -17,6 +17,7 @@ const CLAIM_BUCKET: &str = "bucket";
 const CLAIM_KEY: &str = "key";
 const CLAIM_HASH_ALGORITHM: &str = "hash_algorithm";
 const CLAIM_HASH_VALUE: &str = "hash_value";
+const MAX_KEY_BYTES: usize = 1024;
 const NULL_SEGMENT: &str = "null";
 const SAFE_SPECIAL_CHARACTERS: &[u8] = b"!-_.*'()";
 
@@ -197,7 +198,8 @@ impl S3StorageDriver {
         &self,
         context: &StorageDriverStoreContext,
         payload: Payload,
-        context_segments: &str,
+        scope: &str,
+        target_segments: &str,
     ) -> Result<StoredObject, S3StorageDriverError> {
         let bucket = match &self.bucket {
             Bucket::Name(name) => name.clone(),
@@ -211,8 +213,15 @@ impl S3StorageDriver {
             });
         }
         let hash_value = sha256_hex(&data);
+        let digest = format!("/d/sha256/{hash_value}");
+        let mut key = format!("v0{scope}{target_segments}{digest}");
+        if key.len() > MAX_KEY_BYTES {
+            // Keep the namespace or endpoint scope for authorization policies. A key that is still
+            // too long is left for S3 to reject.
+            key = format!("v0{scope}{digest}");
+        }
         Ok(StoredObject {
-            key: format!("v0{context_segments}/d/sha256/{hash_value}"),
+            key,
             payload,
             bucket,
             hash_value,
@@ -235,11 +244,11 @@ impl StorageDriver for S3StorageDriver {
         context: &StorageDriverStoreContext,
         payloads: Vec<Payload>,
     ) -> BoxFuture<'static, Result<Vec<StorageDriverClaim>, StorageDriverError>> {
-        let context_segments =
+        let (scope, target_segments) =
             context_key_segments(context.target.as_ref(), context.namespace.as_deref());
         let objects: Result<Vec<_>, _> = payloads
             .into_iter()
-            .map(|payload| self.stored_object(context, payload, &context_segments))
+            .map(|payload| self.stored_object(context, payload, &scope, &target_segments))
             .collect();
         let client = self.client.clone();
         let limiter = context.limiter.clone();
@@ -393,21 +402,31 @@ fn sha256_hex(data: &[u8]) -> String {
 fn context_key_segments(
     target: Option<&StorageDriverTargetInfo>,
     namespace: Option<&str>,
-) -> String {
+) -> (String, String) {
     match target {
-        Some(StorageDriverTargetInfo::Workflow(workflow)) => format!(
-            "/ns/{}/wt/{}/wi/{}/ri/{}",
-            encode_key_segment(Some(workflow.namespace.as_str())),
-            encode_key_segment(workflow.workflow_type.as_deref()),
-            encode_key_segment(workflow.id.as_deref()),
-            encode_key_segment(workflow.run_id.as_deref()),
+        Some(StorageDriverTargetInfo::Workflow(workflow)) => (
+            format!(
+                "/ns/{}",
+                encode_key_segment(Some(workflow.namespace.as_str()))
+            ),
+            format!(
+                "/wt/{}/wi/{}/ri/{}",
+                encode_key_segment(workflow.workflow_type.as_deref()),
+                encode_key_segment(workflow.id.as_deref()),
+                encode_key_segment(workflow.run_id.as_deref()),
+            ),
         ),
-        Some(StorageDriverTargetInfo::Activity(activity)) => format!(
-            "/ns/{}/at/{}/ai/{}/ri/{}",
-            encode_key_segment(Some(activity.namespace.as_str())),
-            encode_key_segment(activity.activity_type.as_deref()),
-            encode_key_segment(activity.id.as_deref()),
-            encode_key_segment(activity.run_id.as_deref()),
+        Some(StorageDriverTargetInfo::Activity(activity)) => (
+            format!(
+                "/ns/{}",
+                encode_key_segment(Some(activity.namespace.as_str()))
+            ),
+            format!(
+                "/at/{}/ai/{}/ri/{}",
+                encode_key_segment(activity.activity_type.as_deref()),
+                encode_key_segment(activity.id.as_deref()),
+                encode_key_segment(activity.run_id.as_deref()),
+            ),
         ),
         // Without an endpoint there is no authorization scope to key by.
         Some(StorageDriverTargetInfo::Nexus(nexus))
@@ -416,14 +435,19 @@ fn context_key_segments(
                 .as_deref()
                 .is_some_and(|endpoint| !endpoint.is_empty()) =>
         {
-            format!(
-                "/ep/{}/sv/{}/op/{}",
-                encode_key_segment(nexus.endpoint.as_deref()),
-                encode_key_segment(nexus.service.as_deref()),
-                encode_key_segment(nexus.operation.as_deref()),
+            (
+                format!("/ep/{}", encode_key_segment(nexus.endpoint.as_deref())),
+                format!(
+                    "/sv/{}/op/{}",
+                    encode_key_segment(nexus.service.as_deref()),
+                    encode_key_segment(nexus.operation.as_deref()),
+                ),
             )
         }
-        _ => format!("/ns/{}", encode_key_segment(namespace)),
+        _ => (
+            format!("/ns/{}", encode_key_segment(namespace)),
+            String::new(),
+        ),
     }
 }
 
@@ -1065,6 +1089,105 @@ mod tests {
             store_key_in_namespace(Some(target), "other", "one")
                 .await
                 .starts_with("v0/ns/target-ns/wt/")
+        );
+    }
+
+    #[tokio::test]
+    async fn store_key_at_the_limit_is_kept_and_one_byte_more_keeps_only_the_namespace() {
+        let prefix = "v0/ns/my-ns/wt/MyWorkflow/wi/";
+        let suffix = format!("/ri/run-1/d/sha256/{}", hash_of("one"));
+        let id = "x".repeat(1024 - prefix.len() - suffix.len());
+        let over_limit_id = format!("{id}x");
+
+        let key = store_key(
+            Some(workflow_target(
+                "my-ns",
+                Some(&id),
+                Some("run-1"),
+                Some("MyWorkflow"),
+            )),
+            "one",
+        )
+        .await;
+
+        assert_eq!(key, format!("{prefix}{id}{suffix}"));
+        assert_eq!(key.len(), 1024);
+        assert_eq!(
+            store_key(
+                Some(workflow_target(
+                    "my-ns",
+                    Some(&over_limit_id),
+                    Some("run-1"),
+                    Some("MyWorkflow"),
+                )),
+                "one",
+            )
+            .await,
+            format!("v0/ns/my-ns/d/sha256/{}", hash_of("one"))
+        );
+    }
+
+    #[tokio::test]
+    async fn store_workflow_or_activity_key_over_the_limit_once_escaped_keeps_only_the_target_namespace()
+     {
+        // Each 'é' escapes to six bytes, so these values only exceed the limit once escaped
+        let value = "é".repeat(60);
+        let mut activity = StorageDriverActivityInfo::default();
+        activity.namespace = "my/ns".to_owned();
+        activity.id = Some(value.clone());
+        activity.run_id = Some(value.clone());
+        activity.activity_type = Some(value.clone());
+        let targets = [
+            workflow_target("my/ns", Some(&value), Some(&value), Some(&value)),
+            StorageDriverTargetInfo::Activity(activity),
+        ];
+
+        for target in targets {
+            assert_eq!(
+                store_key_in_namespace(Some(target), "caller-ns", "one").await,
+                format!("v0/ns/my%2Fns/d/sha256/{}", hash_of("one"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn store_nexus_key_over_the_limit_keeps_only_the_endpoint() {
+        let value = "x".repeat(600);
+        let target = StorageDriverTargetInfo::Nexus(
+            StorageDriverNexusInfo::builder()
+                .endpoint("my endpoint".to_owned())
+                .service(value.clone())
+                .operation(value)
+                .build(),
+        );
+
+        assert_eq!(
+            store_key_in_namespace(Some(target), "caller-ns", "one").await,
+            format!("v0/ep/my%20endpoint/d/sha256/{}", hash_of("one"))
+        );
+    }
+
+    #[tokio::test]
+    async fn store_namespace_over_the_limit_is_kept_in_the_key() {
+        let namespace = "x".repeat(1024);
+        let expected = format!("v0/ns/{namespace}/d/sha256/{}", hash_of("one"));
+
+        assert_eq!(
+            store_key_in_namespace(None, &namespace, "one").await,
+            expected
+        );
+        assert_eq!(
+            store_key(
+                Some(workflow_target(
+                    &namespace,
+                    Some("wf"),
+                    Some("run"),
+                    Some("WF")
+                )),
+                "one",
+            )
+            .await,
+            expected
         );
     }
 
