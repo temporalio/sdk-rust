@@ -1164,60 +1164,98 @@ async fn a_store_outage_keeps_the_workflow_going_until_the_append_is_refused() {
     assert_eq!(store.requests().len(), requests);
 }
 
-/// What completes the Workflow Task that holds an outage refusal, and what is outstanding then.
+/// What completes Workflow Task 1, which holds a refusal that no `FlushStream` waits for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum CompletedBy {
-    /// A query answer with a command, with nothing outstanding.
-    QueryWithNothingOutstanding,
+    /// A normal completion.
+    Normal,
+    /// A query answer.
+    Query,
     /// An eviction, while the append to Stream "t" waits.
     Eviction,
-    /// The heartbeat, while only a Local Activity runs.
+    /// The heartbeat, while the append to Stream "t" waits.
     Heartbeat,
 }
 
-// A completion that recorded an outage refusal that no `FlushStream` covers would make every
-// retry fail with it. So a query answer or the heartbeat fails the Workflow Task, and an eviction
-// reports no completion.
+/// Why the Store refuses append 1 to Stream "s".
+#[derive(Clone, Copy, Debug)]
+enum Refused {
+    /// An outage, which ends the writes of the queue.
+    Outage,
+    /// Stream "s" doesn't exist.
+    NotFound,
+}
+
+// A refusal that no `FlushStream` waits for fails no completion, whatever completes the Workflow
+// Task. Its marker with `seq` 0 records the refusal, and `FlushStream` 1 in Workflow Task 2 fails
+// with it, also on the run that replays Workflow Task 1 after an eviction. Nobody sends append 1
+// again, and a replay delivers the same result.
 #[rstest::rstest]
-#[case::at_a_query_with_nothing_outstanding(CompletedBy::QueryWithNothingOutstanding)]
-#[case::at_an_eviction(CompletedBy::Eviction)]
-#[case::at_a_heartbeat(CompletedBy::Heartbeat)]
 #[tokio::test]
-async fn no_completion_records_an_outage_refusal(#[case] end: CompletedBy) {
-    let store = store(&["s", "t"]).await;
-    store.fail(AnyError::store_unavailable("The Store is down"), 1);
+async fn a_refusal_that_no_flush_stream_waits_for_fails_no_completion(
+    #[values(
+        CompletedBy::Normal,
+        CompletedBy::Query,
+        CompletedBy::Eviction,
+        CompletedBy::Heartbeat
+    )]
+    end: CompletedBy,
+    #[values(Refused::Outage, Refused::NotFound)] refused: Refused,
+) {
+    let store = match refused {
+        Refused::Outage => store(&["s", "t"]).await,
+        Refused::NotFound => store(&["t"]).await,
+    };
+    let failure = match refused {
+        Refused::Outage => {
+            store.fail(AnyError::store_unavailable("The Store is down"), 1);
+            StreamFailure {
+                reason: "STREAM_ERROR_REASON_STORE_UNAVAILABLE".to_string(),
+                message: "The Store is down".to_string(),
+            }
+        }
+        Refused::NotFound => StreamFailure {
+            reason: "STREAM_ERROR_REASON_NOT_FOUND".to_string(),
+            message: "Nobody created the Stream".to_string(),
+        },
+    };
     store.hold_stream("t");
     let batching = Arc::new(BatchingStore::new(store.clone()));
-    let heartbeat = end == CompletedBy::Heartbeat;
-    let t = history(Duration::from_secs(if heartbeat { 1 } else { 60 }));
+    let t = history(Duration::from_secs(if end == CompletedBy::Heartbeat {
+        1
+    } else {
+        60
+    }));
     let mut task = task_of(&t);
-    if end == CompletedBy::QueryWithNothingOutstanding {
+    if end == CompletedBy::Query {
         task.queries.insert("q1".to_string(), query());
     }
-    let evicted = end == CompletedBy::Eviction;
     let mut opts = StartOpts::new(&store);
     opts.runtimes = runtimes(batching.clone());
     opts.responses = vec![ResponseType::Raw(task)];
-    opts.served = None;
-    opts.fails = usize::from(!evicted);
+    opts.eager = Some(Box::new(|completion, t| {
+        let ended = command_types(completion).contains(&CommandType::CompleteWorkflowExecution);
+        (!ended).then(|| {
+            t.add_we_signaled("go", vec![]);
+            next_task(t)
+        })
+    }));
     let run = start(t, opts);
     let workflow = |activation: &WorkflowActivation| match &activation.jobs[0].variant {
         Some(Job::InitializeWorkflow(_)) => {
             let mut commands = vec![append(1, "s")];
-            match end {
-                CompletedBy::Eviction => commands.push(append(2, "t")),
-                CompletedBy::Heartbeat => commands.push(local_activity(1)),
-                CompletedBy::QueryWithNothingOutstanding => {}
+            if matches!(end, CompletedBy::Eviction | CompletedBy::Heartbeat) {
+                commands.push(append(2, "t"));
             }
             commands.extend(cancelled(1));
             commands
         }
-        Some(Job::QueryWorkflow(_)) => {
-            let mut commands: Vec<Command> = answer(activation).into_iter().collect();
-            // Its resolution waits, so the check of a normal completion is skipped.
-            commands.extend(cancelled(2));
-            commands
+        Some(Job::QueryWorkflow(_)) => answer(activation).into_iter().collect(),
+        Some(Job::SignalWorkflow(_)) => {
+            store.release_stream("t");
+            vec![flush(1, "s")]
         }
+        _ if flushes(activation, 1) => vec![complete()],
         _ => vec![],
     };
     let respond = async |activation: &WorkflowActivation| {
@@ -1235,28 +1273,62 @@ async fn no_completion_records_an_outage_refusal(#[case] end: CompletedBy) {
         matches!(variants(&resolved)[..], [Job::ResolveActivity(_)]),
         "{resolved:?}"
     );
-    // The run holds the refusal before anything completes the Workflow Task.
+    // The run holds the refusal before anything completes Workflow Task 1.
     batching.wait_for_answers(1).await;
     respond(&resolved).await;
-    if evicted {
-        run.worker.request_workflow_eviction(&init.run_id);
-    }
-    let driven = tokio::time::timeout(Duration::from_secs(30), run.drive(&workflow)).await;
-    driven.expect("The run was never evicted");
+    let drive = async {
+        if end == CompletedBy::Eviction {
+            run.worker.request_workflow_eviction(&init.run_id);
+            run.drive(&workflow).await;
+        }
+        run.drive(&workflow).await
+    };
+    let driven = tokio::time::timeout(Duration::from_secs(30), drive).await;
+    let jobs = driven.expect("The run was never evicted");
     run.worker.drain_pollers_and_shutdown_ref().await;
-    assert!(run.sent().is_empty());
-    let message = "StreamStoreUnavailable: Workflow code hasn't received the refusal of an append \
-                   to Stream \"s\" on Store \"mem\", and a completion would record it: \
-                   STREAM_ERROR_REASON_STORE_UNAVAILABLE: The Store is down";
-    let failed = run.failed.lock().clone();
-    let expected: Vec<_> = (!evicted)
-        .then(|| {
-            let cause = WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure;
-            (cause, message.to_string())
-        })
-        .into_iter()
-        .collect();
-    assert_eq!(failed, expected);
+    assert_eq!(*run.failed.lock(), []);
+    let sent = run.sent();
+    let waits = matches!(end, CompletedBy::Eviction | CompletedBy::Heartbeat);
+    assert_eq!(sent[0].force_create_new_workflow_task, waits);
+    assert_eq!(
+        sent[0].query_responses.len(),
+        usize::from(end == CompletedBy::Query)
+    );
+    let first = markers(&sent[0]).into_iter();
+    let kept = StreamFlushMarkerData {
+        refusals: vec![StreamRefusal {
+            seq: 1,
+            failure: Some(failure.clone()),
+        }],
+        ..flush_marker(0, "s", vec![], 0, 1)
+    };
+    assert_eq!(
+        first
+            .filter(|marker| marker.stream_id == "s")
+            .collect::<Vec<_>>(),
+        [kept]
+    );
+    let results = |jobs: &[Vec<Job>]| -> Vec<Job> {
+        let jobs = jobs.concat().into_iter();
+        jobs.filter(|job| matches!(job, Job::ResolveStreamFlush(_)))
+            .collect()
+    };
+    let flushed = results(&jobs);
+    let [Job::ResolveStreamFlush(result)] = &flushed[..] else {
+        panic!("{jobs:?}");
+    };
+    let Some(resolve_stream_flush::Status::Failed(reported)) = &result.status else {
+        panic!("{result:?}");
+    };
+    assert_eq!(reported.message, failure.message);
+    let to_s = store.requests().into_iter();
+    assert_eq!(
+        to_s.filter(|(append, _)| append.stream_id == "s").count(),
+        1
+    );
+    let requests = store.requests().len();
+    assert_eq!(results(&run.replay(&workflow).await), flushed);
+    assert_eq!(store.requests().len(), requests);
 }
 
 // The completion that records the outage refusal of Stream "s" leaves no flush of "s"
@@ -1484,9 +1556,10 @@ async fn an_eviction_reports_the_marker_of_settled_appends() {
 }
 
 // The Store refuses an append after the completion at the heartbeat, with no `FlushStream`
-// after it. The next Workflow Task completes normally, so it fails for the unreported refusal.
+// after it. The next Workflow Task completes normally and records the refusal in its marker with
+// `seq` 0, and `FlushStream` 1 in the Workflow Task after it fails with it.
 #[tokio::test]
-async fn a_refusal_after_a_heartbeat_fails_the_next_normal_completion() {
+async fn a_refusal_after_a_heartbeat_goes_to_the_next_flush_stream() {
     let store = store(&[]).await;
     let batching = Arc::new(BatchingStore::new(store.clone()));
     store.hold();
@@ -1497,17 +1570,26 @@ async fn a_refusal_after_a_heartbeat_fails_the_next_normal_completion() {
     let mut opts = StartOpts::new(&store);
     opts.runtimes = runtimes(batching.clone());
     opts.tasks = Some(receiver);
-    opts.fails = 1;
     let reported = heartbeat.clone();
-    opts.eager = Some(Box::new(move |completion, _| {
-        assert!(completion.force_create_new_workflow_task);
-        reported.notify_one();
-        None
+    opts.eager = Some(Box::new(move |completion, t| {
+        if completion.force_create_new_workflow_task {
+            reported.notify_one();
+            return None;
+        }
+        let ended = command_types(completion).contains(&CommandType::CompleteWorkflowExecution);
+        (!ended).then(|| {
+            t.add_we_signaled("flush", vec![]);
+            next_task(t)
+        })
     }));
     let run = start(t, opts);
     tasks.send(first).unwrap();
     let workflow: Workflow = |activation| match &activation.jobs[0].variant {
         Some(Job::InitializeWorkflow(_)) => vec![append(1, "missing")],
+        Some(Job::SignalWorkflow(signal)) if signal.signal_name == "flush" => {
+            vec![flush(1, "missing")]
+        }
+        _ if flushes(activation, 1) => vec![complete()],
         _ => vec![],
     };
     let next = async {
@@ -1515,33 +1597,54 @@ async fn a_refusal_after_a_heartbeat_fails_the_next_normal_completion() {
         store.release();
         // The run takes its local inputs before a new Workflow Task, so the refusal comes first.
         batching.wait_for_answers(1).await;
-        let mut t = run.history.lock().clone();
-        tasks.send(next_task(&mut t)).unwrap();
+        let task = {
+            let mut t = run.history.lock();
+            t.add_we_signaled("go", vec![]);
+            next_task(&mut t)
+        };
+        tasks.send(task).unwrap();
         std::future::pending::<()>().await
     };
-    let failed = async {
+    let driven = async {
         tokio::select! {
-            _ = run.drive(workflow) => {}
+            jobs = run.drive(workflow) => jobs,
             () = next => unreachable!(),
         }
     };
-    tokio::time::timeout(Duration::from_secs(30), failed)
+    let jobs = tokio::time::timeout(Duration::from_secs(30), driven)
         .await
         .expect("The run was never evicted");
     run.worker.drain_pollers_and_shutdown_ref().await;
+    assert_eq!(*run.failed.lock(), []);
     let sent = run.sent();
-    let [heartbeat] = &sent[..] else {
+    let [heartbeat, normal, ended] = &sent[..] else {
         panic!("{sent:?}");
     };
     assert_eq!(
         markers(heartbeat),
         [flush_marker(0, "missing", vec![], 0, 0)]
     );
-    let failed = run.failed.lock().clone();
-    let [(_, message)] = &failed[..] else {
-        panic!("{failed:?}");
+    let not_found = StreamFailure {
+        reason: "STREAM_ERROR_REASON_NOT_FOUND".to_string(),
+        message: "Nobody created the Stream".to_string(),
     };
-    assert!(message.starts_with("StreamAppendRefused:"), "{message}");
+    let kept = StreamFlushMarkerData {
+        refusals: vec![StreamRefusal {
+            seq: 1,
+            failure: Some(not_found.clone()),
+        }],
+        ..flush_marker(0, "missing", vec![], 0, 1)
+    };
+    assert_eq!(markers(normal), [kept]);
+    let results: Vec<_> = markers(ended)
+        .into_iter()
+        .map(|marker| marker.result)
+        .collect();
+    let [Some(stream_flush_marker_data::Result::Failure(failure))] = &results[..] else {
+        panic!("{jobs:?}");
+    };
+    assert_eq!(failure.message, not_found.message);
+    assert_eq!(store.requests().len(), 1);
 }
 
 // A query answer completes the Workflow Task and sends the command that ends the Workflow. So

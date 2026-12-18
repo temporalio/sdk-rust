@@ -23,7 +23,10 @@ use temporalio_common::{
             activity_result::ActivityExecutionResult,
             activity_task::activity_task,
             common::extract_local_activity_marker_data,
-            external_data::{StreamFlushMarkerData, StreamFlushOffset, stream_flush_marker_data},
+            external_data::{
+                StreamFailure, StreamFlushMarkerData, StreamFlushOffset, StreamRefusal,
+                stream_flush_marker_data,
+            },
             workflow_activation::{
                 ResolveStreamFlush, StreamFlushed, WorkflowActivation,
                 remove_from_cache::EvictionReason, resolve_stream_flush,
@@ -571,68 +574,86 @@ async fn a_flush_returns_the_first_refusal_or_the_last_offset_of_its_stream() {
     assert_eq!(evicted, EvictionReason::LangRequested);
 }
 
-// A refusal that no flush of its Workflow Task reports fails the task at a normal completion,
-// also the one that ends the Workflow. The retry completes once the Store takes the append.
+// A Workflow appends to a Stream that doesn't exist, starts a timer, and awaits no flush. The
+// refusal fails no Workflow Task, and the marker of Workflow Task 1 records it. A `FlushStream`
+// after the timer fails with it, also in a replay, and nobody sends the append again.
+#[rstest::rstest]
+#[case::with_no_flush(false)]
+#[case::with_a_flush_after_the_timer(true)]
 #[tokio::test]
-async fn a_refusal_that_no_flush_reports_fails_the_task_until_it_is_gone() {
+async fn a_refusal_that_no_flush_stream_waits_for_fails_no_workflow_task(#[case] flushes: bool) {
     let (store, runtimes) = store(&[]).await;
-    let mut starter = CoreWfStarter::new("unreported_refusal");
-    // Core reports only the failure of the first attempt, so the server times the second out.
-    starter.workflow_options.task_timeout = Some(Duration::from_secs(2));
+    let mut starter = CoreWfStarter::new("unawaited_refusal");
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
     let core = starter.get_core_worker().await;
+    let client = starter.get_core_client().await;
     let run_id = starter.start_wf().await;
+    let workflow_id = starter.get_wf_id().to_string();
+    let workflow = move |activation: &WorkflowActivation| -> Vec<Command> {
+        match activation.jobs[0].variant.as_ref() {
+            Some(Job::InitializeWorkflow(_)) => vec![
+                append(1, "missing", STORE),
+                StartTimer {
+                    seq: 1,
+                    start_to_fire_timeout: Some(prost_dur!(from_millis(50))),
+                }
+                .into(),
+            ],
+            Some(Job::FireTimer(_)) if flushes => vec![flush(1, "missing", STORE)],
+            Some(Job::FireTimer(_) | Job::ResolveStreamFlush(_)) => vec![complete()],
+            other => panic!("unexpected job {other:?}"),
+        }
+    };
     let drive = async {
-        let mut evictions = 0;
+        let mut results = vec![];
         loop {
             let activation = core.poll_workflow_activation().await.unwrap();
-            let commands = match &activation.jobs[0].variant {
-                Some(Job::InitializeWorkflow(_)) => {
-                    vec![
-                        append(1, "late", STORE),
-                        flush(1, "late", STORE),
-                        complete(),
-                    ]
-                }
-                Some(Job::RemoveFromCache(_)) => {
-                    evictions += 1;
-                    // The run is evicted after each failed attempt, and once after it completes.
-                    if evictions == 2 {
-                        create(&store, "late").await;
-                    }
-                    vec![]
-                }
-                other => panic!("unexpected job {other:?}"),
-            };
+            results.extend(flush_results(&activation));
+            let commands = workflow(&activation);
+            let done = commands.contains(&complete());
             let completion = WorkflowActivationCompletion::from_cmds(run_id.clone(), commands);
             core.complete_workflow_activation(completion).await.unwrap();
-            if evictions == 3 {
-                break;
+            if done {
+                break results;
             }
         }
     };
-    tokio::time::timeout(Duration::from_secs(60), drive)
-        .await
-        .unwrap();
+    let results = tokio::time::timeout(Duration::from_secs(60), async {
+        let results = drive.await;
+        wait_for_events(
+            &client,
+            &workflow_id,
+            EventType::WorkflowExecutionCompleted,
+            1,
+        )
+        .await;
+        results
+    })
+    .await
+    .unwrap();
+
     let history = starter.get_history().await;
-    let failures: Vec<_> = history
-        .events
-        .iter()
-        .filter_map(|event| match &event.attributes {
-            Some(Attributes::WorkflowTaskFailedEventAttributes(failed)) => Some(failed),
-            _ => None,
-        })
-        .collect();
-    let [failed] = &failures[..] else {
-        panic!("{history:?}");
+    assert_eq!(count_of(&history, EventType::WorkflowTaskFailed), 0);
+    let not_found = StreamFailure {
+        reason: "STREAM_ERROR_REASON_NOT_FOUND".to_string(),
+        message: "Nobody created the Stream".to_string(),
     };
-    let message = format!(
-        "StreamAppendRefused: The Store \"{STORE}\" refused an append to Stream \"late\", and no \
-         FlushStream result reported it: STREAM_ERROR_REASON_NOT_FOUND: Nobody created the Stream"
-    );
-    assert_eq!(failed.failure.as_ref().unwrap().message, message);
-    assert_eq!(count_of(&history, EventType::WorkflowExecutionCompleted), 1);
-    assert_eq!(bodies(&store, "late"), [1]);
+    let kept = StreamFlushMarkerData {
+        refusals: vec![StreamRefusal {
+            seq: 1,
+            failure: Some(not_found.clone()),
+        }],
+        ..core_flush_marker("missing", 1, &[])
+    };
+    assert_eq!(markers_by_task(&history)[0], [kept]);
+    let types: Vec<_> = results.iter().map(failure_type).collect();
+    let expected = ("stream_not_found".to_string(), not_found.message);
+    assert_eq!(types, Vec::from_iter(flushes.then_some(expected)));
+    assert_eq!(store.requests().len(), 1);
+    let (replayed, evicted) = replay_with_no_store(&history, workflow).await;
+    let replayed: Vec<_> = replayed.iter().flat_map(flush_results).collect();
+    assert_eq!(replayed, results);
+    assert_eq!(evicted, EvictionReason::LangRequested);
 }
 
 // A Workflow Task records one marker with `seq` 0 for each Stream with an append that no flush

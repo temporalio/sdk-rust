@@ -25,10 +25,6 @@
 //! mark of each Stream with an append above the mark that History has, in a `core_stream_flush`
 //! marker with `seq` 0, with the refusals that the next `FlushStream` results report. The marks are
 //! per Stream because the answer of one Stream's flush says nothing about the appends to another.
-//! A refusal for a Store outage is recorded only while a `FlushStream` that waits for its result
-//! covers it, since a later Worker restores it and the replayed `FlushStream` reports it. A
-//! completion that would record any other outage refusal fails, and an eviction reports nothing,
-//! so the retry sends the append again.
 //!
 //! # `FlushStream` results
 //!
@@ -36,8 +32,8 @@
 //! Stream after the previous `FlushStream` of that Stream. It fails with the first refusal among
 //! them, so the run keeps only that one. Otherwise it returns the last offset that the Store
 //! returned for an append of the run to the Stream. Replay restores the refusals and that offset
-//! from the markers. A refusal that no delivered `FlushStream` result reports fails a normal
-//! completion.
+//! from the markers. A refusal fails no Workflow Task. Workflow code learns of it only from a
+//! `FlushStream`, and Core logs one that no waiting `FlushStream` covers.
 //!
 //! # Activation index
 //!
@@ -64,12 +60,9 @@ pub(crate) use manager::{StreamManager, StreamResolution};
 pub(crate) use marker::{flush_job, marker_details, peeked_marker};
 pub use runtimes::{StreamRuntimes, StreamRuntimesError, StreamSettings};
 
-use crate::{
-    abstractions::dbg_panic,
-    worker::workflow::{
-        RunBasics, WFMachinesError,
-        workflow_stream::{LocalInput, LocalInputs},
-    },
+use crate::worker::workflow::{
+    RunBasics, WFMachinesError,
+    workflow_stream::{LocalInput, LocalInputs},
 };
 use futures_util::future::{AbortRegistration, Abortable};
 use manager::RunAppender;
@@ -105,7 +98,7 @@ use temporalio_streams::{
         producer::Kind, sdk::StreamRef,
     },
 };
-use tracing::Span;
+use tracing::{Span, warn};
 
 /// A Stream, by Store name and Stream id.
 type StreamKey = (String, String);
@@ -439,7 +432,25 @@ impl WorkflowStreamState {
                 flushes.all(|flush| flush.covers(*kept) == flush.covers(covers))
             });
             if !reported {
-                progress.refusals.push((covers, recorded(refused)));
+                let failure = recorded(refused);
+                // No Workflow Task fails for a refusal, and only a `FlushStream` reports it to
+                // Workflow code.
+                let mut flushes = self.flushes.values();
+                if !flushes.any(|flush| flush.is_for(&stream) && flush.covers(covers)) {
+                    let (store, id) = &stream;
+                    warn!(
+                        run_id = %self.producer.run_id,
+                        store = %store,
+                        stream_id = %id,
+                        seq = covers,
+                        reason = %failure.reason,
+                        failure = %failure.message,
+                        "The Store refused a Stream append that no FlushStream waits for; its \
+                         Records may be missing from the Stream, and the next FlushStream of the \
+                         Stream reports the refusal"
+                    );
+                }
+                progress.refusals.push((covers, failure));
             }
         }
         progress.answered = covers;
@@ -609,8 +620,7 @@ impl WorkflowStreamState {
     }
 
     /// Stops the deliveries when a command ends the Workflow. A `FlushStream` result that Workflow
-    /// code hasn't received is dropped, so the refusals that it covers fail the completion, unless
-    /// they are for a Store outage.
+    /// code hasn't received is dropped.
     pub(crate) fn end_workflow(&mut self) {
         if self.work != Work::Running {
             return;
@@ -673,49 +683,6 @@ impl WorkflowStreamState {
         dropped
     }
 
-    /// The failure of the Workflow Task for a refusal that no delivered `FlushStream` result
-    /// reports and no waiting `FlushStream` covers, if there is one. A normal completion fails
-    /// with it. After the command that ends the Workflow, a refusal for a Store outage fails
-    /// nothing, as an append that the heartbeat drops doesn't.
-    pub(crate) fn unreported_refusal(&self) -> Option<String> {
-        let outage = StreamErrorReason::StoreUnavailable.as_str_name();
-        let ended = self.work == Work::Ended;
-        let mut refusals = self.streams.iter().flat_map(|(stream, progress)| {
-            let refusals = progress.refusals.iter();
-            refusals.map(move |(appended, failure)| (stream, *appended, failure))
-        });
-        let ((store, id), _, failure) = refusals.find(|(stream, appended, failure)| {
-            !self.covered(stream, *appended) && !(ended && failure.reason == outage)
-        })?;
-        Some(format!(
-            "StreamAppendRefused: The Store \"{store}\" refused an append to Stream \"{id}\", and \
-             no FlushStream result reported it: {}: {}",
-            failure.reason, failure.message
-        ))
-    }
-
-    /// The failure of a completion that would record a refusal for a Store outage, if the run
-    /// holds one that no waiting `FlushStream` covers. The completion that ends the Workflow
-    /// records no refusal.
-    pub(crate) fn unreceived_outage_refusal(&self) -> Option<String> {
-        if self.work != Work::Running {
-            return None;
-        }
-        let outage = StreamErrorReason::StoreUnavailable.as_str_name();
-        self.streams.iter().find_map(|(stream, progress)| {
-            let mut refusals = progress.refusals.iter();
-            let (_, failure) = refusals.find(|(appended, failure)| {
-                failure.reason == outage && !self.covered(stream, *appended)
-            })?;
-            let (store, id) = stream;
-            Some(format!(
-                "StreamStoreUnavailable: Workflow code hasn't received the refusal of an append to \
-                 Stream \"{id}\" on Store \"{store}\", and a completion would record it: {}: {}",
-                failure.reason, failure.message
-            ))
-        })
-    }
-
     /// The index of the first activation with a result from History to deliver.
     pub(crate) fn next_ready_activation(&self) -> Option<u64> {
         let recorded = self
@@ -744,11 +711,6 @@ impl WorkflowStreamState {
     pub(crate) fn take_completion_markers(&mut self) -> Vec<StreamFlushMarkerData> {
         if self.work != Work::Running {
             return vec![];
-        }
-        // The run fails or drops each completion that would record an outage refusal that no
-        // `FlushStream` covers.
-        if let Some(failure) = self.unreceived_outage_refusal() {
-            dbg_panic!("A marker with seq 0 would record: {failure}");
         }
         let mut markers = vec![];
         for ((store, id), progress) in &mut self.streams {
@@ -779,13 +741,6 @@ impl WorkflowStreamState {
 
     pub(crate) fn take_items(&mut self) -> Vec<StreamItem> {
         mem::take(&mut self.items)
-    }
-
-    /// Whether a `FlushStream` whose result Workflow code hasn't received covers append `appended`
-    /// to `stream`.
-    fn covered(&self, stream: &StreamKey, appended: u32) -> bool {
-        let mut flushes = self.flushes.values();
-        flushes.any(|flush| flush.is_for(stream) && flush.covers(appended))
     }
 
     fn push_append(
@@ -1100,9 +1055,9 @@ mod tests {
     };
     use prost::Message;
     use rand::{RngExt, SeedableRng, rngs::StdRng};
-    use std::time::Duration;
+    use std::{collections::VecDeque, time::Duration};
     use temporalio_streams::{
-        AnyError, Flushed, StreamRuntime, StreamStore,
+        AnyError, AppendError, Flushed, StreamRuntime, StreamStore,
         proto::{CreateStreamRequest, StreamErrorDetails},
         record::StoreLimits,
     };
@@ -1294,68 +1249,190 @@ mod tests {
         assert_eq!(store.records("s").len(), 1);
     }
 
-    // A completion may record an outage refusal that a `FlushStream` covers, since the replayed
-    // `FlushStream` reports it. A Store that consumes its own queue can also refuse an append
-    // after the last `FlushStream`, and a completion must not record that refusal.
-    #[test]
-    fn only_an_outage_refusal_that_no_flush_stream_covers_fails_a_completion() {
-        let mut state = live_state(runtimes(Arc::new(MemoryStore::default())));
-        state.append(append(1), false).unwrap();
-        state.flush(flush(1), false).unwrap();
-        state.append(append(2), false).unwrap();
-        let flush_ids: Vec<u64> = state
-            .take_items()
-            .into_iter()
-            .map(|item| match item {
-                StreamItem::Append { flush_id, .. } | StreamItem::Flush { flush_id, .. } => {
-                    flush_id
-                }
-            })
-            .collect();
-        let outage = || Flushed::new(None, Some(AnyError::store_unavailable("down").into()));
-        let answer = |flush_id, flushed| StreamResolution { flush_id, flushed };
-        state.answered(answer(flush_ids[0], outage()), 0).unwrap();
-        state
-            .answered(answer(flush_ids[1], Flushed::default()), 0)
-            .unwrap();
-        assert_eq!(state.unreceived_outage_refusal(), None);
-        state.answered(answer(flush_ids[2], outage()), 0).unwrap();
-        let failure = state.unreceived_outage_refusal().unwrap();
-        assert!(failure.starts_with("StreamStoreUnavailable:"), "{failure}");
+    /// Counts the warnings while it is the default subscriber.
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<AtomicU64>);
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
     }
 
-    // After the command that ends the Workflow, a refusal for a Store outage fails no completion,
-    // as an append that the heartbeat drops doesn't. Any other refusal that no `FlushStream`
-    // result reported still does.
+    // Appends to Stream "s", with `FlushStream` commands among them, are answered written or
+    // refused while Workflow code goes on. Each `FlushStream` fails with the first refusal among
+    // its appends. The marker with `seq` 0 keeps the first refusal after the last `FlushStream`,
+    // and the next `FlushStream` fails with it, also in a run that restores the markers and pushes
+    // no append again. Core warns once for each refusal that it keeps while no `FlushStream`
+    // covers it, and never in replay.
     #[test]
-    fn after_the_workflow_ends_only_a_refusal_that_is_not_an_outage_fails_a_completion() {
+    fn the_next_flush_stream_reports_a_refusal_that_no_flush_stream_covered() {
+        enum Issued {
+            Append(u32),
+            Flush(u32),
+        }
         let refusals = [
-            (AnyError::store_unavailable("down"), false),
-            (AnyError::store_corrupt("broken"), true),
+            None,
+            Some(AnyError::store_unavailable("down")),
+            Some(AnyError::store_corrupt("broken")),
         ];
-        for (refused, fails) in refusals {
-            let mut state = live_state(runtimes(Arc::new(MemoryStore::default())));
-            state.append(append(1), false).unwrap();
-            state.flush(flush(1), false).unwrap();
-            state.end_workflow();
-            let flush_ids: Vec<u64> = state
-                .take_items()
-                .into_iter()
-                .map(|item| match item {
-                    StreamItem::Append { flush_id, .. } | StreamItem::Flush { flush_id, .. } => {
-                        flush_id
+        for seed in 0..300 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let warnings = Warnings::default();
+            let _default = tracing::subscriber::set_default(warnings.clone());
+            let runtimes = runtimes(Arc::new(MemoryStore::default()));
+            let mut state = live_state(runtimes.clone());
+            // The refusal of each append, and the number of `FlushStream` commands before it.
+            let mut appends: Vec<(Option<AnyError>, u32)> = vec![];
+            let (mut flushes, mut issued) = (0, vec![]);
+            // The first refused append after each number of `FlushStream` commands.
+            let mut first_refused = HashMap::new();
+            // The flush id of each pushed item, with the `seq` of its append.
+            let mut pending: VecDeque<(u64, Option<u32>)> = VecDeque::new();
+            let mut delivered = vec![];
+            let (mut steps, mut activation, mut expected_warnings) =
+                (rng.random_range(1..20u32), 0, 0);
+            loop {
+                let step = match steps {
+                    0 if pending.is_empty() => break,
+                    0 => 7,
+                    _ => rng.random_range(0..10),
+                };
+                steps = steps.saturating_sub(1);
+                match step {
+                    0..=3 => {
+                        let seq = appends.len() as u32 + 1;
+                        let refused = refusals[rng.random_range(0..refusals.len())].clone();
+                        appends.push((refused, flushes));
+                        state.append(append(seq), false).unwrap();
+                        issued.push(Issued::Append(seq));
                     }
-                })
-                .collect();
-            for (flush_id, refusal) in flush_ids.into_iter().zip([Some(refused.into()), None]) {
-                let flushed = Flushed::new(None, refusal);
-                state
-                    .answered(StreamResolution { flush_id, flushed }, 0)
-                    .unwrap();
+                    4..=5 => {
+                        flushes += 1;
+                        state.flush(flush(flushes), false).unwrap();
+                        issued.push(Issued::Flush(flushes));
+                    }
+                    6..=8 => {
+                        let Some((flush_id, seq)) = pending.pop_front() else {
+                            continue;
+                        };
+                        let refused = seq.and_then(|seq| {
+                            let (outcome, before) = &appends[seq as usize - 1];
+                            let refused: AppendError = outcome.clone()?.into();
+                            // The answers come in append order, so the first refused append
+                            // after `before` comes first.
+                            if !first_refused.contains_key(before) {
+                                first_refused.insert(*before, (seq, recorded(&refused)));
+                                expected_warnings += u64::from(flushes == *before);
+                            }
+                            Some(refused)
+                        });
+                        let flushed = Flushed::new(None, refused);
+                        state
+                            .answered(StreamResolution { flush_id, flushed }, 0)
+                            .unwrap();
+                    }
+                    _ => {
+                        delivered.extend(state.take_results(activation));
+                        activation += 1;
+                    }
+                }
+                pending.extend(state.take_items().into_iter().map(|item| match item {
+                    StreamItem::Append {
+                        request_id,
+                        flush_id,
+                        ..
+                    } => {
+                        let seq = request_id.rsplit('/').next();
+                        (flush_id, seq.and_then(|seq| seq.parse().ok()))
+                    }
+                    StreamItem::Flush { flush_id, .. } => (flush_id, None),
+                }));
             }
-            assert_eq!(state.unreceived_outage_refusal(), None);
-            let failure = state.unreported_refusal();
-            assert_eq!(failure.is_some(), fails, "{failure:?}");
+            delivered.extend(state.take_results(activation));
+            let failure = |data: &StreamFlushMarkerData| match &data.result {
+                Some(stream_flush_marker_data::Result::Failure(failure)) => Some(failure.clone()),
+                _ => None,
+            };
+            assert_eq!(delivered.len(), flushes as usize, "seed {seed}");
+            for data in &delivered {
+                let expected = first_refused.get(&(data.seq - 1));
+                let expected = expected.map(|(_, failure)| failure.clone());
+                assert_eq!(failure(data), expected, "seed {seed}: flush {}", data.seq);
+            }
+            let after_last = first_refused.get(&flushes).cloned();
+            let markers = state.take_completion_markers();
+            let kept: Vec<_> = markers.iter().flat_map(|marker| &marker.refusals).collect();
+            let expected = after_last.clone().map(|(seq, failure)| StreamRefusal {
+                seq,
+                failure: Some(failure),
+            });
+            assert_eq!(kept, Vec::from_iter(expected.as_ref()), "seed {seed}");
+            let after_last = after_last.map(|(_, failure)| failure);
+            assert_eq!(
+                warnings.0.load(Ordering::Relaxed),
+                expected_warnings,
+                "seed {seed}"
+            );
+
+            // Pushes the next `FlushStream`, answers it, and returns its failure.
+            let next_flush = |state: &mut WorkflowStreamState, activation| {
+                state.flush(flush(flushes + 1), false).unwrap();
+                for item in state.take_items() {
+                    let StreamItem::Flush { flush_id, .. } = item else {
+                        panic!("seed {seed}: {item:?} after a replay");
+                    };
+                    let flushed = Flushed::default();
+                    state
+                        .answered(StreamResolution { flush_id, flushed }, 0)
+                        .unwrap();
+                }
+                let results = state.take_results(activation);
+                let [result] = &results[..] else {
+                    panic!("seed {seed}: {} results", results.len());
+                };
+                failure(result)
+            };
+            let mut replayed = live_state(runtimes);
+            for data in delivered.into_iter().chain(markers) {
+                replayed.peeked(data).unwrap();
+            }
+            for command in &issued {
+                match *command {
+                    Issued::Append(seq) => replayed.append(append(seq), true),
+                    Issued::Flush(seq) => replayed.flush(flush(seq), true),
+                }
+                .unwrap();
+            }
+            replayed.take_results(activation);
+            replayed.start_unrecorded_operations().unwrap();
+            assert_eq!(
+                next_flush(&mut replayed, activation + 1),
+                after_last,
+                "seed {seed}"
+            );
+            assert_eq!(
+                next_flush(&mut state, activation + 1),
+                after_last,
+                "seed {seed}"
+            );
+            assert_eq!(
+                warnings.0.load(Ordering::Relaxed),
+                expected_warnings,
+                "seed {seed}"
+            );
         }
     }
 }

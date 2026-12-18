@@ -445,12 +445,8 @@ message RequestCancelNexusOperation {
 //   Store answers. It refuses the append only once the outage has lasted the outage deadline of
 //   the Worker's Stream settings and a `FlushStream` of its Stream waits for an answer. The later
 //   appends up to that `FlushStream` receive the same refusal, and the appends after it wait until
-//   History has the refusal. The Workflow Task fails in two cases, and the server retries it.
-//   * At the heartbeat or at a query answer, the completion would record the refusal of an
-//     append for an outage, and no `FlushStream` that waits for its result covers that append.
-//   * At a normal completion, the Store refused an append, and no `FlushStream` result has
-//     reported the refusal. After the command that ends the Workflow, a refusal for an outage
-//     doesn't count.
+//   History has the refusal. A refusal fails no Workflow Task. Core logs a refusal that no waiting
+//   `FlushStream` covers, and the next `FlushStream` of the Stream reports it.
 // * Producer: The Records are written by the run's Workflow Producer, identified by the Workflow
 //   Task that issued the append. All attempts of that Workflow Task share one Producer, and a
 //   later attempt sorts after an earlier one. A retry writes the appends again as its own attempt,
@@ -497,8 +493,8 @@ message AppendToStream {
 // * Replay: The result is delivered in the same activation, at the same position, as in the
 //   original run. A `FlushStream` for another Stream or Store than History records, or with
 //   another last append to its Stream before it, is a nondeterminism error.
-// * End of Workflow: A result that isn't delivered when the Workflow ends is dropped. A refusal
-//   that it would have reported then fails the completion, unless it is for a Store outage.
+// * End of Workflow: A result that isn't delivered when the Workflow ends is dropped, with the
+//   refusal that it would have reported.
 message FlushStream {
     // Lang's incremental sequence number for flushes, starting at 1. The Workflow Task fails if a
     // `seq` isn't greater than the previous one.
