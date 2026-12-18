@@ -1853,7 +1853,8 @@ async fn a_resend_after_its_task_completed_equals_the_first_request(#[case] issu
 }
 
 // Each completion at the heartbeat or at a query answer records a marker with `seq` 0 for each
-// unsettled Stream, also with unchanged marks, so a chunked replay keeps the tasks apart.
+// unsettled Stream, also with unchanged marks. A replay gives the activations of the first run,
+// apart from the query.
 #[tokio::test]
 async fn completions_while_appends_run_replay_as_the_first_run() {
     let (store, runtimes) = store(&["s", "t", "u"]).await;

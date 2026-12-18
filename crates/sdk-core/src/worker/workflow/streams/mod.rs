@@ -711,8 +711,7 @@ impl WorkflowStreamState {
     }
 
     /// Takes the `core_stream_flush` markers with `seq` 0 of a completion, one for each Stream
-    /// with an append above its recorded mark. A marker is written also when the mark didn't
-    /// change. With no event in History, a chunked replay merges the Workflow Task into the next.
+    /// with an append above its recorded mark.
     pub(crate) fn take_completion_markers(&mut self) -> Vec<StreamFlushMarkerData> {
         if self.work != Work::Running {
             return vec![];
