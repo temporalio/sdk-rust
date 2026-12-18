@@ -2238,6 +2238,101 @@ async fn drivers_are_told_which_nexus_operation_a_client_payload_is_stored_for()
     );
 }
 
+#[service(name = "workflow-backed-target-service")]
+trait WorkflowBackedTargetService {
+    #[operation(name = "run")]
+    fn run(input: String) -> String;
+}
+
+#[workflow]
+#[derive(Default)]
+struct NexusBackingWorkflow;
+
+#[workflow_methods]
+impl NexusBackingWorkflow {
+    #[run]
+    async fn run(_ctx: &mut WorkflowContext<Self>, input: String) -> WorkflowResult<String> {
+        Ok(input)
+    }
+}
+
+#[temporalio_macros::cloud_test_exclusion(
+    crate::CloudTestExclusionReason::RequiresCloudProvisioning,
+    "Creates a Nexus endpoint through the Operator Service, unavailable to isolated Cloud namespace credentials."
+)]
+#[tokio::test]
+async fn result_of_a_workflow_started_by_a_nexus_handler_is_stored_for_the_operation() {
+    let driver = Arc::new(InMemoryDriver::default());
+    let client = client_with_storage(driver.clone()).await;
+    let task_queue = format!("nexus_backing_store_targets_{}", rand_6_chars());
+    let workflow_id = format!("{task_queue}/backing");
+    let runtime = Runtime::from_current_tokio(Default::default()).unwrap();
+    let worker_options = WorkerOptions::new(task_queue.clone())
+        .register_workflow::<NexusBackingWorkflow>()
+        .unwrap()
+        .register_nexus_service(
+            NexusServiceHandler::new(WorkflowBackedTargetService)
+                .operation(WorkflowBackedTargetService::run, {
+                    let workflow_id = workflow_id.clone();
+                    move |_, client, input| {
+                        let options = client.workflow_start_options(workflow_id.clone()).build();
+                        async move {
+                            client
+                                .start_workflow(NexusBackingWorkflow::run, input, options)
+                                .await
+                        }
+                    }
+                })
+                .unwrap(),
+        )
+        .unwrap()
+        .build();
+    let endpoint = mk_nexus_endpoint_for_client(&client, &task_queue).await;
+    let worker = temporalio_sdk::Worker::new(&runtime, client.clone(), worker_options).unwrap();
+
+    let input = "w".repeat(10_000);
+    worker
+        .run_until(async {
+            let handle = client
+                .nexus_client(WorkflowBackedTargetService, endpoint.clone())
+                .start(
+                    WorkflowBackedTargetService::run,
+                    input.clone(),
+                    NexusOperationStartOptions::new(format!("{task_queue}/operation"))
+                        .schedule_to_close_timeout(Duration::from_secs(30))
+                        .build(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(handle.result().await.unwrap(), input);
+        })
+        .await
+        .unwrap();
+
+    let operation = Some(StorageDriverTargetInfo::Nexus(
+        StorageDriverNexusInfo::builder()
+            .endpoint(endpoint)
+            .service("workflow-backed-target-service".to_owned())
+            .operation("run".to_owned())
+            .build(),
+    ));
+    assert_same_targets(
+        driver.targets.lock().unwrap().clone(),
+        vec![
+            // The operation's input, and the backing workflow's result that the caller reads.
+            operation.clone(),
+            operation,
+            Some(StorageDriverTargetInfo::Workflow(
+                StorageDriverWorkflowInfo::builder()
+                    .namespace(integ_namespace())
+                    .id(workflow_id)
+                    .workflow_type(NexusBackingWorkflow::name().to_owned())
+                    .build(),
+            )),
+        ],
+    );
+}
+
 #[workflow]
 #[derive(Default)]
 struct NexusStartedWorkflow {

@@ -1,0 +1,1 @@
+**Experimental**: A workflow that a Nexus handler starts with its `TemporalNexusClient` now carries the operation's serialization context, so whichever SDK's worker runs it stores its result and failure in external storage for the operation.
