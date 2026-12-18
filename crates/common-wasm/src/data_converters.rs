@@ -10,7 +10,7 @@ mod well_known;
 pub use transfer_types::HasTransferType;
 
 /// Implementation details for when users derive transfer type converters;
-/// see [temporalio_macros::TemporalTransfer] for the public API.
+/// see `temporalio_macros::TemporalTransfer` for the public API.
 #[cfg(feature = "experimental")]
 #[doc(hidden)]
 pub mod __private {

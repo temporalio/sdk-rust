@@ -23,7 +23,6 @@ note: required for `Model` to implement `HasTransferType`
  4 | #[temporal(transfer_type = String)]
  5 | struct Model;
    |        ^^^^^
-   = help: consider manually implementing `HasTransferType` to avoid undesired bounds
 note: required by a bound in `requires_transfer`
   --> tests/temporal_transfer/missing_encode_fail.rs:13:25
    |
