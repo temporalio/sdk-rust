@@ -10,17 +10,14 @@
 //!
 //! With chunking on, a Worker with no cached run applies Workflow Tasks that have no command and
 //! the next Workflow Task as one batch, and counts from the start of that batch. A Stream marker
-//! records whether its Worker counted that way. If it didn't, that Worker applied the last Workflow
-//! Task alone. A replay of such a batch then holds every result and the jobs of the last Workflow
-//! Task until the jobs of the earlier Workflow Tasks are delivered. Then it restarts the count and
-//! delivers the held jobs with the results of activation 0, as that Worker did.
+//! records whether its Worker counted that way.
 //!
 //! When no job needs an activation, a replay looks at the results that it still holds. If the
-//! Workflow Task has a Stream marker or the History has chunking off, the replay raises the index
-//! to the next held result, so Workflow code receives the same results together as in the first
-//! run. It doesn't send any empty activation. Otherwise the replay delivers every held Local
-//! Activity result in the current activation. Markers from older Core versions have no index, so
-//! their results are delivered as soon as possible.
+//! History has chunking off, the replay raises the index to the next held result, so Workflow code
+//! receives the same results together as in the first run. It doesn't send any empty activation.
+//! Otherwise the replay delivers every held Local Activity result in the current activation.
+//! Markers from older Core versions have no index, so their results are delivered as soon as
+//! possible.
 //!
 //! Within an activation, Stream flush and Local Activity results share one slot of the job order
 //! and keep the order they arrived in, because Workflow code that races the two can branch on
@@ -33,11 +30,7 @@
 //! so it ignores positions and queues Local Activity results in marker order. Markers from older
 //! Core versions have no position either.
 
-use super::OutgoingJob;
-use temporalio_common::protos::{
-    coresdk::external_data::StreamFlushMarkerData,
-    temporal::api::{enums::v1::EventType, history::v1::HistoryEvent},
-};
+use temporalio_common::protos::temporal::api::{enums::v1::EventType, history::v1::HistoryEvent};
 
 /// Counts the activations of the current Workflow Task. See the module docs.
 #[derive(Default)]
@@ -52,24 +45,15 @@ pub(super) struct ActivationOrder {
     local_result: Option<u64>,
     /// Set if the current batch of events has Workflow Tasks before its last one.
     earlier_tasks: bool,
-    /// Set while a replay holds every result for the last Workflow Task of the batch.
-    holds_results: bool,
-    /// Jobs of the last Workflow Task of the batch, held with its results.
-    held_jobs: Vec<OutgoingJob>,
 }
 
 impl ActivationOrder {
     /// Restarts the count for a batch of events.
     pub(super) fn start_task(&mut self, events: &[HistoryEvent]) {
-        debug_assert!(
-            self.held_jobs.is_empty(),
-            "A new batch would lose held jobs"
-        );
         // `local_result` stays, because queued Local Activity results keep their recorded index
         // until they're delivered.
         self.index = 0;
         self.has_stream_marker = false;
-        self.holds_results = false;
         // A Workflow Task that completes inside the batch isn't the last one.
         self.earlier_tasks = events.windows(2).any(|pair| {
             pair[0].event_type() == EventType::WorkflowTaskStarted
@@ -77,33 +61,8 @@ impl ActivationOrder {
         });
     }
 
-    /// Restarts the count for the last Workflow Task of a batch, when no job of the earlier
-    /// Workflow Tasks is left. Returns the held jobs of the last Workflow Task.
-    pub(super) fn start_last_task(&mut self) -> Vec<OutgoingJob> {
-        if std::mem::take(&mut self.holds_results) {
-            self.index = 0;
-        }
-        std::mem::take(&mut self.held_jobs)
-    }
-
-    pub(super) fn holds_results(&self) -> bool {
-        self.holds_results
-    }
-
-    pub(super) fn hold_jobs(&mut self, jobs: Vec<OutgoingJob>) {
-        debug_assert!(self.held_jobs.is_empty(), "Held jobs would be lost");
-        self.held_jobs = jobs;
-    }
-
-    pub(super) fn drop_held_jobs(&mut self) {
-        self.held_jobs.clear();
-    }
-
-    pub(super) fn observe_stream_marker(&mut self, marker: &StreamFlushMarkerData) {
+    pub(super) fn observe_stream_marker(&mut self) {
         self.has_stream_marker = true;
-        // A cached run delivered the results of this Workflow Task after the jobs of the earlier
-        // Workflow Tasks. A Worker that applied the same batch delivered them at their indexes.
-        self.holds_results = self.earlier_tasks && !marker.counts_earlier_tasks;
     }
 
     /// True if the indexes that this Workflow Task records count earlier Workflow Tasks too.
@@ -137,7 +96,7 @@ impl ActivationOrder {
     }
 
     /// Index of the activation that delivers the next results. Results recorded for a later
-    /// activation keep waiting. `None` if every result waits for the last Workflow Task.
+    /// activation keep waiting.
     pub(super) fn result_activation(
         &self,
         next_local_marker: Option<u64>,
@@ -145,9 +104,6 @@ impl ActivationOrder {
     ) -> Option<u64> {
         if !self.has_stream_marker {
             return Some(self.index);
-        }
-        if self.holds_results {
-            return None;
         }
         // One chunk of History can raise the index past several recorded activations. Only the
         // earliest one's results go in this activation.
