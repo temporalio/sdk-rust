@@ -1,4 +1,4 @@
-use crate::common::CoreWfStarter;
+use crate::common::{CoreWfStarter, TestWorker};
 use futures_util::{FutureExt, StreamExt, pin_mut, stream};
 use std::{
     collections::HashSet,
@@ -15,6 +15,8 @@ use temporalio_client::{
 use temporalio_common::ActivityError;
 use temporalio_macros::activities;
 use temporalio_sdk::activities::ActivityContext;
+use tokio::sync::Notify;
+use tracing::warn;
 use uuid::Uuid;
 
 const TASK_QUEUE_PREFIX: &str = "standalone_activity_tests";
@@ -43,13 +45,22 @@ impl Activities {
 async fn run_test(test: impl AsyncFnOnce(Client, String)) {
     let mut starter = CoreWfStarter::new(TASK_QUEUE_PREFIX);
     starter.sdk_config.register_activities(Activities);
-    let mut worker = starter.worker().await;
+    let worker = starter.worker().await;
     let client = starter.get_core_client().await;
+    run_test_with_worker(worker, client, starter.get_task_queue().to_owned(), test).await;
+}
+
+async fn run_test_with_worker(
+    mut worker: TestWorker,
+    client: Client,
+    task_queue: String,
+    test: impl AsyncFnOnce(Client, String),
+) {
     let shutdown_handle = worker.inner_mut().shutdown_handle();
 
     let worker_fut = worker.inner_mut().run();
     let test_fut = async {
-        let result = AssertUnwindSafe(test(client, starter.sdk_config.task_queue.clone()))
+        let result = AssertUnwindSafe(test(client, task_queue))
             .catch_unwind()
             .await;
         shutdown_handle();
@@ -188,6 +199,85 @@ async fn cancel() {
         assert_eq!(desc.status(), ActivityExecutionStatus::Canceled);
         assert_eq!(desc.canceled_reason(), Some(reason));
     })
+    .await;
+}
+
+#[tokio::test]
+async fn cancel_delivered_without_activity_heartbeat() {
+    let mut starter = CoreWfStarter::new_cloud_or_local(
+        "standalone_activity_cancel_delivered_without_activity_heartbeat",
+        "",
+    )
+    .await
+    .unwrap();
+
+    struct WaitForCancelActivities {
+        started: Arc<Notify>,
+    }
+
+    #[activities]
+    impl WaitForCancelActivities {
+        #[activity]
+        async fn wait_for_cancel(
+            self: Arc<Self>,
+            ctx: ActivityContext,
+        ) -> Result<(), ActivityError> {
+            self.started.notify_one();
+            ctx.cancelled().await;
+            Err(ActivityError::Cancelled { details: None })
+        }
+    }
+
+    let started = Arc::new(Notify::new());
+    starter
+        .sdk_config
+        .register_activities(WaitForCancelActivities {
+            started: started.clone(),
+        });
+    let worker = starter.worker().await;
+    if !worker
+        .core_worker()
+        .get_namespace_capabilities()
+        .worker_commands()
+    {
+        warn!("Skipping test: worker_commands not supported in this namespace");
+        return;
+    }
+    let client = starter.get_core_client().await;
+    run_test_with_worker(
+        worker,
+        client,
+        starter.get_task_queue().to_owned(),
+        async |client, tq| {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let reason = "test cancel without activity heartbeat";
+                let handle = client
+                    .start_activity(
+                        WaitForCancelActivities::wait_for_cancel,
+                        (),
+                        test_options(tq).build(),
+                    )
+                    .await
+                    .unwrap();
+                // Prevent cancellation before the activity is running on the worker.
+                started.notified().await;
+                handle
+                    .cancel(ActivityCancelOptions::builder().reason(reason).build())
+                    .await
+                    .unwrap();
+
+                assert_matches!(
+                    handle.result().await,
+                    Err(ActivityResultError::Cancelled { .. })
+                );
+                let desc = handle.describe(Default::default()).await.unwrap();
+                assert_eq!(desc.status(), ActivityExecutionStatus::Canceled);
+                assert_eq!(desc.canceled_reason(), Some(reason));
+            })
+            .await
+            .expect("standalone activity cancellation must arrive without activity heartbeats");
+        },
+    )
     .await;
 }
 
