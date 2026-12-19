@@ -9,6 +9,8 @@ option java_outer_classname = "TaskCompleteMetadataProto";
 option ruby_package = "Temporalio::Api::Sdk::V1";
 option csharp_namespace = "Temporalio.Api.Sdk.V1";
 
+import "google/protobuf/timestamp.proto";
+
 message WorkflowTaskCompletedMetadata {
   // Internal flags used by the core SDK. SDKs using flags must comply with the following behavior:
   //
@@ -51,4 +53,17 @@ message WorkflowTaskCompletedMetadata {
   // usually the same as client-version gRPC header. This should only be set if its value changed
   // since the last time recorded on the workflow (or be set on the first task).
   string sdk_version = 4;
+
+  // In delivery order, the activations that resumed workflow code with outcomes from locally
+  // executed Activities or timers inside this Workflow Task. The server writes the event IDs for
+  // each activation by resolving the local_execution_activation_index on the outcome commands.
+  repeated LocalExecutionActivation local_execution_activations = 5;
+
+  message LocalExecutionActivation {
+    // Workflow time observed by workflow code during this activation, supplied by the SDK.
+    google.protobuf.Timestamp workflow_time = 1;
+    // Outcome events delivered together, in delivery order. Populated by the server in history;
+    // the SDK leaves this unset in the completion request.
+    repeated int64 event_ids = 2;
+  }
 }

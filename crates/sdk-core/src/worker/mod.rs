@@ -128,6 +128,30 @@ use {
     },
 };
 
+/// Checkpoint policy for opted-in timers and regular Activities for one workflow type.
+#[derive(Clone, Debug, Default, bon::Builder)]
+#[non_exhaustive]
+pub struct LocalExecutionOptions {
+    /// Request a checkpoint when the workflow emits a command that requires the server. The SDK
+    /// still lets the current activation run until all runnable workflow coroutines have yielded
+    /// or completed; it does not wait for blocked coroutines to become runnable again.
+    ///
+    /// When false, those commands wait for the same checkpoint as any work running through Local Execution.
+    #[builder(default)]
+    pub disable_command_buffering: bool,
+    /// Checkpoint once the number of new history events estimated from buffered commands reaches
+    /// this threshold. A single workflow activation can emit more events than the threshold.
+    pub max_buffered_events: Option<usize>,
+    /// Additional cap on the Local Execution window. The SDK never waits past 80% of the Workflow Task
+    /// timeout for local results, even if this value is larger. Checkpointing still waits for
+    /// the current activation to yield.
+    pub max_local_execution_time: Option<Duration>,
+    /// Do not record Activity inputs when the Activity is scheduled and completes locally in the
+    /// same Workflow Task. Pending handoffs and ordinary schedules always keep their inputs.
+    #[builder(default)]
+    pub omit_completed_activity_inputs: bool,
+}
+
 /// Defines per-worker configuration options
 #[derive(Clone, bon::Builder)]
 #[builder(on(String, into), state_mod(vis = "pub"), finish_fn(vis = "", name = build_internal))]
@@ -149,6 +173,9 @@ pub struct WorkerConfig {
     /// or failures.
     #[builder(default = 0)]
     pub max_cached_workflows: usize,
+    /// Local Execution checkpoint policies keyed by registered workflow type.
+    #[builder(default)]
+    pub workflow_types_to_local_execution_options: HashMap<String, LocalExecutionOptions>,
     /// Set a [crate::WorkerTuner] for this worker. Either this or at least one of the
     /// `max_outstanding_*` fields must be set.
     pub tuner: Option<Arc<dyn WorkerTuner + Send + Sync>>,

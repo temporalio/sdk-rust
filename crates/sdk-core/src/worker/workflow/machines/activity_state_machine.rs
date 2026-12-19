@@ -21,7 +21,8 @@ use temporalio_common::protos::{
     },
     temporal::api::{
         command::v1::{
-            Command, RequestCancelActivityTaskCommandAttributes, command,
+            Command, RequestCancelActivityTaskCommandAttributes,
+            RequestCancelLocalExecutionActivityCommandAttributes, command,
             schedule_activity_cmd_to_api,
         },
         common::v1::{ActivityType, Payload, Payloads},
@@ -48,6 +49,10 @@ fsm! {
         shared on_activity_task_scheduled) --> ScheduledEventRecorded;
     ScheduleCommandCreated --(Cancel, shared on_canceled) --> Canceled;
     ScheduleCommandCreated --(Abandon, shared on_abandoned) --> Canceled;
+    ScheduleCommandCreated --(CommandRequestCancelLocalExecutionActivity, on_local_cancel)
+        --> ScheduleWithLocalCancel;
+    ScheduleWithLocalCancel --(ActivityTaskScheduled(ActTaskScheduledData),
+        shared on_activity_task_scheduled) --> ScheduledActivityCancelCommandCreated;
 
     ScheduledEventRecorded --(ActivityTaskStarted(i64), shared on_task_started) --> Started;
     ScheduledEventRecorded --(ActivityTaskTimedOut(ActivityTaskTimedOutEventAttributes),
@@ -114,6 +119,30 @@ pub(super) struct ActTaskScheduledData {
 }
 
 impl ActivityMachine {
+    pub(super) fn seq(&self) -> u32 {
+        self.shared_state.attrs.seq
+    }
+
+    pub(super) fn uses_abandon_cancellation(&self) -> bool {
+        self.shared_state.cancellation_type == ActivityCancellationType::Abandon
+    }
+
+    pub(super) fn request_cancel_before_schedule_recorded(
+        &mut self,
+        annotations: CommandAnnotations,
+    ) -> Vec<MachineResponse> {
+        self.shared_state.annotations.override_with(annotations);
+        let cancel = command::Attributes::RequestCancelLocalExecutionActivityCommandAttributes(
+            RequestCancelLocalExecutionActivityCommandAttributes {
+                activity_id: self.shared_state.attrs.activity_id.clone(),
+            },
+        );
+        self.machine_responses_from_cancel_request(Command::new(
+            cancel,
+            self.shared_state.annotations.clone(),
+        ))
+    }
+
     /// Create a new activity and immediately schedule it.
     pub(super) fn new_scheduled(
         attrs: ScheduleActivity,
@@ -343,6 +372,9 @@ impl TryFrom<CommandType> for ActivityMachineEvents {
         Ok(match c {
             CommandType::ScheduleActivityTask => Self::CommandScheduleActivityTask,
             CommandType::RequestCancelActivityTask => Self::CommandRequestCancelActivityTask,
+            CommandType::RequestCancelLocalExecutionActivity => {
+                Self::CommandRequestCancelLocalExecutionActivity
+            }
             _ => return Err(()),
         })
     }
@@ -373,33 +405,18 @@ impl Created {
 pub(super) struct ScheduleCommandCreated {}
 
 impl ScheduleCommandCreated {
+    pub(super) fn on_local_cancel(self) -> ActivityMachineTransition<ScheduleWithLocalCancel> {
+        TransitionResult::default()
+    }
+
     pub(super) fn on_activity_task_scheduled(
         self,
         dat: &mut SharedState,
         sched_dat: ActTaskScheduledData,
     ) -> ActivityMachineTransition<ScheduledEventRecorded> {
-        if dat.internal_flags.borrow_mut().try_use(
-            CoreInternalFlags::IdAndTypeDeterminismChecks,
-            sched_dat.last_task_in_history,
-        ) {
-            if sched_dat.act_id != dat.attrs.activity_id {
-                return TransitionResult::Err(nondeterminism!(
-                    "Activity id of scheduled event '{}' does not \
-                 match activity id of activity command '{}'",
-                    sched_dat.act_id,
-                    dat.attrs.activity_id
-                ));
-            }
-            if sched_dat.act_type != dat.attrs.activity_type {
-                return TransitionResult::Err(nondeterminism!(
-                    "Activity type of scheduled event '{}' does not \
-                 match activity type of activity command '{}'",
-                    sched_dat.act_type,
-                    dat.attrs.activity_type
-                ));
-            }
+        if let Err(e) = apply_activity_schedule(dat, sched_dat) {
+            return TransitionResult::Err(e);
         }
-        dat.scheduled_event_id = sched_dat.event_id;
         ActivityMachineTransition::default()
     }
 
@@ -418,6 +435,49 @@ impl ScheduleCommandCreated {
         dat.cancelled_before_sent = true;
         notify_lang_activity_cancelled(None)
     }
+}
+
+#[derive(Default, Clone)]
+pub(super) struct ScheduleWithLocalCancel {}
+
+impl ScheduleWithLocalCancel {
+    pub(super) fn on_activity_task_scheduled(
+        self,
+        dat: &mut SharedState,
+        sched_dat: ActTaskScheduledData,
+    ) -> ActivityMachineTransition<ScheduledActivityCancelCommandCreated> {
+        if let Err(e) = apply_activity_schedule(dat, sched_dat) {
+            return TransitionResult::Err(e);
+        }
+        ActivityMachineTransition::default()
+    }
+}
+
+fn apply_activity_schedule(
+    dat: &mut SharedState,
+    scheduled: ActTaskScheduledData,
+) -> Result<(), WFMachinesError> {
+    if dat.internal_flags.borrow_mut().try_use(
+        CoreInternalFlags::IdAndTypeDeterminismChecks,
+        scheduled.last_task_in_history,
+    ) {
+        if scheduled.act_id != dat.attrs.activity_id {
+            return Err(nondeterminism!(
+                "Activity id of scheduled event '{}' does not match activity id of activity command '{}'",
+                scheduled.act_id,
+                dat.attrs.activity_id
+            ));
+        }
+        if scheduled.act_type != dat.attrs.activity_type {
+            return Err(nondeterminism!(
+                "Activity type of scheduled event '{}' does not match activity type of activity command '{}'",
+                scheduled.act_type,
+                dat.attrs.activity_type
+            ));
+        }
+    }
+    dat.scheduled_event_id = scheduled.event_id;
+    Ok(())
 }
 
 #[derive(Default, Clone)]

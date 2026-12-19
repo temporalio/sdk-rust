@@ -67,6 +67,7 @@ impl WFStream {
         wft_stream: impl Stream<Item = Result<WFTExtractorOutput, tonic::Status>> + Send + 'static,
         local_rx: impl Stream<Item = LocalInput> + Send + 'static,
         local_activity_request_sink: Option<impl LocalActivityRequestSink>,
+        local_execution_context: LocalExecutionContext,
     ) -> impl Stream<Item = Result<WFStreamOutput, PollError>> {
         let all_inputs = stream::select_with_strategy(
             local_rx.map(Into::into),
@@ -78,13 +79,19 @@ impl WFStream {
             // Priority always goes to the local stream
             |_: &mut ()| PollNext::Left,
         );
-        Self::build_internal(all_inputs, basics, local_activity_request_sink)
+        Self::build_internal(
+            all_inputs,
+            basics,
+            local_activity_request_sink,
+            local_execution_context,
+        )
     }
 
     fn build_internal(
         all_inputs: impl Stream<Item = WFStreamInput>,
         basics: WorkflowBasics,
         local_activity_request_sink: Option<impl LocalActivityRequestSink>,
+        local_execution_context: LocalExecutionContext,
     ) -> impl Stream<Item = Result<WFStreamOutput, PollError>> {
         let mut state = WFStream {
             evict_cached_workflows_on_shutdown: basics
@@ -97,6 +104,7 @@ impl WFStream {
                 basics.server_capabilities,
                 local_activity_request_sink,
                 basics.metrics.clone(),
+                local_execution_context,
             ),
             shutdown_token: basics.shutdown_token,
             metrics: basics.metrics,
@@ -155,6 +163,10 @@ impl WFStream {
                             LocalInputs::HeartbeatTimeout(hbt) => {
                                 state.process_heartbeat_timeout(hbt)
                             }
+                            LocalInputs::LocalExecutionWake { run_id, started_id } => state
+                                .runs
+                                .get_mut(&run_id)
+                                .and_then(|rh| rh.local_execution_wake(started_id)),
                             LocalInputs::LocalActivityCancelProcessed(run_id) => state
                                 .runs
                                 .get_mut(&run_id)
@@ -756,6 +768,10 @@ pub(super) enum LocalInputs {
     PostActivation(Box<PostActivationMsg>),
     RequestEviction(RequestEvictMsg),
     HeartbeatTimeout(String),
+    LocalExecutionWake {
+        run_id: String,
+        started_id: i64,
+    },
     /// A queued cancel was handed to lang, so the run may be ready to evict
     #[from(ignore)]
     LocalActivityCancelProcessed(String),
@@ -771,6 +787,7 @@ impl LocalInputs {
             LocalInputs::PostActivation(pa) => &pa.run_id,
             LocalInputs::RequestEviction(re) => &re.run_id,
             LocalInputs::HeartbeatTimeout(run_id)
+            | LocalInputs::LocalExecutionWake { run_id, .. }
             | LocalInputs::LocalActivityCancelProcessed(run_id) => run_id,
             LocalInputs::GetStateInfo(_) | LocalInputs::BumpStream => return None,
         })

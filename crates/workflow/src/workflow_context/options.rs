@@ -288,6 +288,16 @@ pub struct ActivityOptions {
     /// If true, disable eager execution for this activity
     #[builder(default)]
     pub do_not_eagerly_execute: bool,
+    /// Allow this regular Activity to start before the server durably schedules it.
+    ///
+    /// The Activity can run again if the Workflow Task does not commit. Priority and fairness
+    /// require server dispatch; an invocation with priority options is not eligible.
+    ///
+    /// Falls back to ordinary dispatch when the server doesn't offer Local Execution or
+    /// a compatible Activity slot isn't available. Activities that complete asynchronously
+    /// must not opt in.
+    #[builder(default)]
+    pub allow_local_execution: bool,
     /// Event Groups to attach to the resulting schedule-activity command, in addition to any
     /// groups from the enclosing Event Group scope.
     ///
@@ -335,6 +345,7 @@ impl ActivityOptions {
         let event_group_markers = EventGroup::to_markers(self.event_groups);
         #[cfg(not(feature = "experimental"))]
         let event_group_markers = Vec::new();
+        let allow_local_execution = self.allow_local_execution && self.priority.is_none();
         command_with_metadata(
             workflow_command::Variant::ScheduleActivity(ScheduleActivity {
                 seq,
@@ -362,6 +373,7 @@ impl ActivityOptions {
                 retry_policy: self.retry_policy.map(Into::into),
                 priority: self.priority.map(Into::into),
                 do_not_eagerly_execute: self.do_not_eagerly_execute,
+                allow_local_execution,
                 ..Default::default()
             }),
             self.summary,
@@ -612,6 +624,11 @@ pub struct TimerOptions {
     pub cancellation_token: Option<WorkflowCancellationToken>,
     /// Summary of the timer
     pub summary: Option<String>,
+    /// Allow the timer to start and fire before the server records the Workflow Task completion.
+    ///
+    /// A pending timer keeps its original deadline when it is handed off at a checkpoint.
+    #[builder(default)]
+    pub allow_local_execution: bool,
     /// Event Groups to attach to the resulting start-timer command, in addition to any groups from
     /// the enclosing Event Group scope.
     ///
@@ -650,6 +667,7 @@ impl TimerOptions {
                         .try_into()
                         .expect("workflow timer timeout must fit into protobuf duration"),
                 ),
+                allow_local_execution: self.allow_local_execution,
             }),
             self.summary,
             None,
@@ -1133,6 +1151,20 @@ mod tests {
             req.cancellation_type,
             ProtoActivityCancellationType::Abandon as i32
         );
+    }
+
+    #[test]
+    fn activity_with_priority_keeps_server_dispatch_even_when_local_execution_is_requested() {
+        let command = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(3))
+            .allow_local_execution(true)
+            .priority(Priority::builder().fairness_key("tenant").build())
+            .build()
+            .into_command(1, "test".to_owned(), vec![], HashMap::new());
+        let Some(workflow_command::Variant::ScheduleActivity(activity)) = command.variant else {
+            panic!("expected ScheduleActivity command");
+        };
+        assert!(!activity.allow_local_execution);
+        assert_eq!(activity.priority.unwrap().fairness_key, "tenant");
     }
 
     #[test]

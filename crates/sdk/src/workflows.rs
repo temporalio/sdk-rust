@@ -2,6 +2,11 @@
 
 pub use temporalio_workflow::workflows::*;
 
-pub use crate::workflow_registry::{WorkflowDefinitions, WorkflowRegistrationError};
+pub use crate::{
+    LocalExecutionOptions,
+    workflow_registry::{
+        WorkflowDefinitions, WorkflowRegistrationError, WorkflowRegistrationOptions,
+    },
+};
 #[doc(inline)]
 pub use temporalio_macros::{workflow, workflow_methods};
