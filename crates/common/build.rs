@@ -758,6 +758,10 @@ const BLOB_FIELDS: &[&str] = &[
     "temporal.api.command.v1.CompleteWorkflowExecutionCommandAttributes.result",
     "temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes.input",
     "temporal.api.command.v1.FailWorkflowExecutionCommandAttributes.failure", // whole Failure proto
+    "temporal.api.command.v1.LocalExecutionActivityAttempt.last_heartbeat_details",
+    "temporal.api.command.v1.LocalExecutionActivityAttempt.previous_attempt_failure",
+    "temporal.api.command.v1.LocalExecutionActivityCompletedCommandAttributes.result",
+    "temporal.api.command.v1.LocalExecutionActivityFailedCommandAttributes.failure",
     "temporal.api.command.v1.ModifyWorkflowPropertiesCommandAttributes.upserted_memo", // memo fields data-sum
     "temporal.api.command.v1.RecordMarkerCommandAttributes.details", // map<string,Payloads> sum
     "temporal.api.command.v1.ScheduleActivityTaskCommandAttributes.input",
@@ -771,12 +775,15 @@ const BLOB_FIELDS: &[&str] = &[
     "temporal.api.protocol.v1.Message.body",
     "temporal.api.query.v1.WorkflowQuery.query_args",
     "temporal.api.workflow.v1.NewWorkflowExecutionInfo.input",
+    "temporal.api.workflowservice.v1.LocalExecutionActivityHandoff.RetryBackoff.failure",
+    "temporal.api.workflowservice.v1.LocalExecutionActivityHandoff.RetryBackoff.last_heartbeat_details",
     "temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdRequest.details",
     "temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest.details",
     "temporal.api.workflowservice.v1.RespondActivityTaskCanceledByIdRequest.details",
     "temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest.details",
     "temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdRequest.result",
     "temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest.result",
+    "temporal.api.workflowservice.v1.RespondActivityTaskCompletedWithStartRequest.result",
     "temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest.input",
     "temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest.signal_input",
     "temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest.input",

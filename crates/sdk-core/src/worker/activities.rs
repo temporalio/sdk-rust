@@ -1,5 +1,6 @@
 mod activity_heartbeat_manager;
 mod local_activities;
+pub(crate) mod local_execution;
 
 pub(crate) use local_activities::{
     ExecutingLAId, LACompleteAction, LocalActRequest, LocalActivityExecutionResult,
@@ -21,6 +22,7 @@ use crate::{
         ActivitySlotKind, PollError,
         activities::activity_heartbeat_manager::ActivityHeartbeatError,
         client::{TaskInfo, WorkerClient, payload_limit_violation_from},
+        workflow::{ActivityContinuationOffer, Workflows},
     },
 };
 use activity_heartbeat_manager::ActivityHeartbeatManager;
@@ -28,6 +30,7 @@ use futures_util::{
     Stream, StreamExt, stream,
     stream::{BoxStream, PollNext},
 };
+use local_execution::{LocalExecutionAttempt, LocalExecutionHeartbeat};
 use std::{
     collections::HashMap,
     convert::TryInto,
@@ -55,6 +58,7 @@ use temporalio_common::{
             },
             workflowservice::v1::{
                 PollActivityTaskQueueResponse, RecordActivityTaskHeartbeatRequest,
+                RespondActivityTaskCompletedRequest,
             },
         },
     },
@@ -73,6 +77,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::Span;
 
 type OutstandingActMap = Arc<parking_lot::Mutex<HashMap<TaskToken, RemoteInFlightActInfo>>>;
+type QueuedLocalExecutionAttempts =
+    Arc<parking_lot::Mutex<HashMap<TaskToken, Arc<LocalExecutionAttempt>>>>;
 
 #[derive(Debug)]
 struct PendingActivityCancel {
@@ -126,6 +132,8 @@ struct RemoteInFlightActInfo {
     timeout_resetter: Option<Arc<Notify>>,
     /// The most recent heartbeat received from lang, independently of whether it has been sent.
     last_heartbeat_details: Option<Vec<Payload>>,
+    local_execution: Option<Arc<LocalExecutionAttempt>>,
+    continuation: Option<ActivityContinuationOffer>,
     /// Sent on every RPC for this activity so proxies can identify it without decoding the task
     /// token: `workflow:<workflow_id>`, or `activity:<activity_id>` for a standalone activity.
     resource_id: String,
@@ -138,6 +146,17 @@ impl RemoteInFlightActInfo {
         permit: UsedMeteredSemPermit<ActivitySlotKind>,
     ) -> Self {
         let wec = poll_resp.workflow_execution.clone().unwrap_or_default();
+        let workflow_type = poll_resp.workflow_type.clone().unwrap_or_default().name;
+        let continuation =
+            poll_resp
+                .workflow_continuation
+                .clone()
+                .map(|offer| ActivityContinuationOffer {
+                    execution: wec.clone(),
+                    workflow_type: workflow_type.clone(),
+                    scheduled_event_id: poll_resp.scheduled_event_id,
+                    offer,
+                });
         let resource_id = if !wec.workflow_id.is_empty() {
             format!("workflow:{}", wec.workflow_id)
         } else if !poll_resp.activity_id.is_empty() {
@@ -148,7 +167,7 @@ impl RemoteInFlightActInfo {
         Self {
             base: InFlightActInfo {
                 activity_type: poll_resp.activity_type.clone().unwrap_or_default().name,
-                workflow_type: poll_resp.workflow_type.clone().unwrap_or_default().name,
+                workflow_type,
                 workflow_id: wec.workflow_id,
                 workflow_run_id: wec.run_id,
                 start_time: Instant::now(),
@@ -160,6 +179,8 @@ impl RemoteInFlightActInfo {
             local_timeouts_task: None,
             timeout_resetter: None,
             last_heartbeat_details: None,
+            local_execution: None,
+            continuation,
             resource_id,
             _permit: permit,
         }
@@ -171,6 +192,7 @@ pub(crate) struct WorkerActivityTasks {
     shutdown_initiated_token: CancellationToken,
     /// Centralizes management of heartbeat issuing / throttling
     heartbeat_manager: ActivityHeartbeatManager,
+    client: Arc<dyn WorkerClient>,
     /// Combined stream for any ActivityTask producing source (polls, eager activities,
     /// cancellations)
     activity_task_stream: Mutex<BoxStream<'static, Result<ActivityTask, PollError>>>,
@@ -184,6 +206,7 @@ pub(crate) struct WorkerActivityTasks {
     /// eager activities). Tasks received in this stream hold a "tracked" permit that is issued by
     /// the `eager_activities_semaphore`.
     eager_activities_tx: UnboundedSender<TrackedPermittedTqResp<PollActivityTaskQueueResponse>>,
+    local_execution_starts: QueuedLocalExecutionAttempts,
     /// Ensures that no activities are in the middle of flushing their results to server while we
     /// try to shut down.
     completers_lock: tokio::sync::RwLock<()>,
@@ -230,6 +253,7 @@ impl WorkerActivityTasks {
             new_activity_task_poller(poller, metrics.clone(), shutdown_initiated_token.clone());
         let (eager_activities_tx, eager_activities_rx) = unbounded_channel();
         let eager_activities_semaphore = ClosableMeteredPermitDealer::new_arc(Arc::new(semaphore));
+        let local_execution_starts = QueuedLocalExecutionAttempts::default();
 
         let start_tasks_stream_complete = CancellationToken::new();
         let starts_stream = Self::merge_start_task_sources(
@@ -240,7 +264,7 @@ impl WorkerActivityTasks {
         );
         let (cancels_tx, cancels_rx) = unbounded_channel();
         let external_cancels_tx = cancels_tx.clone();
-        let heartbeat_manager = ActivityHeartbeatManager::new(client, cancels_tx.clone());
+        let heartbeat_manager = ActivityHeartbeatManager::new(client.clone(), cancels_tx.clone());
         let (completions_in_flight, completions_in_flight_rx) = watch::channel(0);
         let source_stream = stream::select_with_strategy(
             UnboundedReceiverStream::new(cancels_rx).map(ActivityTaskSource::from),
@@ -251,6 +275,7 @@ impl WorkerActivityTasks {
         let activity_task_stream = ActivityTaskStream {
             source_stream,
             outstanding_tasks: outstanding_activity_tasks.clone(),
+            local_execution_starts: local_execution_starts.clone(),
             start_tasks_stream_complete,
             completions_in_flight: completions_in_flight_rx,
             grace_period: graceful_shutdown,
@@ -264,7 +289,9 @@ impl WorkerActivityTasks {
         Self {
             shutdown_initiated_token,
             eager_activities_tx,
+            local_execution_starts,
             heartbeat_manager,
+            client,
             activity_task_stream: Mutex::new(activity_task_stream.boxed()),
             eager_activities_semaphore,
             completions_in_flight,
@@ -353,8 +380,9 @@ impl WorkerActivityTasks {
     pub(crate) async fn complete(
         &self,
         task_token: TaskToken,
-        status: aer::Status,
+        mut status: aer::Status,
         client: &dyn WorkerClient,
+        workflows: Option<&Workflows>,
     ) {
         // Counted before taking the task out of the outstanding map so shutdown can never
         // observe the map empty without also seeing this completion in flight. Declared first so
@@ -367,6 +395,66 @@ impl WorkerActivityTasks {
             outstanding_activity_tasks.remove(&task_token)
         };
         if let Some(act_info) = act_info {
+            let rpc_task_token = if let Some(attempt) = act_info.local_execution.clone() {
+                if attempt.has_rejected_heartbeat() {
+                    // The heartbeat failure owns the result and will report it after adoption.
+                    if let Some(timeout) = act_info.local_timeouts_task {
+                        timeout.abort();
+                    }
+                    return;
+                }
+                if matches!(status, aer::Status::WillCompleteAsync(_)) {
+                    status = aer::Status::Failed(ar::Failure {
+                        failure: Some(Failure::application_failure(
+                            "An Activity started before its schedule was recorded cannot complete asynchronously".to_owned(),
+                            true,
+                        )),
+                        ..Default::default()
+                    });
+                }
+                // Oversized results must go through ordinary Activity completion under the
+                // adopted token, before workflow code can act on the apparent success.
+                let oversized_result = if let aer::Status::Completed(ar::Success {
+                    result: Some(result),
+                }) = &status
+                    && let Some(limits) = client.payload_error_limits()
+                {
+                    validate_known_payload_limits(
+                        &RespondActivityTaskCompletedRequest {
+                            result: Some(result.clone().into()),
+                            ..Default::default()
+                        },
+                        &PayloadLimits {
+                            blob_error: limits.blob,
+                            memo_error: limits.memo,
+                            ..Default::default()
+                        },
+                    )
+                    .is_some()
+                } else {
+                    false
+                };
+                if attempt.record_completion(&status, act_info.known_not_found || oversized_result)
+                {
+                    if let Some(timeout) = act_info.local_timeouts_task {
+                        timeout.abort();
+                    }
+                    // Release the slot before the next activation can try to reserve it.
+                    drop(act_info._permit);
+                    attempt.wake_workflow();
+                    return;
+                }
+                attempt.wake_workflow();
+                let Some(token) = attempt.wait_for_adoption().await else {
+                    if let Some(timeout) = act_info.local_timeouts_task {
+                        timeout.abort();
+                    }
+                    return;
+                };
+                token
+            } else {
+                task_token.clone()
+            };
             let act_metrics = self.metrics.with_new_attrs([
                 activity_type(act_info.base.activity_type),
                 workflow_type(act_info.base.workflow_type),
@@ -376,7 +464,7 @@ impl WorkerActivityTasks {
             act_metrics.act_execution_latency(act_info.base.start_time.elapsed());
             let known_not_found = act_info.known_not_found;
             let task_info = TaskInfo {
-                task_token: task_token.clone(),
+                task_token: rpc_task_token.clone(),
                 resource_id: act_info.resource_id,
             };
 
@@ -392,7 +480,7 @@ impl WorkerActivityTasks {
                     Some(ActivityCancelReason::WorkerShutdown)
                 );
             self.heartbeat_manager
-                .evict(task_token.clone(), should_flush)
+                .evict(rpc_task_token, should_flush)
                 .await;
 
             // No need to report activities which we already know the server doesn't care about
@@ -416,9 +504,44 @@ impl WorkerActivityTasks {
                 let maybe_net_err = match status {
                     aer::Status::WillCompleteAsync(_) => None,
                     aer::Status::Completed(ar::Success { result }) => {
+                        let result = result.map(Into::into);
+                        if let (Some(workflows), Some(offer), None) = (
+                            workflows,
+                            act_info.continuation,
+                            act_info.issued_cancel_to_lang,
+                        ) && !client.payload_error_limits().is_some_and(|limits| {
+                            validate_known_payload_limits(
+                                &RespondActivityTaskCompletedRequest {
+                                    result: result.clone(),
+                                    ..Default::default()
+                                },
+                                &PayloadLimits {
+                                    blob_error: limits.blob,
+                                    memo_error: limits.memo,
+                                    ..Default::default()
+                                },
+                            )
+                            .is_some()
+                        }) {
+                            // The continuation can reuse this Activity's slot for its successor.
+                            drop(act_info._permit);
+                            if workflows
+                                .try_activity_continuation(offer, task_info.clone(), result.clone())
+                                .await
+                            {
+                                if let Some(sched_time) = act_info
+                                    .base
+                                    .scheduled_time
+                                    .and_then(|st| st.elapsed().ok())
+                                {
+                                    act_metrics.act_execution_succeeded(sched_time);
+                                }
+                                return;
+                            }
+                        }
                         // If the gRPC layer rejects an oversized result, report the activity task as failed.
                         match client
-                            .complete_activity_task(task_info.clone(), result.map(Into::into))
+                            .complete_activity_task(task_info.clone(), result)
                             .await
                         {
                             Ok(_) => {
@@ -586,7 +709,7 @@ impl WorkerActivityTasks {
     /// Attempt to record an activity heartbeat
     pub(crate) fn record_heartbeat(
         &self,
-        details: ActivityHeartbeat,
+        mut details: ActivityHeartbeat,
     ) -> Result<(), ActivityHeartbeatError> {
         // TODO: Propagate these back as cancels. Silent fails is too nonobvious
         let (heartbeat_timeout, timeout_resetter, resource_id) = {
@@ -595,6 +718,59 @@ impl WorkerActivityTasks {
             let at_info = outstanding_activity_tasks
                 .get_mut(&task_token)
                 .ok_or(ActivityHeartbeatError::UnknownActivity)?;
+            if let Some(attempt) = &at_info.local_execution {
+                let violation = self.client.payload_error_limits().and_then(|limits| {
+                    heartbeat_details_limit_violation(
+                        &Payloads {
+                            payloads: details.details.clone(),
+                        },
+                        Some(limits),
+                    )
+                });
+                match attempt.heartbeat(&details.details, violation.is_some()) {
+                    LocalExecutionHeartbeat::Forward(server_token) => {
+                        details.task_token = server_token.into_inner();
+                    }
+                    LocalExecutionHeartbeat::Buffered => {
+                        if !attempt.has_rejected_heartbeat() {
+                            at_info.last_heartbeat_details = Some(details.details);
+                            if let Some(resetter) = &at_info.timeout_resetter {
+                                resetter.notify_one();
+                            }
+                        }
+                        return Ok(());
+                    }
+                    LocalExecutionHeartbeat::FailAfterAdoption => {
+                        let violation = violation.expect("oversized heartbeat has a violation");
+                        let attempt = attempt.clone();
+                        let client = self.client.clone();
+                        let cancels_tx = self.cancels_tx.clone();
+                        let resource_id = at_info.resource_id.clone();
+                        let completion_guard = ActiveCounter::<fn(usize)>::new(
+                            self.completions_in_flight.clone(),
+                            None,
+                        );
+                        attempt.wake_workflow();
+                        tokio::spawn(async move {
+                            let _completion_guard = completion_guard;
+                            if let Some(server_token) = attempt.wait_for_adoption().await {
+                                fail_oversized_heartbeat(
+                                    &*client,
+                                    TaskInfo {
+                                        task_token: server_token,
+                                        resource_id,
+                                    },
+                                    task_token,
+                                    &cancels_tx,
+                                    &violation,
+                                )
+                                .await;
+                            }
+                        });
+                        return Ok(());
+                    }
+                }
+            }
             at_info.last_heartbeat_details = Some(details.details.clone());
             (
                 at_info.heartbeat_timeout,
@@ -629,6 +805,7 @@ impl WorkerActivityTasks {
         ActivitiesFromWFTsHandle {
             sem: self.eager_activities_semaphore.clone(),
             tx: self.eager_activities_tx.clone(),
+            local_execution_starts: self.local_execution_starts.clone(),
         }
     }
 
@@ -637,7 +814,7 @@ impl WorkerActivityTasks {
         let outstanding = self.outstanding_activity_tasks.clone();
         let cancels_tx = self.cancels_tx.clone();
         Arc::new(move |task_token: TaskToken| {
-            if outstanding.lock().contains_key(&task_token) {
+            if let Some(task_token) = activity_token_for_cancel(&outstanding.lock(), &task_token) {
                 let _ = cancels_tx.send(PendingActivityCancel::new(
                     task_token,
                     ActivityCancelReason::Cancelled,
@@ -662,6 +839,7 @@ impl WorkerActivityTasks {
 struct ActivityTaskStream<SrcStrm> {
     source_stream: SrcStrm,
     outstanding_tasks: OutstandingActMap,
+    local_execution_starts: QueuedLocalExecutionAttempts,
     start_tasks_stream_complete: CancellationToken,
     completions_in_flight: watch::Receiver<usize>,
     grace_period: Option<Duration>,
@@ -696,7 +874,8 @@ where
                         // orphaned cancellations.
                         {
                             let mut outstanding_tasks = self.outstanding_tasks.lock();
-                            if let Some(details) = outstanding_tasks.get_mut(&next_pc.task_token) {
+                            if let Some(token) = activity_token_for_cancel(&outstanding_tasks, &next_pc.task_token) {
+                                let details = outstanding_tasks.get_mut(&token).expect("resolved under the lock");
                                 if details.issued_cancel_to_lang.is_some() {
                                     // Don't double-issue cancellations
                                     None
@@ -708,7 +887,7 @@ where
                                         details.known_not_found = true;
                                     }
                                     Some(Ok(ActivityTask::cancel_from_ids(
-                                        next_pc.task_token.into_inner(),
+                                        token.into_inner(),
                                         next_pc.reason,
                                         next_pc.details,
                                     )))
@@ -723,7 +902,19 @@ where
                         }
                     }
                     ActivityTaskSource::PendingStart(res) => {
-                        Some(res.map(|(task, is_eager)| {
+                        match *res {
+                        Err(error) => Some(Err(error)),
+                        Ok((mut task, is_eager)) => 'start: {
+                            let tt: TaskToken = task.resp.task_token.clone().into();
+                            let local_execution = self.local_execution_starts.lock().remove(&tt);
+                            if let Some(attempt) = &local_execution {
+                                let Some(since_scheduled) = attempt.start() else {
+                                    break 'start None;
+                                };
+                                task.resp.started_time = task.resp.scheduled_time
+                                    .and_then(|t| SystemTime::try_from(t).ok())
+                                    .map(|t| (t + since_scheduled).into());
+                            }
                             let mut activity_type_name = "";
                             if let Some(ref act_type) = task.resp.activity_type {
                                 activity_type_name = act_type.name.as_str();
@@ -745,16 +936,14 @@ where
                                 self.metrics.act_sched_to_start_latency(dur);
                             };
 
-                            let tt: TaskToken = task.resp.task_token.clone().into();
-                            self.outstanding_tasks.lock().insert(
-                                tt.clone(),
-                                RemoteInFlightActInfo::new(
+                            let mut info = RemoteInFlightActInfo::new(
                                     &task.resp,
                                     task.permit.into_used(ActivitySlotInfo {
                                         activity_type: activity_type_name.to_string(),
                                     }),
-                                ),
                             );
+                            info.local_execution.clone_from(&local_execution);
+                            self.outstanding_tasks.lock().insert(tt.clone(), info);
 
                             // If we have already waited the grace period and issued cancels,
                             // this will have been set true, indicating anything that happened
@@ -775,27 +964,48 @@ where
                                 // heartbeating. Schedule to closed is not tracked due to the
                                 // possibility of clock skew messing things up, and it's relative
                                 // unlikeliness compared to the other timeouts.
-                                if let Some(timers) = ActivityLocalTimers::new(
+                                let timers = ActivityLocalTimers::new(
                                     task.resp.heartbeat_timeout,
                                     task.resp.start_to_close_timeout,
                                     self.local_timeout_buffer,
-                                ) {
-                                    let resetter = timers.heartbeat_resetter();
+                                );
+                                if timers.is_some() || local_execution.is_some() {
+                                    let resetter = timers.as_ref().and_then(ActivityLocalTimers::heartbeat_resetter);
                                     let cancel_tx = cancels_tx.clone();
                                     let task_token = tt.clone();
                                     let local_timeouts_task =
                                         Some(tokio::task::spawn(async move {
-                                            let timeout_type = timers.run().await;
-                                            debug!(
-                                                task_token=%task_token,
-                                                "Timing out activity due to elapsed local {timeout_type} timer",
-                                            );
+                                            let reason = tokio::select! {
+                                                timeout_type = async {
+                                                    match timers {
+                                                        Some(timers) => timers.run().await,
+                                                        None => future::pending().await,
+                                                    }
+                                                } => {
+                                                    debug!(task_token=%task_token,
+                                                        "Timing out activity due to elapsed local {timeout_type} timer");
+                                                    ActivityCancelReason::TimedOut
+                                                },
+                                                () = async {
+                                                    match &local_execution {
+                                                        Some(attempt) => attempt.cancelled.cancelled().await,
+                                                        None => future::pending().await,
+                                                    }
+                                                } => ActivityCancelReason::NotFound,
+                                                () = async {
+                                                    match &local_execution {
+                                                        Some(attempt) => attempt.cancel_requested.cancelled().await,
+                                                        None => future::pending().await,
+                                                    }
+                                                } => ActivityCancelReason::Cancelled,
+                                            };
                                             let _ = cancel_tx.send(PendingActivityCancel::new(
                                                 task_token,
-                                                ActivityCancelReason::TimedOut,
+                                                reason,
                                                 ActivityCancellationDetails {
-                                                    is_not_found: true,
-                                                    is_timed_out: true,
+                                                    is_not_found: matches!(reason, ActivityCancelReason::NotFound | ActivityCancelReason::TimedOut),
+                                                    is_cancelled: reason == ActivityCancelReason::Cancelled,
+                                                    is_timed_out: reason == ActivityCancelReason::TimedOut,
                                                     ..Default::default()
                                                 },
                                             ));
@@ -809,8 +1019,8 @@ where
                                 }
                             }
 
-                            ActivityTask::start_from_poll_resp(task.resp)
-                        }))
+                            Some(Ok(ActivityTask::start_from_poll_resp(task.resp)))
+                        }}
                     }
                 };
                 async move { res }
@@ -872,12 +1082,38 @@ where
 
 /// Provides facilities for the workflow side of things to interact with the activity manager.
 /// Allows for the handling of activities returned by WFT completions.
+#[derive(Clone)]
 pub(crate) struct ActivitiesFromWFTsHandle {
     sem: Arc<ClosableMeteredPermitDealer<ActivitySlotKind>>,
     tx: UnboundedSender<TrackedPermittedTqResp<PollActivityTaskQueueResponse>>,
+    local_execution_starts: QueuedLocalExecutionAttempts,
 }
 
 impl ActivitiesFromWFTsHandle {
+    pub(crate) fn start_local_execution(
+        &self,
+        mut resp: PollActivityTaskQueueResponse,
+        attempt: Arc<LocalExecutionAttempt>,
+    ) -> bool {
+        let Some(permit) = self.reserve_slot() else {
+            return false;
+        };
+        // Unlike legacy Local Activity tokens, this token uses the regular Activity poll path.
+        // Zero is an invalid protobuf field tag, so this token cannot be decoded as a server token.
+        resp.task_token = vec![0];
+        resp.task_token
+            .extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+        let token = resp.task_token.clone().into();
+        self.local_execution_starts.lock().insert(token, attempt);
+        if let Err(err) = self.tx.send(TrackedPermittedTqResp { permit, resp }) {
+            self.local_execution_starts
+                .lock()
+                .remove(&*err.0.resp.task_token);
+            return false;
+        }
+        true
+    }
+
     /// Returns a handle that can be used to reserve an activity slot. EX: When requesting eager
     /// dispatch of an activity to this worker upon workflow task completion
     pub(crate) fn reserve_slot(&self) -> Option<TrackedOwnedMeteredSemPermit<ActivitySlotKind>> {
@@ -897,6 +1133,19 @@ impl ActivitiesFromWFTsHandle {
             self.tx.send(t).expect("Receive half cannot be dropped");
         }
     }
+}
+
+fn activity_token_for_cancel(
+    outstanding: &HashMap<TaskToken, RemoteInFlightActInfo>,
+    token: &TaskToken,
+) -> Option<TaskToken> {
+    if outstanding.contains_key(token) {
+        return Some(token.clone());
+    }
+    outstanding.iter().find_map(|(local, info)| {
+        (info.local_execution.as_ref()?.adopted_token().as_ref() == Some(token))
+            .then(|| local.clone())
+    })
 }
 
 fn worker_shutdown_failure() -> Failure {
@@ -934,6 +1183,34 @@ fn heartbeat_details_limit_violation(
             ..Default::default()
         },
     )
+}
+
+async fn fail_oversized_heartbeat(
+    client: &dyn WorkerClient,
+    task_info: TaskInfo,
+    worker_token: TaskToken,
+    cancels_tx: &UnboundedSender<PendingActivityCancel>,
+    violation: &PayloadLimitViolation,
+) {
+    if let Err(error) = client
+        .fail_activity_task(
+            task_info,
+            ActivityTaskFailedCause::PayloadsTooLarge,
+            Some(make_payloads_too_large_failure(violation)),
+            None,
+        )
+        .await
+    {
+        warn!(task_token = %worker_token, ?error, "Failed to fail activity after oversized heartbeat");
+    }
+    let _ = cancels_tx.send(PendingActivityCancel::new(
+        worker_token,
+        ActivityCancelReason::Cancelled,
+        ActivityCancellationDetails {
+            is_cancelled: true,
+            ..Default::default()
+        },
+    ));
 }
 
 /// The failure is deliberately retryable: catching the violation client-side exists precisely to
@@ -1074,6 +1351,7 @@ mod tests {
             ActivityTaskOptions {
                 max_worker_acts_per_second: None,
                 max_tps: None,
+                workflow_continuation_task_queue: None,
             },
             PollerHeartbeatState::default(),
             Arc::new(NamespaceCapabilities::default()),
@@ -1161,6 +1439,7 @@ mod tests {
             ActivityTaskOptions {
                 max_worker_acts_per_second: Some(2.0),
                 max_tps: None,
+                workflow_continuation_task_queue: None,
             },
             PollerHeartbeatState::default(),
             Arc::new(NamespaceCapabilities::default()),
@@ -1188,12 +1467,14 @@ mod tests {
             t1.task_token.into(),
             ActivityExecutionResult::ok(vec![1].into()).status.unwrap(),
             mock_client.as_ref(),
+            None,
         )
         .await;
         atm.complete(
             t2.task_token.into(),
             ActivityExecutionResult::ok(vec![1].into()).status.unwrap(),
             mock_client.as_ref(),
+            None,
         )
         .await;
         atm.initiate_shutdown();
@@ -1259,6 +1540,7 @@ mod tests {
                     .status
                     .unwrap(),
                 mock_client.as_ref(),
+                None,
             )
             .await;
         }
@@ -1324,6 +1606,7 @@ mod tests {
                 .status
                 .unwrap(),
             mock_client.as_ref(),
+            None,
         )
         .await;
 
@@ -1392,6 +1675,7 @@ mod tests {
                 .status
                 .unwrap(),
             mock_client.as_ref(),
+            None,
         )
         .await;
 

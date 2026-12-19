@@ -95,10 +95,11 @@ pub use crate::{
         OutgoingWorkflowError, RetryState, RuntimeError, TimeoutType, WorkerCreateError,
         WorkerRunError, WorkerValidationError, WorkflowRegistrationError, WorkflowSignalError,
     },
-    workflow_registry::WorkflowDefinitions,
+    workflow_registry::{WorkflowDefinitions, WorkflowRegistrationOptions},
 };
 pub use runtime::Runtime;
 pub use temporalio_client::Namespace;
+pub use temporalio_sdk_core::LocalExecutionOptions;
 #[cfg(feature = "experimental")]
 pub mod nexus;
 pub use temporalio_workflow::{
@@ -252,6 +253,10 @@ pub struct WorkerOptions {
     /// or failures.
     #[builder(default = 1000)]
     pub max_cached_workflows: usize,
+    /// Opt in to committing eligible Activity successes and the next Workflow commands together
+    /// when the server supports it. Requires a cached Workflow.
+    #[builder(default)]
+    pub activity_completion_with_start: bool,
     /// Set a [`runtime::worker_tuner::WorkerTuner`] for this worker, which controls how many slots
     /// are available for the different kinds of tasks.
     #[builder(into, default)]
@@ -531,6 +536,20 @@ impl<S: worker_options_builder::State> WorkerOptionsBuilder<S> {
         Ok(self)
     }
 
+    /// Register a workflow with per-type options.
+    pub fn register_workflow_with_options<W>(
+        mut self,
+        options: WorkflowRegistrationOptions,
+    ) -> Result<Self, WorkflowRegistrationError>
+    where
+        W: WorkflowImplementation,
+        <W::Run as WorkflowDefinition>::Input: Send,
+    {
+        self.workflows
+            .register_workflow_with_options::<W>(options)?;
+        Ok(self)
+    }
+
     /// Register a workflow with a custom factory for instance creation.
     ///
     /// # Warning: Advanced Usage
@@ -682,6 +701,20 @@ impl WorkerOptions {
         Ok(self)
     }
 
+    /// Register a workflow with per-type options.
+    pub fn register_workflow_with_options<W>(
+        &mut self,
+        options: WorkflowRegistrationOptions,
+    ) -> Result<&mut Self, WorkflowRegistrationError>
+    where
+        W: WorkflowImplementation,
+        <W::Run as WorkflowDefinition>::Input: Send,
+    {
+        self.workflows
+            .register_workflow_with_options::<W>(options)?;
+        Ok(self)
+    }
+
     /// Register a workflow with a custom factory for instance creation.
     ///
     /// # Warning: Advanced Usage
@@ -796,6 +829,8 @@ impl WorkerOptions {
                 })
             }))
             .max_cached_workflows(self.max_cached_workflows)
+            .activity_completion_with_start(self.activity_completion_with_start)
+            .workflow_types_to_local_execution_options(self.workflows.local_execution_options())
             .tuner(tuner)
             .maybe_workflow_task_poller_behavior(
                 self.workflow_task_poller_behavior

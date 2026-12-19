@@ -1361,6 +1361,7 @@ async fn activity_cancellation_try_cancel() {
             StartTimer {
                 seq: 1,
                 start_to_fire_timeout: Some(prost_dur!(from_millis(50))),
+                ..Default::default()
             }
             .into(),
         ]
@@ -1418,6 +1419,7 @@ async fn activity_cancellation_plus_complete_doesnt_double_resolve() {
             StartTimer {
                 seq: 1,
                 start_to_fire_timeout: Some(prost_dur!(from_millis(50))),
+                ..Default::default()
             }
             .into(),
         ]
@@ -1463,6 +1465,7 @@ async fn activity_cancellation_plus_complete_doesnt_double_resolve() {
             StartTimer {
                 seq: 2,
                 start_to_fire_timeout: Some(prost_dur!(from_millis(100))),
+                ..Default::default()
             }
             .into(),
         ],
@@ -1562,6 +1565,7 @@ async fn activity_cancellation_wait_cancellation_completed() {
             StartTimer {
                 seq: 1,
                 start_to_fire_timeout: Some(prost_dur!(from_millis(50))),
+                ..Default::default()
             }
             .into(),
         ]
@@ -1624,6 +1628,7 @@ async fn activity_cancellation_abandon() {
             StartTimer {
                 seq: 1,
                 start_to_fire_timeout: Some(prost_dur!(from_millis(50))),
+                ..Default::default()
             }
             .into(),
         ]

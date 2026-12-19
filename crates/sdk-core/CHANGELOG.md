@@ -38,6 +38,10 @@ relevant information.
 
 ### Added
 * [lang-internal] The `evict_cached_workflows_on_shutdown` worker option makes Core evict each cached workflow run after shutdown starts, when that run has no pending work. These evictions have the new `WORKER_SHUTDOWN` reason, and shutdown waits until lang completes them.
+* Core supports per-call opt-in to Local Execution for timers and regular Activities when the
+  server offers it, including handing off unfinished work when the Workflow Task checkpoints.
+* Core supports worker-level opt-in to Activity CompletionWithStart. Eligible Activity successes
+  can advance a cached Workflow and commit its commands in the same request.
 
 ### Changed
 * [lang-internal] `StreamStore` methods borrow their request and request id, so a bridge's Store

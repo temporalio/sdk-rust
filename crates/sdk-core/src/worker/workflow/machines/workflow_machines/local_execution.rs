@@ -1,0 +1,815 @@
+use super::{CommandAndMachine, MachineKey, Result, WorkflowMachines};
+use crate::{
+    LocalExecutionOptions,
+    worker::{
+        activities::{
+            ActivitiesFromWFTsHandle,
+            local_execution::{
+                AttemptCheckpoint, CompletedAttempt, LocalExecutionAttempt, WakeWorkflow,
+            },
+        },
+        workflow::{CommandAnnotations, CommandID, WFMachinesError, nondeterminism},
+    },
+};
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::Arc,
+    time::{Duration, Instant, SystemTime},
+};
+use temporalio_common::protos::{
+    TaskToken,
+    coresdk::{
+        activity_result::{ActivityResolution, Success, activity_resolution},
+        workflow_activation::{FireTimer, ResolveActivity},
+    },
+    temporal::api::{
+        command::v1::{
+            Command, LocalExecutionActivityCompletedCommandAttributes,
+            LocalExecutionActivityScheduledCommandAttributes,
+            LocalExecutionTimerFiredCommandAttributes, command::Attributes as Cmd,
+        },
+        common::v1::{WorkflowExecution, WorkflowType},
+        enums::v1::{CommandType, EventType},
+        history::v1::{HistoryEvent, history_event::Attributes as Hist},
+        sdk::v1::workflow_task_completed_metadata::LocalExecutionActivation,
+        workflowservice::v1::{
+            LocalExecutionActivityHandoff, PollActivityTaskQueueResponse,
+            local_execution_activity_handoff,
+            respond_workflow_task_completed_response::AdoptedActivityTask,
+        },
+    },
+};
+use tokio::task::JoinHandle;
+
+pub(crate) struct LocalExecutionTask {
+    policy: LocalExecutionOptions,
+    earliest: Instant,
+    server_start: SystemTime,
+    deadline: Instant,
+    wake: WakeWorkflow,
+    deadline_wake: JoinHandle<()>,
+    activities: Option<ActivitiesFromWFTsHandle>,
+    pending: Vec<Pending>,
+    activations: Vec<LocalExecutionActivation>,
+    checkpoint_requested: bool,
+}
+
+enum Pending {
+    Timer {
+        key: MachineKey,
+        seq: u32,
+        at: Instant,
+        wake: JoinHandle<()>,
+    },
+    Activity {
+        key: MachineKey,
+        seq: u32,
+        id: String,
+        attempt: Arc<LocalExecutionAttempt>,
+    },
+}
+
+impl Drop for LocalExecutionTask {
+    fn drop(&mut self) {
+        self.deadline_wake.abort();
+        for p in self.pending.drain(..) {
+            match p {
+                Pending::Timer { wake, .. } => wake.abort(),
+                Pending::Activity { attempt, .. } => attempt.discard(),
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct LocalExecutionReport {
+    pub(crate) handoffs: Vec<LocalExecutionActivityHandoff>,
+    adoptions: Vec<(String, Arc<LocalExecutionAttempt>)>,
+}
+
+impl LocalExecutionReport {
+    pub(crate) fn finish(&self, tasks: Vec<AdoptedActivityTask>) {
+        for (id, attempt) in &self.adoptions {
+            if let Some(token) = tasks
+                .iter()
+                .find(|t| &t.activity_id == id && t.attempt == 1 && !t.task_token.is_empty())
+            {
+                attempt.finish_adoption(Some(TaskToken::from(token.task_token.clone())));
+            } else {
+                attempt.discard();
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for LocalExecutionReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalExecutionReport")
+            .field("handoffs", &self.handoffs.len())
+            .finish()
+    }
+}
+
+impl Drop for LocalExecutionReport {
+    fn drop(&mut self) {
+        // This also covers completion failure and workflow closure with no adopted token.
+        for (_, attempt) in &self.adoptions {
+            attempt.abandon_adoption();
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct LocalExecution {
+    task: Option<LocalExecutionTask>,
+    replay: VecDeque<ReplayBatch>,
+    replay_cancels: HashSet<String>,
+    delivered: HashSet<MachineKey>,
+    inherited_dispatch_options: bool,
+}
+
+struct ReplayBatch {
+    time: SystemTime,
+    outcomes: Vec<ReplayOutcome>,
+}
+
+enum ReplayOutcome {
+    Timer(u32),
+    Activity {
+        id: String,
+        result: Option<temporalio_common::protos::temporal::api::common::v1::Payloads>,
+    },
+}
+
+impl WorkflowMachines {
+    pub(crate) fn start_local_execution_task(
+        &mut self,
+        policy: LocalExecutionOptions,
+        earliest: Instant,
+        server_start: SystemTime,
+        timeout: Duration,
+        wake: WakeWorkflow,
+        activities: Option<ActivitiesFromWFTsHandle>,
+    ) {
+        if self.local_execution.task.is_some() || self.replaying || self.worker_config.replay_only {
+            return;
+        }
+        let time_cap = timeout.mul_f64(0.8);
+        let remaining = time_cap.saturating_sub(server_start.elapsed().unwrap_or_default());
+        let deadline = Instant::now()
+            + remaining.min(
+                policy
+                    .max_local_execution_time
+                    .unwrap_or(time_cap)
+                    .saturating_sub(earliest.elapsed()),
+            );
+        if deadline <= Instant::now() {
+            return;
+        }
+        let notify = wake.clone();
+        let deadline_wake = tokio::spawn(async move {
+            tokio::time::sleep_until(deadline.into()).await;
+            notify();
+        });
+        self.local_execution.task = Some(LocalExecutionTask {
+            policy,
+            earliest,
+            server_start,
+            deadline,
+            wake,
+            deadline_wake,
+            activities,
+            pending: Vec::new(),
+            activations: Vec::new(),
+            checkpoint_requested: false,
+        });
+    }
+
+    pub(crate) fn discard_local_execution_task(&mut self) {
+        self.local_execution.task = None;
+    }
+
+    fn local_execution_event_estimate(&self) -> usize {
+        self.commands
+            .iter()
+            .chain(&self.current_wf_task_commands)
+            .map(|c| match c.command.command_type() {
+                CommandType::LocalExecutionActivityCompleted => 2, // ActivityTaskStarted and terminal event
+                _ => 1,
+            })
+            .sum()
+    }
+
+    fn can_start_local_execution(&self) -> bool {
+        let Some(task) = &self.local_execution.task else {
+            return false;
+        };
+        !self.replaying
+            && !self.workflow_is_finished()
+            && !task.checkpoint_requested
+            && Instant::now() < task.deadline
+            && task
+                .policy
+                .max_buffered_events
+                .is_none_or(|max| self.local_execution_event_estimate() <= max)
+            && self.outstanding_local_activity_count() == 0
+    }
+
+    pub(super) fn arm_local_timer(&mut self, key: MachineKey, seq: u32) {
+        if !self.can_start_local_execution() {
+            return;
+        }
+        let task = self.local_execution.task.as_mut().expect("checked");
+        let Some(Cmd::StartTimerCommandAttributes(attrs)) = self
+            .current_wf_task_commands
+            .back_mut()
+            .and_then(|c| c.command.attributes.as_mut())
+        else {
+            return;
+        };
+        let Some(timeout) = attrs
+            .start_to_fire_timeout
+            .and_then(|d| Duration::try_from(d).ok())
+        else {
+            return;
+        };
+        let now = Instant::now();
+        let Some(at) = now.checked_add(timeout) else {
+            return;
+        };
+        attrs.local_execution_start_time_offset = now.duration_since(task.earliest).try_into().ok();
+        let wake = task.wake.clone();
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep_until(at.into()).await;
+            wake();
+        });
+        task.pending.push(Pending::Timer {
+            key,
+            seq,
+            at,
+            wake: timer,
+        });
+    }
+
+    pub(super) fn start_local_execution_activity(&mut self, key: MachineKey, seq: u32) {
+        if !self.can_start_local_execution() || self.local_execution.inherited_dispatch_options {
+            return;
+        }
+        if matches!(self.machine(key), super::Machines::ActivityMachine(m) if m.uses_abandon_cancellation())
+        {
+            return;
+        }
+        let task = self.local_execution.task.as_mut().expect("checked");
+        let Some(activities) = task.activities.as_ref() else {
+            return;
+        };
+        let Some(Cmd::ScheduleActivityTaskCommandAttributes(attrs)) = self
+            .current_wf_task_commands
+            .back()
+            .and_then(|c| c.command.attributes.as_ref())
+        else {
+            return;
+        };
+        // Match eager dispatch's queue and opt-out checks in addition to the explicit local opt-in.
+        if !attrs.request_eager_execution
+            || attrs.priority.is_some()
+            || !attrs
+                .task_queue
+                .as_ref()
+                .is_none_or(|q| q.name.is_empty() || q.name == self.worker_config.task_queue)
+        {
+            return;
+        }
+        let attempt = Arc::new(LocalExecutionAttempt::new(
+            task.earliest,
+            task.deadline,
+            attrs,
+            task.wake.clone(),
+        ));
+        let schedule_offset = Duration::try_from(attempt.schedule_offset()).expect("valid offset");
+        let scheduled_time = Some((task.server_start + schedule_offset).into());
+        let poll = PollActivityTaskQueueResponse {
+            workflow_namespace: self.worker_config.namespace.clone(),
+            workflow_type: Some(WorkflowType {
+                name: self.workflow_type.clone(),
+            }),
+            workflow_execution: Some(WorkflowExecution {
+                workflow_id: self.workflow_id.clone(),
+                run_id: self.run_id.clone(),
+            }),
+            activity_id: attrs.activity_id.clone(),
+            activity_type: attrs.activity_type.clone(),
+            header: attrs.header.clone(),
+            input: attrs.input.clone(),
+            scheduled_time,
+            current_attempt_scheduled_time: scheduled_time,
+            schedule_to_close_timeout: attrs.schedule_to_close_timeout,
+            start_to_close_timeout: attrs.start_to_close_timeout,
+            heartbeat_timeout: attrs.heartbeat_timeout,
+            attempt: 1,
+            retry_policy: attrs.retry_policy.clone(),
+            ..Default::default()
+        };
+        if activities.start_local_execution(poll, attempt.clone()) {
+            task.pending.push(Pending::Activity {
+                key,
+                seq,
+                id: attrs.activity_id.clone(),
+                attempt,
+            });
+        }
+    }
+
+    pub(super) fn cancel_local_execution_timer(&mut self, seq: u32) -> bool {
+        if let Some(task) = &mut self.local_execution.task
+            && let Some(ix) = task
+                .pending
+                .iter()
+                .position(|p| matches!(p, Pending::Timer { seq: s, .. } if *s == seq))
+            && let Pending::Timer { wake, .. } = task.pending.remove(ix)
+        {
+            wake.abort();
+        }
+        self.local_execution.delivered.contains(
+            &self
+                .get_machine_key(CommandID::Timer(seq))
+                .unwrap_or_default(),
+        )
+    }
+
+    pub(super) fn cancel_local_execution_activity(
+        &mut self,
+        seq: u32,
+        annotations: CommandAnnotations,
+    ) -> Result<bool> {
+        let key = self.get_machine_key(CommandID::Activity(seq))?;
+        if self.local_execution.delivered.contains(&key) {
+            return Ok(true);
+        }
+        let scheduled = self
+            .commands
+            .iter()
+            .chain(&self.current_wf_task_commands)
+            .find_map(|c| {
+                if c.machine == key
+                    && let Some(Cmd::ScheduleActivityTaskCommandAttributes(a)) =
+                        &c.command.attributes
+                {
+                    Some(a.activity_id.as_str())
+                } else {
+                    None
+                }
+            });
+        let replay_cancelling = self.replaying
+            && scheduled.is_some_and(|id| self.local_execution.replay_cancels.contains(id));
+        let mut local_cancelling = false;
+        if let Some(task) = &mut self.local_execution.task
+            && let Some(index) = task
+                .pending
+                .iter()
+                .position(|p| matches!(p, Pending::Activity { key: k, .. } if *k == key))
+            && let Pending::Activity { attempt, .. } = &task.pending[index]
+        {
+            local_cancelling = attempt.request_cancel();
+            if local_cancelling {
+                task.checkpoint_requested = true;
+            } else {
+                task.pending.remove(index);
+            }
+        }
+        if !local_cancelling && !replay_cancelling {
+            return Ok(false);
+        }
+        let already_requested = self
+            .commands
+            .iter()
+            .chain(&self.current_wf_task_commands)
+            .any(|c| {
+                c.machine == key
+                    && c.command.command_type() == CommandType::RequestCancelLocalExecutionActivity
+            });
+        if !already_requested
+            && let super::Machines::ActivityMachine(machine) = self.machine_mut(key)
+        {
+            let responses = machine.request_cancel_before_schedule_recorded(annotations);
+            self.process_machine_responses(key, responses)?;
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn should_hold_local_execution(&self) -> bool {
+        self.local_execution.task.as_ref().is_some_and(|task| {
+            if task.pending.is_empty()
+                || task.checkpoint_requested
+                || self.workflow_is_finished()
+                || Instant::now() >= task.deadline
+            {
+                return false;
+            }
+            if task.pending.iter().any(
+                |p| matches!(p, Pending::Activity { attempt, .. } if attempt.requires_checkpoint()),
+            ) {
+                return false;
+            }
+            if task
+                .policy
+                .max_buffered_events
+                .is_some_and(|max| self.local_execution_event_estimate() >= max)
+            {
+                return false;
+            }
+            !task.policy.disable_command_buffering
+                || self.commands.iter().all(|c| match &c.command.attributes {
+                    Some(Cmd::StartTimerCommandAttributes(attrs)) => {
+                        attrs.local_execution_start_time_offset.is_some()
+                    }
+                    Some(Cmd::ScheduleActivityTaskCommandAttributes(_)) => task
+                        .pending
+                        .iter()
+                        .any(|p| matches!(p, Pending::Activity { key, .. } if *key == c.machine)),
+                    Some(
+                        Cmd::LocalExecutionActivityScheduledCommandAttributes(_)
+                        | Cmd::LocalExecutionActivityCompletedCommandAttributes(_)
+                        | Cmd::LocalExecutionTimerFiredCommandAttributes(_),
+                    ) => true,
+                    _ => false,
+                })
+        })
+    }
+
+    pub(crate) fn stop_waiting_for_local_execution(&mut self) {
+        if let Some(task) = &mut self.local_execution.task {
+            task.checkpoint_requested = true;
+        }
+    }
+
+    pub(crate) fn has_local_execution_work(&self) -> bool {
+        self.local_execution
+            .task
+            .as_ref()
+            .is_some_and(|t| !t.pending.is_empty() || !t.activations.is_empty())
+    }
+
+    pub(crate) fn make_ready_local_execution_activation(&mut self) {
+        if self.activation_needed() || !self.should_hold_local_execution() {
+            return;
+        }
+        let task = self.local_execution.task.as_mut().expect("checked");
+        let now = Instant::now();
+        let mut ready = Vec::new();
+        task.pending.retain(|entry| match entry {
+            Pending::Timer { key, seq, at, .. } if now >= *at => {
+                ready.push((*key, *seq, None));
+                false
+            }
+            Pending::Activity {
+                key,
+                seq,
+                id,
+                attempt,
+            } => {
+                if let Some(success) = attempt.take_success() {
+                    ready.push((
+                        *key,
+                        *seq,
+                        Some((id.clone(), attempt.schedule_offset(), success)),
+                    ));
+                    false
+                } else {
+                    true
+                }
+            }
+            _ => true,
+        });
+        if ready.is_empty() {
+            return;
+        }
+        let time = task.server_start + now.duration_since(task.earliest);
+        let activation_index = (task.activations.len() + 1) as i32;
+        let omit_inputs = task.policy.omit_completed_activity_inputs;
+        let origin = task.earliest;
+        let time = self.set_current_time(time);
+        self.local_execution
+            .task
+            .as_mut()
+            .expect("task held")
+            .activations
+            .push(LocalExecutionActivation {
+                workflow_time: Some(time.into()),
+                event_ids: Vec::new(),
+            });
+        for (key, seq, result) in ready {
+            self.local_execution.delivered.insert(key);
+            if let Some((id, offset, success)) = result {
+                self.make_local_schedule(key, offset, omit_inputs);
+                let result = success.result.clone();
+                self.commands.push_back(CommandAndMachine {
+                    machine: key,
+                    command: activity_completed(id, success, origin, activation_index),
+                });
+                self.drive_me.send_job(activity_result(seq, result).into());
+            } else {
+                let mut command: Command = Cmd::LocalExecutionTimerFiredCommandAttributes(
+                    LocalExecutionTimerFiredCommandAttributes {
+                        timer_id: seq.to_string(),
+                        fire_time_offset: now.duration_since(origin).try_into().ok(),
+                    },
+                )
+                .into();
+                command.local_execution_activation_index = activation_index;
+                self.commands.push_back(CommandAndMachine {
+                    machine: key,
+                    command,
+                });
+                self.drive_me.send_job(FireTimer { seq }.into());
+            }
+        }
+    }
+
+    fn make_local_schedule(&mut self, key: MachineKey, offset: prost_types::Duration, omit: bool) {
+        let command = &mut self
+            .commands
+            .iter_mut()
+            .find(|c| c.machine == key)
+            .expect("pending local schedule")
+            .command;
+        let Some(Cmd::ScheduleActivityTaskCommandAttributes(mut attrs)) = command.attributes.take()
+        else {
+            unreachable!("pending Activity has a normal schedule until it is reported")
+        };
+        attrs.request_eager_execution = false;
+        if omit {
+            attrs.input = None;
+        }
+        command.command_type = CommandType::LocalExecutionActivityScheduled.into();
+        command.attributes = Some(Cmd::LocalExecutionActivityScheduledCommandAttributes(
+            LocalExecutionActivityScheduledCommandAttributes {
+                activity: Some(attrs),
+                schedule_time_offset: Some(offset),
+            },
+        ));
+    }
+
+    pub(super) fn seal_local_execution(
+        &mut self,
+        metadata: &mut temporalio_common::protos::temporal::api::sdk::v1::WorkflowTaskCompletedMetadata,
+    ) -> LocalExecutionReport {
+        let mut report = LocalExecutionReport::default();
+        let Some(mut task) = self.local_execution.task.take() else {
+            return report;
+        };
+        metadata.local_execution_activations = std::mem::take(&mut task.activations);
+        let terminating = self.workflow_is_finished();
+        for entry in task.pending.drain(..) {
+            match entry {
+                Pending::Timer { wake, .. } => wake.abort(),
+                Pending::Activity {
+                    key, id, attempt, ..
+                } => match attempt.checkpoint() {
+                    AttemptCheckpoint::NotStarted => {}
+                    AttemptCheckpoint::Completed(completed) => {
+                        self.make_local_schedule(
+                            key,
+                            attempt.schedule_offset(),
+                            task.policy.omit_completed_activity_inputs,
+                        );
+                        let command = activity_completed(id, completed, task.earliest, 0);
+                        let at = if terminating {
+                            self.commands
+                                .iter()
+                                .position(|c| {
+                                    matches!(
+                                        c.command.command_type(),
+                                        CommandType::CompleteWorkflowExecution
+                                            | CommandType::FailWorkflowExecution
+                                            | CommandType::CancelWorkflowExecution
+                                            | CommandType::ContinueAsNewWorkflowExecution
+                                    )
+                                })
+                                .unwrap_or(self.commands.len())
+                        } else {
+                            self.commands.len()
+                        };
+                        self.commands.insert(
+                            at,
+                            CommandAndMachine {
+                                machine: key,
+                                command,
+                            },
+                        );
+                    }
+                    AttemptCheckpoint::Running(snapshot) => {
+                        self.make_local_schedule(key, attempt.schedule_offset(), false);
+                        report.handoffs.push(LocalExecutionActivityHandoff {
+                            activity_id: id.clone(),
+                            state: Some(local_execution_activity_handoff::State::Running(snapshot)),
+                        });
+                        report.adoptions.push((id, attempt));
+                    }
+                },
+            }
+        }
+        report
+    }
+}
+
+fn replay_batches(events: &[HistoryEvent], started_id: i64) -> Result<VecDeque<ReplayBatch>> {
+    let Some(activations) = events.iter().find_map(|e| match &e.attributes {
+        Some(Hist::WorkflowTaskCompletedEventAttributes(a)) if a.started_event_id == started_id => {
+            a.sdk_metadata
+                .as_ref()
+                .map(|m| &m.local_execution_activations)
+        }
+        _ => None,
+    }) else {
+        return Ok(VecDeque::new());
+    };
+    if activations.is_empty() {
+        return Ok(VecDeque::new());
+    }
+    let by_id: std::collections::HashMap<_, _> =
+        events.iter().map(|e| (e.event_id, &e.attributes)).collect();
+    activations
+        .iter()
+        .map(|batch| {
+            let time = batch
+                .workflow_time
+                .and_then(|t| t.try_into().ok())
+                .ok_or_else(|| {
+                    nondeterminism!("Local execution activation is missing its workflow time")
+                })?;
+            let outcomes = batch
+                .event_ids
+                .iter()
+                .map(|id| match by_id.get(id).and_then(|a| a.as_ref()) {
+                    Some(Hist::TimerFiredEventAttributes(e)) => {
+                        Ok(ReplayOutcome::Timer(e.timer_id.parse().map_err(|_| {
+                            nondeterminism!(
+                                "Recorded local timer has invalid timer ID {}",
+                                e.timer_id
+                            )
+                        })?))
+                    }
+                    Some(Hist::ActivityTaskCompletedEventAttributes(a)) => {
+                        let Some(Hist::ActivityTaskScheduledEventAttributes(schedule)) =
+                            by_id.get(&a.scheduled_event_id).and_then(|a| a.as_ref())
+                        else {
+                            return Err(nondeterminism!(
+                                "Local Activity result {id} has no schedule in the same task"
+                            ));
+                        };
+                        Ok(ReplayOutcome::Activity {
+                            id: schedule.activity_id.clone(),
+                            result: a.result.clone(),
+                        })
+                    }
+                    _ => Err(nondeterminism!(
+                        "Local execution activation refers to an unsupported outcome event {id}"
+                    )),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(ReplayBatch { time, outcomes })
+        })
+        .collect()
+}
+
+impl LocalExecution {
+    pub(super) fn update_workflow_priority(
+        &mut self,
+        priority: &temporalio_common::protos::temporal::api::common::v1::Priority,
+    ) {
+        self.inherited_dispatch_options = priority.priority_key != 0
+            || !priority.fairness_key.is_empty()
+            || priority.fairness_weight != 0.0;
+    }
+
+    pub(super) fn load_replay(&mut self, next: &[HistoryEvent], started_id: i64) -> Result<()> {
+        self.replay = replay_batches(next, started_id)?;
+        self.replay_cancels.clear();
+        let Some(completed_id) = next.iter().find_map(|e| match &e.attributes {
+            Some(Hist::WorkflowTaskCompletedEventAttributes(a))
+                if a.started_event_id == started_id =>
+            {
+                Some(e.event_id)
+            }
+            _ => None,
+        }) else {
+            return Ok(());
+        };
+        for e in next {
+            if let Some(Hist::ActivityTaskCancelRequestedEventAttributes(request)) = &e.attributes
+                && request.workflow_task_completed_event_id == completed_id
+                && let Some(schedule) = next
+                    .iter()
+                    .find(|e| e.event_id == request.scheduled_event_id)
+                && let Some(Hist::ActivityTaskScheduledEventAttributes(a)) = &schedule.attributes
+            {
+                self.replay_cancels.insert(a.activity_id.clone());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl WorkflowMachines {
+    pub(super) fn apply_local_execution_replay_if_idle(&mut self) -> Result<()> {
+        if self.activation_needed() {
+            return Ok(());
+        }
+        let Some(batch) = self.local_execution.replay.pop_front() else {
+            return Ok(());
+        };
+        self.set_current_time(batch.time);
+        for outcome in batch.outcomes {
+            let key = match outcome {
+                ReplayOutcome::Timer(seq) => {
+                    let key = self.get_machine_key(CommandID::Timer(seq))?;
+                    self.drive_me.send_job(FireTimer { seq }.into());
+                    key
+                }
+                ReplayOutcome::Activity { id, result } => {
+                    let key = self
+                        .commands
+                        .iter()
+                        .find_map(|c| match &c.command.attributes {
+                            Some(Cmd::ScheduleActivityTaskCommandAttributes(a))
+                                if a.activity_id == id
+                                    && !self.local_execution.delivered.contains(&c.machine) =>
+                            {
+                                Some(c.machine)
+                            }
+                            _ => None,
+                        })
+                        .ok_or_else(|| {
+                            nondeterminism!("Missing schedule for recorded local Activity {id}")
+                        })?;
+                    let seq = match self.machine(key) {
+                        super::Machines::ActivityMachine(m) => m.seq(),
+                        _ => {
+                            return Err(nondeterminism!(
+                                "Recorded local Activity {id} has the wrong machine"
+                            ));
+                        }
+                    };
+                    let result = result.map(TryInto::try_into).transpose().map_err(|_| {
+                        nondeterminism!("Recorded local Activity {id} has invalid result payloads")
+                    })?;
+                    self.drive_me.send_job(activity_result(seq, result).into());
+                    key
+                }
+            };
+            self.local_execution.delivered.insert(key);
+        }
+        Ok(())
+    }
+
+    pub(super) fn already_delivered_local_outcome(
+        &mut self,
+        key: MachineKey,
+        event: EventType,
+    ) -> bool {
+        matches!(
+            event,
+            EventType::ActivityTaskCompleted | EventType::TimerFired
+        ) && self.local_execution.delivered.remove(&key)
+    }
+}
+
+pub(super) fn local_execution_report_only(command: CommandType) -> bool {
+    matches!(
+        command,
+        CommandType::LocalExecutionActivityCompleted | CommandType::LocalExecutionTimerFired
+    )
+}
+
+fn activity_completed(
+    id: String,
+    completed: CompletedAttempt,
+    origin: Instant,
+    index: i32,
+) -> Command {
+    let mut command: Command = Cmd::LocalExecutionActivityCompletedCommandAttributes(
+        LocalExecutionActivityCompletedCommandAttributes {
+            activity_id: id,
+            last_attempt: Some(completed.attempt),
+            completion_time_offset: completed.finished.duration_since(origin).try_into().ok(),
+            result: completed.result.map(Into::into),
+        },
+    )
+    .into();
+    command.local_execution_activation_index = index;
+    command
+}
+
+fn activity_result(
+    seq: u32,
+    result: Option<temporalio_common::protos::temporal::api::common::v1::Payload>,
+) -> ResolveActivity {
+    ResolveActivity {
+        seq,
+        is_local: false,
+        result: Some(ActivityResolution {
+            status: Some(activity_resolution::Status::Completed(Success { result })),
+        }),
+    }
+}

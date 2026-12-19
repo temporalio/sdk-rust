@@ -3,6 +3,7 @@
 //! a diagram of the internals.
 
 mod activation_order;
+mod activity_continuation;
 mod driven_workflow;
 mod history_update;
 mod machines;
@@ -37,7 +38,7 @@ use crate::{
         },
         workflow::{
             history_update::HistoryPaginator,
-            machines::MachineError,
+            machines::{LocalExecutionReport, MachineError},
             managed_run::RunUpdateAct,
             wft_extraction::{HistoryFetchReq, WFTExtractor, WFTStreamIn},
             wft_poller::validate_wft,
@@ -45,6 +46,8 @@ use crate::{
         },
     },
 };
+pub(super) use activity_continuation::ActivityContinuationOffer;
+use activity_continuation::{ActivityContinuation, EagerActivityBatch};
 use anyhow::anyhow;
 use futures_util::{
     Stream, StreamExt,
@@ -148,6 +151,7 @@ pub(crate) struct Workflows {
     ever_polled: AtomicBool,
     default_versioning_behavior: Option<VersioningBehavior>,
     namespace_capabilities: Arc<NamespaceCapabilities>,
+    activity_completion_with_start: bool,
     shutdown_token: CancellationToken,
 }
 
@@ -174,6 +178,12 @@ pub(crate) struct RunBasics<'a> {
     pub(crate) sdk_version: &'a str,
 }
 
+#[derive(Clone)]
+struct LocalExecutionContext {
+    activities: Option<ActivitiesFromWFTsHandle>,
+    notifications: UnboundedSender<LocalInput>,
+}
+
 impl Workflows {
     #[allow(clippy::too_many_arguments)] // Not much worth combining here
     pub(super) fn new(
@@ -189,6 +199,10 @@ impl Workflows {
         tracing_sub: Option<Arc<dyn Subscriber + Send + Sync>>,
     ) -> Self {
         let (local_tx, local_rx) = unbounded_channel();
+        let local_execution_context = LocalExecutionContext {
+            activities: activity_tasks_handle.clone(),
+            notifications: local_tx.clone(),
+        };
         let (fetch_tx, fetch_rx) = unbounded_channel();
         let shutdown_tok = basics.shutdown_token.clone();
         let task_queue = basics.worker_config.task_queue.clone();
@@ -197,6 +211,7 @@ impl Workflows {
             .max_eager_activity_reservations_per_workflow_task;
         let default_versioning_behavior = basics.default_versioning_behavior;
         let namespace_capabilities = basics.namespace_capabilities.clone();
+        let activity_completion_with_start = basics.worker_config.activity_completion_with_start;
         let shutdown_token = basics.shutdown_token.clone();
         let extracted_wft_stream = WFTExtractor::build(
             client.clone(),
@@ -251,6 +266,7 @@ impl Workflows {
                         extracted_wft_stream,
                         locals_stream,
                         local_activity_request_sink,
+                        local_execution_context,
                     );
 
                     while let Some(output) = stream.next().await {
@@ -294,6 +310,7 @@ impl Workflows {
             ever_polled: AtomicBool::new(false),
             default_versioning_behavior,
             namespace_capabilities,
+            activity_completion_with_start,
             shutdown_token,
         }
     }
@@ -369,6 +386,7 @@ impl Workflows {
         &self,
         run_id: &str,
         wft_from_complete: &mut Option<ValidPollWFTQResponse>,
+        eager_activities: &mut Option<EagerActivityBatch>,
         completion_time: Instant,
         report: ServerCommandsWithWorkflowInfo,
     ) -> WFTReportStatus {
@@ -383,6 +401,7 @@ impl Workflows {
                         query_responses,
                         force_new_wft,
                         sdk_metadata,
+                        mut local_execution,
                         mut versioning_behavior,
                         attempt,
                     },
@@ -408,6 +427,10 @@ impl Workflows {
                 let mut completion = WorkflowTaskCompletion {
                     task_token: task_token.clone(),
                     commands,
+                    local_execution_activity_handoffs: local_execution
+                        .as_mut()
+                        .map(|r| std::mem::take(&mut r.handoffs))
+                        .unwrap_or_default(),
                     messages,
                     query_responses,
                     sticky_attributes: None,
@@ -421,6 +444,7 @@ impl Workflows {
                     pagination_enabled: self
                         .namespace_capabilities
                         .workflow_task_completion_pagination(),
+                    activity_completion_with_start: self.activity_continuation_enabled(),
                     wft_completion_size_limit: self
                         .namespace_capabilities
                         .workflow_task_completion_size_limit(),
@@ -442,6 +466,9 @@ impl Workflows {
                         .await
                     {
                         Ok(response) => {
+                            if let Some(report) = &local_execution {
+                                report.finish(response.adopted_activity_tasks);
+                            }
                             if let Some(record) = maybe_record_terminal_metric.take() {
                                 record(&run_metrics);
                             }
@@ -451,10 +478,8 @@ impl Workflows {
                             if let Some(wft) = response.workflow_task {
                                 *wft_from_complete = Some(validate_wft(wft)?);
                             }
-                            self.handle_eager_activities(
-                                reserved_act_permits,
-                                response.activity_tasks,
-                            );
+                            *eager_activities =
+                                Some((reserved_act_permits, response.activity_tasks));
                         }
                         Err(e) => {
                             let cause_and_failure =
@@ -584,6 +609,7 @@ impl Workflows {
         &self,
         run_id: &str,
         wft_from_complete: &mut Option<ValidPollWFTQResponse>,
+        eager_activities: &mut Option<EagerActivityBatch>,
         completion_outcome: ActivationCompleteResult,
     ) -> WFTReportStatus {
         let completion_time = Instant::now();
@@ -593,6 +619,7 @@ impl Workflows {
                 self.handle_activation_completed_success(
                     run_id,
                     wft_from_complete,
+                    eager_activities,
                     completion_time,
                     report,
                 )
@@ -656,9 +683,30 @@ impl Workflows {
         let task_token = completion_outcome.task_token.take();
 
         let mut wft_from_complete = None;
-        let wft_report_status = self
-            .handle_activation_completed_result(&run_id, &mut wft_from_complete, completion_outcome)
-            .await;
+        let mut eager_activities = None;
+        let continuation = completion_outcome.activity_continuation.take();
+        let (wft_report_status, continuation_result) = if let Some(continuation) = continuation {
+            let (status, result) = self
+                .report_activity_continuation(
+                    &run_id,
+                    continuation,
+                    completion_outcome.outcome,
+                    &mut eager_activities,
+                )
+                .await;
+            (status, result)
+        } else {
+            (
+                self.handle_activation_completed_result(
+                    &run_id,
+                    &mut wft_from_complete,
+                    &mut eager_activities,
+                    completion_outcome,
+                )
+                .await,
+                None,
+            )
+        };
 
         let maybe_pwft = if let Some(wft) = wft_from_complete {
             match HistoryPaginator::from_poll(wft, self.client.clone()).await {
@@ -691,6 +739,12 @@ impl Workflows {
             is_autocomplete,
             task_storage_metrics,
         });
+        if let Some((permits, tasks)) = eager_activities {
+            self.handle_eager_activities(permits, tasks);
+        }
+        if let Some((reply, committed)) = continuation_result {
+            let _ = reply.send(committed);
+        }
 
         Ok(())
     }
@@ -1032,9 +1086,11 @@ struct WFTWithPaginator {
 /// A WFT which has been validated and had a history update extracted from it.
 #[derive(Debug)]
 struct PreparedWFT {
+    activity_continuation: Option<Arc<ActivityContinuation>>,
     task_token: TaskToken,
     attempt: u32,
     started_time: Option<SystemTime>,
+    local_timers_and_activities: bool,
     execution: WorkflowExecution,
     workflow_type: String,
     legacy_query: Option<WorkflowQuery>,
@@ -1107,11 +1163,13 @@ pub(crate) enum OutstandingActivation {
 /// lang handles it.
 #[derive(Clone, Debug)]
 struct WorkflowTaskInfo {
+    activity_continuation: Option<Arc<ActivityContinuation>>,
     task_token: TaskToken,
     attempt: u32,
     /// From the poll response.
     started_event_id: i64,
     started_time: Option<SystemTime>,
+    local_execution_offered: bool,
     /// The started event id of the run's last completed task, from the poll response.
     previous_started_event_id: i64,
     /// Exists to allow easy tagging of spans with workflow ids. Is duplicative of info inside the
@@ -1208,6 +1266,10 @@ impl Debug for ServerCommandsWithWorkflowInfo {
 }
 
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Avoid an allocation for every ordinary Workflow Task completion"
+)]
 pub(crate) enum ActivationAction {
     /// We should respond that the workflow task is complete
     WftComplete {
@@ -1216,6 +1278,7 @@ pub(crate) enum ActivationAction {
         query_responses: Vec<QueryResult>,
         force_new_wft: bool,
         sdk_metadata: WorkflowTaskCompletedMetadata,
+        local_execution: Option<Box<LocalExecutionReport>>,
         versioning_behavior: VersioningBehavior,
         attempt: u32,
     },
@@ -1345,6 +1408,7 @@ struct GetStateInfoMsg {
 /// Each activation completion produces one of these
 #[derive(Debug)]
 struct ActivationCompleteResult {
+    activity_continuation: Option<Arc<ActivityContinuation>>,
     replaying: bool,
     task_token: Option<TaskToken>,
     outcome: ActivationCompleteOutcome,
@@ -1618,6 +1682,7 @@ impl ProtoCommandExt for ProtoCommand {
             attributes: Some(attributes),
             user_metadata: annotations.metadata,
             event_group_markers: annotations.event_group_markers,
+            local_execution_activation_index: 0,
         }
     }
 }

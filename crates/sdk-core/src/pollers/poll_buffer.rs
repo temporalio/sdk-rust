@@ -123,6 +123,7 @@ pub(crate) struct ActivityTaskOptions {
     pub(crate) max_worker_acts_per_second: Option<f64>,
     /// Server ratelimit
     pub(crate) max_tps: Option<f64>,
+    pub(crate) workflow_continuation_task_queue: Option<String>,
 }
 
 impl LongPollBuffer<PollWorkflowTaskQueueResponse, WorkflowSlotKind> {
@@ -239,9 +240,14 @@ impl LongPollBuffer<PollActivityTaskQueueResponse, ActivitySlotKind> {
         } else {
             None
         };
+        let continuation_capabilities = capabilities.clone();
         let poll_fn = move |timeout_override: Option<Duration>, target_pollers: Option<i32>| {
             let client = client.clone();
             let task_queue = task_queue.clone();
+            let workflow_continuation_task_queue = continuation_capabilities
+                .activity_completion_with_start()
+                .then(|| options.workflow_continuation_task_queue.clone())
+                .flatten();
             async move {
                 client
                     .poll_activity_task(
@@ -253,6 +259,7 @@ impl LongPollBuffer<PollActivityTaskQueueResponse, ActivitySlotKind> {
                         },
                         PollActivityOptions {
                             max_tasks_per_sec: options.max_tps,
+                            workflow_continuation_task_queue,
                         },
                     )
                     .await
