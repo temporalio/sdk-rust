@@ -1506,6 +1506,7 @@ async fn no_eager_activities_requested_when_worker_options_disable_it(
                 workflow_task: None,
                 activity_tasks: vec![],
                 reset_history_event_id: 0,
+                ..Default::default()
             })
         });
     let mut mock = single_hist_mock_sg(wfid, t, [1], mock, true);
@@ -1591,6 +1592,7 @@ async fn activity_tasks_from_completion_are_delivered() {
             num_eager_requested_clone.store(count, Ordering::Relaxed);
             Ok(RespondWorkflowTaskCompletedResponse {
                 workflow_task: None,
+                adopted_activity_tasks: vec![],
                 activity_tasks: (1..3)
                     .map(|i| PollActivityTaskQueueResponse {
                         task_token: vec![i],

@@ -1708,87 +1708,10 @@ pub mod temporal {
 
                     impl From<command::Attributes> for Command {
                         fn from(c: command::Attributes) -> Self {
-                            match c {
-                                a @ Attributes::StartTimerCommandAttributes(_) => Self {
-                                    command_type: CommandType::StartTimer as i32,
-                                    attributes: Some(a),
-                                    user_metadata: Default::default(),
-                                    event_group_markers: Default::default(),
-                                },
-                                a @ Attributes::CancelTimerCommandAttributes(_) => Self {
-                                    command_type: CommandType::CancelTimer as i32,
-                                    attributes: Some(a),
-                                    user_metadata: Default::default(),
-                                    event_group_markers: Default::default(),
-                                },
-                                a @ Attributes::CompleteWorkflowExecutionCommandAttributes(_) => {
-                                    Self {
-                                        command_type: CommandType::CompleteWorkflowExecution as i32,
-                                        attributes: Some(a),
-                                        user_metadata: Default::default(),
-                                        event_group_markers: Default::default(),
-                                    }
-                                }
-                                a @ Attributes::FailWorkflowExecutionCommandAttributes(_) => Self {
-                                    command_type: CommandType::FailWorkflowExecution as i32,
-                                    attributes: Some(a),
-                                    user_metadata: Default::default(),
-                                    event_group_markers: Default::default(),
-                                },
-                                a @ Attributes::ScheduleActivityTaskCommandAttributes(_) => Self {
-                                    command_type: CommandType::ScheduleActivityTask as i32,
-                                    attributes: Some(a),
-                                    user_metadata: Default::default(),
-                                    event_group_markers: Default::default(),
-                                },
-                                a @ Attributes::RequestCancelActivityTaskCommandAttributes(_) => {
-                                    Self {
-                                        command_type: CommandType::RequestCancelActivityTask as i32,
-                                        attributes: Some(a),
-                                        user_metadata: Default::default(),
-                                        event_group_markers: Default::default(),
-                                    }
-                                }
-                                a
-                                @ Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(
-                                    _,
-                                ) => Self {
-                                    command_type: CommandType::ContinueAsNewWorkflowExecution
-                                        as i32,
-                                    attributes: Some(a),
-                                    user_metadata: Default::default(),
-                                    event_group_markers: Default::default(),
-                                },
-                                a @ Attributes::CancelWorkflowExecutionCommandAttributes(_) => {
-                                    Self {
-                                        command_type: CommandType::CancelWorkflowExecution as i32,
-                                        attributes: Some(a),
-                                        user_metadata: Default::default(),
-                                        event_group_markers: Default::default(),
-                                    }
-                                }
-                                a @ Attributes::RecordMarkerCommandAttributes(_) => Self {
-                                    command_type: CommandType::RecordMarker as i32,
-                                    attributes: Some(a),
-                                    user_metadata: Default::default(),
-                                    event_group_markers: Default::default(),
-                                },
-                                a @ Attributes::ProtocolMessageCommandAttributes(_) => Self {
-                                    command_type: CommandType::ProtocolMessage as i32,
-                                    attributes: Some(a),
-                                    user_metadata: Default::default(),
-                                    event_group_markers: Default::default(),
-                                },
-                                a @ Attributes::RequestCancelNexusOperationCommandAttributes(_) => {
-                                    Self {
-                                        command_type: CommandType::RequestCancelNexusOperation
-                                            as i32,
-                                        attributes: Some(a),
-                                        user_metadata: Default::default(),
-                                        event_group_markers: Default::default(),
-                                    }
-                                }
-                                _ => unimplemented!(),
+                            Self {
+                                command_type: c.as_type().into(),
+                                attributes: Some(c),
+                                ..Default::default()
                             }
                         }
                     }
@@ -1855,6 +1778,21 @@ pub mod temporal {
                             Attributes::RequestCancelNexusOperationCommandAttributes(_) => {
                                 CommandType::RequestCancelNexusOperation
                             }
+                            Attributes::LocalExecutionActivityScheduledCommandAttributes(_) => {
+                                CommandType::LocalExecutionActivityScheduled
+                            }
+                            Attributes::LocalExecutionActivityCompletedCommandAttributes(_) => {
+                                CommandType::LocalExecutionActivityCompleted
+                            }
+                            Attributes::LocalExecutionActivityFailedCommandAttributes(_) => {
+                                CommandType::LocalExecutionActivityFailed
+                            }
+                            Attributes::LocalExecutionTimerFiredCommandAttributes(_) => {
+                                CommandType::LocalExecutionTimerFired
+                            }
+                            Attributes::RequestCancelLocalExecutionActivityCommandAttributes(_) => {
+                                CommandType::RequestCancelLocalExecutionActivity
+                            }
                         }
                         }
                     }
@@ -1870,6 +1808,7 @@ pub mod temporal {
                             Self::StartTimerCommandAttributes(StartTimerCommandAttributes {
                                 timer_id: s.seq.to_string(),
                                 start_to_fire_timeout: s.start_to_fire_timeout,
+                                local_execution_start_time_offset: None,
                             })
                         }
                     }

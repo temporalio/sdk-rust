@@ -1,0 +1,1 @@
+On servers that offer Local Execution, Rust workflows can opt individual timers and regular Activities into execution before the Workflow Task commits. Workflow registration can configure checkpoint budgets, command buffering, and whether locally completed Activities keep their inputs in history.

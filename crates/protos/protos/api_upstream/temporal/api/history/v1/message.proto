@@ -354,6 +354,11 @@ message WorkflowTaskStartedEventAttributes {
     // Used internally by the server; SDKs should not read or interpret this field.
     // EXPERIMENTAL. Subject to redesign or removal.
     temporal.api.session.v1.SessionInfo session_info = 10;
+
+    // The local execution offer recorded at the start of this Workflow Task attempt.
+    // Used by the server to restore the offer when it rebuilds mutable state from history.
+    // Workers read the offer from PollWorkflowTaskQueueResponse, not from history.
+    bool local_timers_and_activities = 11;
 }
 
 message WorkflowTaskCompletedEventAttributes {

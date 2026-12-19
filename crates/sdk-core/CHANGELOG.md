@@ -36,6 +36,10 @@ relevant information.
 
 ## Unreleased
 
+### Added
+* Core supports per-call opt-in to Local Execution for timers and regular Activities when the
+  server offers it, including handing off unfinished work when the Workflow Task checkpoints.
+
 ### Changed
 * [lang-internal] `StreamStore` methods borrow their request and request id, so a bridge's Store
   clones whatever it keeps past the call. `StreamRuntime` takes the same Store requests by

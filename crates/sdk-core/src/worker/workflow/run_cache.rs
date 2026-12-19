@@ -2,7 +2,8 @@ use crate::{
     MetricsContext, WorkerConfig,
     telemetry::metrics::workflow_type,
     worker::workflow::{
-        HistoryUpdate, LocalActivityRequestSink, PermittedWFT, RequestEvictMsg, RunBasics,
+        HistoryUpdate, LocalActivityRequestSink, LocalExecutionContext, PermittedWFT,
+        RequestEvictMsg, RunBasics,
         managed_run::{ManagedRun, RunUpdateAct},
     },
 };
@@ -20,6 +21,7 @@ pub(super) struct RunCache {
     /// Run id -> Data
     runs: LruCache<String, ManagedRun>,
     local_activity_request_sink: Option<Rc<dyn LocalActivityRequestSink>>,
+    local_execution_context: LocalExecutionContext,
 
     metrics: MetricsContext,
 }
@@ -31,6 +33,7 @@ impl RunCache {
         server_capabilities: get_system_info_response::Capabilities,
         local_activity_request_sink: Option<impl LocalActivityRequestSink>,
         metrics: MetricsContext,
+        local_execution_context: LocalExecutionContext,
     ) -> Self {
         // The cache needs room for at least one run, otherwise we couldn't do anything. In
         // "0" size mode, the run is evicted once the workflow task is complete.
@@ -48,6 +51,7 @@ impl RunCache {
             ),
             local_activity_request_sink: local_activity_request_sink
                 .map(|s| Rc::new(s) as Rc<dyn LocalActivityRequestSink>),
+            local_execution_context,
             metrics,
         }
     }
@@ -81,6 +85,7 @@ impl RunCache {
             },
             pwft,
             self.local_activity_request_sink.clone(),
+            self.local_execution_context.clone(),
         );
         if self.runs.push(run_id, mrh).is_some() {
             panic!("Overflowed run cache! Cache owner is expected to avoid this!");

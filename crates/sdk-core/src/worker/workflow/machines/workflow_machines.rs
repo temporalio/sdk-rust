@@ -1,4 +1,5 @@
 mod local_acts;
+pub(crate) mod local_execution;
 
 use super::{
     Machines, NewMachineWithCommand, TemporalStateMachine,
@@ -192,6 +193,7 @@ pub(crate) struct WorkflowMachines {
     local_activity_data: LocalActivityData,
     /// Lets replay deliver each marker's result in the activation it was originally delivered in.
     activation_order: ActivationOrder,
+    local_execution: local_execution::LocalExecution,
 
     /// The workflow that is being driven by this instance of the machines
     drive_me: DrivenWorkflow,
@@ -338,6 +340,7 @@ impl WorkflowMachines {
             encountered_patch_markers: Default::default(),
             local_activity_data: LocalActivityData::default(),
             activation_order: Default::default(),
+            local_execution: Default::default(),
             have_seen_terminal_event: false,
             worker_config: basics.worker_config,
         }
@@ -730,6 +733,7 @@ impl WorkflowMachines {
         self.apply_local_activity_peeked_resolutions(false)?;
         self.release_held_local_activity_resolutions_if_idle()?;
         self.prepare_commands()?;
+        self.apply_local_execution_replay_if_idle()?;
         if self.workflow_is_finished()
             && let Some(rt) = self.total_runtime()
         {
@@ -778,6 +782,11 @@ impl WorkflowMachines {
         let num_events_to_process = events.len();
         if num_events_to_process > 0 {
             self.activation_order.start_task();
+            // Reports write ordinary outcome events, not command events. They belong only to
+            // the outgoing completion, never the queue used for matching recorded commands.
+            self.commands.retain(|c| {
+                !local_execution::local_execution_report_only(c.command.command_type())
+            });
         }
 
         // Process any WFT completed events in the next sequence, as well as peek ahead to the
@@ -960,10 +969,14 @@ impl WorkflowMachines {
         // Alternatively, lookahead can seemingly be avoided if we were to consider the commands
         // that follow a WFT to be _part of_ that wft rather than the next one. That change might
         // make sense to do, and maybe simplifies things slightly, but is a substantial alteration.
-        for e in self
+        let next_sequence = self
             .last_history_from_server
-            .peek_next_wft_sequence(last_handled_wft_started_id)
-        {
+            .peek_next_wft_sequence(last_handled_wft_started_id);
+        if self.replaying && num_events_to_process > 0 {
+            self.local_execution
+                .load_replay(next_sequence, self.current_started_event_id)?;
+        }
+        for e in next_sequence {
             if let Some((patch_id, _)) = e.get_patch_marker_details() {
                 self.encountered_patch_markers.insert(
                     patch_id.clone(),
@@ -1068,6 +1081,18 @@ impl WorkflowMachines {
         let event = &event_dat.event;
         if event.is_final_wf_execution_event() {
             self.have_seen_terminal_event = true;
+        }
+        let priority = match &event.attributes {
+            Some(history_event::Attributes::WorkflowExecutionStartedEventAttributes(attrs)) => {
+                attrs.priority.as_ref()
+            }
+            Some(history_event::Attributes::WorkflowExecutionOptionsUpdatedEventAttributes(
+                attrs,
+            )) => attrs.priority.as_ref(),
+            _ => None,
+        };
+        if let Some(priority) = priority {
+            self.local_execution.update_workflow_priority(priority);
         }
         if event.is_ignorable() {
             return Ok(EventHandlingOutcome::Normal);
@@ -1287,7 +1312,11 @@ impl WorkflowMachines {
     /// Wrapper for calling [TemporalStateMachine::handle_event] which appropriately takes action
     /// on the returned machine responses
     fn submachine_handle_event(&mut self, sm: MachineKey, event: HistEventData) -> Result<()> {
-        let machine_responses = self.machine_mut(sm).handle_event(event)?;
+        let delivered = self.already_delivered_local_outcome(sm, event.event.event_type());
+        let mut machine_responses = self.machine_mut(sm).handle_event(event)?;
+        if delivered {
+            machine_responses.retain(|r| !matches!(r, MachineResponse::PushWFJob(_)));
+        }
         self.process_machine_responses(sm, machine_responses)?;
         Ok(())
     }
@@ -1529,11 +1558,15 @@ impl WorkflowMachines {
             match variant {
                 WFCommandVariant::AddTimer(attrs) => {
                     let seq = attrs.seq;
-                    self.add_cmd_to_wf_task(
+                    let opted_in = attrs.allow_local_execution;
+                    let key = self.add_cmd_to_wf_task(
                         new_timer(attrs, annotations.clone()),
                         annotations,
                         CommandID::Timer(seq).into(),
                     );
+                    if opted_in {
+                        self.arm_local_timer(key, seq);
+                    }
                 }
                 WFCommandVariant::UpsertSearchAttributes(attrs) => {
                     self.drive_me
@@ -1549,6 +1582,9 @@ impl WorkflowMachines {
                     );
                 }
                 WFCommandVariant::CancelTimer(attrs) => {
+                    if self.cancel_local_execution_timer(attrs.seq) {
+                        continue;
+                    }
                     cancel_machine!(
                         self,
                         CommandID::Timer(attrs.seq),
@@ -1559,11 +1595,12 @@ impl WorkflowMachines {
                 }
                 WFCommandVariant::AddActivity(attrs) => {
                     let seq = attrs.seq;
+                    let opted_in = attrs.allow_local_execution;
                     let use_compat = self.determine_use_compatible_flag(
                         attrs.versioning_intent(),
                         &attrs.task_queue,
                     );
-                    self.add_cmd_to_wf_task(
+                    let key = self.add_cmd_to_wf_task(
                         ActivityMachine::new_scheduled(
                             attrs,
                             self.observed_internal_flags.clone(),
@@ -1573,8 +1610,12 @@ impl WorkflowMachines {
                         annotations,
                         CommandID::Activity(seq).into(),
                     );
+                    if opted_in {
+                        self.start_local_execution_activity(key, seq);
+                    }
                 }
                 WFCommandVariant::AddLocalActivity(attrs) => {
+                    self.stop_waiting_for_local_execution();
                     let seq = attrs.seq;
                     let mut attrs: ValidScheduleLA = ValidScheduleLA::from_schedule_la(
                         attrs,
@@ -1608,6 +1649,9 @@ impl WorkflowMachines {
                     self.process_machine_responses(machkey, mach_resp)?;
                 }
                 WFCommandVariant::RequestCancelActivity(attrs) => {
+                    if self.cancel_local_execution_activity(attrs.seq, annotations.clone())? {
+                        continue;
+                    }
                     cancel_machine!(
                         self,
                         CommandID::Activity(attrs.seq),
@@ -2004,6 +2048,13 @@ impl MachinesWFTResponseContent<'_> {
 
     pub(crate) fn metadata_for_complete(&mut self) -> WorkflowTaskCompletedMetadata {
         self.me.get_metadata_for_wft_complete()
+    }
+
+    pub(crate) fn seal_local_execution(
+        &mut self,
+        metadata: &mut WorkflowTaskCompletedMetadata,
+    ) -> local_execution::LocalExecutionReport {
+        self.me.seal_local_execution(metadata)
     }
 }
 

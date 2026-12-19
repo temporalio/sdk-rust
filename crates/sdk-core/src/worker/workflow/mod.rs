@@ -37,7 +37,7 @@ use crate::{
         },
         workflow::{
             history_update::HistoryPaginator,
-            machines::MachineError,
+            machines::{LocalExecutionReport, MachineError},
             managed_run::RunUpdateAct,
             wft_extraction::{HistoryFetchReq, WFTExtractor, WFTStreamIn},
             wft_poller::validate_wft,
@@ -174,6 +174,12 @@ pub(crate) struct RunBasics<'a> {
     pub(crate) sdk_version: &'a str,
 }
 
+#[derive(Clone)]
+struct LocalExecutionContext {
+    activities: Option<ActivitiesFromWFTsHandle>,
+    notifications: UnboundedSender<LocalInput>,
+}
+
 impl Workflows {
     #[allow(clippy::too_many_arguments)] // Not much worth combining here
     pub(super) fn new(
@@ -189,6 +195,10 @@ impl Workflows {
         tracing_sub: Option<Arc<dyn Subscriber + Send + Sync>>,
     ) -> Self {
         let (local_tx, local_rx) = unbounded_channel();
+        let local_execution_context = LocalExecutionContext {
+            activities: activity_tasks_handle.clone(),
+            notifications: local_tx.clone(),
+        };
         let (fetch_tx, fetch_rx) = unbounded_channel();
         let shutdown_tok = basics.shutdown_token.clone();
         let task_queue = basics.worker_config.task_queue.clone();
@@ -251,6 +261,7 @@ impl Workflows {
                         extracted_wft_stream,
                         locals_stream,
                         local_activity_request_sink,
+                        local_execution_context,
                     );
 
                     while let Some(output) = stream.next().await {
@@ -383,6 +394,7 @@ impl Workflows {
                         query_responses,
                         force_new_wft,
                         sdk_metadata,
+                        mut local_execution,
                         mut versioning_behavior,
                         attempt,
                     },
@@ -408,6 +420,10 @@ impl Workflows {
                 let mut completion = WorkflowTaskCompletion {
                     task_token: task_token.clone(),
                     commands,
+                    local_execution_activity_handoffs: local_execution
+                        .as_mut()
+                        .map(|r| std::mem::take(&mut r.handoffs))
+                        .unwrap_or_default(),
                     messages,
                     query_responses,
                     sticky_attributes: None,
@@ -442,6 +458,9 @@ impl Workflows {
                         .await
                     {
                         Ok(response) => {
+                            if let Some(report) = &local_execution {
+                                report.finish(response.adopted_activity_tasks);
+                            }
                             if let Some(record) = maybe_record_terminal_metric.take() {
                                 record(&run_metrics);
                             }
@@ -1035,6 +1054,7 @@ struct PreparedWFT {
     task_token: TaskToken,
     attempt: u32,
     started_time: Option<SystemTime>,
+    local_timers_and_activities: bool,
     execution: WorkflowExecution,
     workflow_type: String,
     legacy_query: Option<WorkflowQuery>,
@@ -1112,6 +1132,7 @@ struct WorkflowTaskInfo {
     /// From the poll response.
     started_event_id: i64,
     started_time: Option<SystemTime>,
+    local_execution_offered: bool,
     /// The started event id of the run's last completed task, from the poll response.
     previous_started_event_id: i64,
     /// Exists to allow easy tagging of spans with workflow ids. Is duplicative of info inside the
@@ -1208,6 +1229,10 @@ impl Debug for ServerCommandsWithWorkflowInfo {
 }
 
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Avoid an allocation for every ordinary Workflow Task completion"
+)]
 pub(crate) enum ActivationAction {
     /// We should respond that the workflow task is complete
     WftComplete {
@@ -1216,6 +1241,7 @@ pub(crate) enum ActivationAction {
         query_responses: Vec<QueryResult>,
         force_new_wft: bool,
         sdk_metadata: WorkflowTaskCompletedMetadata,
+        local_execution: Option<Box<LocalExecutionReport>>,
         versioning_behavior: VersioningBehavior,
         attempt: u32,
     },
@@ -1618,6 +1644,7 @@ impl ProtoCommandExt for ProtoCommand {
             attributes: Some(attributes),
             user_metadata: annotations.metadata,
             event_group_markers: annotations.event_group_markers,
+            local_execution_activation_index: 0,
         }
     }
 }

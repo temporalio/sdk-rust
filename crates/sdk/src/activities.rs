@@ -437,6 +437,11 @@ pub struct ActivityInfo {
     /// Time this attempt at the activity was scheduled.
     pub current_attempt_scheduled_time: Option<SystemTime>,
     /// The retry policy for this activity.
+    ///
+    /// When a regular Activity starts through Local Execution before its schedule is recorded,
+    /// this reflects the requested policy without server namespace defaults. It can be `None`
+    /// or contain unset fields. The server still applies namespace defaults when it takes over
+    /// the Activity and decides whether and when to retry.
     pub retry_policy: Option<RetryPolicy>,
     /// Whether or not this is a local activity.
     pub is_local: bool,

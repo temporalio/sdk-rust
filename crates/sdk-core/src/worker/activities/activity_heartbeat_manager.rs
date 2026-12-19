@@ -2,7 +2,7 @@ use crate::{
     TaskToken,
     abstractions::take_cell::TakeCell,
     worker::{
-        activities::{PendingActivityCancel, make_payloads_too_large_failure},
+        activities::{PendingActivityCancel, fail_oversized_heartbeat},
         client::{TaskInfo, WorkerClient, payload_limit_violation_from},
     },
 };
@@ -18,8 +18,7 @@ use temporalio_common::protos::{
         activity_task::{ActivityCancelReason, ActivityCancellationDetails, ActivityTask},
     },
     temporal::api::{
-        common::v1::Payload, enums::v1::ActivityTaskFailedCause,
-        workflowservice::v1::RecordActivityTaskHeartbeatResponse,
+        common::v1::Payload, workflowservice::v1::RecordActivityTaskHeartbeatResponse,
     },
 };
 use tokio::{
@@ -210,31 +209,16 @@ impl ActivityHeartbeatManager {
                                             // ourselves (the server otherwise would have) and stop
                                             // the activity with the same `Cancelled`/`cancel_requested`
                                             // signal the server uses.
-                                            if let Err(fe) = sg
-                                                .fail_activity_task(
-                                                    TaskInfo {
-                                                        task_token: tt.clone(),
-                                                        resource_id,
-                                                    },
-                                                    ActivityTaskFailedCause::PayloadsTooLarge,
-                                                    Some(make_payloads_too_large_failure(violation)),
-                                                    None,
-                                                )
-                                                .await
-                                            {
-                                                warn!(task_token = %tt, error = ?fe,
-                                                    "Failed to fail activity after oversized heartbeat");
-                                            }
-                                            cancels_tx
-                                                .send(PendingActivityCancel::new(
-                                                    tt.clone(),
-                                                    ActivityCancelReason::Cancelled,
-                                                    ActivityCancellationDetails {
-                                                        is_cancelled: true,
-                                                        ..Default::default()
-                                                    },
-                                                ))
-                                                .expect("Receive half of heartbeat cancels not blocked");
+                                            fail_oversized_heartbeat(
+                                                &*sg,
+                                                TaskInfo {
+                                                    task_token: tt.clone(),
+                                                    resource_id,
+                                                },
+                                                tt.clone(),
+                                                &cancels_tx,
+                                                violation,
+                                            ).await;
                                         } else {
                                             warn!("Error when recording heartbeat: {:?}", e);
                                         }

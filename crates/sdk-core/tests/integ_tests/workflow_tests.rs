@@ -10,6 +10,7 @@ mod eager;
 mod event_groups;
 mod interceptors;
 mod local_activities;
+mod local_execution;
 mod modify_wf_properties;
 mod nexus;
 mod nexus_standalone;
@@ -197,6 +198,7 @@ async fn fail_wf_task(#[values(true, false)] replay: bool) {
             StartTimer {
                 seq: 0,
                 start_to_fire_timeout: Some(prost_dur!(from_millis(200))),
+                ..Default::default()
             }
             .into(),
         ],
@@ -327,6 +329,7 @@ async fn signal_workflow_signal_not_handled_on_workflow_completion() {
                 StartTimer {
                     seq: 0,
                     start_to_fire_timeout: Some(prost_dur!(from_millis(10))),
+                    ..Default::default()
                 }
                 .into(),
             ],

@@ -429,12 +429,21 @@ message PollWorkflowTaskQueueResponse {
     //   3. If every group has some pending polls, assign the next poll to a group randomly
     //     according to the weights.
     temporal.api.taskqueue.v1.PollerGroupsInfo poller_groups_info = 19;
+
+    // True if the worker may execute opted-in timers and regular Workflow Activities locally while
+    // processing this Workflow Task. The worker reports local execution in RespondWorkflowTaskCompleted.
+    // The offer is fixed at task start and applies only to this attempt.
+    bool local_timers_and_activities = 20;
 }
 
 message RespondWorkflowTaskCompletedRequest {
     // The task token as received in `PollWorkflowTaskQueueResponse`
     bytes task_token = 1;
-    // A list of commands generated when driving the workflow code in response to the new task
+    // A list of commands generated when driving the workflow code in response to the new task.
+    // Local execution commands are ordered with ordinary commands and take effect only if this
+    // completion commits. The worker may use them only if this task advertised
+    // local_timers_and_activities. Time offsets on these commands are non-negative
+    // and relative to the started_time of the Workflow Task, not to when the server processes them.
     repeated temporal.api.command.v1.Command commands = 2;
     // The identity of the worker/client
     string identity = 3;
@@ -464,8 +473,8 @@ message RespondWorkflowTaskCompletedRequest {
     temporal.api.common.v1.WorkerVersionStamp worker_version_stamp = 10 [deprecated = true];
     // Protocol messages piggybacking on a WFT as a transport
     repeated temporal.api.protocol.v1.Message messages = 11;
-    // Data the SDK wishes to record for itself, but server need not interpret, and does not
-    // directly impact workflow state.
+    // Data recorded for the SDK in history. The server interprets local_execution_activations to
+    // associate the events it writes with the activation that observed them.
     temporal.api.sdk.v1.WorkflowTaskCompletedMetadata sdk_metadata = 12;
     // Local usage data collected for metering
     temporal.api.common.v1.MeteringMetadata metering_metadata = 13;
@@ -503,6 +512,12 @@ message RespondWorkflowTaskCompletedRequest {
     // Workflow Heartbeat Notification, rather than the SDK's normal heartbeat timer.
     bool notification_triggered_heartbeat = 23;
 
+    // Pending locally executed Activities that the server takes over if this completion commits.
+    // Each refers to a local schedule in this completion and must not also have a terminal outcome
+    // command. In a paginated completion, each handoff must be on the same page as its schedule
+    // command. No handoff takes effect until the final page commits.
+    repeated LocalExecutionActivityHandoff local_execution_activity_handoffs = 24;
+
     // SDK capability details.
     message Capabilities {
         // True if the SDK can handle speculative workflow task with command events. If true, the
@@ -515,6 +530,29 @@ message RespondWorkflowTaskCompletedRequest {
     }
 }
 
+message LocalExecutionActivityHandoff {
+    // ID from the LocalExecutionActivityScheduled command for this Activity.
+    string activity_id = 1;
+
+    oneof state {
+        // An attempt the worker already started. The server registers it without dispatching again.
+        temporal.api.command.v1.LocalExecutionActivityAttempt running = 2;
+        // The worker has not started another attempt. The server computes when to dispatch it.
+        RetryBackoff retry_backoff = 3;
+    }
+
+    message RetryBackoff {
+        // Number of the last attempt completed on the worker, starting at 1.
+        int32 last_attempt = 1;
+        // Time that attempt failed, measured from the current Workflow Task's start.
+        google.protobuf.Duration failure_time_offset = 2;
+        // Failure of that attempt, used by the server to apply the retry policy.
+        temporal.api.failure.v1.Failure failure = 3;
+        // Latest heartbeat details from local execution, if any.
+        temporal.api.common.v1.Payloads last_heartbeat_details = 4;
+    }
+}
+
 message RespondWorkflowTaskCompletedResponse {
     // See `RespondWorkflowTaskCompletedResponse::return_new_workflow_task`
     PollWorkflowTaskQueueResponse workflow_task = 1;
@@ -524,6 +562,21 @@ message RespondWorkflowTaskCompletedResponse {
     // Will be the event ID of the last workflow task started event in the history before the new workflow task.
     // Server is only expected to discard a workflow task if it could not have modified the workflow state.
     int64 reset_history_event_id = 3;
+
+    // Tokens for locally started attempts that were registered as running by this completion. Unlike
+    // activity_tasks, these describe attempts the worker has already started, not work to dispatch.
+    // A token applies only to its attempt. Retrying an already committed completion returns
+    // NotFound, not the original handoff tokens.
+    repeated AdoptedActivityTask adopted_activity_tasks = 4;
+
+    message AdoptedActivityTask {
+        // ID of the Activity from the LocalExecutionActivityScheduled command.
+        string activity_id = 1;
+        // Attempt number from the running Activity handoff.
+        int32 attempt = 2;
+        // Token for the normal Activity heartbeat and completion RPCs for this attempt.
+        bytes task_token = 3;
+    }
 }
 
 message RespondWorkflowTaskFailedRequest {

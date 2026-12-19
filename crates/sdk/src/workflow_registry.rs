@@ -11,6 +11,7 @@ use temporalio_common::{
         coresdk::workflow_activation::InitializeWorkflow, temporal::api::common::v1::Payload,
     },
 };
+use temporalio_sdk_core::LocalExecutionOptions;
 use temporalio_workflow::{
     __private::sdk::{GuestWorkflowInstance, WorkflowHost, WorkflowInit, WorkflowInstance},
     BaseWorkflowContext, InternalPatchActivationCallback as PatchActivationCallback,
@@ -41,6 +42,15 @@ pub(crate) type WorkflowExecutionFactory = Arc<
 struct RegisteredWorkflow {
     definition: WorkflowDefinitionDescriptor,
     factory: WorkflowExecutionFactory,
+    options: WorkflowRegistrationOptions,
+}
+
+/// Options that apply to a registered workflow type, not all workflows on the worker.
+#[derive(Debug, Clone, Default, bon::Builder)]
+#[non_exhaustive]
+pub struct WorkflowRegistrationOptions {
+    /// Overrides for workflows that opt timers or regular Activities into Local Execution.
+    pub local_execution: Option<LocalExecutionOptions>,
 }
 
 /// Error returned when a workflow cannot be registered.
@@ -74,7 +84,11 @@ impl WorkflowDefinitions {
     #[cfg(feature = "experimental")]
     pub(crate) fn extend(&mut self, other: &Self) -> Result<(), WorkflowRegistrationError> {
         for workflow in other.workflows.values() {
-            self.insert_workflow(workflow.definition.clone(), workflow.factory.clone())?;
+            self.insert_workflow_with_options(
+                workflow.definition.clone(),
+                workflow.factory.clone(),
+                workflow.options.clone(),
+            )?;
         }
         Ok(())
     }
@@ -93,12 +107,23 @@ impl WorkflowDefinitions {
     where
         <W::Run as WorkflowDefinition>::Input: Send,
     {
+        self.register_workflow_with_options::<W>(WorkflowRegistrationOptions::default())
+    }
+
+    /// Register a workflow implementation with per-type options.
+    pub fn register_workflow_with_options<W: WorkflowImplementation>(
+        &mut self,
+        options: WorkflowRegistrationOptions,
+    ) -> Result<&mut Self, WorkflowRegistrationError>
+    where
+        <W::Run as WorkflowDefinition>::Input: Send,
+    {
         let factory = Arc::new(move |input| {
             let (payloads, payload_converter, base_ctx) = workflow_input_parts(input);
             GuestWorkflowInstance::<W>::instantiate(payloads, payload_converter, base_ctx)
                 .context("Failed to instantiate native workflow")
         });
-        self.insert_workflow(W::definition(), factory)?;
+        self.insert_workflow_with_options(W::definition(), factory, options)?;
         Ok(self)
     }
 
@@ -151,6 +176,19 @@ impl WorkflowDefinitions {
         definition: WorkflowDefinitionDescriptor,
         factory: WorkflowExecutionFactory,
     ) -> Result<(), WorkflowRegistrationError> {
+        self.insert_workflow_with_options(
+            definition,
+            factory,
+            WorkflowRegistrationOptions::default(),
+        )
+    }
+
+    fn insert_workflow_with_options(
+        &mut self,
+        definition: WorkflowDefinitionDescriptor,
+        factory: WorkflowExecutionFactory,
+        options: WorkflowRegistrationOptions,
+    ) -> Result<(), WorkflowRegistrationError> {
         let workflow_type = definition.workflow_type.clone();
         if self.workflows.contains_key(&workflow_type) {
             return Err(WorkflowRegistrationError::DuplicateWorkflowType { workflow_type });
@@ -160,6 +198,7 @@ impl WorkflowDefinitions {
             RegisteredWorkflow {
                 definition,
                 factory,
+                options,
             },
         );
         Ok(())
@@ -169,6 +208,18 @@ impl WorkflowDefinitions {
         self.workflows
             .get(workflow_type)
             .map(|wf| wf.factory.clone())
+    }
+
+    pub(crate) fn local_execution_options(&self) -> HashMap<String, LocalExecutionOptions> {
+        self.workflows
+            .iter()
+            .filter_map(|(workflow_type, w)| {
+                w.options
+                    .local_execution
+                    .clone()
+                    .map(|options| (workflow_type.clone(), options))
+            })
+            .collect()
     }
 
     /// Returns an iterator over registered workflow definitions.
