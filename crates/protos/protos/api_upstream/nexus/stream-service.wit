@@ -180,7 +180,7 @@ interface stream-service {
     stream-id-conflict-policy-use-existing,
   }
 
-  /// @nexus.doc "Append one batch. Retries are deduplicated within the Store resend window."
+  /// @nexus.doc "Append one batch. A retry with the same request id writes it once."
   /// @nexus.proto "temporal.api.sdk.v1.AppendRecordsRequest"
   record append-records-request {
     stream-ref: stream-ref,
@@ -197,8 +197,29 @@ interface stream-service {
 
   /// @nexus.proto "temporal.api.streamservice.v1.AppendRecordsResponse"
   record append-records-response {
-    // Saved append results can omit offsets.
-    first-offset: option<list<u8>>,
+    // The Store sets the offset when it can.
+    last-offset: option<list<u8>>,
+  }
+
+  /// @nexus.doc "A refused append fails the next flush of its Producer."
+  /// @nexus.proto "temporal.api.sdk.v1.FlushStreamRequest"
+  record flush-stream-request {
+    stream-ref: stream-ref,
+    // The sources are the ones of `append-records-request`, so that a flush finds the appends of
+    // the same Producer.
+    /// @nexus.doc
+    ///   "The Producer whose refusals it reports. Defaults to the Producer of the calling context."
+    /// @nexus.source targets="workflow" python="workflow_producer()"
+    ///   typescript="workflowProducer()" dotnet="StreamWorkflowContext.Producer()"
+    /// @nexus.default targets="client" python="_support.default_producer(self._nexus_client)"
+    ///   typescript="support.defaultProducer()" dotnet="StreamActivityContext.Producer()"
+    producer: producer,
+  }
+
+  /// @nexus.proto "temporal.api.sdk.v1.FlushStreamResponse"
+  record flush-stream-response {
+    /// @nexus.doc
+    ///   "The last offset that the Store returned for the Producer's appends, or empty if none."
     last-offset: option<list<u8>>,
   }
 
@@ -236,32 +257,53 @@ interface stream-service {
 
   // Only a create result can report whether the Stream was created.
   /// @nexus.doc "One Stream. Build it from a stream-ref, or get it from a create."
-  // TODO: implement @nexus.flatten-in-api param="stream-ref".
   resource %stream {
     constructor(stream-ref: stream-ref, created: option<bool>);
 
     // The Workflow `append` has no `producer`, because the request field has a Workflow source.
-    /// @nexus.doc "Append values, and return the offsets of the batch."
+    // `append` is sync because it doesn't wait for the Store.
+    /// @nexus.doc
+    ///   "Append values, which the Store writes later. A refusal fails the next flush."
     /// @nexus.operation "append-records"
     /// @nexus.varargs "records"
+    /// @nexus.impl targets="workflow" python="workflow_append_records" sync="true"
+    /// @nexus.impl targets="client" python="client_append_records" sync="true"
     append: func(
       records: list<append-record>,
       producer: option<producer>,
-    ) -> append-records-response;
+    );
+
+    // The Workflow `flush` has no `producer`, because the request field has a Workflow source.
+    /// @nexus.doc
+    ///   "Wait for earlier appends and return the last offset. It reports its Producer's refusals."
+    /// @nexus.operation "flush-stream"
+    /// @nexus.impl targets="workflow" python="workflow_flush_stream"
+    ///   returns="flush-stream-response"
+    /// @nexus.impl targets="client" python="client_flush_stream"
+    ///   returns="flush-stream-response"
+    flush: func(producer: option<producer>);
 
     /// @nexus.doc
     ///   "Read one page of Records. The poll iterator keeps reading after a page with no Record."
     /// @nexus.operation "read-records"
+    /// @nexus.impl targets="workflow" python="workflow_read_records"
+    ///   returns="read-records-response"
+    /// @nexus.impl targets="client" python="client_read_records"
+    ///   returns="read-records-response"
     read: func(
       after-offset: option<list<u8>>,
       max-records: option<s32>,
       wait: option<duration>,
       max-bytes: option<s64>,
-    ) -> read-records-response;
+    );
 
     /// @nexus.doc "Return the newest offset of the Stream."
     /// @nexus.operation "describe-stream"
-    describe: func() -> describe-stream-response;
+    /// @nexus.impl targets="workflow" python="workflow_describe_stream"
+    ///   returns="describe-stream-response"
+    /// @nexus.impl targets="client" python="client_describe_stream"
+    ///   returns="describe-stream-response"
+    describe: func();
   }
 
   /// @nexus.proto "temporal.api.sdk.v1.CreateStreamResponse"
@@ -269,12 +311,19 @@ interface stream-service {
 
   // The Workflow API has no other way to create a Stream, so this function stays public.
   /// @nexus.operation name="CreateStream"
+  /// @nexus.impl targets="workflow" python="workflow_create_stream"
+  /// @nexus.impl targets="client" python="client_create_stream"
   create-stream: func(request: create-stream-request) -> create-stream-result;
 
   /// @nexus.doc "Append one batch. For Workflow code, Core makes the call."
   /// @nexus.operation name="AppendRecords"
   /// @nexus.api-omit
   append-records: func(request: append-records-request) -> append-records-response;
+
+  /// @nexus.doc "Wait for the earlier appends of the caller. For Workflow code, Core answers it."
+  /// @nexus.operation name="FlushStream"
+  /// @nexus.api-omit
+  flush-stream: func(request: flush-stream-request) -> flush-stream-response;
 
   // A WIT stream cannot cross a Nexus call, so the iterator requests one page at a time.
   /// @nexus.doc "A long poll. It fails with NOT_FOUND for a Stream that was never created."
