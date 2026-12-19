@@ -1,4 +1,4 @@
-//! A Worker's Stream runtimes by Store name, and the settings for Core's writes to each Store.
+//! A Worker's Stream runtimes by Store name, and the settings for Core's calls to each Store.
 
 use crate::worker::workflow::WFMachinesError;
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -33,23 +33,6 @@ pub enum StreamRuntimesError {
         /// The earlier name, quoted, or "the empty name".
         first: String,
     },
-    /// `retry_initial_interval` is zero, which would retry in a tight loop, or exceeds
-    /// `retry_max_interval`.
-    #[error(
-        "The Stream setting `retry_initial_interval` must be more than 0 and at most \
-         `retry_max_interval`"
-    )]
-    RetryInitialInterval,
-    /// `try_deadline` is zero, which would time out every try immediately.
-    #[error("The Stream setting `try_deadline` must be more than 0")]
-    TryDeadline,
-    /// `max_concurrent_requests` is zero, which would stop every append, or above the most that a
-    /// semaphore can count.
-    #[error(
-        "The Stream setting `max_concurrent_requests` must be more than 0 and at most \
-         `tokio::sync::Semaphore::MAX_PERMITS`"
-    )]
-    MaxConcurrentRequests,
     /// The settings are for a Store that has no runtime.
     #[error("This Worker has no Stream runtime for {store}")]
     UnknownStore {
@@ -58,7 +41,7 @@ pub enum StreamRuntimesError {
     },
 }
 
-/// A Worker's Stream runtimes keyed by Store name, plus the settings for Core's writes to each
+/// A Worker's Stream runtimes keyed by Store name, plus the settings for Core's calls to each
 /// Store. A Stream command with no Store name uses the runtime registered under the empty name.
 /// Each Store uses its own settings if it has them, and the Worker's settings if not.
 ///
@@ -111,14 +94,9 @@ impl StreamRuntimes {
     }
 
     /// Sets the settings of every Store that has no settings of its own.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [`StreamRuntimesError`] for the first out-of-range setting.
-    pub fn with_settings(mut self, settings: StreamSettings) -> Result<Self, StreamRuntimesError> {
-        settings.check()?;
+    pub fn with_settings(mut self, settings: StreamSettings) -> Self {
         self.settings = settings;
-        Ok(self)
+        self
     }
 
     /// Sets all the settings of one Store. The Store doesn't use the settings from
@@ -127,8 +105,7 @@ impl StreamRuntimes {
     ///
     /// # Errors
     ///
-    /// Returns [`StreamRuntimesError::UnknownStore`] if no runtime is registered under `store`,
-    /// or the [`StreamRuntimesError`] for the first out-of-range setting.
+    /// Returns [`StreamRuntimesError::UnknownStore`] if no runtime is registered under `store`.
     pub fn with_store_settings(
         mut self,
         store: &str,
@@ -142,14 +119,8 @@ impl StreamRuntimes {
             };
             return Err(StreamRuntimesError::UnknownStore { store });
         }
-        settings.check()?;
         Arc::make_mut(&mut self.store_settings).insert(store.to_string(), settings);
         Ok(self)
-    }
-
-    /// The names of the registered Stores.
-    pub(crate) fn stores(&self) -> impl Iterator<Item = &str> {
-        self.runtimes.keys().map(String::as_str)
     }
 
     /// The runtime registered for `store`, if any.
@@ -157,7 +128,7 @@ impl StreamRuntimes {
         self.runtimes.get(store)
     }
 
-    /// The settings for Core's writes to `store`, or the Worker's settings if `store` has none of
+    /// The settings for Core's calls to `store`, or the Worker's settings if `store` has none of
     /// its own.
     pub fn settings(&self, store: &str) -> StreamSettings {
         self.store_settings
@@ -184,71 +155,32 @@ impl StreamRuntimes {
     }
 }
 
-/// Settings for Core's consumer of the append queues of a Store, which writes a queue that the
-/// Store gives back. They set how it retries an append and how many requests the Worker has in
-/// flight to that Store. [`StreamRuntimes::with_settings`] sets them for every Store that has no
-/// settings of its own, and [`StreamRuntimes::with_store_settings`] sets them for one Store.
+/// Settings for Core's calls to a Store for the appends of Workflow code.
+/// [`StreamRuntimes::with_settings`] sets them for every Store that has no settings of its own,
+/// and [`StreamRuntimes::with_store_settings`] sets them for one Store.
 ///
-/// An append is retried when the Store returns
-/// [`AnyReason::StoreUnavailable`](temporalio_streams::AnyReason::StoreUnavailable) or doesn't
-/// respond within `try_deadline`, until the Store answers or Core refuses it at `outage_deadline`.
-/// As for a running Local Activity, the Workflow Task completes at its heartbeat while an append
-/// is unanswered, and the appends continue in the next one. The command that ends the Workflow
-/// waits for the appends before it until the heartbeat. The Workflow then ends, and the appends
-/// that the Store hasn't answered may be missing from their Streams, as a running Local Activity
-/// is given up there.
+/// The Store retries an append through an outage. As for a running Local Activity, the Workflow
+/// Task completes at its heartbeat while an append is pending, and the append continues in the
+/// next Workflow Task. At the end of the Workflow, the command that ends it waits for the pending
+/// appends until the heartbeat. The Workflow then ends, and the appends that have no result may be
+/// missing from their Streams.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, bon::Builder)]
 #[non_exhaustive]
 pub struct StreamSettings {
-    /// Wait after the first failed try, 100 ms by default, doubling after each further failure.
-    /// Each wait is randomized by up to 20% so appends that failed together don't retry together.
-    /// Must be nonzero and at most `retry_max_interval`.
-    #[builder(default = Duration::from_millis(100))]
-    pub retry_initial_interval: Duration,
-    /// Maximum wait between tries, before jitter, 2 s by default.
-    #[builder(default = Duration::from_secs(2))]
-    pub retry_max_interval: Duration,
-    /// How long each try waits for the Store, 5 s by default. Must be nonzero.
-    #[builder(default = Duration::from_secs(5))]
-    pub try_deadline: Duration,
-    /// How long an append is resent through an outage before Core may refuse it, 1 minute by
-    /// default. The outage starts when the first failed try of the append ends. A failed try after
-    /// this long refuses the append with `StoreUnavailable` if a `FlushStream` of its Stream waits
-    /// for an answer, since that `FlushStream` reports the refusal to Workflow code. The later
-    /// appends up to that `FlushStream` receive the same refusal, and the appends after it wait
-    /// until History has the refusal. A `FlushStream` waits from the completion that issues it.
-    /// With none waiting, the append is resent until the Store answers. Zero refuses an append at
-    /// its first failed try while a `FlushStream` waits.
+    /// How long Core waits for the Store before it fails a `FlushStream`, 1 minute by default.
+    /// Core gives up on a Stream only when a `FlushStream` waits for one of its pending appends,
+    /// and the Store hasn't responded on that Stream for this long. The clock starts at the oldest
+    /// pending append, and it restarts at each result. Core then fails the appends up to that
+    /// `FlushStream` with `StoreUnavailable`, and the later appends wait until History has the
+    /// result of that `FlushStream`. If no `FlushStream` waits, Core waits until the Store
+    /// responds.
     #[builder(default = Duration::from_secs(60))]
     pub outage_deadline: Duration,
-    /// The most requests that the Worker has in flight to one Store at once, 100 by default. A try
-    /// over the limit waits for a free slot, and a try that waits to retry gives its slot back.
-    /// Must be nonzero and at most
-    /// [`Semaphore::MAX_PERMITS`](tokio::sync::Semaphore::MAX_PERMITS).
-    #[builder(default = 100)]
-    pub max_concurrent_requests: usize,
 }
 
 impl Default for StreamSettings {
     fn default() -> Self {
         Self::builder().build()
-    }
-}
-
-impl StreamSettings {
-    fn check(&self) -> Result<(), StreamRuntimesError> {
-        let first = self.retry_initial_interval;
-        if first.is_zero() || first > self.retry_max_interval {
-            return Err(StreamRuntimesError::RetryInitialInterval);
-        }
-        if self.try_deadline.is_zero() {
-            return Err(StreamRuntimesError::TryDeadline);
-        }
-        let requests = self.max_concurrent_requests;
-        if requests == 0 || requests > tokio::sync::Semaphore::MAX_PERMITS {
-            return Err(StreamRuntimesError::MaxConcurrentRequests);
-        }
-        Ok(())
     }
 }
 

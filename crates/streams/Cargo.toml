@@ -14,7 +14,6 @@ categories = ["development-tools"]
 
 [dependencies]
 enum-iterator = "2"
-futures-channel = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 prost = { workspace = true }
 thiserror = "2"

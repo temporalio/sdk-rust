@@ -57,8 +57,8 @@ message PatchedMarkerData {
 //   same activation.
 // * The flushes that Core made itself, with `seq` 0. A Workflow Task completion, also one at the
 //   Workflow Task heartbeat, records one such marker for each Stream with an append above the mark
-//   that History records. Its `appended_through` is the mark of the Stream. The Store answered
-//   every append to it up to that `seq`, written or refused. Its result is `flushed`, with the
+//   that History records. Its `appended_through` is the mark of the Stream. Every append to it up
+//   to that `seq` has a result, written or refused. Its result is `flushed`, with the
 //   last offset that the Store returned for an append of the run to the Stream, and `refusals`
 //   has the refusals that the next `FlushStream` results report. Its `activation_index` and
 //   `activation_sub_index` are 0, and lang receives no job for it. Replay drops the appends up to
@@ -88,8 +88,8 @@ message StreamFlushMarkerData {
     StreamFailure failure = 7;
   }
   // The `seq` of the last `AppendToStream` to this Stream issued before the flush, 0 if none.
-  // The result is delivered only once the Store has answered every append to the Stream before
-  // the flush, so every append to the Stream up to this `seq` is settled. Replay drops those
+  // The result is delivered only once every append to the Stream before the flush has a result,
+  // so every append to the Stream up to this `seq` is settled. Replay drops those
   // appends, and fails as nondeterministic if the commands have another last append.
   uint32 appended_through = 8;
   // In a marker with `seq` 0, the first refusal among the appends of each `FlushStream` with no

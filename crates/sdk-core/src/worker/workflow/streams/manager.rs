@@ -1,518 +1,485 @@
-//! Opens the append queues of a Worker's runs, and runs the consumer of each queue in its own
-//! tokio task. A Store that gives the queue back has Core's consumer write it.
+//! Calls the Store for the Stream appends of a Worker's runs. Each run that appends has a tokio
+//! task, so a slow Store doesn't block the thread that drives the runs.
 //!
-//! Core's consumer writes one append at a time, and resends an append through a Store outage until
-//! the Store answers. It refuses the append only when a `FlushStream` waits behind it, since only
-//! that flush reports the refusal to Workflow code. [`StreamSettings`] has the retry and outage
-//! rules, and the limit of requests in flight to each Store.
+//! The task of a run calls [`StreamRuntime::append_records`] for each append as soon as the run
+//! hands it over, in the order of the appends, and it polls the returned futures. The Store
+//! writes the calls for one Stream in the order of the calls, and it batches and retries them. The
+//! task sends the result of each append to the run in the order of the appends to its Stream, so
+//! the run sees a refusal before the result of any later append to that Stream.
 //!
-//! # Order of answers
+//! # Outages
 //!
-//! The answers of one queue reach the run in queue order, from one tokio task that waits for them
-//! one by one. The result of a `FlushStream` comes from the answers before it, so an answer that
-//! overtook an earlier one could put a refusal in the wrong result.
+//! The task gives up on a Stream only when a `FlushStream` waits for one of its pending appends,
+//! and the Store hasn't responded on that Stream for `outage_deadline`. The clock starts at the
+//! oldest pending call, and it restarts each time the oldest pending call gets a result, so a
+//! slow Store that makes progress isn't an outage.
+//!
+//! When the task gives up, it drops every pending call of the Stream, the newest first, so the
+//! Store doesn't write a later append without the earlier ones. The appends up to that
+//! `FlushStream` fail with `StoreUnavailable`. The task holds the later appends, with the results
+//! that some of them already have, and the ones that arrive after them, until the run releases
+//! them. The run does that once History has the result
+//! of that `FlushStream`. Otherwise a Worker that takes over the run would send the failed appends
+//! again, after the later ones.
 
-use super::{StreamRuntimes, StreamSettings, is_outage};
+use super::{StreamKey, StreamRuntimes};
 use crate::worker::workflow::{
     LocalResolution, LocalResolutionMsg,
     workflow_stream::{LocalInput, LocalInputs},
 };
-use backon::{BackoffBuilder, ExponentialBuilder};
-use futures_util::StreamExt;
-use std::{collections::HashMap, sync::Arc};
-use temporalio_client::jittered;
+use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use parking_lot::Mutex;
+use std::{
+    collections::{HashMap, VecDeque},
+    future::{pending, poll_fn},
+    mem,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    task::Poll,
+    time::Duration,
+};
 use temporalio_streams::{
-    AppendConsumer, AppendError, AppendItem, AppendQueue, Flushed, PendingFlush, StreamAppender,
-    StreamError, StreamRuntime,
-    proto::{AppendRecordsRequest, AppendRecordsResponse, sdk::StreamRef},
+    AppendError, StreamError, StreamRuntime,
+    proto::{AppendRecordsRequest, AppendRecordsResponse},
 };
 use tokio::{
     runtime::Handle,
-    sync::{Semaphore, mpsc, mpsc::UnboundedSender, watch},
+    sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
     task::AbortHandle,
     time::Instant,
 };
 use tracing::Span;
 
-/// Maximum jitter of a retry wait, as a fraction of the wait. Client call retries use the same
-/// value.
-const RETRY_RANDOMIZATION: f64 = 0.2;
+/// The id of the next task. A task id is unique within the process, so the run ignores a late
+/// result of a task that it stopped, as for a run that was evicted and replaced.
+static TASK_IDS: AtomicU64 = AtomicU64::new(0);
 
-/// The answer to a flush that a run pushed.
+/// What the task of a run tells the run about the appends to one Stream.
 #[derive(Debug)]
 pub(crate) struct StreamResolution {
-    pub(crate) flush_id: u64,
-    pub(crate) flushed: Flushed,
+    /// The task that sent it.
+    pub(super) task: u64,
+    pub(super) stream: StreamKey,
+    pub(super) outcome: Outcome,
 }
 
-/// Opens the append queues of a Worker's runs, and runs their consumers on the Worker's tokio
-/// runtime, so a slow Store never blocks the thread that drives the runs.
+#[derive(Debug)]
+pub(crate) enum Outcome {
+    /// The result of append `seq`: the last offset that the Store returned, empty if it returned
+    /// none, or the refusal.
+    Resolved {
+        seq: u32,
+        result: Result<Vec<u8>, AppendError>,
+    },
+    /// The task gave up on the Stream for an outage. It holds the appends after `after` until
+    /// the run releases them.
+    Held { after: u32 },
+}
+
+/// What the run hands to its task, in command order.
+#[derive(Debug)]
+// A call is sent once, so its size costs one copy.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum StreamCall {
+    /// Calls the Store for an append.
+    Append {
+        stream: StreamKey,
+        seq: u32,
+        request: AppendRecordsRequest,
+        request_id: String,
+    },
+    /// A `FlushStream` waits for the appends to `stream` up to `through`.
+    FlushWaits { stream: StreamKey, through: u32 },
+    /// History has the result of the `FlushStream` that the task gave up for, so the task calls
+    /// the Store for the appends that it holds for `stream`.
+    Release { stream: StreamKey },
+}
+
+/// Starts the tasks of a Worker's runs on the Worker's tokio runtime.
 pub(crate) struct StreamManager {
     runtimes: StreamRuntimes,
     handle: Handle,
-    /// The local inputs of the runs, which receive the flush answers and the heartbeat timeouts.
+    /// The local inputs of the runs, which receive the results and the heartbeat timeouts.
     pub(super) local_tx: UnboundedSender<LocalInput>,
-    /// The free request slots of each Store, keyed by Store name.
-    slots: HashMap<String, Arc<Semaphore>>,
 }
 
 impl StreamManager {
-    /// Creates a manager that runs consumers on the current tokio runtime, which must be the
-    /// Worker's, and sends each flush answer to its run through `local_tx`.
+    /// Creates a manager that runs the tasks on the current tokio runtime, which must be the
+    /// Worker's, and sends each result to its run through `local_tx`.
     pub(in crate::worker::workflow) fn new(
         runtimes: StreamRuntimes,
         local_tx: UnboundedSender<LocalInput>,
     ) -> Self {
-        let slots = runtimes
-            .stores()
-            .map(|store| {
-                let limit = runtimes.settings(store).max_concurrent_requests;
-                (store.to_string(), Arc::new(Semaphore::new(limit)))
-            })
-            .collect();
         Self {
             runtimes,
             handle: Handle::current(),
             local_tx,
-            slots,
         }
     }
 
-    /// Opens the queue of the run `run_id` for `stream`, and starts the tokio task that consumes it
-    /// and forwards its answers.
-    pub(super) fn open(&self, run_id: &str, stream: &StreamRef) -> RunAppender {
-        let store = &stream.store;
-        let runtime = self
-            .runtimes
-            .get(store)
-            .cloned()
-            .expect("The run pushes nothing to a Store with no runtime");
-        let settings = self.runtimes.settings(store);
-        let slots = self.slots[store].clone();
-        let (appender, queue) = runtime.open_appender();
-        let (pending, mut flushes) = mpsc::unbounded_channel::<Pending>();
-        let (positions, run) = watch::channel(FlushPositions::default());
-        let local_tx = self.local_tx.clone();
-        let run_id = run_id.to_string();
-        let task = self.handle.spawn(async move {
-            let consume = async {
-                match runtime.consume_appends(queue) {
-                    AppendConsumer::Taken(consumer) => consumer.await,
-                    AppendConsumer::Declined(queue) => {
-                        write_appends(queue, &runtime, settings, &slots, run).await
-                    }
-                }
-            };
-            let forward = async {
-                while let Some((flush_id, pending, refused)) = flushes.recv().await {
-                    // A dropped flush leaves its appends unknown, so no later answer is forwarded.
-                    // Ending the tokio task makes the run fail the Workflow Task at its heartbeat.
-                    let Ok(flushed) = pending.await else {
-                        break;
-                    };
-                    let flushed = Flushed::new(flushed.last_offset, flushed.refusal.or(refused));
-                    let input = LocalInputs::LocalResolution(LocalResolutionMsg {
-                        run_id: run_id.clone(),
-                        res: LocalResolution::Stream(StreamResolution { flush_id, flushed }),
-                    });
-                    let span = Span::current();
-                    let _ = local_tx.send(LocalInput { input, span });
-                }
-            };
-            // The forwarder goes first, so an answer is on its way to the run before the consumer
-            // reads on. A consumer can answer its last flush and end in one poll.
-            tokio::pin!(forward);
-            tokio::select! {
-                biased;
-                () = &mut forward => {}
-                () = consume => forward.await,
-            }
-        });
-        RunAppender {
-            appender,
-            pending,
-            positions,
-            pushed: 0,
-            committed: 0,
+    /// Starts the task that calls the Store for the appends of the run `run_id`.
+    pub(super) fn start(&self, run_id: &str) -> RunCalls {
+        let id = TASK_IDS.fetch_add(1, Ordering::Relaxed);
+        let (calls, received) = mpsc::unbounded_channel();
+        let task = Task {
+            id,
+            run_id: run_id.to_string(),
+            runtimes: self.runtimes.clone(),
+            local_tx: self.local_tx.clone(),
+            lines: HashMap::new(),
+            polled: FuturesUnordered::new(),
+        };
+        let task = self.handle.spawn(task.run(received));
+        RunCalls {
+            id,
+            calls,
             task: task.abort_handle(),
         }
     }
 }
 
-/// A pushed flush with its id, and the refusal of the check of the append before it, if any.
-type Pending = (u64, PendingFlush, Option<AppendError>);
-
-/// Positions among the flushes of one queue, counted from 1, that the run shares with Core's
-/// consumer of the queue.
-#[derive(Clone, Copy, Debug, Default)]
-struct FlushPositions {
-    /// The last flush of a `FlushStream`. The run publishes it before it pushes the appends before
-    /// that flush, so it may be past the pushed flushes for a moment.
-    last_flush_stream: u64,
-    /// The last flush whose answer History has. The run took that answer before a completion, and
-    /// a Workflow Task started after that completion.
-    recorded: u64,
-}
-
-/// The caller's end of one append queue of a run, and the tokio task that consumes the queue and
-/// forwards its answers. Dropping it ends the queue and stops the tokio task.
-pub(super) struct RunAppender {
-    appender: StreamAppender,
-    pending: mpsc::UnboundedSender<Pending>,
-    positions: watch::Sender<FlushPositions>,
-    /// The number of flushes pushed.
-    pushed: u64,
-    /// The number of flushes whose answer the run took before the last committed completion.
-    committed: u64,
+/// The run's end of its task. Dropping it stops the task, which drops the pending calls.
+pub(super) struct RunCalls {
+    id: u64,
+    calls: UnboundedSender<StreamCall>,
     task: AbortHandle,
 }
 
-impl RunAppender {
-    /// Pushes an append and the flush that Core pushes after it. That flush's answer reports the
-    /// refusal of the check before the push, if the append fails it.
-    pub(super) fn append(
-        &mut self,
-        request: AppendRecordsRequest,
-        request_id: String,
-        flush_id: u64,
-    ) {
-        let refused = self.appender.append(request, request_id).err();
-        self.push_flush(flush_id, refused);
+impl RunCalls {
+    pub(super) fn id(&self) -> u64 {
+        self.id
     }
 
-    /// Pushes the flush of a `FlushStream`, whose position [`Self::flush_stream_ahead`] published.
-    pub(super) fn flush(&mut self, flush_id: u64) {
-        self.push_flush(flush_id, None);
+    pub(super) fn send(&self, call: StreamCall) {
+        // A send fails only once the task has ended. The run then fails the Workflow Task at its
+        // heartbeat.
+        let _ = self.calls.send(call);
     }
 
-    /// Publishes the position of a `FlushStream` that comes `ahead` flushes after the pushed ones,
-    /// before the appends before it are pushed. From then on Core's consumer may refuse any of
-    /// those appends for an outage. It reads the queue in order, so it reaches no item past that
-    /// position before the `FlushStream`.
-    pub(super) fn flush_stream_ahead(&self, ahead: u64) {
-        let position = self.pushed + ahead;
-        self.positions
-            .send_modify(|positions| positions.last_flush_stream = position);
-    }
-
-    /// Notes, at the commit of a completion, how many flushes have an answer that the run took.
-    /// `unanswered` is the number of the others.
-    pub(super) fn committed(&mut self, unanswered: usize) {
-        self.committed = self.pushed.saturating_sub(unanswered as u64);
-    }
-
-    /// Tells Core's consumer that History has the answers that the last committed completion took.
-    pub(super) fn recorded(&self) {
-        let committed = self.committed;
-        self.positions
-            .send_modify(|positions| positions.recorded = committed);
-    }
-
-    fn push_flush(&mut self, flush_id: u64, refused: Option<AppendError>) {
-        let pending = self.appender.flush();
-        self.pushed += 1;
-        // A send fails only once the tokio task has ended. The run then fails the Workflow Task
-        // at its heartbeat.
-        let _ = self.pending.send((flush_id, pending, refused));
-    }
-
-    /// Whether the tokio task has ended, as after a dropped flush. Its flushes then never receive
-    /// an answer.
+    /// Whether the task has ended, as after a panic in a Store. Its pending appends then never
+    /// receive a result.
     pub(super) fn ended(&self) -> bool {
         self.task.is_finished()
     }
 }
 
-impl Drop for RunAppender {
+impl Drop for RunCalls {
     fn drop(&mut self) {
         self.task.abort();
     }
 }
 
-/// Core's consumer of an append queue, for a Store that declines the queue. It writes one append
-/// at a time with [`StreamRuntime::append_records`], and resends an append through an outage,
-/// under `settings`. `slots` limits the requests in flight to the Store.
-///
-/// After it refuses an append for an outage, it refuses each later append up to the last
-/// `FlushStream` that waited then, with no request. It writes the appends after that `FlushStream`
-/// only once `run` says that History has the refusals.
-async fn write_appends(
-    mut queue: AppendQueue,
-    runtime: &StreamRuntime,
-    settings: StreamSettings,
-    slots: &Semaphore,
-    mut run: watch::Receiver<FlushPositions>,
-) {
-    let (mut last_offset, mut refusal) = (None, None);
-    let mut answered = 0;
-    // The outage refusal, and the position of the last `FlushStream` that waited when it came.
-    let mut gave_up: Option<(AppendError, u64)> = None;
-    while let Some(item) = queue.next().await {
-        match item {
-            AppendItem::Append {
+type Answer = Result<AppendRecordsResponse, AppendError>;
+
+/// The future of one call, which the task can drop before it resolves.
+type Slot = Arc<Mutex<Option<BoxFuture<'static, Answer>>>>;
+
+/// Polls the future in `slot` and returns the answer of append `seq` to `stream`. Returns no
+/// answer if the task dropped the future.
+type Driver = BoxFuture<'static, (StreamKey, u32, Option<Answer>)>;
+
+struct Append {
+    request: AppendRecordsRequest,
+    request_id: String,
+}
+
+struct Call {
+    seq: u32,
+    append: Arc<Append>,
+    slot: Slot,
+    result: Option<Result<Vec<u8>, AppendError>>,
+}
+
+/// The appends to one Stream that the task hasn't reported to the run.
+struct Line {
+    runtime: Arc<StreamRuntime>,
+    outage_deadline: Duration,
+    /// The calls in the order of the appends.
+    calls: VecDeque<Call>,
+    /// After an outage, the appends that wait for a release, in order. A held call keeps the
+    /// result that it had when the task gave up, as a refusal of the runtime at the call.
+    held: Option<Vec<Call>>,
+    /// The `after` of a [`Outcome::Held`] to send once the calls before it are reported.
+    held_notice: Option<u32>,
+    /// A `FlushStream` waits for the appends up to this `seq`.
+    flush_waits: u32,
+    /// When the Store last responded on this Stream, or when the oldest pending call was made
+    /// after that.
+    since: Instant,
+}
+
+impl Drop for Line {
+    fn drop(&mut self) {
+        // The newest first, so the Store doesn't write a later append without the earlier ones.
+        while let Some(call) = self.calls.pop_back() {
+            drop(call.slot.lock().take());
+        }
+    }
+}
+
+impl Line {
+    /// When the task gives up on the Stream, if a `FlushStream` waits for a pending call.
+    fn outage_at(&self) -> Option<Instant> {
+        let first = self.pending().next()?;
+        if first.seq > self.flush_waits {
+            return None;
+        }
+        // A deadline past the end of the clock never comes.
+        self.since.checked_add(self.outage_deadline)
+    }
+
+    fn pending(&self) -> impl Iterator<Item = &Call> {
+        self.calls.iter().filter(|call| call.result.is_none())
+    }
+}
+
+struct Task {
+    id: u64,
+    run_id: String,
+    runtimes: StreamRuntimes,
+    local_tx: UnboundedSender<LocalInput>,
+    lines: HashMap<StreamKey, Line>,
+    polled: FuturesUnordered<Driver>,
+}
+
+impl Task {
+    async fn run(mut self, mut received: UnboundedReceiver<StreamCall>) {
+        loop {
+            let outage = self
+                .lines
+                .iter()
+                .filter_map(|(stream, line)| Some((line.outage_at()?, stream.clone())))
+                .min();
+            let (outage_at, outage_stream) = outage.unzip();
+            let outage = async move {
+                match outage_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => pending().await,
+                }
+            };
+            tokio::select! {
+                // Calls come first, so the Store receives each one before the task polls on.
+                biased;
+                call = received.recv() => {
+                    // The run stopped its Stream work.
+                    let Some(call) = call else { return };
+                    self.take(call).await;
+                }
+                Some((stream, seq, answer)) = self.polled.next(), if !self.polled.is_empty() => {
+                    if let (Some(answer), Some(line)) = (answer, self.lines.get_mut(&stream)) {
+                        // Only a result of the oldest pending call is progress of the Store on
+                        // the Stream.
+                        if line.pending().next().is_some_and(|oldest| oldest.seq == seq) {
+                            line.since = Instant::now();
+                        }
+                        if let Some(call) = line.calls.iter_mut().find(|call| call.seq == seq) {
+                            call.result = Some(answer.map(|appended| appended.last_offset));
+                        }
+                    }
+                }
+                () = outage => {
+                    let stream = outage_stream.expect("The wait ends only with an outage");
+                    self.give_up(&stream);
+                }
+            }
+            self.report();
+        }
+    }
+
+    async fn take(&mut self, call: StreamCall) {
+        match call {
+            StreamCall::Append {
+                stream,
+                seq,
                 request,
                 request_id,
             } => {
-                let answer = match &gave_up {
-                    Some((refused, through)) if answered < *through => Err(refused.clone()),
-                    _ => {
-                        if let Some((_, through)) = gave_up.take() {
-                            // Until History has the refusal, a later Worker sends the refused
-                            // append again, so an append written now would come before it in the
-                            // Stream.
-                            let recorded = run.wait_for(|run| run.recorded >= through).await;
-                            // Only the run's end drops the sender, and it stops this consumer.
-                            if recorded.is_err() {
-                                return;
-                            }
-                        }
-                        let flush_waits = || run.borrow().last_flush_stream > answered;
-                        tries(settings, slots, runtime, &request, &request_id, flush_waits).await
-                    }
-                };
-                match answer {
-                    // An empty offset keeps the last one, so a flush returns the offset the Store
-                    // set, not the empty answer of a later append.
-                    Ok(appended) if !appended.last_offset.is_empty() => {
-                        last_offset = Some(appended.last_offset)
-                    }
-                    Ok(_) => {}
-                    Err(refused) => {
-                        if is_outage(&refused) && gave_up.is_none() {
-                            let through = run.borrow().last_flush_stream;
-                            gave_up = Some((refused.clone(), through));
-                        }
-                        _ = refusal.get_or_insert(refused);
+                let append = Arc::new(Append {
+                    request,
+                    request_id,
+                });
+                let line = self.line(&stream);
+                match &mut line.held {
+                    Some(held) => held.push(Call {
+                        seq,
+                        append,
+                        slot: Slot::default(),
+                        result: None,
+                    }),
+                    None => self.call(&stream, seq, append).await,
+                }
+            }
+            StreamCall::FlushWaits { stream, through } => {
+                let line = self.line(&stream);
+                line.flush_waits = line.flush_waits.max(through);
+            }
+            StreamCall::Release { stream } => {
+                let held = self.line(&stream).held.take();
+                for call in held.into_iter().flatten() {
+                    match call.result {
+                        Some(_) => self.line(&stream).calls.push_back(call),
+                        None => self.call(&stream, call.seq, call.append).await,
                     }
                 }
             }
-            AppendItem::Flush(answer) => {
-                answer.answer(Flushed::new(last_offset.take(), refusal.take()));
-                answered += 1;
+        }
+    }
+
+    fn line(&mut self, stream: &StreamKey) -> &mut Line {
+        let runtimes = &self.runtimes;
+        self.lines.entry(stream.clone()).or_insert_with(|| {
+            let (store, _) = stream;
+            Line {
+                runtime: runtimes
+                    .get(store)
+                    .cloned()
+                    .expect("The run hands over no append to a Store with no runtime"),
+                outage_deadline: runtimes.settings(store).outage_deadline,
+                calls: VecDeque::new(),
+                held: None,
+                held_notice: None,
+                flush_waits: 0,
+                since: Instant::now(),
+            }
+        })
+    }
+
+    /// Calls the Store for append `seq` now, and polls the call with the others.
+    async fn call(&mut self, stream: &StreamKey, seq: u32, append: Arc<Append>) {
+        let line = self.line(stream);
+        if line.pending().next().is_none() {
+            line.since = Instant::now();
+        }
+        let runtime = line.runtime.clone();
+        let owned = append.clone();
+        let future: BoxFuture<'static, Answer> = Box::pin(async move {
+            runtime
+                .append_records(&owned.request, &owned.request_id)
+                .await
+        });
+        let slot: Slot = Arc::new(Mutex::new(Some(future)));
+        let mut driver = drive(stream.clone(), seq, slot.clone());
+        // The first poll calls the Store, so the Store receives the calls in the order of the
+        // appends.
+        let first = poll_fn(|cx| Poll::Ready(driver.as_mut().poll(cx))).await;
+        let result = match first {
+            Poll::Ready((_, _, answer)) => answer.map(|answer| answer.map(|a| a.last_offset)),
+            Poll::Pending => {
+                self.polled.push(driver);
+                None
+            }
+        };
+        self.line(stream).calls.push_back(Call {
+            seq,
+            append,
+            slot,
+            result,
+        });
+    }
+
+    /// Drops the pending calls of `stream`. The appends up to the `FlushStream` that waits fail
+    /// with `StoreUnavailable`, and the later ones wait for a release, also those with a result,
+    /// so the run receives the results in the order of the appends.
+    fn give_up(&mut self, stream: &StreamKey) {
+        let Some(line) = self.lines.get_mut(stream) else {
+            return;
+        };
+        let through = line.flush_waits;
+        for call in line.calls.iter().rev() {
+            if call.result.is_none() {
+                drop(call.slot.lock().take());
+            }
+        }
+        let error = StreamError::store_unavailable(format!(
+            "The Store hasn't responded on this Stream for {:?}",
+            line.outage_deadline
+        ));
+        let mut held = vec![];
+        for mut call in mem::take(&mut line.calls) {
+            if call.seq > through {
+                held.push(call);
+                continue;
+            }
+            if call.result.is_none() {
+                call.result = Some(Err(error.clone()));
+            }
+            line.calls.push_back(call);
+        }
+        line.held = Some(held);
+        line.held_notice = Some(through);
+        // The drivers of the dropped calls are never woken, so they would stay in `polled` until
+        // the run ends. Polling the remaining calls again replaces them.
+        self.polled = FuturesUnordered::new();
+        for (stream, line) in &self.lines {
+            for call in line.pending() {
+                self.polled
+                    .push(drive(stream.clone(), call.seq, call.slot.clone()));
             }
         }
     }
-}
 
-/// Sends the request, and resends it while the Store reports an outage or doesn't answer. The
-/// outage starts when the first try fails. A failed try returns its failure as the refusal once
-/// the outage has lasted `outage_deadline` and `flush_waits` holds, so an append that no
-/// `FlushStream` waits for is resent until the Store answers. The request id lets the Store
-/// recognize a resend.
-async fn tries(
-    settings: StreamSettings,
-    slots: &Semaphore,
-    runtime: &StreamRuntime,
-    request: &AppendRecordsRequest,
-    request_id: &str,
-    flush_waits: impl Fn() -> bool,
-) -> Result<AppendRecordsResponse, AppendError> {
-    let mut waits = ExponentialBuilder::new()
-        .with_min_delay(settings.retry_initial_interval)
-        .with_factor(2.0)
-        .with_max_delay(settings.retry_max_interval)
-        .without_max_times()
-        .build();
-    let mut outage = None;
-    loop {
-        // The wait for a slot doesn't count against `try_deadline`.
-        let slot = slots.acquire().await;
-        let slot = slot.expect("Nothing closes the request slots of a Store");
-        let send = runtime.append_records(request, request_id);
-        let answer = tokio::time::timeout(settings.try_deadline, send).await;
-        drop(slot);
-        let error = match answer {
-            Ok(Err(error)) if is_outage(&error) => error,
-            Ok(answer) => return answer,
-            Err(_) => StreamError::store_unavailable(format!(
-                "The Store gave no answer in {:?}",
-                settings.try_deadline
-            )),
-        };
-        let lasted = outage.get_or_insert_with(Instant::now).elapsed();
-        if lasted >= settings.outage_deadline && flush_waits() {
-            return Err(error);
+    /// Sends the results at the front of each line, in the order of the appends.
+    fn report(&mut self) {
+        for (stream, line) in &mut self.lines {
+            while line.calls.front().is_some_and(|call| call.result.is_some()) {
+                let call = line.calls.pop_front().expect("The line has a front call");
+                let result = call.result.expect("The front call has a result");
+                let outcome = Outcome::Resolved {
+                    seq: call.seq,
+                    result,
+                };
+                send(&self.local_tx, &self.run_id, self.id, stream, outcome);
+            }
+            if line.calls.is_empty()
+                && let Some(after) = line.held_notice.take()
+            {
+                send(
+                    &self.local_tx,
+                    &self.run_id,
+                    self.id,
+                    stream,
+                    Outcome::Held { after },
+                );
+            }
         }
-        // Jitter keeps many runs from retrying in lockstep.
-        let wait = jittered(waits.next().unwrap_or_default(), RETRY_RANDOMIZATION);
-        tokio::time::sleep(wait).await;
+        // A line with nothing to report or hold is made again by the next append to its Stream.
+        self.lines
+            .retain(|_, line| !line.calls.is_empty() || line.held.is_some());
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_help::stream_store::MemoryStore;
-    use std::time::Duration;
-    use temporalio_common::protos::temporal::api::common::v1::Payload;
-    use temporalio_streams::{
-        AnyError, StreamStore,
-        proto::{
-            AppendRecord, CreateStreamRequest, Producer, WorkflowProducer, WorkflowTaskAttempt,
-            producer::Kind,
-        },
-        record::StoreLimits,
+fn drive(stream: StreamKey, seq: u32, slot: Slot) -> Driver {
+    Box::pin(poll_fn(move |cx| {
+        let mut slot = slot.lock();
+        let Some(future) = slot.as_mut() else {
+            return Poll::Ready((stream.clone(), seq, None));
+        };
+        let Poll::Ready(answer) = future.as_mut().poll(cx) else {
+            return Poll::Pending;
+        };
+        *slot = None;
+        Poll::Ready((stream.clone(), seq, Some(answer)))
+    }))
+}
+
+fn send(
+    local_tx: &UnboundedSender<LocalInput>,
+    run_id: &str,
+    task: u64,
+    stream: &StreamKey,
+    outcome: Outcome,
+) {
+    let resolution = StreamResolution {
+        task,
+        stream: stream.clone(),
+        outcome,
     };
-
-    async fn store(ids: &[&str]) -> Arc<MemoryStore> {
-        let store = Arc::new(MemoryStore::default());
-        for id in ids {
-            let create = CreateStreamRequest {
-                stream_id: id.to_string(),
-                ..Default::default()
-            };
-            store.create_stream(&create, id).await.unwrap();
-        }
-        store
-    }
-
-    /// An append of one empty Record to Stream `id`, from a Workflow Producer.
-    fn request(id: &str) -> AppendRecordsRequest {
-        let producer = WorkflowProducer {
-            namespace: "n".to_string(),
-            workflow_id: id.to_string(),
-            run_id: id.to_string(),
-            workflow_task_id: 0,
-            attempt: Some(WorkflowTaskAttempt {
-                started_event_id: 3,
-                attempt: 1,
-                started_time: Some(Default::default()),
-            }),
-        };
-        AppendRecordsRequest {
-            stream_id: id.to_string(),
-            producer: Some(Producer {
-                kind: Some(Kind::Workflow(producer)),
-            }),
-            records: vec![AppendRecord {
-                body: Some(Payload::default()),
-            }],
-        }
-    }
-
-    // A try that waits to retry gives its request slot back, so another queue of the same Store
-    // goes on. The paused clock moves only when every task is idle, so that answer comes at 0 s.
-    #[tokio::test(start_paused = true)]
-    async fn a_try_that_waits_to_retry_gives_its_slot_back() {
-        let store = store(&["a", "b"]).await;
-        store.fail(AnyError::store_unavailable("down"), 1);
-        let runtime = Arc::new(StreamRuntime::new(store.clone(), StoreLimits::default()));
-        let settings = StreamSettings::builder()
-            .retry_initial_interval(Duration::from_secs(60))
-            .retry_max_interval(Duration::from_secs(60))
-            .max_concurrent_requests(1)
-            .build();
-        let runtimes = StreamRuntimes::new([(String::new(), runtime)])
-            .unwrap()
-            .with_settings(settings)
-            .unwrap();
-        let (local_tx, mut local_rx) = mpsc::unbounded_channel();
-        let manager = StreamManager::new(runtimes, local_tx);
-        let open = |id: &str, flush_id| {
-            let stream = StreamRef {
-                id: id.to_string(),
-                store: String::new(),
-            };
-            let mut appender = manager.open(id, &stream);
-            appender.append(request(id), id.to_string(), flush_id);
-            appender
-        };
-        let start = Instant::now();
-        let (_a, _b) = (open("a", 1), open("b", 2));
-        let mut answered = vec![];
-        for _ in 0..2 {
-            let LocalInputs::LocalResolution(LocalResolutionMsg {
-                res: LocalResolution::Stream(resolution),
-                ..
-            }) = local_rx.recv().await.unwrap().input
-            else {
-                panic!("The manager sends only flush answers");
-            };
-            answered.push((resolution.flush_id, start.elapsed()));
-        }
-        assert_eq!(answered[0].1, Duration::ZERO, "{answered:?}");
-    }
-
-    // Core's consumer resends an append through an outage until the Store answers, and refuses it
-    // only once the outage has lasted `outage_deadline` and a `FlushStream` waits behind it. Each
-    // append between the refused one and that `FlushStream` receives the same refusal with no
-    // request.
-    #[tokio::test(start_paused = true)]
-    async fn an_outage_refuses_an_append_only_while_a_flush_stream_waits_behind_it() {
-        let store = store(&["s", "t", "u"]).await;
-        let down = || AnyError::store_unavailable("down");
-        store.fail(down(), usize::MAX);
-        let runtime = Arc::new(StreamRuntime::new(store.clone(), StoreLimits::default()));
-        // Each wait between tries takes 8 to 12 s.
-        let (longest_wait, deadline) = (Duration::from_secs(12), Duration::from_secs(30));
-        let settings = StreamSettings::builder()
-            .retry_initial_interval(Duration::from_secs(10))
-            .retry_max_interval(Duration::from_secs(10))
-            .outage_deadline(deadline)
-            .build();
-        let runtimes = StreamRuntimes::new([(String::new(), runtime)])
-            .unwrap()
-            .with_settings(settings)
-            .unwrap();
-        let (local_tx, mut local_rx) = mpsc::unbounded_channel();
-        let manager = StreamManager::new(runtimes, local_tx);
-        let open = |id: &str| {
-            let stream = StreamRef {
-                id: id.to_string(),
-                store: String::new(),
-            };
-            manager.open(id, &stream)
-        };
-        let (mut s, mut t, mut u) = (open("s"), open("t"), open("u"));
-        let start = Instant::now();
-        // Returns the flush id and the refusal of the next answer, and when it came.
-        let mut answer = async || {
-            let LocalInputs::LocalResolution(LocalResolutionMsg {
-                res: LocalResolution::Stream(resolution),
-                ..
-            }) = local_rx.recv().await.unwrap().input
-            else {
-                panic!("The manager sends only flush answers");
-            };
-            let StreamResolution { flush_id, flushed } = resolution;
-            (flush_id, flushed.refusal, start.elapsed())
-        };
-        s.flush_stream_ahead(3);
-        s.append(request("s"), "1".to_string(), 1);
-        s.append(request("s"), "2".to_string(), 2);
-        s.flush(3);
-        t.append(request("t"), "4".to_string(), 4);
-        u.append(request("u"), "5".to_string(), 5);
-        let refused: Option<AppendError> = Some(down().into());
-        let (first, second, flushed) = (answer().await, answer().await, answer().await);
-        assert!(
-            deadline <= first.2 && first.2 <= deadline + longest_wait,
-            "{first:?}"
-        );
-        assert_eq!(
-            [first.0, second.0, flushed.0],
-            [1, 2, 3],
-            "Only the append that a `FlushStream` waits for is refused"
-        );
-        assert_eq!(
-            [first.1, second.1, flushed.1],
-            [refused.clone(), refused.clone(), None]
-        );
-        assert!(store.requests().iter().all(|(_, id)| id != "2"));
-        // Append 5 is past the deadline too, so its next failed try refuses it once a
-        // `FlushStream` waits.
-        let pushed = start.elapsed();
-        u.flush_stream_ahead(1);
-        u.flush(6);
-        let (fifth, flushed) = (answer().await, answer().await);
-        assert!(fifth.2 <= pushed + longest_wait, "{fifth:?}");
-        assert_eq!(
-            [(fifth.0, fifth.1), (flushed.0, flushed.1)],
-            [(5, refused), (6, None)]
-        );
-        store.fail(down(), 0);
-        let fourth = answer().await;
-        assert_eq!((fourth.0, fourth.1), (4, None));
-        assert_eq!(store.records("t").len(), 1);
-    }
+    let input = LocalInputs::LocalResolution(LocalResolutionMsg {
+        run_id: run_id.to_string(),
+        res: LocalResolution::Stream(resolution),
+    });
+    let span = Span::current();
+    let _ = local_tx.send(LocalInput { input, span });
 }

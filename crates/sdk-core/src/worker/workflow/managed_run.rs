@@ -291,7 +291,7 @@ impl ManagedRun {
         // completion of a run that receives a new Workflow Task. A legacy query has a task of its
         // own, which follows no completion.
         if !legacy_query_task {
-            self.run_streams.task_started();
+            self.wfm.machines.streams_mut().task_started();
         }
         self.dispatch_store_requests();
 
@@ -316,7 +316,7 @@ impl ManagedRun {
             }
             // Autocomplete fetches missing replay history or dispatches enqueued Local Activities
             // that could not start during query replay, and arms the heartbeat for them and any
-            // unanswered Stream flushes.
+            // pending Stream appends.
             return Ok(Some(ActivationOrAuto::Autocomplete {
                 run_id: self.wfm.machines.run_id.clone(),
             }));
@@ -413,7 +413,7 @@ impl ManagedRun {
             }))
         } else {
             // The answers to queries complete the Workflow Task, which would send the command that
-            // ends the Workflow before its appends are answered or dropped at the heartbeat.
+            // ends the Workflow before its appends have results or are dropped at the heartbeat.
             if !self.am_broken && !self.wfm.machines.streams().last_command_waits() {
                 let has_pending_queries = self
                     .wft
@@ -866,25 +866,24 @@ impl ManagedRun {
             let mut new_local_acts = self.wfm.drain_queued_local_activities();
             self.stamp_dispatching_task(&mut new_local_acts);
             self.sink_la_requests(new_local_acts)?;
-            // At the heartbeat the Workflow ends without the appends that the Store hasn't
-            // answered, as it ends without a running Local Activity.
-            if heartbeat_timeout_pending && self.wfm.machines.streams().last_command_waits() {
-                let dropped = self.wfm.machines.streams_mut().drop_unanswered();
+            let streams = self.wfm.machines.streams();
+            if streams.ending_drops_appends(heartbeat_timeout_pending) {
+                let dropped = self.wfm.machines.streams_mut().drop_pending();
                 self.run_streams.close();
                 warn!(
                     run_id=%self.run_id(),
-                    unanswered_appends=?dropped,
-                    "The Workflow ended at the Workflow Task heartbeat with Stream appends that \
-                     the Store hasn't answered. Those appends may be missing from their Streams."
+                    pending_appends=?dropped,
+                    "The Workflow ended with Stream appends that have no result. Those appends \
+                     may be missing from their Streams."
                 );
             }
             let outstanding = self.wfm.machines.outstanding_local_work() > 0;
-            // A consumer that ended never answers. The check comes before the dispatch, so a
-            // completion that fails pushes nothing. Its new Local Activities may run again on the
-            // retry.
+            // A task that ended gives no result. The check comes before the dispatch, so a
+            // completion that fails hands over nothing. Its new Local Activities may run again on
+            // the retry.
             if heartbeat_timeout_pending
                 && self.wfm.machines.streams().outstanding() > 0
-                && let Some(ended) = self.run_streams.ended_consumer()
+                && let Some(ended) = self.run_streams.ended_task()
             {
                 return Err(WFMachinesError::Stream(ended));
             }
@@ -996,6 +995,12 @@ impl ManagedRun {
             // The resolved attempt leaving the LA manager may be what lets the eviction go out
             return self._check_more_activations();
         }
+        // A result of a task that the run stopped belongs to calls that the run dropped.
+        if let LocalResolution::Stream(resolution) = &res
+            && !self.run_streams.is_current(resolution)
+        {
+            return Ok(None);
+        }
         self.wfm.notify_of_local_result(res)?;
         if self.activation.is_none() {
             self._check_more_activations()
@@ -1091,15 +1096,15 @@ impl ManagedRun {
                     "Eviction requested while local activities are still in flight; local activities when using max_cached_workflows=0 are cancelled and will be re-executed on replay"
                 );
             }
-            let unanswered_flushes = self.wfm.machines.streams().outstanding();
-            if unanswered_flushes > 0 && self.config.max_cached_workflows == 0 {
+            let pending_appends = self.wfm.machines.streams().outstanding();
+            if pending_appends > 0 && self.config.max_cached_workflows == 0 {
                 warn!(
                     run_id=%info.run_id,
                     reason=?info.reason,
-                    unanswered_flushes,
-                    "Eviction requested while Stream flushes are unanswered; Stream queues when \
-                     using max_cached_workflows=0 are stopped, and the replay pushes the appends \
-                     that History doesn't settle again"
+                    pending_appends,
+                    "Eviction requested while Stream appends have no result. With \
+                     max_cached_workflows=0, Core drops their calls, and the replay sends the \
+                     appends that History doesn't resolve again"
                 );
             }
             debug!(run_id=%info.run_id, reason=%info.message, "Eviction requested");
@@ -1324,8 +1329,8 @@ impl ManagedRun {
         let outstanding_las = self.wfm.machines.outstanding_local_activity_count() > 0;
         let workflow_id = self.wfm.machines.workflow_id.clone();
         let broken_eviction = data.activation_was_eviction && self.am_broken;
-        // A completion would send the command that ends the Workflow before its appends are
-        // answered. Core waits for them until the heartbeat, so an eviction reports nothing, and
+        // A completion would send the command that ends the Workflow before its appends have
+        // results. Core waits for them until the heartbeat, so an eviction reports nothing, and
         // the server times the Workflow Task out instead.
         let last_command_waits = self.wfm.machines.streams().last_command_waits();
         let eviction_may_report = data.activation_was_eviction
@@ -1385,8 +1390,7 @@ impl ManagedRun {
                     .is_some_and(|t| t.info.previous_started_event_id == 0)
                 && preview.only_rejects_updates();
             let committed = preview.commit();
-            self.run_streams
-                .completion_committed(self.wfm.machines.streams());
+            self.wfm.machines.streams_mut().completion_committed();
             self.wfm.hold_local_resolutions_until_next_wft();
             let mut commands = committed.commands;
             // The server already has the replayed task that lang's queued commands came from,
@@ -1494,17 +1498,17 @@ impl ManagedRun {
         Ok(())
     }
 
-    /// Stops the run's Stream work and ends its queues, for a run that is broken or about to be
-    /// evicted. Until Core drops the run, a consumer could still write a queued append. The retry
-    /// writes the appends again as a new attempt, so the Store would write their Records twice.
+    /// Stops the run's Stream work and its task, for a run that is broken or about to be evicted.
+    /// Until Core drops the run, the Store could still write a pending append. The retry writes
+    /// the appends again as a new attempt, so the Store would write their Records twice.
     fn stop_stream_work(&mut self) {
         self.wfm.machines.streams_mut().abandon();
         self.run_streams.close();
     }
 
     fn dispatch_store_requests(&mut self) {
-        let items = self.wfm.machines.streams_mut().take_items();
-        self.run_streams.push(items);
+        let calls = self.wfm.machines.streams_mut().take_calls();
+        self.run_streams.push(calls);
     }
 
     fn reply_to_complete(

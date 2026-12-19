@@ -49,9 +49,8 @@ use temporalio_common::{
     worker::WorkerTaskTypes,
 };
 use temporalio_sdk_core::{
-    StreamRuntimes, StreamSettings, Worker, prost_dur,
-    replay::HistoryForReplay,
-    test_help::stream_store::{BatchingStore, MemoryStore},
+    StreamRuntimes, StreamSettings, Worker, prost_dur, replay::HistoryForReplay,
+    test_help::stream_store::MemoryStore,
 };
 use temporalio_streams::{
     AnyReason, StreamError, StreamRuntime, StreamStore,
@@ -118,14 +117,6 @@ async fn store(ids: &[&str]) -> (Arc<MemoryStore>, StreamRuntimes) {
     let runtime = Arc::new(StreamRuntime::new(store.clone(), StoreLimits::default()));
     let runtimes = StreamRuntimes::new([(STORE.to_string(), runtime)]).unwrap();
     (store, runtimes)
-}
-
-/// Keeps an append parked on a Store hold from timing out as an unanswered try.
-fn long_try_deadline(runtimes: StreamRuntimes) -> StreamRuntimes {
-    let settings = StreamSettings::builder()
-        .try_deadline(Duration::from_secs(600))
-        .build();
-    runtimes.with_settings(settings).unwrap()
 }
 
 fn count_of(history: &History, event_type: EventType) -> usize {
@@ -794,7 +785,6 @@ async fn local_activity_and_flush_results_keep_their_order(#[case] results: Loca
     let (store, runtimes) = store(&["s", "t", "u"]).await;
     store.hold_stream("t");
     store.hold_stream("u");
-    let runtimes = long_try_deadline(runtimes);
     let mut starter = CoreWfStarter::new("local_activity_and_flush_order");
     // A heartbeat would split the run's single Workflow Task.
     starter.workflow_options.task_timeout = Some(Duration::from_secs(60));
@@ -1157,31 +1147,25 @@ async fn a_stream_command_that_is_not_valid_fails_its_workflow_task(
 }
 
 // A Worker with no Local Activity manager runs the Workflow Task heartbeat timer itself. A Store
-// outage still completes the Workflow Task at its heartbeat, and the flush returns the refusal.
-// Workflow code catches it and appends again, and that append is written once a Workflow Task
-// after the refusal has started.
+// outage still completes the Workflow Task at its heartbeat, and after `outage_deadline` the
+// flush fails with `StoreUnavailable`. Workflow code catches it and appends again, and that append
+// is written once a Workflow Task after that result has started.
 #[tokio::test]
 async fn a_store_outage_completes_the_task_at_its_heartbeat_with_no_local_activity_manager() {
     let (store, runtimes) = store(&["s"]).await;
-    let down = || StreamError::store_unavailable("The Store is down");
-    store.fail(down(), 1);
-    store.hold_from(2);
-    // The deadline passes during the wait before the second try.
+    store.hold_stream("s");
+    // Core gives up after the heartbeat of Workflow Task 1, at 8 s, and before the heartbeat of
+    // Workflow Task 2.
     let settings = StreamSettings::builder()
-        .retry_initial_interval(Duration::from_millis(50))
-        .retry_max_interval(Duration::from_millis(50))
-        .try_deadline(Duration::from_secs(600))
-        .outage_deadline(Duration::from_millis(10))
+        .outage_deadline(Duration::from_secs(11))
         .build();
-    let runtimes = runtimes.with_settings(settings).unwrap();
+    let runtimes = runtimes.with_settings(settings);
     let mut starter = CoreWfStarter::new("store_outage_at_heartbeat");
     starter.workflow_options.task_timeout = Some(HEARTBEAT_TASK_TIMEOUT);
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
     starter.set_core_task_types(WorkerTaskTypes::workflow_only());
     let core = starter.get_core_worker().await;
-    let client = starter.get_core_client().await;
     let run_id = starter.start_wf().await;
-    let workflow_id = starter.get_wf_id().to_string();
     let drive = async {
         let mut tries = None;
         loop {
@@ -1200,9 +1184,10 @@ async fn a_store_outage_completes_the_task_at_its_heartbeat_with_no_local_activi
                         panic!("{failure:?}");
                     };
                     assert_eq!(info.r#type, "stream_store_unavailable");
-                    // An outage can end, so its refusal is retryable.
+                    // An outage can end, so its failure is retryable.
                     assert!(!info.non_retryable);
                     tries = Some(store.requests().len());
+                    store.release_stream("s");
                     vec![append(2, "s", STORE), flush(2, "s", STORE)]
                 }
                 Some(Job::ResolveStreamFlush(result)) => {
@@ -1222,26 +1207,12 @@ async fn a_store_outage_completes_the_task_at_its_heartbeat_with_no_local_activi
             }
         }
     };
-    let release = async {
-        wait_for_events(&client, &workflow_id, EventType::WorkflowTaskCompleted, 1).await;
-        store.fail(down(), 1);
-        store.release();
-        std::future::pending::<()>().await
-    };
-    let tries = tokio::time::timeout(Duration::from_secs(60), async {
-        tokio::select! {
-            tries = drive => tries,
-            () = release => unreachable!(),
-        }
-    })
-    .await
-    .unwrap();
+    let tries = tokio::time::timeout(Duration::from_secs(60), drive)
+        .await
+        .unwrap();
 
-    let requests = store.requests();
-    // Each try of append 1 resends the same request, and append 2 is written at its first try.
-    assert_eq!(requests.len(), tries + 1);
-    let refused = &requests[..tries];
-    assert!(tries > 1 && refused.iter().all(|request| *request == requests[0]));
+    // Core called the Store once for each append.
+    assert_eq!((tries, store.requests().len()), (1, 2));
     assert_eq!(bodies(&store, "s"), [2]);
     // Workflow Tasks 1 and 2 completed at their heartbeat, and Workflow Task 3 ends the Workflow.
     let history = starter.get_history().await;
@@ -1253,20 +1224,18 @@ async fn a_store_outage_completes_the_task_at_its_heartbeat_with_no_local_activi
     );
 }
 
-// While no `FlushStream` waits, Core resends an append through a Store outage that lasts longer
-// than `outage_deadline`. The Workflow Task completes at its heartbeat, and the append is written
-// once the Store is back.
+// While no `FlushStream` waits, Core waits for an append through a Store outage that lasts longer
+// than `outage_deadline`, and the Store retries it. The Workflow Task completes at its heartbeat,
+// and the append is written once the Store is back.
 #[tokio::test]
 async fn an_append_that_no_flush_stream_waits_for_outlasts_a_store_outage() {
     let (store, runtimes) = store(&["s"]).await;
     let down = || StreamError::store_unavailable("The Store is down");
     store.fail(down(), usize::MAX);
     let settings = StreamSettings::builder()
-        .retry_initial_interval(Duration::from_millis(50))
-        .retry_max_interval(Duration::from_millis(50))
         .outage_deadline(Duration::from_millis(10))
         .build();
-    let runtimes = runtimes.with_settings(settings).unwrap();
+    let runtimes = runtimes.with_settings(settings);
     let mut starter = CoreWfStarter::new("store_outage_with_no_flush");
     starter.workflow_options.task_timeout = Some(HEARTBEAT_TASK_TIMEOUT);
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
@@ -1321,7 +1290,7 @@ async fn an_append_that_no_flush_stream_waits_for_outlasts_a_store_outage() {
     .unwrap();
 
     let requests = store.requests();
-    // Each try resends the same request.
+    // Each try of the Store resends the same request.
     assert!(requests.len() > 1 && requests.iter().all(|request| *request == requests[0]));
     assert_eq!(bodies(&store, "s"), [1]);
     // Workflow Task 1 completed at its heartbeat, and Workflow Task 2 recorded the append.
@@ -1343,7 +1312,6 @@ async fn a_slow_store_makes_the_task_complete_at_its_heartbeat() {
     let appends = 600;
     let (store, runtimes) = store(&["s"]).await;
     store.hold();
-    let runtimes = long_try_deadline(runtimes);
     let mut starter = CoreWfStarter::new("slow_store_at_heartbeat");
     starter.workflow_options.task_timeout = Some(HEARTBEAT_TASK_TIMEOUT);
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
@@ -1406,7 +1374,6 @@ async fn the_workflow_ends_at_the_heartbeat_without_the_appends_that_wait() {
     // The first try fails, and the Store holds the next one with no answer.
     store.fail(StreamError::store_unavailable("The Store is down"), 1);
     store.hold_from(2);
-    let runtimes = long_try_deadline(runtimes);
     let mut starter = CoreWfStarter::new("last_command_at_heartbeat");
     starter.workflow_options.task_timeout = Some(HEARTBEAT_TASK_TIMEOUT);
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
@@ -1449,7 +1416,7 @@ async fn the_workflow_ends_at_the_heartbeat_without_the_appends_that_wait() {
         EventType::WorkflowExecutionCompleted,
     ];
     assert_eq!(types, expected);
-    // The held try ended with the consumer, and nothing writes the append once the Store is back.
+    // The run stopped the held call, and nothing writes the append once the Store is back.
     store.wait_until(|store| store.pending_calls() == 0).await;
     store.release();
     assert_eq!(store.records("s"), []);
@@ -1459,10 +1426,10 @@ async fn the_workflow_ends_at_the_heartbeat_without_the_appends_that_wait() {
     assert_eq!(evicted, EvictionReason::LangRequested);
 }
 
-// Each Store has its own request limit, so a slow Store holds up only its own appends. Store
-// `slow` holds append 1, which takes its only request slot, until the test releases it.
+// A slow Store holds up only its own appends. Store `slow` holds appends 1 and 2 until the test
+// releases them.
 #[tokio::test]
-async fn stores_keep_their_own_queues_and_request_limits() {
+async fn a_slow_store_holds_up_only_its_own_appends() {
     let (slow, fast) = (
         Arc::new(MemoryStore::default()),
         Arc::new(MemoryStore::default()),
@@ -1476,24 +1443,12 @@ async fn stores_keep_their_own_queues_and_request_limits() {
     let runtime = |store: &Arc<MemoryStore>| {
         Arc::new(StreamRuntime::new(store.clone(), StoreLimits::default()))
     };
-    // No held call times out.
-    let settings = |slots| {
-        StreamSettings::builder()
-            .try_deadline(Duration::from_secs(600))
-            .max_concurrent_requests(slots)
-            .build()
-    };
     let runtimes = [
         ("slow".to_string(), runtime(&slow)),
         ("fast".to_string(), runtime(&fast)),
     ];
-    let runtimes = StreamRuntimes::new(runtimes)
-        .unwrap()
-        .with_settings(settings(2))
-        .unwrap()
-        .with_store_settings("slow", settings(1))
-        .unwrap();
-    let mut starter = CoreWfStarter::new("stores_keep_their_own_queues");
+    let runtimes = StreamRuntimes::new(runtimes).unwrap();
+    let mut starter = CoreWfStarter::new("slow_store_holds_its_own_appends");
     starter.workflow_options.task_timeout = Some(HEARTBEAT_TASK_TIMEOUT);
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
     let core = starter.get_core_worker().await;
@@ -1524,10 +1479,9 @@ async fn stores_keep_their_own_queues_and_request_limits() {
                 })
                 .collect();
             resolved.extend(&seqs);
-            // Append 2 waits for the slot that append 1 holds, and append 3 to Stream `s` of
-            // `fast` doesn't wait for append 1 to Stream `s` of `slow`.
+            // Append 3 to Stream `s` of `fast` doesn't wait for append 1 to Stream `s` of `slow`.
             if seqs.contains(&3) {
-                assert_eq!(slow.requests().len(), 1);
+                assert_eq!(slow.requests().len(), 2);
                 assert_eq!(resolved, [3]);
                 slow.release();
             }
@@ -1560,7 +1514,6 @@ async fn the_last_command_waits_for_the_appends_before_it() {
     let (store, runtimes) = store(&["a", "before", "after"]).await;
     store.hold_stream("before");
     store.hold_stream("after");
-    let runtimes = long_try_deadline(runtimes);
     let mut starter = CoreWfStarter::new("last_command_waits");
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
     let core = starter.get_core_worker().await;
@@ -1639,16 +1592,11 @@ async fn the_last_command_waits_for_the_appends_before_it() {
     assert_eq!(evicted, EvictionReason::LangRequested);
 }
 
-// Core's consumer resends an append with the same Producer and request id, so the Store keeps
-// one Record. A retry of a failed Workflow Task writes its append as a later attempt.
+// A retry of a failed Workflow Task writes its append as a later attempt of the same Producer,
+// with request ids that the failed attempt didn't use.
 #[tokio::test]
-async fn workflow_task_producers_resend_one_request_and_replace_only_failed_attempts() {
+async fn a_retry_of_a_failed_workflow_task_writes_as_a_later_attempt() {
     let (store, runtimes) = store(&["s"]).await;
-    let settings = StreamSettings::builder()
-        .retry_initial_interval(Duration::from_millis(10))
-        .retry_max_interval(Duration::from_millis(20))
-        .build();
-    let runtimes = runtimes.with_settings(settings).unwrap();
     let mut starter = CoreWfStarter::new("workflow_task_producers");
     starter.workflow_options.task_timeout = Some(Duration::from_secs(30));
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
@@ -1656,7 +1604,6 @@ async fn workflow_task_producers_resend_one_request_and_replace_only_failed_atte
     let client = starter.get_core_client().await;
     let run_id = starter.start_wf().await;
     let handle = client.get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
-    store.lose_answers(1);
     let drive = async {
         let (mut failed, mut signaled) = (false, false);
         loop {
@@ -1698,20 +1645,6 @@ async fn workflow_task_producers_resend_one_request_and_replace_only_failed_atte
     tokio::time::timeout(Duration::from_secs(60), drive)
         .await
         .unwrap();
-    let writes: Vec<_> = store
-        .requests()
-        .into_iter()
-        .filter_map(|r| match r {
-            (req, id) if req.records[0].body.as_ref().unwrap().data == 1u32.to_be_bytes() => {
-                Some((req.producer.unwrap(), id))
-            }
-            _ => None,
-        })
-        .collect();
-    // Both requests for append 1 have the same Producer and request id.
-    assert_eq!(writes.len(), 2);
-    assert_eq!(writes[0], writes[1]);
-
     // The Records are append 1, and append 2 from both the failed attempt and its retry.
     assert_eq!(bodies(&store, "s"), [1, 2, 2]);
     let keys: Vec<_> = store
@@ -1763,13 +1696,6 @@ enum IssuedIn {
 async fn a_resend_after_its_task_completed_equals_the_first_request(#[case] issued_in: IssuedIn) {
     let (store, runtimes) = store(&["s"]).await;
     store.hold();
-    // The long backoff and try deadline leave the resend to the replay.
-    let settings = StreamSettings::builder()
-        .retry_initial_interval(Duration::from_secs(30))
-        .retry_max_interval(Duration::from_secs(30))
-        .try_deadline(Duration::from_secs(600))
-        .build();
-    let runtimes = runtimes.with_settings(settings).unwrap();
     let mut starter = CoreWfStarter::new("resend_after_task_completed");
     starter.workflow_options.task_timeout = Some(HEARTBEAT_TASK_TIMEOUT);
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
@@ -1897,9 +1823,11 @@ async fn a_resend_after_its_task_completed_equals_the_first_request(#[case] issu
         .await
         .unwrap();
 
+    // The Store resends the first request until the eviction stops the call, and then the replay
+    // sends its own.
     let requests = store.requests();
-    assert_eq!(requests.len(), 2, "{requests:?}");
-    assert_eq!(requests[0], requests[1]);
+    assert!(requests.len() > 1, "{requests:?}");
+    assert!(requests.iter().all(|request| *request == requests[0]));
     assert_eq!(store.records("s").len(), 1);
     // The first request has the values of the poll, which must also be those of the task's events.
     // Two requests that are wrong in the same way would still be equal.
@@ -1962,7 +1890,6 @@ async fn completions_while_appends_run_replay_as_the_first_run() {
     for id in ["t", "u"] {
         store.hold_stream(id);
     }
-    let runtimes = long_try_deadline(runtimes);
     let mut starter = CoreWfStarter::new("completions_while_appends_run");
     starter.workflow_options.task_timeout = Some(HEARTBEAT_TASK_TIMEOUT);
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
@@ -2115,19 +2042,15 @@ async fn completions_while_appends_run_replay_as_the_first_run() {
     assert_eq!(evicted, EvictionReason::LangRequested);
 }
 
-// A Store that takes its queues writes the appends that are ready in one request, in append
-// order. An eviction stops that consumer, and the next run pushes the held append again.
+// A Store that batches writes the appends that wait together in one request, in append order. An
+// eviction stops its calls, and the next run sends the held append again.
 #[tokio::test]
-async fn a_store_that_takes_the_queue_keeps_its_order_and_stops_with_the_run() {
-    let inner = Arc::new(MemoryStore::default());
+async fn a_batching_store_keeps_the_order_and_stops_with_the_run() {
+    let inner = Arc::new(MemoryStore::batching());
     create(&inner, "s").await;
-    let store = Arc::new(BatchingStore::new(inner.clone()));
-    // The Store reads the queue once Core has pushed every item of the first activation, so its
-    // appends are ready together.
-    store.hold_reads();
-    let runtime = Arc::new(StreamRuntime::new(store.clone(), StoreLimits::default()));
+    let runtime = Arc::new(StreamRuntime::new(inner.clone(), StoreLimits::default()));
     let runtimes = StreamRuntimes::new([(STORE.to_string(), runtime)]).unwrap();
-    let mut starter = CoreWfStarter::new("store_takes_the_queue");
+    let mut starter = CoreWfStarter::new("batching_store");
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
     let core = starter.get_core_worker().await;
     let client = starter.get_core_client().await;
@@ -2177,7 +2100,6 @@ async fn a_store_that_takes_the_queue_keeps_its_order_and_stops_with_the_run() {
             let held = commands.len() == 2 && !evicted;
             let completion = WorkflowActivationCompletion::from_cmds(run_id.clone(), commands);
             core.complete_workflow_activation(completion).await.unwrap();
-            store.release_reads();
             if signal {
                 let options = WorkflowSignalOptions::default();
                 handle
@@ -2194,7 +2116,7 @@ async fn a_store_that_takes_the_queue_keeps_its_order_and_stops_with_the_run() {
                     evicted.jobs[0].variant,
                     Some(Job::RemoveFromCache(_))
                 ));
-                // The held call ended with its consumer.
+                // The run stopped the held call.
                 inner.wait_until(|store| store.pending_calls() == 0).await;
                 assert_eq!(bodies(&inner, "s"), [1, 2, 3]);
                 let completion = WorkflowActivationCompletion::empty(run_id.clone());
@@ -2211,15 +2133,15 @@ async fn a_store_that_takes_the_queue_keeps_its_order_and_stops_with_the_run() {
         .unwrap();
     assert_eq!(bodies(&inner, "s"), [1, 2, 3, 4]);
     let requests = inner.requests();
-    let [.., held, pushed_again] = &requests[..] else {
+    let [.., held, sent_again] = &requests[..] else {
         panic!("{requests:?}");
     };
-    assert_eq!(held, pushed_again);
+    assert_eq!(held, sent_again);
     let history = starter.get_history().await;
     assert_eq!(count_of(&history, EventType::WorkflowTaskTimedOut), 0);
 }
 
-// With no cache, Core evicts a run after each completion. An eviction with unanswered appends
+// With no cache, Core evicts a run after each completion. An eviction with pending appends
 // completes the task with a forced new one, so no Workflow Task of either Workflow times out.
 #[tokio::test]
 async fn two_workflows_with_no_cache_finish() {

@@ -37,26 +37,25 @@ relevant information.
 ## Unreleased
 
 ### Added
-* [lang-internal] `AppendToStream` has no result, and Core pushes it into one ordered append queue
-  per Stream of `WorkerConfig::stream_runtimes`. The new `FlushStream` command returns the last
-  offset that the Store returned, or the first refusal, in a `ResolveStreamFlush` job that lang
-  must handle. A refusal fails no Workflow Task. The next `FlushStream` of the Stream reports it,
-  and Core logs a refusal that no waiting `FlushStream` covers or that the end of the Workflow
-  leaves unreported. A Workflow Task fails at its heartbeat with `StreamStoreUnavailable:` when the
-  consumer of an append queue has ended.
-* [lang-internal] `StreamRuntimes::with_settings` sets the retry settings, try deadline, outage
-  deadline and request limit of Core's append consumer for every Store that has no settings of
-  its own, and `StreamRuntimes::with_store_settings` sets them for one Store. Each Store has its
-  own request limit, `max_concurrent_requests`, 100 by default. Build `StreamSettings` with its
-  builder. As for a running Local Activity, a Workflow Task completes at its heartbeat while an
-  append is unanswered, also in a Store outage. Core resends an append until the Store answers,
-  and refuses it with `StoreUnavailable` only when a `FlushStream` waits for it and the outage has
-  lasted `outage_deadline`, 1 minute by default. The command that ends the Workflow waits for the
-  appends before it until the heartbeat, and the Workflow then ends without the appends that have
-  no answer. Workflow code that needs them awaits a `FlushStream` before it ends.
-* [lang-internal] `StreamStore::consume_appends` lets a Store take the append queue of a Stream,
-  to batch and retry the appends itself. By default a Store gives the queue back, and Core writes
-  each append with `append_records`.
+* [lang-internal] `AppendToStream` has no result, and Core calls `append_records` of the Store in
+  `WorkerConfig::stream_runtimes` for it immediately, in command order, without waiting for the
+  earlier calls. The new `FlushStream` command returns the last offset that the Store returned, or
+  the first refusal, in a `ResolveStreamFlush` job that lang must handle. A refusal fails no
+  Workflow Task. The next `FlushStream` of the Stream reports it, and Core logs a refusal that no
+  waiting `FlushStream` covers or that the end of the Workflow leaves unreported. A Workflow Task
+  fails at its heartbeat with `StreamStoreUnavailable:` when the task that calls the Store for the
+  run has ended, as after a panic in a Store.
+* [lang-internal] `StreamRuntimes::with_settings` sets the outage deadline of Core's calls for
+  every Store that has no settings of its own, and `StreamRuntimes::with_store_settings` sets it
+  for one Store. Build `StreamSettings` with its builder. As for a running Local Activity, a
+  Workflow Task completes at its heartbeat while an append has no result, also in a Store outage.
+  The Store retries an append through an outage. Core fails it with `StoreUnavailable` only when a
+  `FlushStream` waits for it and the Store hasn't responded on its Stream for `outage_deadline`,
+  1 minute by default. Core then holds the later appends to that Stream until History has the
+  result of that `FlushStream`. The command that ends the Workflow waits for the appends before it
+  until the heartbeat, and the Workflow then ends without the appends that have no result. It
+  doesn't wait for the appends that Core holds, which only a later Workflow Task could release.
+  Workflow code that needs them awaits a `FlushStream` before it ends.
 * [lang-internal] Streams need a Workflow run with Workflow Task chunking off. A Stream command in
   a run that has it on fails the Workflow Task. A run has chunking off when its first Workflow Task
   completes on a Core built with the `disable_workflow_task_chunking` feature and a server that

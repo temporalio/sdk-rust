@@ -1,20 +1,16 @@
 //! An in-memory Stream Store for Core tests. Tests can make calls hang, fail or lose their
 //! responses to exercise Core against a slow or broken Store.
 
-use futures_util::{StreamExt, future::BoxFuture};
+use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     mem,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
     time::Duration,
 };
 use temporalio_streams::{
-    AnyError, AnyReason, AppendConsumer, AppendError, AppendItem, AppendQueue, AppendReason,
-    CreateError, DescribeError, FlushAnswer, Flushed, ReadError, StreamError, StreamStore,
+    AnyError, AnyReason, AppendError, AppendReason, CreateError, DescribeError, ReadError,
+    StreamStore,
     attempt::{ATTEMPT_KEY_LEN, attempt_key, producer_key},
     proto::{
         AppendRecordsRequest, AppendRecordsResponse, CreateStreamRequest, CreateStreamResponse,
@@ -47,12 +43,31 @@ impl Stream {
     }
 }
 
+type Answer = Result<AppendRecordsResponse, AppendError>;
+
+/// How long the Store waits before it sends a request again.
+pub const RETRY_DELAY: Duration = Duration::from_millis(10);
+
+/// One call to `append_records`, in the line of its Stream.
+struct Entry {
+    ticket: u64,
+    request: AppendRecordsRequest,
+    request_id: String,
+    /// The ticket of the call that sends this one in its request, if any.
+    taken_by: Option<u64>,
+    answer: Option<Answer>,
+}
+
 #[derive(Default)]
 struct State {
     streams: HashMap<String, Stream>,
-    /// Each append received, with its request id.
+    /// The calls of each Stream that haven't returned, in the order of the calls.
+    lines: HashMap<String, VecDeque<Entry>>,
+    next_ticket: u64,
+    /// Each request sent, with its request id. A request with several appends has every Record
+    /// and the joined ids.
     requests: Vec<(AppendRecordsRequest, String)>,
-    /// The number of the first append call that waits for a release, counting from 1.
+    /// The number of the first request that waits for a release, counting from 1.
     held_from: Option<usize>,
     held_streams: HashSet<String>,
     failures: Option<(AnyError, usize)>,
@@ -61,55 +76,75 @@ struct State {
     omit_offset_from: Option<usize>,
     /// Writes performed, to drive `omit_offset_from`.
     writes: usize,
+    /// Calls that returned.
+    answered: usize,
+    /// Whether the next call panics.
+    panics: bool,
 }
 
 /// In-memory Store that detects resends and fences. On each Stream, it remembers every batch of the
 /// latest attempt of each Producer, so a resend of one receives the response of that batch, until a
 /// later attempt of the Producer writes. Any write from an earlier attempt after that is FENCED.
+///
+/// It keeps the calls of each Stream in line, in the order of the calls, and sends the call at the
+/// front of the line. A request that fails with `StoreUnavailable`, or whose response is lost, is
+/// sent again after [`RETRY_DELAY`] until the Store responds. A batching Store sends the waiting
+/// calls of one Producer together in one request.
 #[derive(Default)]
 pub struct MemoryStore {
     state: Mutex<State>,
+    batching: bool,
     released: watch::Sender<u64>,
-    /// Bumped on every request and write, so [`Self::wait_until`] knows when to recheck.
+    /// Bumped on every call, request, write and return, so a waiting call and
+    /// [`Self::wait_until`] know when to recheck.
     changes: watch::Sender<u64>,
 }
 
 impl MemoryStore {
-    /// Blocks append calls until [`Self::release`].
+    /// A Store that sends the waiting calls of one Producer on a Stream together in one request.
+    pub fn batching() -> Self {
+        Self {
+            batching: true,
+            ..Default::default()
+        }
+    }
+
+    /// Blocks requests until [`Self::release`].
     pub fn hold(&self) {
         self.hold_from(1);
     }
 
-    /// Blocks append calls from the `call`-th one on, counting from 1, until [`Self::release`].
-    pub fn hold_from(&self, call: usize) {
-        self.state.lock().held_from = Some(call);
+    /// Blocks requests from the `request`-th one on, counting from 1, until [`Self::release`].
+    pub fn hold_from(&self, request: usize) {
+        self.state.lock().held_from = Some(request);
     }
 
-    /// Releases all held calls and stops holding new ones.
+    /// Releases all held requests and stops holding new ones.
     pub fn release(&self) {
         self.state.lock().held_from = None;
         self.released.send_modify(|count| *count += 1);
     }
 
-    /// Blocks calls on Stream `id` until [`Self::release_stream`].
+    /// Blocks requests on Stream `id` until [`Self::release_stream`].
     pub fn hold_stream(&self, id: &str) {
         self.state.lock().held_streams.insert(id.to_string());
     }
 
-    /// Releases held calls on Stream `id`.
+    /// Releases held requests on Stream `id`.
     pub fn release_stream(&self, id: &str) {
         self.state.lock().held_streams.remove(id);
         self.released.send_modify(|count| *count += 1);
     }
 
-    /// Fails the next `times` append calls with `error`, without performing them.
+    /// Fails the next `times` requests with `error`, without performing them. The Store sends a
+    /// request again after `StoreUnavailable`, and it returns any other error as the refusal of
+    /// the calls in the request.
     pub fn fail(&self, error: AnyError, times: usize) {
         self.state.lock().failures = Some((error, times));
     }
 
-    /// Performs the next `times` append calls but returns `StoreUnavailable`, as if the response
-    /// were lost. Core then resends, so tests can check that the resend receives the original
-    /// offsets.
+    /// Performs the next `times` requests but loses their responses, so the Store sends them
+    /// again. Tests check that the resend receives the original offsets.
     pub fn lose_answers(&self, times: usize) {
         self.state.lock().lost_answers = times;
     }
@@ -120,13 +155,18 @@ impl MemoryStore {
         self.state.lock().omit_offset_from = Some(call);
     }
 
-    /// Each append received with its request id, oldest first.
+    /// Makes the next call panic, as a broken Store would.
+    pub fn panic_once(&self) {
+        self.state.lock().panics = true;
+    }
+
+    /// Each request sent with its request id, oldest first.
     pub fn requests(&self) -> Vec<(AppendRecordsRequest, String)> {
         self.state.lock().requests.clone()
     }
 
-    /// Waits until `done` holds for the Store, rechecking after every request, write and end of a
-    /// call. Panics after 30 seconds so a stuck test fails instead of hanging.
+    /// Waits until `done` holds for the Store, rechecking after every call, request, write and
+    /// return. Panics after 30 seconds so a stuck test fails instead of hanging.
     pub async fn wait_until(&self, mut done: impl FnMut(&Self) -> bool) {
         let mut changes = self.changes.subscribe();
         let wait = async {
@@ -140,10 +180,17 @@ impl MemoryStore {
             .expect("The wait timed out");
     }
 
-    /// The number of calls that arrived and haven't passed the holds. A call that Core cancelled
-    /// doesn't count.
+    /// Waits until `count` calls have returned. Core takes each result in the same tokio task as
+    /// the call, so on a test's single-threaded runtime the results are on their way to the run
+    /// when this returns.
+    pub async fn wait_for_answers(&self, count: usize) {
+        self.wait_until(|store| store.state.lock().answered >= count)
+            .await;
+    }
+
+    /// The number of calls that haven't returned. A call that Core dropped doesn't count.
     pub fn pending_calls(&self) -> usize {
-        self.released.receiver_count()
+        self.state.lock().lines.values().map(VecDeque::len).sum()
     }
 
     /// Records of Stream `id`, in order.
@@ -156,51 +203,124 @@ impl MemoryStore {
             .unwrap_or_default()
     }
 
-    /// Writes `appends` in one call. Each append keeps its own request id and has its own result.
-    /// [`Self::requests`] shows the call as one request with every Record and the joined ids.
-    async fn append_batch(
-        &self,
-        appends: &[(AppendRecordsRequest, String)],
-    ) -> Vec<Result<AppendRecordsResponse, AppendError>> {
-        let Some(((first, _), rest)) = appends.split_first() else {
-            return vec![];
-        };
-        let mut call = first.clone();
-        let records = rest.iter().flat_map(|(request, _)| request.records.clone());
-        call.records.extend(records);
-        let ids: Vec<&str> = appends.iter().map(|(_, id)| id.as_str()).collect();
-        if let Err(error) = self.arrive(&call, &ids.join(",")).await {
-            return appends.iter().map(|_| Err(error.clone().into())).collect();
-        }
-        let mut state = self.state.lock();
-        let results = appends
-            .iter()
-            .map(|(request, id)| state.append(request, id));
-        let results = results.collect();
+    fn changed(&self) {
         self.changes.send_modify(|count| *count += 1);
-        results
     }
 
-    /// Records the append, then applies any fault set by `hold`, `hold_from`, `hold_stream` or
+    /// Waits until the call with `ticket` has an answer, or is at the front of its line. The front
+    /// call sends itself, and the waiting calls of the same Producer if the Store batches.
+    async fn answer(&self, stream_id: &str, ticket: u64) -> Answer {
+        let mut changes = self.changes.subscribe();
+        // Each call waits one turn before it sends, so the calls that Core makes in one turn of its
+        // task join one request.
+        if self.batching {
+            tokio::task::yield_now().await;
+        }
+        loop {
+            let batch = {
+                let mut state = self.state.lock();
+                let line = state.lines.get_mut(stream_id).expect("A call is in line");
+                let position = line.iter().position(|entry| entry.ticket == ticket);
+                let position = position.expect("A call stays in line until it returns");
+                if let Some(answer) = line[position].answer.take() {
+                    state.answered += 1;
+                    return answer;
+                }
+                if position == 0 && line[0].taken_by.is_none() {
+                    let producer = line[0].request.producer.clone();
+                    let batch: Vec<_> = line
+                        .iter_mut()
+                        .take_while(|entry| {
+                            entry.answer.is_none() && entry.request.producer == producer
+                        })
+                        .take(if self.batching { usize::MAX } else { 1 })
+                        .map(|entry| {
+                            entry.taken_by = Some(ticket);
+                            (
+                                entry.request.clone(),
+                                entry.request_id.clone(),
+                                entry.ticket,
+                            )
+                        })
+                        .collect();
+                    Some(batch)
+                } else {
+                    None
+                }
+            };
+            if let Some(batch) = batch {
+                let answers = self.send(&batch).await;
+                let mut state = self.state.lock();
+                let line = state.lines.get_mut(stream_id).expect("A call is in line");
+                for ((_, _, taken), answer) in batch.iter().zip(answers) {
+                    if let Some(entry) = line.iter_mut().find(|entry| entry.ticket == *taken) {
+                        entry.answer = Some(answer);
+                        entry.taken_by = None;
+                    }
+                }
+                drop(state);
+                self.changed();
+                continue;
+            }
+            // The sender lives as long as the Store, so this can't fail.
+            let _ = changes.changed().await;
+        }
+    }
+
+    /// Sends `batch` in one request until the Store responds, and returns the answer of each call.
+    async fn send(&self, batch: &[(AppendRecordsRequest, String, u64)]) -> Vec<Answer> {
+        let (first, _, _) = &batch[0];
+        let mut request = first.clone();
+        let records = batch[1..]
+            .iter()
+            .flat_map(|(request, _, _)| request.records.clone());
+        request.records.extend(records);
+        let ids: Vec<&str> = batch.iter().map(|(_, id, _)| id.as_str()).collect();
+        let ids = ids.join(",");
+        loop {
+            match self.arrive(&request, &ids).await {
+                Err(error) if error.reason == AnyReason::StoreUnavailable => {
+                    tokio::time::sleep(RETRY_DELAY).await;
+                    continue;
+                }
+                Err(error) => return batch.iter().map(|_| Err(error.clone().into())).collect(),
+                Ok(()) => {}
+            }
+            let (answers, lost) = {
+                let mut state = self.state.lock();
+                let answers: Vec<_> = batch
+                    .iter()
+                    .map(|(request, id, _)| state.append(request, id))
+                    .collect();
+                let lost = state.lost_answers > 0;
+                state.lost_answers = state.lost_answers.saturating_sub(1);
+                (answers, lost)
+            };
+            self.changed();
+            if !lost {
+                return answers;
+            }
+            tokio::time::sleep(RETRY_DELAY).await;
+        }
+    }
+
+    /// Records the request, then applies any fault set by `hold`, `hold_from`, `hold_stream` or
     /// `fail`.
     async fn arrive(
         &self,
         request: &AppendRecordsRequest,
         request_id: &str,
     ) -> Result<(), AnyError> {
-        // Declared before the receiver, so it drops after it, and the recheck no longer counts
-        // this call.
-        let _leave = Leave(&self.changes);
         let mut released = self.released.subscribe();
         let held = {
             let mut state = self.state.lock();
             state
                 .requests
                 .push((request.clone(), request_id.to_string()));
-            self.changes.send_modify(|count| *count += 1);
-            let call = state.requests.len();
-            state.held_from.is_some_and(|first| call >= first)
+            let sent = state.requests.len();
+            state.held_from.is_some_and(|first| sent >= first)
         };
+        self.changed();
         if held {
             let _ = released.changed().await;
         }
@@ -218,13 +338,30 @@ impl MemoryStore {
     }
 }
 
-/// Bumps the change count when a call leaves [`MemoryStore::arrive`], also when Core cancels it, so
-/// a wait on [`MemoryStore::pending_calls`] rechecks.
-struct Leave<'a>(&'a watch::Sender<u64>);
+/// Takes a call out of the line of its Stream when it returns or when the caller drops it. If
+/// another call took the dropped call into its request, that request still writes its Records, as
+/// a Store writes a request that it already sent.
+struct Leave<'a> {
+    store: &'a MemoryStore,
+    stream_id: String,
+    ticket: u64,
+}
 
 impl Drop for Leave<'_> {
     fn drop(&mut self) {
-        self.0.send_modify(|count| *count += 1);
+        let mut state = self.store.state.lock();
+        if let Some(line) = state.lines.get_mut(&self.stream_id) {
+            // A call that sends the request of others and is dropped gives them back to the line,
+            // so the next front call sends them again.
+            for entry in line.iter_mut() {
+                if entry.taken_by == Some(self.ticket) && entry.ticket != self.ticket {
+                    entry.taken_by = None;
+                }
+            }
+            line.retain(|entry| entry.ticket != self.ticket);
+        }
+        drop(state);
+        self.store.changed();
     }
 }
 
@@ -319,16 +456,33 @@ impl StreamStore for MemoryStore {
         request: &'a AppendRecordsRequest,
         request_id: &'a str,
     ) -> BoxFuture<'a, Result<AppendRecordsResponse, AppendError>> {
-        Box::pin(async move {
-            self.arrive(request, request_id).await?;
+        // The call takes its place in line now, so the Store writes the calls of a Stream in
+        // the order of the calls.
+        let ticket = {
             let mut state = self.state.lock();
-            let appended = state.append(request, request_id);
-            self.changes.send_modify(|count| *count += 1);
-            if appended.is_ok() && state.lost_answers > 0 {
-                state.lost_answers -= 1;
-                return Err(StreamError::store_unavailable("The test lost the answer"));
-            }
-            appended
+            assert!(!mem::take(&mut state.panics), "The Store broke");
+            let ticket = state.next_ticket;
+            state.next_ticket += 1;
+            let line = state.lines.entry(request.stream_id.clone()).or_default();
+            line.push_back(Entry {
+                ticket,
+                request: request.clone(),
+                request_id: request_id.to_string(),
+                taken_by: None,
+                answer: None,
+            });
+            ticket
+        };
+        self.changed();
+        let leave = Leave {
+            store: self,
+            stream_id: request.stream_id.clone(),
+            ticket,
+        };
+        Box::pin(async move {
+            let answer = self.answer(&request.stream_id, ticket).await;
+            drop(leave);
+            answer
         })
     }
 
@@ -344,185 +498,5 @@ impl StreamStore for MemoryStore {
         _: &'a DescribeStreamRequest,
     ) -> BoxFuture<'a, Result<DescribeStreamResponse, DescribeError>> {
         unimplemented!("No test describes a Stream of this Store")
-    }
-}
-
-/// A Store that takes its append queues, for tests of a Store that consumes its own queues. It
-/// writes the appends of one Producer that are ready together in one request to a [`MemoryStore`],
-/// which keeps the Records and can hold or fail the requests. It doesn't retry an outage, and
-/// refuses the rest of the queue after one, as the consumer contract allows.
-pub struct BatchingStore {
-    pub inner: Arc<MemoryStore>,
-    /// The most items that the Store reads from a queue at once.
-    chunk: usize,
-    answered: AtomicUsize,
-    /// Whether the Store waits before it reads its queues.
-    reads_held: watch::Sender<bool>,
-    /// Whether the Store drops the next flush with no answer and reads on, which breaks the
-    /// contract of a consumer.
-    drops_a_flush: AtomicBool,
-}
-
-impl BatchingStore {
-    pub fn new(inner: Arc<MemoryStore>) -> Self {
-        Self::reading(inner, 64)
-    }
-
-    /// A Store that reads at most `chunk` items of a queue at once. With 1, it writes each append
-    /// in a call of its own and answers each flush on its own.
-    pub fn reading(inner: Arc<MemoryStore>, chunk: usize) -> Self {
-        Self {
-            inner,
-            chunk,
-            answered: AtomicUsize::new(0),
-            reads_held: watch::Sender::new(false),
-            drops_a_flush: AtomicBool::new(false),
-        }
-    }
-
-    /// Makes the Store drop the next flush with no answer.
-    pub fn drop_a_flush(&self) {
-        self.drops_a_flush.store(true, Ordering::Release);
-    }
-
-    /// Makes the Store wait before it reads its queues, until [`Self::release_reads`].
-    pub fn hold_reads(&self) {
-        self.reads_held.send_replace(true);
-    }
-
-    pub fn release_reads(&self) {
-        self.reads_held.send_replace(false);
-    }
-
-    /// Waits until the Store has answered `count` flushes.
-    pub async fn wait_for_answers(&self, count: usize) {
-        let answered = |_: &MemoryStore| self.answered.load(Ordering::Acquire) >= count;
-        self.inner.wait_until(answered).await;
-    }
-
-    async fn consume(&self, queue: AppendQueue) {
-        // The offset and the refusal of the appends since the last answer, and the outage refusal
-        // that ends the writes of the queue.
-        let (mut last_offset, mut refusal, mut outage) = (None, None, None);
-        let mut chunks = queue.ready_chunks(self.chunk);
-        let mut reads_held = self.reads_held.subscribe();
-        loop {
-            // The Store owns the sender, so the wait can't fail.
-            let _ = reads_held.wait_for(|held| !held).await;
-            let Some(items) = chunks.next().await else {
-                break;
-            };
-            let mut batch: Vec<(AppendRecordsRequest, String)> = vec![];
-            // Each flush of the chunk, with the number of appends of `batch` before it.
-            let mut flushes: Vec<(usize, FlushAnswer)> = vec![];
-            for item in items {
-                match item {
-                    AppendItem::Append {
-                        request,
-                        request_id,
-                    } => {
-                        let first = batch.first();
-                        if first.is_some_and(|(first, _)| first.producer != request.producer) {
-                            let (batch, flushes) = (mem::take(&mut batch), mem::take(&mut flushes));
-                            self.write(batch, flushes, &mut last_offset, &mut refusal, &mut outage)
-                                .await;
-                        }
-                        batch.push((request, request_id));
-                    }
-                    AppendItem::Flush(answer) => flushes.push((batch.len(), answer)),
-                }
-            }
-            self.write(batch, flushes, &mut last_offset, &mut refusal, &mut outage)
-                .await;
-        }
-    }
-
-    /// Writes `batch` in one call, then answers `flushes` in order. Each answer has the last
-    /// offset and the first refusal of the appends between its flush and the previous one.
-    async fn write(
-        &self,
-        batch: Vec<(AppendRecordsRequest, String)>,
-        flushes: Vec<(usize, FlushAnswer)>,
-        last_offset: &mut Option<Vec<u8>>,
-        refusal: &mut Option<AppendError>,
-        outage: &mut Option<AppendError>,
-    ) {
-        let results = match outage {
-            Some(refused) => batch.iter().map(|_| Err(refused.clone())).collect(),
-            None => self.inner.append_batch(&batch).await,
-        };
-        let unavailable = AppendReason::Other(AnyReason::StoreUnavailable);
-        let mut failures = results.iter().filter_map(|result| result.as_ref().err());
-        if let Some(refused) = failures.find(|refused| refused.reason == unavailable) {
-            *outage = Some(refused.clone());
-        }
-        let mut results = results.into_iter();
-        let note = |result, last_offset: &mut Option<Vec<u8>>, refusal: &mut Option<_>| match result
-        {
-            Ok(AppendRecordsResponse {
-                last_offset: at, ..
-            }) => *last_offset = Some(at),
-            Err(refused) => _ = refusal.get_or_insert(refused),
-        };
-        let (mut answered, mut noted) = (0, 0);
-        for (appends_before, answer) in flushes {
-            for result in results.by_ref().take(appends_before - noted) {
-                note(result, last_offset, refusal);
-            }
-            noted = appends_before;
-            if self.drops_a_flush.swap(false, Ordering::AcqRel) {
-                continue;
-            }
-            answer.answer(Flushed::new(last_offset.take(), refusal.take()));
-            answered += 1;
-        }
-        // A chunk can end between an append and its flush, which then reports it.
-        for result in results {
-            note(result, last_offset, refusal);
-        }
-        if answered == 0 {
-            return;
-        }
-        // Core polls the forwarder of the answers before this consumer, in one tokio task. So
-        // after the yield the answers are on their way to the run before a test sees the count.
-        tokio::task::yield_now().await;
-        self.answered.fetch_add(answered, Ordering::Release);
-        self.inner.changes.send_modify(|changes| *changes += 1);
-    }
-}
-
-impl StreamStore for BatchingStore {
-    fn create_stream<'a>(
-        &'a self,
-        request: &'a CreateStreamRequest,
-        request_id: &'a str,
-    ) -> BoxFuture<'a, Result<CreateStreamResponse, CreateError>> {
-        self.inner.create_stream(request, request_id)
-    }
-
-    fn append_records<'a>(
-        &'a self,
-        request: &'a AppendRecordsRequest,
-        request_id: &'a str,
-    ) -> BoxFuture<'a, Result<AppendRecordsResponse, AppendError>> {
-        self.inner.append_records(request, request_id)
-    }
-
-    fn consume_appends<'a>(&'a self, queue: AppendQueue) -> AppendConsumer<'a> {
-        AppendConsumer::Taken(Box::pin(self.consume(queue)))
-    }
-
-    fn read_records<'a>(
-        &'a self,
-        request: &'a ReadRecordsRequest,
-    ) -> BoxFuture<'a, Result<ReadRecordsResponse, ReadError>> {
-        self.inner.read_records(request)
-    }
-
-    fn describe_stream<'a>(
-        &'a self,
-        request: &'a DescribeStreamRequest,
-    ) -> BoxFuture<'a, Result<DescribeStreamResponse, DescribeError>> {
-        self.inner.describe_stream(request)
     }
 }

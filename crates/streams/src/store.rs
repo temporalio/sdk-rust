@@ -1,5 +1,5 @@
 use crate::{
-    AppendConsumer, AppendError, AppendQueue, CreateError, DescribeError, ReadError,
+    AppendError, CreateError, DescribeError, ReadError,
     proto::{
         AppendRecordsRequest, AppendRecordsResponse, CreateStreamRequest, CreateStreamResponse,
         DescribeStreamRequest, DescribeStreamResponse, ReadRecordsRequest, ReadRecordsResponse,
@@ -37,11 +37,10 @@ use futures_util::future::BoxFuture;
 /// may still take effect. Handle a resend even when the first try is still running. Reuse a
 /// connection only after consuming its pending response.
 ///
-/// Return [`AnyReason::StoreUnavailable`](crate::AnyReason::StoreUnavailable) for an outage that
-/// a later try may resolve. For a Store that declines [`Self::consume_appends`], Core resends the
-/// appends of Workflow code through an outage, and refuses an append only once the outage has
-/// lasted a deadline and a `FlushStream` of Workflow code waits for it. A read outage at the read
-/// limit or final check fails the Workflow Task.
+/// Return [`AnyReason::StoreUnavailable`](crate::AnyReason::StoreUnavailable) from a create, a
+/// describe or a read for an outage that a later try may resolve. An append retries through an
+/// outage instead, as [`Self::append_records`] says. A read outage at the read limit or final
+/// check fails the Workflow Task.
 ///
 /// # Runtime checks
 ///
@@ -94,22 +93,34 @@ pub trait StreamStore: Send + Sync + 'static {
     /// other Producer, keep a configurable window of recent batches per Stream, which should
     /// hold more than one batch. A retry outside that window can write again. An empty request
     /// id always bypasses resend detection.
+    ///
+    /// # Concurrent calls
+    ///
+    /// Core calls this method for each append of Workflow code as soon as the append arrives, and
+    /// it doesn't wait for the result of one call before it makes the next one. Core doesn't
+    /// retry a call, and it treats an error as the refusal of that append. So a Store has to
+    /// handle these cases:
+    ///
+    /// - **Order:** write the calls for one Stream in the order of the calls. The order is fixed
+    ///   when the caller calls this method, not when it first polls the future.
+    /// - **Batching:** a Store can send several waiting calls in one request. It still recognizes
+    ///   a repeat of each call by its own request id, because a later Worker can send the same
+    ///   appends again in other groups.
+    /// - **Refusal:** return the refusal for one call, and continue with the calls after it.
+    /// - **Outage:** keep the waiting calls and retry them, so their futures stay pending until
+    ///   the Store responds. If the Store gave up instead, Core would report the outage to a flush
+    ///   that Workflow code doesn't await, and the later calls could reach the Stream first.
+    /// - **Drop:** if the caller drops the future of a call, don't write that call, unless the
+    ///   Store already sent the request for it. When Core gives up on a Stream, it drops the
+    ///   newest call first, so the Store doesn't write a later call without the earlier ones.
+    ///
+    /// A Store that doesn't batch can take a place in line for the Stream at the call, and keep
+    /// that place while it retries.
     fn append_records<'a>(
         &'a self,
         request: &'a AppendRecordsRequest,
         request_id: &'a str,
     ) -> BoxFuture<'a, Result<AppendRecordsResponse, AppendError>>;
-
-    /// Takes over the appends to one Stream, or gives `queue` back. A Store that takes it chooses
-    /// how to write the appends, for example several of one Producer in one request, and how to
-    /// retry. [`AppendQueue`] has the contract of a consumer.
-    ///
-    /// The caller polls the returned future, so spawn nothing for it. The caller stops it by
-    /// dropping the future. The default gives the queue back, and the caller then writes the
-    /// appends with [`Self::append_records`].
-    fn consume_appends<'a>(&'a self, queue: AppendQueue) -> AppendConsumer<'a> {
-        AppendConsumer::Declined(queue)
-    }
 
     /// Read one page after `after_offset`. Return the Records in Stream order with the body and
     /// Producer of each append.

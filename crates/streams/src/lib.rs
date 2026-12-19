@@ -17,11 +17,10 @@
 //! batches of other Producers. **Retention** starts at create and restarts when an append writes a
 //! batch.
 //!
-//! An SDK pushes the appends to a Stream into a [`StreamAppender`], with flushes between them,
-//! and a consumer writes them from the [`AppendQueue`] in push order. A Store can take the queue
-//! with [`StreamStore::consume_appends`]. The answer of a flush reports the appends before it.
+//! Core calls [`StreamStore::append_records`] for each append of Workflow code as soon as the
+//! append arrives, without waiting for the earlier calls. The Store writes the calls for one
+//! Stream in the order of the calls, and it can send several waiting calls in one request.
 
-mod appender;
 pub mod attempt;
 mod error;
 pub mod ids;
@@ -31,10 +30,6 @@ mod store;
 #[cfg(test)]
 mod test_store;
 
-pub use appender::{
-    AppendConsumer, AppendItem, AppendQueue, FlushAnswer, FlushDropped, Flushed, PendingFlush,
-    StreamAppender,
-};
 pub use error::{
     AnyError, AnyReason, AppendError, AppendReason, CreateError, CreateReason, DescribeError,
     DescribeReason, ReadError, ReadReason, StreamError, WireReason,

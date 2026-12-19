@@ -479,8 +479,8 @@ impl WorkflowMachines {
                 self.local_activity_data.done_executing(seq);
             }
             LocalResolution::Stream(resolution) => {
-                let sub_index = self.next_result_position();
-                self.streams.answered(resolution, sub_index)?;
+                let local_results = self.queued_local_results();
+                self.streams.resolved(resolution, local_results)?;
             }
         }
         Ok(result_important)
@@ -490,13 +490,19 @@ impl WorkflowMachines {
     /// results of the next activation. Results keep their arrival order, so the position is the
     /// number already waiting for that activation.
     fn next_result_position(&self) -> u32 {
+        let waiting = u32::try_from(self.streams.waiting_results()).unwrap_or(u32::MAX);
+        self.queued_local_results().saturating_add(waiting)
+    }
+
+    /// The number of Local Activity results queued for the next activation.
+    fn queued_local_results(&self) -> u32 {
         let queued = self
             .drive_me
             .peek_pending_jobs()
             .iter()
             .filter(|job| job.is_local_result())
             .count();
-        u32::try_from(queued + self.streams.waiting_results()).unwrap_or(u32::MAX)
+        u32::try_from(queued).unwrap_or(u32::MAX)
     }
 
     /// Returns the activation index and position of a Local Activity resolution.
@@ -528,7 +534,7 @@ impl WorkflowMachines {
         self.local_activity_data.outstanding_la_count()
     }
 
-    /// Local Activities and unanswered Stream flushes, which keep the Workflow Task open.
+    /// Local Activities and pending Stream appends, which keep the Workflow Task open.
     pub(crate) fn outstanding_local_work(&self) -> usize {
         self.outstanding_local_activity_count() + self.streams.outstanding()
     }
@@ -842,7 +848,8 @@ impl WorkflowMachines {
                 // Held Stream commands go live first, so a later command of the same Stream in
                 // this completion can't reach the Store before them.
                 if self.can_execute_local_work() {
-                    self.streams.start_unrecorded_operations()?;
+                    let local_results = self.queued_local_results();
+                    self.streams.start_unrecorded_operations(local_results)?;
                 }
             } else if results.iter().any(|cmd| {
                 !matches!(
@@ -1160,10 +1167,10 @@ impl WorkflowMachines {
             }
         }
         // A cached run that missed a Workflow Task would replay it with its own flushes and their
-        // answers. Fail the Workflow Task, so that the run replays from History.
+        // results. Fail the Workflow Task, so that the run replays from History.
         let last_completed = self.last_history_from_server.previous_wft_started_id;
         if last_completed > last_handled_wft_started_id
-            && (self.streams.outstanding() > 0 || self.streams.waiting_results() > 0)
+            && (self.streams.has_pending_appends() || self.streams.waiting_results() > 0)
         {
             self.missed_task_with_stream_work = Some(last_completed);
         }
@@ -1184,7 +1191,8 @@ impl WorkflowMachines {
         // Wait for marker lookahead before starting LAs and Stream commands that History doesn't
         // have. This also covers a live task whose started event a legacy query already consumed.
         if self.can_execute_local_work() {
-            self.streams.start_unrecorded_operations()?;
+            let local_results = self.queued_local_results();
+            self.streams.start_unrecorded_operations(local_results)?;
             let mut resps = vec![];
             for (k, mach) in self.all_machines.iter_mut() {
                 if let Machines::LocalActivityMachine(lam) = mach {
@@ -1985,7 +1993,9 @@ impl WorkflowMachines {
                     self.streams.append(attrs, !self.can_execute_local_work())?;
                 }
                 WFCommandVariant::FlushStream(attrs) => {
-                    self.streams.flush(attrs, !self.can_execute_local_work())?;
+                    let local_results = self.queued_local_results();
+                    self.streams
+                        .flush(attrs, !self.can_execute_local_work(), local_results)?;
                 }
             }
         }
