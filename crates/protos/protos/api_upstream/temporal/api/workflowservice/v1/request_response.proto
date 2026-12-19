@@ -527,6 +527,11 @@ message RespondWorkflowTaskCompletedRequest {
         // (-- api-linter: core::0140::prepositions=disabled
         //     aip.dev/not-precedent: "with" used to describe the workflow task. --)
         bool discard_speculative_workflow_task_with_events = 1;
+        // True if the worker wants continuation offers on eagerly dispatched Activities.
+        //
+        // (-- api-linter: core::0140::prepositions=disabled
+        //     aip.dev/not-precedent: Uses the name of the operation. --)
+        bool activity_completion_with_start = 2;
     }
 }
 
@@ -652,6 +657,10 @@ message PollActivityTaskQueueRequest {
     // worker sends them on normal and sticky polls. Unset for a worker without
     // sessions.
     temporal.api.session.v1.WorkerSessionOptions session_options = 13;
+
+    // The worker's sticky Workflow Task Queue. Requests a continuation offer only for
+    // Workflow executions already assigned to this queue, without changing Activity dispatch.
+    string workflow_continuation_task_queue = 14;
 }
 
 message PollActivityTaskQueueResponse {
@@ -729,6 +738,27 @@ message PollActivityTaskQueueResponse {
     // For a workflow activity, the id of its `ACTIVITY_TASK_SCHEDULED` event. Each attempt of the
     // activity has the same value. Zero for a standalone activity, or if the server does not set it.
     int64 scheduled_event_id = 24;
+
+    // If present, a worker with the corresponding cached Workflow may run its continuation on
+    // Activity success. The worker can always ignore the offer and report the result normally.
+    ActivityWorkflowContinuation workflow_continuation = 25;
+}
+
+message ActivityWorkflowContinuation {
+    // Last committed Workflow Task start. The worker must have completed this exact task.
+    int64 previous_workflow_task_started_event_id = 1;
+    // Committed events after that start, up to but not including expected_next_event_id.
+    temporal.api.history.v1.History history = 2;
+    // The next event ID before completion of the Activity.
+    int64 expected_next_event_id = 3;
+    // The Workflow's version when the continuation was offered.
+    int64 history_version = 4;
+    // Present when the Activity start will be written together with its result.
+    temporal.api.history.v1.HistoryEvent deferred_activity_start = 5;
+    // The recorded Activity start ID, or the ID assigned to the deferred start.
+    int64 activity_started_event_id = 6;
+    // History size observed by the Workflow continuation and by replay.
+    int64 history_size_bytes = 7;
 }
 
 message RecordActivityTaskHeartbeatRequest {
@@ -811,6 +841,40 @@ message RespondActivityTaskCompletedRequest {
 }
 
 message RespondActivityTaskCompletedResponse {
+}
+
+message RespondActivityTaskCompletedWithStartRequest {
+    // Namespace of the Workflow execution.
+    string namespace = 1;
+    // The task token as received in `PollActivityTaskQueueResponse`.
+    bytes task_token = 2;
+    // The identity of the worker processing the Activity and Workflow.
+    string identity = 3;
+    // The resource ID for routing, containing the Workflow ID.
+    string resource_id = 4;
+    // The successful Activity result.
+    temporal.api.common.v1.Payloads result = 5;
+    // The offered history position, before recording the Activity result.
+    int64 expected_next_event_id = 6;
+    // The last committed Workflow Task start in the worker's cache.
+    int64 previous_workflow_task_started_event_id = 7;
+    // The offered Workflow history version.
+    int64 history_version = 8;
+    // Logical time observed by the Workflow continuation.
+    google.protobuf.Timestamp workflow_time = 9;
+    // Commands produced in response to the Activity result.
+    repeated temporal.api.command.v1.Command commands = 10;
+    // Metadata needed to replay the Workflow activation.
+    temporal.api.sdk.v1.WorkflowTaskCompletedMetadata sdk_metadata = 11;
+    // Worker deployment settings used to validate that the Workflow can continue on this worker.
+    temporal.api.deployment.v1.WorkerDeploymentOptions deployment_options = 12;
+    // History size from the continuation offer.
+    int64 history_size_bytes = 13;
+}
+
+message RespondActivityTaskCompletedWithStartResponse {
+    // Activity tasks that can start eagerly now that their schedules are committed.
+    repeated PollActivityTaskQueueResponse activity_tasks = 1;
 }
 
 message RespondActivityTaskCompletedByIdRequest {

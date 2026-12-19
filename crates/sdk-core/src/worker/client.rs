@@ -374,6 +374,15 @@ pub trait WorkerClient: Sync + Send {
         task: TaskInfo,
         result: Option<Payloads>,
     ) -> Result<RespondActivityTaskCompletedResponse>;
+    /// Commit an Activity result and the resulting Workflow commands in one request.
+    async fn complete_activity_with_start(
+        &self,
+        _request: RespondActivityTaskCompletedWithStartRequest,
+    ) -> Result<RespondActivityTaskCompletedWithStartResponse> {
+        Err(tonic::Status::unimplemented(
+            "Activity continuation unavailable",
+        ))
+    }
     /// Complete a Nexus task
     async fn complete_nexus_task(
         &self,
@@ -506,6 +515,8 @@ pub struct PollWorkflowOptions {
 pub struct PollActivityOptions {
     /// Optional rate limit (tasks per second) for activity polling
     pub max_tasks_per_sec: Option<f64>,
+    /// Sticky Workflow Task Queue eligible for Activity continuation offers.
+    pub workflow_continuation_task_queue: Option<String>,
 }
 /// Additional options specific to Nexus task polling
 #[derive(Debug, Clone, Default)]
@@ -596,6 +607,9 @@ impl WorkerClient for WorkerClientBag {
                 .target_pollers
                 .map(|target_pollers| PollerPoolInfo { target_pollers }),
             session_options: None,
+            workflow_continuation_task_queue: act_options
+                .workflow_continuation_task_queue
+                .unwrap_or_default(),
         }
         .into_request();
         request.extensions_mut().insert(IsWorkerTaskLongPoll);
@@ -710,6 +724,7 @@ impl WorkerClient for WorkerClientBag {
             metering_metadata: Some(request.metering_metadata),
             capabilities: Some(respond_workflow_task_completed_request::Capabilities {
                 discard_speculative_workflow_task_with_events: true,
+                activity_completion_with_start: request.activity_completion_with_start,
             }),
             // Will never be set, deprecated.
             deployment: None,
@@ -843,6 +858,21 @@ impl WorkerClient for WorkerClientBag {
                 }
                 .into_request(),
             )
+            .await?
+            .into_inner())
+    }
+
+    async fn complete_activity_with_start(
+        &self,
+        mut request: RespondActivityTaskCompletedWithStartRequest,
+    ) -> Result<RespondActivityTaskCompletedWithStartResponse> {
+        request.namespace.clone_from(&self.namespace);
+        request.identity = self.identity();
+        request.deployment_options = self.deployment_options();
+        Ok(self
+            .client
+            .clone()
+            .respond_activity_task_completed_with_start(request.into_request())
             .await?
             .into_inner())
     }
@@ -1268,6 +1298,8 @@ pub struct WorkflowTaskCompletion {
     /// Whether the namespace permits paginating this completion across multiple page requests when
     /// it would otherwise exceed the server's gRPC request size limit.
     pub pagination_enabled: bool,
+    /// Whether to request continuation offers for eager Activities in the response.
+    pub activity_completion_with_start: bool,
     /// The namespace's limit on the recombined size of a paginated completion, if the server
     /// advertises one. A paginated completion larger than this is rejected server-side with
     /// `REQUEST_TOO_LARGE`, so the worker fails it proactively instead of sending doomed pages.
@@ -1890,6 +1922,7 @@ mod tests {
                 wft_completion_size_limit: None,
                 resource_id: "workflow:shared-wf".to_string(),
                 local_execution_activity_handoffs: vec![],
+                activity_completion_with_start: false,
             };
             client
                 .complete_workflow_task(completion, CancellationToken::new())
@@ -1994,6 +2027,7 @@ mod tests {
                 wft_completion_size_limit: None,
                 resource_id: String::new(),
                 local_execution_activity_handoffs: vec![],
+                activity_completion_with_start: false,
             };
 
             // Without cancellation this would hang on the never-completing page; the timeout guards
@@ -2072,6 +2106,7 @@ mod tests {
                 wft_completion_size_limit: Some(1024 * 1024),
                 resource_id: String::new(),
                 local_execution_activity_handoffs: vec![],
+                activity_completion_with_start: false,
             };
             let err = client
                 .complete_workflow_task(completion, CancellationToken::new())
@@ -2160,6 +2195,7 @@ mod tests {
                 wft_completion_size_limit: None,
                 resource_id: String::new(),
                 local_execution_activity_handoffs: vec![],
+                activity_completion_with_start: false,
             };
             client
                 .complete_workflow_task(completion, CancellationToken::new())
@@ -2251,6 +2287,7 @@ mod tests {
                 wft_completion_size_limit: None,
                 resource_id: String::new(),
                 local_execution_activity_handoffs: vec![],
+                activity_completion_with_start: false,
             };
 
             let err = tokio::time::timeout(
@@ -2338,6 +2375,7 @@ mod tests {
                 wft_completion_size_limit: None,
                 resource_id: String::new(),
                 local_execution_activity_handoffs: vec![],
+                activity_completion_with_start: false,
             };
 
             client

@@ -71,6 +71,11 @@ message NamespaceInfo {
         // True if the namespace supports attaching NexusHandler-variant callbacks
         // to standalone Nexus operations.
         bool standalone_nexus_operation_nexus_handler_callbacks = 19;
+        // True when workers can atomically report an Activity result and its Workflow commands.
+        //
+        // (-- api-linter: core::0140::prepositions=disabled
+        //     aip.dev/not-precedent: Uses the name of the operation. --)
+        bool activity_completion_with_start = 21;
     }
 
     // Namespace configured limits

@@ -310,6 +310,26 @@ service WorkflowService {
         };
     }
 
+    // Atomically records an Activity result and the commands produced by the Workflow in response.
+    // FailedPrecondition means neither was committed and the Activity can be completed normally.
+    //
+    // (-- api-linter: core::0136::prepositions=disabled
+    //     aip.dev/not-precedent: "With" names the atomic operation. --)
+    rpc RespondActivityTaskCompletedWithStart (RespondActivityTaskCompletedWithStartRequest) returns (RespondActivityTaskCompletedWithStartResponse) {
+        option (google.api.http) = {
+            post: "/namespaces/{namespace}/activity-complete-with-start"
+            body: "*"
+            additional_bindings {
+                post: "/api/v1/namespaces/{namespace}/activity-complete-with-start"
+                body: "*"
+            }
+        };
+        option (temporal.api.protometa.v1.request_header) = {
+            header: "temporal-resource-id"
+            value: "{resource_id}"
+        };
+    }
+
     // See `RespondActivityTaskCompleted`. This version allows clients to record completions by
     // namespace/workflow id/activity id instead of task token.
     //

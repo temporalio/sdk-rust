@@ -783,6 +783,7 @@ const BLOB_FIELDS: &[&str] = &[
     "temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest.details",
     "temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdRequest.result",
     "temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest.result",
+    "temporal.api.workflowservice.v1.RespondActivityTaskCompletedWithStartRequest.result",
     "temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest.input",
     "temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest.signal_input",
     "temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest.input",

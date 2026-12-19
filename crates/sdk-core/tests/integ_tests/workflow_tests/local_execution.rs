@@ -40,6 +40,135 @@ impl Arithmetic {
 
 #[workflow]
 #[derive(Default)]
+struct ActivityCompletionWithStartChain;
+
+#[workflow_methods]
+impl ActivityCompletionWithStartChain {
+    #[run]
+    async fn run(ctx: &mut WorkflowContext<Self>, options: (bool, bool)) -> WorkflowResult<u32> {
+        let (force_fallback, poll_first) = options;
+        let value = ctx
+            .execute_activity(
+                Arithmetic::increment,
+                0_u32,
+                ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5))
+                    .allow_local_execution(true)
+                    .build(),
+            )
+            .await?;
+        let ordinary = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5)).build();
+        let first = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5))
+            .do_not_eagerly_execute(poll_first)
+            .build();
+        let value = ctx
+            .execute_activity(Arithmetic::increment, value, first)
+            .await?;
+        let value = ctx
+            .execute_activity(Arithmetic::increment, value, ordinary)
+            .await?;
+        if force_fallback {
+            ctx.patched("continuation-fallback");
+        }
+        Ok(value)
+    }
+}
+
+#[rstest::rstest]
+#[case::both_features(true, false, false, 2)]
+#[case::polled_activity(true, false, true, 2)]
+#[case::fallback(true, true, false, 1)]
+#[case::opt_out(false, false, false, 0)]
+#[tokio::test]
+#[ignore = "Requires a server with Local Execution and Activity CompletionWithStart enabled"]
+async fn local_execution_with_activity_completion_with_start(
+    #[case] opt_in: bool,
+    #[case] force_fallback: bool,
+    #[case] poll_first: bool,
+    #[case] expected_continuations: usize,
+) {
+    let mut starter = CoreWfStarter::new("local_execution_with_activity_completion_with_start");
+    starter.sdk_config.activity_completion_with_start = opt_in;
+    starter
+        .sdk_config
+        .register_activities(Arithmetic)
+        .register_workflow_with_options::<ActivityCompletionWithStartChain>(
+            WorkflowRegistrationOptions::builder()
+                .local_execution(LocalExecutionOptions::builder().build())
+                .build(),
+        )
+        .unwrap();
+    let mut worker = starter.worker().await;
+    let handle = worker
+        .submit_workflow(
+            ActivityCompletionWithStartChain::run,
+            (force_fallback, poll_first),
+            starter.workflow_options.clone(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), worker.run_until_done())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(handle.get_result(Default::default()).await.unwrap(), 3);
+    let saved = handle
+        .fetch_history(Default::default())
+        .to_json()
+        .await
+        .unwrap();
+    let events = WorkflowHistory::from_json(&saved)
+        .unwrap()
+        .into_events()
+        .await
+        .unwrap();
+    let local_execution_results: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.attributes {
+            Some(Attributes::WorkflowTaskCompletedEventAttributes(a)) => Some(a),
+            _ => None,
+        })
+        .flat_map(local_activation_event_ids)
+        .collect();
+    let completions: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_type() == EventType::ActivityTaskCompleted)
+        .collect();
+    assert_eq!(completions.len(), 3);
+    assert_eq!(local_execution_results, [completions[0].event_id]);
+    let starts: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.attributes {
+            Some(Attributes::WorkflowTaskStartedEventAttributes(a)) => Some(a),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(starts.len(), 3);
+    assert_eq!(
+        starts
+            .iter()
+            .filter(|a| !a.local_timers_and_activities)
+            .count(),
+        expected_continuations
+    );
+
+    let replayer = WorkflowReplayer::new(
+        WorkflowReplayerOptions::new()
+            .register_workflow::<ActivityCompletionWithStartChain>()
+            .unwrap()
+            .build(),
+    )
+    .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        replayer.replay_workflow(WorkflowHistory::from_json(&saved).unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+}
+
+#[workflow]
+#[derive(Default)]
 struct LocalExecutionChain;
 
 #[workflow_methods]

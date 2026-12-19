@@ -195,6 +195,13 @@ impl ManagedRun {
         self.update_to_acts(res.map(Into::into))
     }
 
+    pub(super) fn can_continue_activity(&self, previous_started_id: i64) -> bool {
+        !self.has_any_pending_work(false)
+            && !self.am_broken
+            && self.wfm.machines.get_last_wft_started_id() == previous_started_id
+            && self.wfm.machines.outstanding_local_activity_count() == 0
+    }
+
     fn _incoming_wft(
         &mut self,
         pwft: PermittedWFT,
@@ -216,6 +223,7 @@ impl ManagedRun {
         );
         let is_incremental = work.is_incremental();
         let wft_info = WorkflowTaskInfo {
+            activity_continuation: work.activity_continuation,
             attempt: work.attempt,
             started_event_id: work.update.wft_started_id,
             started_time: work.started_time,
@@ -485,6 +493,31 @@ impl ManagedRun {
         resp_chan: Option<oneshot::Sender<ActivationCompleteResult>>,
         is_forced_failure: bool,
     ) -> Result<RunUpdateAct, Box<NextPageReq>> {
+        if self
+            .wft
+            .as_ref()
+            .is_some_and(|t| t.info.activity_continuation.is_some())
+            && commands.iter().any(|cmd| {
+                !matches!(
+                    cmd.variant,
+                    WFCommandVariant::AddActivity(_)
+                        | WFCommandVariant::AddTimer(_)
+                        | WFCommandVariant::CompleteWorkflow(_)
+                )
+            })
+        {
+            return Ok(self.failed_completion(
+                WorkflowTaskFailedCause::Unspecified,
+                EvictionReason::Unspecified,
+                Failure::application_failure(
+                    "Command requires a polled Workflow Task".into(),
+                    true,
+                )
+                .into(),
+                false,
+                resp_chan,
+            ));
+        }
         // Core completes WFT heartbeats without lang, so they reuse lang's last reported behavior
         if matches!(self.activation, Some(OutstandingActivation::Autocomplete)) {
             versioning_behavior = self.lang_versioning_behavior;
@@ -961,6 +994,10 @@ impl ManagedRun {
                 if self.waiting_on_local_execution && !self.wfm.machines.activation_needed() {
                     return Ok(Some(FulfillableActivationComplete {
                         result: ActivationCompleteResult {
+                            activity_continuation: self
+                                .wft
+                                .as_ref()
+                                .and_then(|t| t.info.activity_continuation.clone()),
                             outcome: ActivationCompleteOutcome::DoNothing,
                             replaying: self.wfm.machines.replaying,
                             task_token: self.wft.as_ref().map(|t| t.info.task_token.clone()),
@@ -1020,6 +1057,10 @@ impl ManagedRun {
                     });
                     Ok(Some(FulfillableActivationComplete {
                         result: ActivationCompleteResult {
+                            activity_continuation: self
+                                .wft
+                                .as_ref()
+                                .and_then(|t| t.info.activity_continuation.clone()),
                             outcome: ActivationCompleteOutcome::DoNothing,
                             replaying: self.wfm.machines.replaying,
                             task_token: self.wft.as_ref().map(|t| t.info.task_token.clone()),
@@ -1475,6 +1516,10 @@ impl ManagedRun {
         }
         FulfillableActivationComplete {
             result: ActivationCompleteResult {
+                activity_continuation: self
+                    .wft
+                    .as_ref()
+                    .and_then(|t| t.info.activity_continuation.clone()),
                 outcome,
                 replaying,
                 task_token: self.wft.as_ref().map(|t| t.info.task_token.clone()),
@@ -1544,6 +1589,10 @@ impl ManagedRun {
         if let Some(chan) = chan
             && chan
                 .send(ActivationCompleteResult {
+                    activity_continuation: self
+                        .wft
+                        .as_ref()
+                        .and_then(|t| t.info.activity_continuation.clone()),
                     outcome,
                     replaying: self.wfm.machines.replaying,
                     task_token: self.wft.as_ref().map(|t| t.info.task_token.clone()),

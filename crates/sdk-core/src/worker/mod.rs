@@ -176,6 +176,9 @@ pub struct WorkerConfig {
     /// Local Execution checkpoint policies keyed by registered workflow type.
     #[builder(default)]
     pub workflow_types_to_local_execution_options: HashMap<String, LocalExecutionOptions>,
+    /// Try to commit a successful Activity and its cached Workflow's next commands together.
+    #[builder(default)]
+    pub activity_completion_with_start: bool,
     /// Set a [crate::WorkerTuner] for this worker. Either this or at least one of the
     /// `max_outstanding_*` fields must be set.
     pub tuner: Option<Arc<dyn WorkerTuner + Send + Sync>>,
@@ -575,6 +578,12 @@ impl NamespaceCapabilities {
     pub fn workflow_task_completion_pagination(&self) -> bool {
         self.capabilities()
             .is_some_and(|capabilities| capabilities.workflow_task_completion_pagination)
+    }
+
+    /// Whether the namespace supports combining Activity and Workflow completions.
+    pub(super) fn activity_completion_with_start(&self) -> bool {
+        self.capabilities()
+            .is_some_and(|c| c.activity_completion_with_start)
     }
 
     /// The namespace's limit on the recombined size of a paginated workflow task completion, if one
@@ -1020,6 +1029,10 @@ impl Worker {
                                     max_worker_acts_per_second: config
                                         .max_worker_activities_per_second,
                                     max_tps: config.max_task_queue_activities_per_second,
+                                    workflow_continuation_task_queue: config
+                                        .activity_completion_with_start
+                                        .then(|| sticky_queue_name.clone())
+                                        .flatten(),
                                 },
                                 act_poller_heartbeat.clone(),
                                 capabilities.clone(),
@@ -1512,7 +1525,13 @@ impl Worker {
         }
 
         if let Some(atm) = self.task_subsystems.at_task_mgr.as_ref() {
-            atm.complete(task_token, status, &*self.client).await;
+            atm.complete(
+                task_token,
+                status,
+                &*self.client,
+                self.task_subsystems.workflows.as_ref(),
+            )
+            .await;
             Ok(())
         } else {
             Err(CompleteActivityError::ActivityNotEnabled)

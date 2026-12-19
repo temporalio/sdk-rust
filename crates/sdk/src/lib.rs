@@ -254,6 +254,10 @@ pub struct WorkerOptions {
     /// or failures.
     #[builder(default = 1000)]
     pub max_cached_workflows: usize,
+    /// Opt in to committing eligible Activity successes and the next Workflow commands together
+    /// when the server supports it. Requires a cached Workflow.
+    #[builder(default)]
+    pub activity_completion_with_start: bool,
     /// Set a [`runtime::worker_tuner::WorkerTuner`] for this worker, which controls how many slots
     /// are available for the different kinds of tasks.
     #[builder(into, default)]
@@ -826,6 +830,7 @@ impl WorkerOptions {
                 })
             }))
             .max_cached_workflows(self.max_cached_workflows)
+            .activity_completion_with_start(self.activity_completion_with_start)
             .workflow_types_to_local_execution_options(self.workflows.local_execution_options())
             .tuner(tuner)
             .maybe_workflow_task_poller_behavior(
