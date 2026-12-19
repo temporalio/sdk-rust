@@ -892,6 +892,15 @@ proxier! {
         }
     );
     (
+        respond_activity_task_completed_with_start,
+        RespondActivityTaskCompletedWithStartRequest,
+        RespondActivityTaskCompletedWithStartResponse,
+        |r| {
+            let labels = namespaced_request!(r);
+            r.extensions_mut().insert(labels);
+        }
+    );
+    (
         respond_activity_task_completed_by_id,
         RespondActivityTaskCompletedByIdRequest,
         RespondActivityTaskCompletedByIdResponse,

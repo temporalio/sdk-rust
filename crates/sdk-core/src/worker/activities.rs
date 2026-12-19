@@ -22,6 +22,7 @@ use crate::{
         ActivitySlotKind, PollError,
         activities::activity_heartbeat_manager::ActivityHeartbeatError,
         client::{TaskInfo, WorkerClient, payload_limit_violation_from},
+        workflow::{ActivityContinuationOffer, Workflows},
     },
 };
 use activity_heartbeat_manager::ActivityHeartbeatManager;
@@ -132,6 +133,7 @@ struct RemoteInFlightActInfo {
     /// The most recent heartbeat received from lang, independently of whether it has been sent.
     last_heartbeat_details: Option<Vec<Payload>>,
     local_execution: Option<Arc<LocalExecutionAttempt>>,
+    continuation: Option<ActivityContinuationOffer>,
     /// Sent on every RPC for this activity so proxies can identify it without decoding the task
     /// token: `workflow:<workflow_id>`, or `activity:<activity_id>` for a standalone activity.
     resource_id: String,
@@ -144,6 +146,17 @@ impl RemoteInFlightActInfo {
         permit: UsedMeteredSemPermit<ActivitySlotKind>,
     ) -> Self {
         let wec = poll_resp.workflow_execution.clone().unwrap_or_default();
+        let workflow_type = poll_resp.workflow_type.clone().unwrap_or_default().name;
+        let continuation =
+            poll_resp
+                .workflow_continuation
+                .clone()
+                .map(|offer| ActivityContinuationOffer {
+                    execution: wec.clone(),
+                    workflow_type: workflow_type.clone(),
+                    scheduled_event_id: poll_resp.scheduled_event_id,
+                    offer,
+                });
         let resource_id = if !wec.workflow_id.is_empty() {
             format!("workflow:{}", wec.workflow_id)
         } else if !poll_resp.activity_id.is_empty() {
@@ -154,7 +167,7 @@ impl RemoteInFlightActInfo {
         Self {
             base: InFlightActInfo {
                 activity_type: poll_resp.activity_type.clone().unwrap_or_default().name,
-                workflow_type: poll_resp.workflow_type.clone().unwrap_or_default().name,
+                workflow_type,
                 workflow_id: wec.workflow_id,
                 workflow_run_id: wec.run_id,
                 start_time: Instant::now(),
@@ -167,6 +180,7 @@ impl RemoteInFlightActInfo {
             timeout_resetter: None,
             last_heartbeat_details: None,
             local_execution: None,
+            continuation,
             resource_id,
             _permit: permit,
         }
@@ -368,6 +382,7 @@ impl WorkerActivityTasks {
         task_token: TaskToken,
         mut status: aer::Status,
         client: &dyn WorkerClient,
+        workflows: Option<&Workflows>,
     ) {
         // Counted before taking the task out of the outstanding map so shutdown can never
         // observe the map empty without also seeing this completion in flight. Declared first so
@@ -489,9 +504,44 @@ impl WorkerActivityTasks {
                 let maybe_net_err = match status {
                     aer::Status::WillCompleteAsync(_) => None,
                     aer::Status::Completed(ar::Success { result }) => {
+                        let result = result.map(Into::into);
+                        if let (Some(workflows), Some(offer), None) = (
+                            workflows,
+                            act_info.continuation,
+                            act_info.issued_cancel_to_lang,
+                        ) && !client.payload_error_limits().is_some_and(|limits| {
+                            validate_known_payload_limits(
+                                &RespondActivityTaskCompletedRequest {
+                                    result: result.clone(),
+                                    ..Default::default()
+                                },
+                                &PayloadLimits {
+                                    blob_error: limits.blob,
+                                    memo_error: limits.memo,
+                                    ..Default::default()
+                                },
+                            )
+                            .is_some()
+                        }) {
+                            // The continuation can reuse this Activity's slot for its successor.
+                            drop(act_info._permit);
+                            if workflows
+                                .try_activity_continuation(offer, task_info.clone(), result.clone())
+                                .await
+                            {
+                                if let Some(sched_time) = act_info
+                                    .base
+                                    .scheduled_time
+                                    .and_then(|st| st.elapsed().ok())
+                                {
+                                    act_metrics.act_execution_succeeded(sched_time);
+                                }
+                                return;
+                            }
+                        }
                         // If the gRPC layer rejects an oversized result, report the activity task as failed.
                         match client
-                            .complete_activity_task(task_info.clone(), result.map(Into::into))
+                            .complete_activity_task(task_info.clone(), result)
                             .await
                         {
                             Ok(_) => {
@@ -1301,6 +1351,7 @@ mod tests {
             ActivityTaskOptions {
                 max_worker_acts_per_second: None,
                 max_tps: None,
+                workflow_continuation_task_queue: None,
             },
             PollerHeartbeatState::default(),
             Arc::new(NamespaceCapabilities::default()),
@@ -1388,6 +1439,7 @@ mod tests {
             ActivityTaskOptions {
                 max_worker_acts_per_second: Some(2.0),
                 max_tps: None,
+                workflow_continuation_task_queue: None,
             },
             PollerHeartbeatState::default(),
             Arc::new(NamespaceCapabilities::default()),
@@ -1415,12 +1467,14 @@ mod tests {
             t1.task_token.into(),
             ActivityExecutionResult::ok(vec![1].into()).status.unwrap(),
             mock_client.as_ref(),
+            None,
         )
         .await;
         atm.complete(
             t2.task_token.into(),
             ActivityExecutionResult::ok(vec![1].into()).status.unwrap(),
             mock_client.as_ref(),
+            None,
         )
         .await;
         atm.initiate_shutdown();
@@ -1486,6 +1540,7 @@ mod tests {
                     .status
                     .unwrap(),
                 mock_client.as_ref(),
+                None,
             )
             .await;
         }
@@ -1551,6 +1606,7 @@ mod tests {
                 .status
                 .unwrap(),
             mock_client.as_ref(),
+            None,
         )
         .await;
 
@@ -1619,6 +1675,7 @@ mod tests {
                 .status
                 .unwrap(),
             mock_client.as_ref(),
+            None,
         )
         .await;
 

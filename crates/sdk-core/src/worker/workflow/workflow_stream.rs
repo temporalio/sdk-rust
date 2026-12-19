@@ -127,6 +127,18 @@ impl WFStream {
                             rh.record_span_fields(&local_input.span);
                         }
                         match local_input.input {
+                            LocalInputs::ActivityContinuation(work) => {
+                                let previous = work.work.update.previous_wft_started_id;
+                                if state.shutdown_token.is_cancelled() {
+                                    None
+                                } else {
+                                    state
+                                        .runs
+                                        .get_mut(&work.work.execution.run_id)
+                                        .filter(|run| run.can_continue_activity(previous))
+                                        .and_then(|run| run.incoming_wft(*work))
+                                }
+                            }
                             LocalInputs::Completion(completion) => {
                                 activations.extend(state.process_completion(
                                     NewOrFetchedComplete::New(Box::new(completion)),
@@ -694,6 +706,7 @@ impl From<LocalActivityNotification> for LocalInput {
 /// new polls.
 #[derive(Debug, derive_more::From)]
 pub(super) enum LocalInputs {
+    ActivityContinuation(Box<PermittedWFT>),
     Completion(WFActCompleteMsg),
     FetchedPageCompletion {
         paginator: HistoryPaginator,
@@ -716,6 +729,7 @@ pub(super) enum LocalInputs {
 impl LocalInputs {
     fn run_id(&self) -> Option<&str> {
         Some(match self {
+            LocalInputs::ActivityContinuation(wft) => &wft.work.execution.run_id,
             LocalInputs::Completion(c) => c.completion.run_id(),
             LocalInputs::FetchedPageCompletion { paginator, .. } => &paginator.run_id,
             LocalInputs::LocalResolution(lr) => &lr.run_id,

@@ -3,6 +3,7 @@
 //! a diagram of the internals.
 
 mod activation_order;
+mod activity_continuation;
 mod driven_workflow;
 mod history_update;
 mod machines;
@@ -45,6 +46,8 @@ use crate::{
         },
     },
 };
+pub(super) use activity_continuation::ActivityContinuationOffer;
+use activity_continuation::{ActivityContinuation, EagerActivityBatch};
 use anyhow::anyhow;
 use futures_util::{
     Stream, StreamExt,
@@ -148,6 +151,7 @@ pub(crate) struct Workflows {
     ever_polled: AtomicBool,
     default_versioning_behavior: Option<VersioningBehavior>,
     namespace_capabilities: Arc<NamespaceCapabilities>,
+    activity_completion_with_start: bool,
     shutdown_token: CancellationToken,
 }
 
@@ -207,6 +211,7 @@ impl Workflows {
             .max_eager_activity_reservations_per_workflow_task;
         let default_versioning_behavior = basics.default_versioning_behavior;
         let namespace_capabilities = basics.namespace_capabilities.clone();
+        let activity_completion_with_start = basics.worker_config.activity_completion_with_start;
         let shutdown_token = basics.shutdown_token.clone();
         let extracted_wft_stream = WFTExtractor::build(
             client.clone(),
@@ -305,6 +310,7 @@ impl Workflows {
             ever_polled: AtomicBool::new(false),
             default_versioning_behavior,
             namespace_capabilities,
+            activity_completion_with_start,
             shutdown_token,
         }
     }
@@ -380,6 +386,7 @@ impl Workflows {
         &self,
         run_id: &str,
         wft_from_complete: &mut Option<ValidPollWFTQResponse>,
+        eager_activities: &mut Option<EagerActivityBatch>,
         completion_time: Instant,
         report: ServerCommandsWithWorkflowInfo,
     ) -> WFTReportStatus {
@@ -437,6 +444,7 @@ impl Workflows {
                     pagination_enabled: self
                         .namespace_capabilities
                         .workflow_task_completion_pagination(),
+                    activity_completion_with_start: self.activity_continuation_enabled(),
                     wft_completion_size_limit: self
                         .namespace_capabilities
                         .workflow_task_completion_size_limit(),
@@ -470,10 +478,8 @@ impl Workflows {
                             if let Some(wft) = response.workflow_task {
                                 *wft_from_complete = Some(validate_wft(wft)?);
                             }
-                            self.handle_eager_activities(
-                                reserved_act_permits,
-                                response.activity_tasks,
-                            );
+                            *eager_activities =
+                                Some((reserved_act_permits, response.activity_tasks));
                         }
                         Err(e) => {
                             let cause_and_failure =
@@ -603,6 +609,7 @@ impl Workflows {
         &self,
         run_id: &str,
         wft_from_complete: &mut Option<ValidPollWFTQResponse>,
+        eager_activities: &mut Option<EagerActivityBatch>,
         completion_outcome: ActivationCompleteResult,
     ) -> WFTReportStatus {
         let completion_time = Instant::now();
@@ -612,6 +619,7 @@ impl Workflows {
                 self.handle_activation_completed_success(
                     run_id,
                     wft_from_complete,
+                    eager_activities,
                     completion_time,
                     report,
                 )
@@ -675,9 +683,30 @@ impl Workflows {
         let task_token = completion_outcome.task_token.take();
 
         let mut wft_from_complete = None;
-        let wft_report_status = self
-            .handle_activation_completed_result(&run_id, &mut wft_from_complete, completion_outcome)
-            .await;
+        let mut eager_activities = None;
+        let continuation = completion_outcome.activity_continuation.take();
+        let (wft_report_status, continuation_result) = if let Some(continuation) = continuation {
+            let (status, result) = self
+                .report_activity_continuation(
+                    &run_id,
+                    continuation,
+                    completion_outcome.outcome,
+                    &mut eager_activities,
+                )
+                .await;
+            (status, result)
+        } else {
+            (
+                self.handle_activation_completed_result(
+                    &run_id,
+                    &mut wft_from_complete,
+                    &mut eager_activities,
+                    completion_outcome,
+                )
+                .await,
+                None,
+            )
+        };
 
         let maybe_pwft = if let Some(wft) = wft_from_complete {
             match HistoryPaginator::from_poll(wft, self.client.clone()).await {
@@ -710,6 +739,12 @@ impl Workflows {
             is_autocomplete,
             task_storage_metrics,
         });
+        if let Some((permits, tasks)) = eager_activities {
+            self.handle_eager_activities(permits, tasks);
+        }
+        if let Some((reply, committed)) = continuation_result {
+            let _ = reply.send(committed);
+        }
 
         Ok(())
     }
@@ -1051,6 +1086,7 @@ struct WFTWithPaginator {
 /// A WFT which has been validated and had a history update extracted from it.
 #[derive(Debug)]
 struct PreparedWFT {
+    activity_continuation: Option<Arc<ActivityContinuation>>,
     task_token: TaskToken,
     attempt: u32,
     started_time: Option<SystemTime>,
@@ -1127,6 +1163,7 @@ pub(crate) enum OutstandingActivation {
 /// lang handles it.
 #[derive(Clone, Debug)]
 struct WorkflowTaskInfo {
+    activity_continuation: Option<Arc<ActivityContinuation>>,
     task_token: TaskToken,
     attempt: u32,
     /// From the poll response.
@@ -1371,6 +1408,7 @@ struct GetStateInfoMsg {
 /// Each activation completion produces one of these
 #[derive(Debug)]
 struct ActivationCompleteResult {
+    activity_continuation: Option<Arc<ActivityContinuation>>,
     replaying: bool,
     task_token: Option<TaskToken>,
     outcome: ActivationCompleteOutcome,

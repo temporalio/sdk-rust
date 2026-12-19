@@ -160,6 +160,7 @@ impl HistoryPaginator {
             paginator.extract_next_update().await?
         };
         let prepared = PreparedWFT {
+            activity_continuation: None,
             task_token: wft.task_token,
             attempt: wft.attempt,
             started_time: wft.started_time,
