@@ -62,23 +62,31 @@ impl StreamRuntime {
     /// the same `request_id`, so the Store writes the batch once while it remembers the id. If this
     /// fails with [`AnyReason::StoreCorrupt`], the batch may still be in the Stream, because the
     /// runtime can only check the response after the write.
-    pub async fn append_records(
-        &self,
-        request: &AppendRecordsRequest,
-        request_id: &str,
-    ) -> Result<AppendRecordsResponse, AppendError> {
-        self.limits.validate_append(request)?;
-        let appended = self.store.append_records(request, request_id).await?;
-        // The offset is optional. A flush returns the last one the Store set, so only check it
-        // when the Store set one.
-        if !appended.last_offset.is_empty() {
-            validate_offset(
-                &appended.last_offset,
-                "An offset from the Store",
-                AnyReason::StoreCorrupt,
-            )?;
+    ///
+    /// This method calls the Store before it returns, not at the first poll, because the Store
+    /// writes concurrent appends to one Stream in the order of its calls.
+    pub fn append_records<'a>(
+        &'a self,
+        request: &'a AppendRecordsRequest,
+        request_id: &'a str,
+    ) -> impl Future<Output = Result<AppendRecordsResponse, AppendError>> + Send + 'a {
+        let appended = self
+            .limits
+            .validate_append(request)
+            .map(|()| self.store.append_records(request, request_id));
+        async move {
+            let appended = appended?.await?;
+            // The offset is optional. A flush returns the last one the Store set, so only check
+            // it when the Store set one.
+            if !appended.last_offset.is_empty() {
+                validate_offset(
+                    &appended.last_offset,
+                    "An offset from the Store",
+                    AnyReason::StoreCorrupt,
+                )?;
+            }
+            Ok(appended)
         }
-        Ok(appended)
     }
 
     /// Reads one page of Records after `after_offset`. A `max_records` or `max_bytes` of 0 leaves
@@ -339,6 +347,17 @@ mod tests {
             None => assert_eq!(result, Ok(answer)),
             Some(message) => assert_eq!(result, Err(StreamError::store_corrupt(message))),
         }
+    }
+
+    // A Store writes concurrent appends to one Stream in the order of its calls, so the runtime
+    // calls it when the caller does, and not at the first poll.
+    #[test]
+    fn an_append_calls_the_store_before_its_first_poll() {
+        let (store, runtime) = runtime();
+        let request = valid_append();
+        let unpolled = runtime.append_records(&request, "r");
+        assert_eq!(*store.received.lock(), [Received::Append]);
+        drop(unpolled);
     }
 
     #[tokio::test]
