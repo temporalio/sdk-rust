@@ -5,7 +5,7 @@ use crate::{
     worker::workflow::{
         managed_run::RunUpdateAct,
         run_cache::RunCache,
-        wft_extraction::{HistfetchRC, HistoryFetchReq, WFTExtractorOutput},
+        wft_extraction::{HistoryFetchReq, WFTExtractorOutput},
         *,
     },
 };
@@ -17,6 +17,9 @@ use temporalio_common::protos::{
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{Level, Span};
+
+#[cfg(not(feature = "exp-poller-v2"))]
+use crate::worker::workflow::wft_extraction::HistfetchRC;
 
 /// This struct holds all the state needed for tracking the state of currently cached workflow runs
 /// and directs all actions which affect them. It is ultimately the top-level arbiter of nearly
@@ -33,7 +36,9 @@ pub(super) struct WFStream {
     /// manipulation. Must be drained after handling each input.
     runs_needing_fetching: VecDeque<HistoryFetchReq>,
 
+    #[cfg(not(feature = "exp-poller-v2"))]
     history_fetch_refcounter: Arc<HistfetchRC>,
+
     shutdown_token: CancellationToken,
     evict_cached_workflows_on_shutdown: bool,
 
@@ -62,6 +67,7 @@ impl WFStream {
     /// local activity management. Likely the best option would be to move the pure state info
     /// needed to determine immediate responses into LA state machines themselves (out of the LA
     /// manager), which is a quite substantial change.
+    #[cfg(not(feature = "exp-poller-v2"))]
     pub(super) fn build(
         basics: WorkflowBasics,
         wft_stream: impl Stream<Item = Result<WFTExtractorOutput, tonic::Status>> + Send + 'static,
@@ -81,6 +87,23 @@ impl WFStream {
         Self::build_internal(all_inputs, basics, local_activity_request_sink)
     }
 
+    #[cfg(feature = "exp-poller-v2")]
+    pub(super) fn build(
+        basics: WorkflowBasics,
+        wft_poller: impl crate::pollers_v2::Poller<Item = Result<WFTExtractorOutput, tonic::Status>>
+        + Send
+        + 'static,
+        local_poller: impl crate::pollers_v2::Poller<Item = LocalInput> + Send + 'static,
+        local_activity_request_sink: Option<impl LocalActivityRequestSink>,
+    ) -> impl Stream<Item = Result<WFStreamOutput, PollError>> {
+        let all_inputs = crate::pollers_v2::select_biased(
+            local_poller.map(|_, t| t.into()),
+            wft_poller.map(|_, t| ExternalPollerInputs::from(t).into()),
+        );
+        Self::build_internal(all_inputs, basics, local_activity_request_sink)
+    }
+
+    #[cfg(not(feature = "exp-poller-v2"))]
     fn build_internal(
         all_inputs: impl Stream<Item = WFStreamInput>,
         basics: WorkflowBasics,
@@ -260,6 +283,180 @@ impl WFStream {
             .take_while(|o| future::ready(!matches!(o, Err(PollError::ShutDown))))
     }
 
+    #[cfg(feature = "exp-poller-v2")]
+    fn build_internal(
+        all_inputs: impl crate::pollers_v2::Poller<Item = WFStreamInput> + Send + 'static,
+        basics: WorkflowBasics,
+        local_activity_request_sink: Option<impl LocalActivityRequestSink>,
+    ) -> impl Stream<Item = Result<WFStreamOutput, PollError>> {
+        let state = WFStream {
+            evict_cached_workflows_on_shutdown: basics
+                .worker_config
+                .evict_cached_workflows_on_shutdown,
+            buffered_polls_need_cache_slot: Default::default(),
+            runs: RunCache::new(
+                basics.worker_config.clone(),
+                (basics.sdk_name.clone(), basics.sdk_version.clone()),
+                basics.server_capabilities,
+                local_activity_request_sink,
+                basics.metrics.clone(),
+            ),
+            shutdown_token: basics.shutdown_token,
+            metrics: basics.metrics,
+            runs_needing_fetching: Default::default(),
+        };
+
+        all_inputs
+            .with_data(|_| state)
+            .map(move |mut state, action: WFStreamInput| {
+                let span = span!(Level::DEBUG, "new_stream_input", action=?action);
+                let _span_g = span.enter();
+
+                let mut activations = vec![];
+                let mut actions = vec![];
+                let maybe_act = match action {
+                    WFStreamInput::NewWft(pwft) => {
+                        debug!(run_id=%pwft.work.execution.run_id, "New WFT");
+                        state.instantiate_or_update(*pwft)
+                    }
+                    WFStreamInput::FullHistoryReload(pwft) => {
+                        let work = &pwft.work;
+                        if work.legacy_query.is_none()
+                            && state.reload_is_superseded(
+                                &work.execution.run_id,
+                                work.update.wft_started_id,
+                            )
+                        {
+                            None
+                        } else {
+                            state.instantiate_or_update(*pwft)
+                        }
+                    }
+                    WFStreamInput::Local(local_input) => {
+                        let _span_g = local_input.span.enter();
+                        if let Some(rid) = local_input.input.run_id()
+                            && let Some(rh) = state.runs.get_mut(rid)
+                        {
+                            rh.record_span_fields(&local_input.span);
+                        }
+                        match local_input.input {
+                            LocalInputs::Completion(completion) => {
+                                activations.extend(state.process_completion(
+                                    NewOrFetchedComplete::New(Box::new(completion)),
+                                ));
+                                None // completions can return more than one activation
+                            }
+                            LocalInputs::FetchedPageCompletion { paginator, update } => {
+                                activations.extend(state.process_completion(
+                                    NewOrFetchedComplete::Fetched(update, Box::new(paginator)),
+                                ));
+                                None // completions can return more than one activation
+                            }
+                            LocalInputs::PostActivation(report) => {
+                                state.process_post_activation(*report)
+                            }
+                            LocalInputs::LocalResolution(res) => state.local_resolution(res),
+                            LocalInputs::HeartbeatTimeout(hbt) => {
+                                state.process_heartbeat_timeout(hbt)
+                            }
+                            LocalInputs::LocalActivityCancelProcessed(run_id) => state
+                                .runs
+                                .get_mut(&run_id)
+                                .and_then(|rh| rh.check_more_activations()),
+                            LocalInputs::RequestEviction(evict) => {
+                                state.request_eviction(evict).into_run_update_resp()
+                            }
+                            LocalInputs::GetStateInfo(gsi) => {
+                                let _ = gsi.response_tx.send(WorkflowStateInfo {
+                                    cached_workflows: state.runs.len(),
+                                    outstanding_wft: state.outstanding_wfts(),
+                                });
+                                None
+                            }
+                        }
+                    }
+                    WFStreamInput::FailedFetch {
+                        run_id,
+                        err,
+                        auto_reply_fail,
+                    } => {
+                        let message = format!("Fetching history failed: {err:?}");
+                        if auto_reply_fail
+                            .as_ref()
+                            .and_then(|info| info.full_reload_started_event_id)
+                            .is_some_and(|id| state.reload_is_superseded(&run_id, id))
+                        {
+                            None
+                        } else if !state.runs.has_run(&run_id)
+                            && let Some(info) = auto_reply_fail.clone()
+                        {
+                            actions.push(WorkflowStreamAction::FailUnstoredWft {
+                                run_id,
+                                report: Box::new(FailedActivationWFTReport::new(
+                                    info.task_token,
+                                    info.workflow_id,
+                                    info.attempt,
+                                    WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure,
+                                    ApiFailure::application_failure(message, true).into(),
+                                    info.kind,
+                                    &state
+                                        .metrics
+                                        .with_new_attrs([workflow_type(info.workflow_type)]),
+                                )),
+                            });
+                            None
+                        } else {
+                            state
+                                .request_eviction(RequestEvictMsg {
+                                    run_id,
+                                    message,
+                                    reason: EvictionReason::PaginationOrHistoryFetch,
+                                    auto_reply_fail,
+                                })
+                                .into_run_update_resp()
+                        }
+                    }
+                    WFStreamInput::PollerError(e) => {
+                        return Err(PollError::TonicError(e));
+                    }
+                };
+
+                activations.extend(maybe_act);
+                activations.extend(state.reconcile_buffered());
+                activations.extend(state.evict_idle_runs_on_shutdown());
+                actions.extend(
+                    activations
+                        .into_iter()
+                        .map(WorkflowStreamAction::Activation),
+                );
+
+                Ok(WFStreamOutput {
+                    actions: actions.into(),
+                    fetch_histories: std::mem::take(&mut state.runs_needing_fetching),
+                })
+            })
+            .inspect(|_, o| {
+                if let Some(e) = o.as_ref().err()
+                    && !matches!(e, PollError::ShutDown)
+                {
+                    error!(
+                        "Workflow processing encountered fatal error and must shut down {:?}",
+                        e
+                    );
+                }
+            })
+            .pending_when(|state| !state.shutdown_done())
+            .on_shutdown(|state| {
+                let token = state.shutdown_token.clone();
+                async move {
+                    debug!("WFT poller died, beginning shutdown");
+                    token.cancel();
+                    Ok(())
+                }
+            })
+            .into_stream_auto_shutdown()
+    }
+
     fn reload_is_superseded(&self, run_id: &str, started_event_id: i64) -> bool {
         let superseded = self
             .runs
@@ -316,9 +513,13 @@ impl WFStream {
             debug!(run_id=?run_id, "Workflow task has partial history, but workflow is not in \
                    cache. Will fetch history");
             self.metrics.sticky_cache_miss();
+            #[cfg(not(feature = "exp-poller-v2"))]
+            let rc = self.history_fetch_refcounter.clone();
+            #[cfg(feature = "exp-poller-v2")]
+            let rc = ();
             return Err(HistoryFetchReq::Full(
                 Box::new(CacheMissFetchReq { original_wft: pwft }),
-                self.history_fetch_refcounter.clone(),
+                rc,
             ));
         }
 
@@ -350,11 +551,12 @@ impl WFStream {
                 ) {
                     Ok(acts) => acts,
                     Err(npr) => {
+                        #[cfg(not(feature = "exp-poller-v2"))]
+                        let rc = self.history_fetch_refcounter.clone();
+                        #[cfg(feature = "exp-poller-v2")]
+                        let rc = ();
                         self.runs_needing_fetching
-                            .push_back(HistoryFetchReq::NextPage(
-                                npr,
-                                self.history_fetch_refcounter.clone(),
-                            ));
+                            .push_back(HistoryFetchReq::NextPage(npr, rc));
                         None
                     }
                 },
@@ -668,15 +870,20 @@ impl WFStream {
     }
 
     fn shutdown_done(&self) -> bool {
-        if self.shutdown_token.is_cancelled() {
+        #[cfg(not(feature = "exp-poller-v2"))]
+        {
+            if !self.shutdown_token.is_cancelled() {
+                return false;
+            }
             if Arc::strong_count(&self.history_fetch_refcounter) > 1 {
                 // Don't exit if there are outstanding fetch requests
                 return false;
             }
-            let all_runs_ready = self.runs.handles().all(|r| !r.has_any_pending_work(false));
-            if all_runs_ready {
-                return true;
-            }
+        }
+
+        let all_runs_ready = self.runs.handles().all(|r| !r.has_any_pending_work(false));
+        if all_runs_ready {
+            return true;
         }
         false
     }
@@ -706,6 +913,7 @@ enum WFStreamInput {
     FullHistoryReload(Box<PermittedWFT>),
     Local(Box<LocalInput>),
     /// The stream given to us which represents the poller (or a mock) terminated.
+    #[cfg(not(feature = "exp-poller-v2"))]
     PollerDead,
     /// The stream given to us which represents the poller (or a mock) encountered a non-retryable
     /// error while polling
@@ -760,6 +968,7 @@ pub(super) enum LocalInputs {
     #[from(ignore)]
     LocalActivityCancelProcessed(String),
     GetStateInfo(GetStateInfoMsg),
+    #[cfg(not(feature = "exp-poller-v2"))]
     BumpStream,
 }
 impl LocalInputs {
@@ -772,7 +981,9 @@ impl LocalInputs {
             LocalInputs::RequestEviction(re) => &re.run_id,
             LocalInputs::HeartbeatTimeout(run_id)
             | LocalInputs::LocalActivityCancelProcessed(run_id) => run_id,
-            LocalInputs::GetStateInfo(_) | LocalInputs::BumpStream => return None,
+            LocalInputs::GetStateInfo(_) => return None,
+            #[cfg(not(feature = "exp-poller-v2"))]
+            LocalInputs::BumpStream => return None,
         })
     }
 }
@@ -780,6 +991,7 @@ impl LocalInputs {
 #[allow(clippy::large_enum_variant)] // PollerDead only ever gets used once, so not important.
 enum ExternalPollerInputs {
     NewWft(PermittedWFT),
+    #[cfg(not(feature = "exp-poller-v2"))]
     PollerDead,
     PollerError(tonic::Status),
     FetchedUpdate(PermittedWFT),
@@ -798,6 +1010,7 @@ impl From<ExternalPollerInputs> for WFStreamInput {
     fn from(l: ExternalPollerInputs) -> Self {
         match l {
             ExternalPollerInputs::NewWft(v) => WFStreamInput::NewWft(Box::new(v)),
+            #[cfg(not(feature = "exp-poller-v2"))]
             ExternalPollerInputs::PollerDead => WFStreamInput::PollerDead,
             ExternalPollerInputs::PollerError(e) => WFStreamInput::PollerError(e),
             ExternalPollerInputs::FetchedUpdate(wft) => {
@@ -849,6 +1062,7 @@ impl From<Result<WFTExtractorOutput, tonic::Status>> for ExternalPollerInputs {
                 err,
                 auto_reply_fail,
             },
+            #[cfg(not(feature = "exp-poller-v2"))]
             Ok(WFTExtractorOutput::PollerDead) => ExternalPollerInputs::PollerDead,
             Err(e) => ExternalPollerInputs::PollerError(e),
         }

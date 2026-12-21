@@ -357,8 +357,7 @@ async fn stale_cache_miss_replays_server_history_newer_than_polled_task(#[case] 
             });
         mock.expect_fail_workflow_task()
             .returning(|_, _, failure| panic!("server history failed replay: {failure:?}"));
-        let mocks =
-            MocksHolder::from_wft_stream(mock, stream::iter([stale]).chain(stream::pending()));
+        let mocks = MocksHolder::from_wft_stream(mock, stream::iter([stale]));
         let core = mock_worker(mocks);
         let initial = core.poll_workflow_activation().await.unwrap();
         assert!(initial.is_replaying);
