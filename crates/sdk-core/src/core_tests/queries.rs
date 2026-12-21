@@ -2,8 +2,8 @@ use crate::{
     replay::{TestHistoryBuilder, canned_histories},
     test_help::{
         MockPollCfg, MocksHolder, ResponseType, WorkerExt, WorkerTestHelpers, build_mock_pollers,
-        hist_to_poll_resp, mock_worker, query_ok, schedule_activity_cmd, single_hist_mock_sg,
-        start_timer_cmd,
+        hist_to_poll_resp, mock_worker, query_ok, schedule_activity_cmd,
+        schedule_local_activity_cmd, single_hist_mock_sg, start_timer_cmd,
     },
     worker::{
         LEGACY_QUERY_ID, WorkerVersioningStrategy,
@@ -43,6 +43,8 @@ use temporalio_common::protos::{
         },
     },
 };
+use tokio::sync::Notify;
+use tokio_stream::wrappers::UnboundedReceiverStream;
 
 #[rstest::rstest]
 #[case::with_history(true)]
@@ -1209,5 +1211,101 @@ async fn queries_arent_lost_in_buffer_void(#[values(false, true)] buffered_becau
     );
     core.complete_execution(&task.run_id).await;
 
+    core.drain_pollers_and_shutdown().await;
+}
+
+// A legacy query reaches a cached run that can't apply the timer of Workflow Task 2. The run leaves
+// the cache, and Workflow Task 3 replays from History and fails as nondeterministic.
+#[tokio::test]
+async fn a_cached_run_takes_the_next_task_after_a_legacy_query_fails_to_catch_up() {
+    let wfid = "fake_wf_id";
+    let mut t = TestHistoryBuilder::default();
+    t.add_wfe_started_with_wft_timeout(Duration::from_millis(200));
+    t.add_workflow_task_scheduled_and_started();
+    let (tasks, receiver) = tokio::sync::mpsc::unbounded_channel();
+    tasks
+        .send(hist_to_poll_resp(&t, wfid, ResponseType::AllHistory).resp)
+        .unwrap();
+    let (heartbeat, failed) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (at_heartbeat, at_failure) = (heartbeat.clone(), failed.clone());
+    let causes = Arc::new(Mutex::new(vec![]));
+    let kept = causes.clone();
+    let responses = Arc::new(Mutex::new(0));
+    let responded = responses.clone();
+    let mut client = mock_worker_client();
+    client
+        .expect_complete_workflow_task()
+        .returning(move |completion, _| {
+            if completion.force_create_new_workflow_task {
+                at_heartbeat.notify_one();
+            }
+            Ok(Default::default())
+        });
+    client.expect_respond_legacy_query().returning(move |_, _| {
+        *responded.lock() += 1;
+        Ok(Default::default())
+    });
+    client
+        .expect_fail_workflow_task()
+        .returning(move |_, cause, _| {
+            kept.lock().push(cause);
+            at_failure.notify_one();
+            Ok(Default::default())
+        });
+    let mut mock = MocksHolder::from_wft_stream(client, UnboundedReceiverStream::new(receiver));
+    mock.worker_cfg(|wc| wc.max_cached_workflows = 1);
+    let core = mock_worker(mock);
+    let mut activations = vec![];
+    let lang = async {
+        while let Ok(task) = core.poll_workflow_activation().await {
+            let (kind, completion) = match task.jobs[0].variant.as_ref() {
+                Some(workflow_activation_job::Variant::RemoveFromCache(_)) => {
+                    ("eviction", WorkflowActivationCompletion::empty(task.run_id))
+                }
+                Some(workflow_activation_job::Variant::InitializeWorkflow(_)) => {
+                    let cancellation = ActivityCancellationType::TryCancel;
+                    let local =
+                        schedule_local_activity_cmd(1, "1", cancellation, Duration::from_secs(60));
+                    (
+                        "start",
+                        WorkflowActivationCompletion::from_cmd(task.run_id, local),
+                    )
+                }
+                _ => panic!("Workflow code received {task:?}"),
+            };
+            activations.push(kind);
+            core.complete_workflow_activation(completion).await.unwrap();
+        }
+    };
+    let server = async {
+        heartbeat.notified().await;
+        t.add_workflow_task_completed();
+        t.add_workflow_task_scheduled_and_started();
+        t.add_workflow_task_completed();
+        let timer = t.add_timer_started("1".to_string());
+        let mut legacy = hist_to_poll_resp(&t, wfid, ResponseType::AllHistory).resp;
+        legacy.query = Some(WorkflowQuery {
+            query_type: "q".to_string(),
+            ..Default::default()
+        });
+        legacy.started_event_id = 0;
+        tasks.send(legacy).unwrap();
+        t.add_timer_fired(timer, "1".to_string());
+        t.add_workflow_task_scheduled_and_started();
+        tasks
+            .send(hist_to_poll_resp(&t, wfid, ResponseType::AllHistory).resp)
+            .unwrap();
+        let taken = tokio::time::timeout(Duration::from_secs(10), failed.notified()).await;
+        drop(tasks);
+        core.initiate_shutdown();
+        taken.expect("The run didn't take Workflow Task 3");
+    };
+    tokio::join!(lang, server);
+    assert_eq!(*responses.lock(), 0);
+    assert_eq!(activations, ["start", "eviction", "start", "eviction"]);
+    assert_eq!(
+        *causes.lock(),
+        [WorkflowTaskFailedCause::NonDeterministicError]
+    );
     core.drain_pollers_and_shutdown().await;
 }
