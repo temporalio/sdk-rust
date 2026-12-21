@@ -3,10 +3,12 @@
 //! replay against what it actually records.
 
 use crate::common::{CoreWfStarter, init_core_replay_preloaded};
-use futures_util::StreamExt;
+use futures_util::{StreamExt, future::BoxFuture};
+use parking_lot::Mutex;
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
+    task::Poll,
     time::Duration,
 };
 use temporalio_client::{
@@ -53,15 +55,18 @@ use temporalio_sdk_core::{
     test_help::stream_store::MemoryStore,
 };
 use temporalio_streams::{
-    AnyReason, StreamError, StreamRuntime, StreamStore,
+    AnyReason, AppendError, AppendReason, CreateError, DescribeError, ReadError, StreamError,
+    StreamRuntime, StreamStore,
     attempt::{attempt_key, producer_key},
     proto::{
-        AppendRecordsRequest, CreateStreamRequest, Producer, WorkflowProducer, WorkflowTaskAttempt,
-        producer::Kind as ProducerKind, sdk::StreamRef,
+        AppendRecordsRequest, AppendRecordsResponse, CreateStreamRequest, CreateStreamResponse,
+        DescribeStreamRequest, DescribeStreamResponse, Producer, ReadRecordsRequest,
+        ReadRecordsResponse, WorkflowProducer, WorkflowTaskAttempt, producer::Kind as ProducerKind,
+        sdk::StreamRef,
     },
     record::StoreLimits,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc, oneshot};
 
 const STORE: &str = "mem";
 
@@ -2604,4 +2609,124 @@ async fn a_batching_store_keeps_the_order_and_stops_with_the_run() {
     assert_eq!(held, sent_again);
     let history = starter.get_history().await;
     assert_eq!(count_of(&history, EventType::WorkflowTaskTimedOut), 0);
+}
+
+// The first call of append 1 blocks its thread while the run leaves the cache, and the next run
+// calls the Store again. The Store then refuses the first call, and the next run drops that result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_run_drops_the_late_result_of_a_stopped_call() {
+    // The first call blocks the thread that polls it, so its task reports it after the eviction.
+    // The later calls go to `store`, and `dropped` receives a message for each that Core drops.
+    struct Blocking {
+        store: Arc<MemoryStore>,
+        first: Mutex<Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+        dropped: mpsc::UnboundedSender<()>,
+    }
+    struct Dropped(mpsc::UnboundedSender<()>);
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+    impl StreamStore for Blocking {
+        fn create_stream<'a>(
+            &'a self,
+            request: &'a CreateStreamRequest,
+            request_id: &'a str,
+        ) -> BoxFuture<'a, Result<CreateStreamResponse, CreateError>> {
+            self.store.create_stream(request, request_id)
+        }
+
+        fn append_records<'a>(
+            &'a self,
+            request: &'a AppendRecordsRequest,
+            request_id: &'a str,
+        ) -> BoxFuture<'a, Result<AppendRecordsResponse, AppendError>> {
+            let Some((entered, released)) = self.first.lock().take() else {
+                let dropped = Dropped(self.dropped.clone());
+                let call = self.store.append_records(request, request_id);
+                return Box::pin(async move {
+                    let answer = call.await;
+                    std::mem::forget(dropped);
+                    answer
+                });
+            };
+            let _ = entered.send(());
+            Box::pin(std::future::poll_fn(move |_| {
+                released.recv().expect("The test releases the first call");
+                Poll::Ready(Err(AppendError::operation(AppendReason::NotFound, "Gone")))
+            }))
+        }
+
+        fn read_records<'a>(
+            &'a self,
+            request: &'a ReadRecordsRequest,
+        ) -> BoxFuture<'a, Result<ReadRecordsResponse, ReadError>> {
+            self.store.read_records(request)
+        }
+
+        fn describe_stream<'a>(
+            &'a self,
+            request: &'a DescribeStreamRequest,
+        ) -> BoxFuture<'a, Result<DescribeStreamResponse, DescribeError>> {
+            self.store.describe_stream(request)
+        }
+    }
+    let store = Arc::new(MemoryStore::default());
+    create(&store, "s").await;
+    store.hold_stream("s");
+    let (entered, in_store) = oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let (dropped, mut dropped_calls) = mpsc::unbounded_channel();
+    let blocking = Blocking {
+        store: store.clone(),
+        first: Mutex::new(Some((entered, released))),
+        dropped,
+    };
+    let runtime = Arc::new(StreamRuntime::new(
+        Arc::new(blocking),
+        StoreLimits::default(),
+    ));
+    let runtimes = StreamRuntimes::new([(STORE.to_string(), runtime)]).unwrap();
+    let mut starter = CoreWfStarter::new("late_result_of_stopped_call");
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    let core = starter.get_core_worker().await;
+    let run_id = starter.start_wf().await;
+    let init = [
+        append(1, "s", STORE),
+        append(2, "s", STORE),
+        flush(1, "s", STORE),
+    ];
+    let leave = async {
+        in_store.await.unwrap();
+        core.request_workflow_eviction(&run_id);
+        std::future::pending::<()>().await
+    };
+    let answer_late = async {
+        store.wait_until(|store| store.pending_calls() == 2).await;
+        release.send(()).unwrap();
+        // The stopped task sends its answer before it ends and drops its own call of append 2.
+        dropped_calls.recv().await.unwrap();
+        store.release_stream("s");
+        std::future::pending::<()>().await
+    };
+    let run = async {
+        let (_, evicted) = tokio::select! {
+            driven = drive_flushes(&core, &init, 1) => driven,
+            () = leave => unreachable!(),
+        };
+        let (results, _) = tokio::select! {
+            driven = drive_flushes(&core, &init, 1) => driven,
+            () = answer_late => unreachable!(),
+        };
+        (evicted, results)
+    };
+    let (evicted, results) = tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .unwrap();
+
+    assert_eq!(evicted, Some(EvictionReason::LangRequested));
+    let offset = store.records("s")[1].offset.clone();
+    assert_eq!(results.concat(), [flushed(1, offset)]);
+    assert_eq!(bodies(&store, "s"), [1, 2]);
 }
