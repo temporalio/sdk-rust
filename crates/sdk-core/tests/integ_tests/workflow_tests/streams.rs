@@ -828,6 +828,88 @@ async fn a_new_run_restores_a_refusal_until_a_flush_reports_it() {
     assert_eq!(store.requests().len(), 1);
 }
 
+// History has the offset of append 1 and the refusal of append 2. A new run of Workflow code that
+// adds a flush after each append gives flush 1 that offset, and flush 2 the refusal.
+#[tokio::test]
+async fn flushes_that_a_new_run_adds_take_their_results_from_history() {
+    let (store, runtimes) = store(&["s"]).await;
+    let mut starter = CoreWfStarter::new("flushes_added_in_new_run");
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    let core = starter.get_core_worker().await;
+    let client = starter.get_core_client().await;
+    let run_id = starter.start_wf().await;
+    let handle = client.get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
+    let refused = StreamError::new(AnyReason::Unsupported, "The Store refused it");
+    let complete_with = async |commands: Vec<Command>| {
+        let completion = WorkflowActivationCompletion::from_cmds(run_id.clone(), commands);
+        core.complete_workflow_activation(completion).await.unwrap();
+    };
+    let run = async {
+        core.poll_workflow_activation().await.unwrap();
+        // Lang hands the appends over early, so the completion's marker has their results.
+        core.submit_stream_commands(&run_id, vec![append(1, "s", STORE).into()]);
+        store.wait_for_answers(1).await;
+        store.fail(refused.clone(), 1);
+        core.submit_stream_commands(&run_id, vec![append(2, "s", STORE).into()]);
+        store.wait_for_answers(2).await;
+        complete_with(vec![]).await;
+        core.request_workflow_eviction(&run_id);
+        let evicted = core.poll_workflow_activation().await.unwrap();
+        assert!(matches!(
+            evicted.jobs[0].variant,
+            Some(Job::RemoveFromCache(_))
+        ));
+        complete_with(vec![]).await;
+        let options = WorkflowSignalOptions::default();
+        handle
+            .signal(UntypedSignal::new("go"), RawValue::empty(), options)
+            .await
+            .unwrap();
+        let mut results = vec![];
+        while results.len() < 2 {
+            let activation = core.poll_workflow_activation().await.unwrap();
+            results.extend(flush_results(&activation));
+            let commands = match activation.jobs[0].variant.as_ref() {
+                Some(Job::InitializeWorkflow(_)) => vec![
+                    append(1, "s", STORE),
+                    flush(1, "s", STORE),
+                    append(2, "s", STORE),
+                    flush(2, "s", STORE),
+                ],
+                _ if results.len() == 2 => vec![complete()],
+                _ => vec![],
+            };
+            complete_with(commands).await;
+        }
+        results
+    };
+    let results = tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .unwrap();
+
+    let offset = store.records("s")[0].offset.clone();
+    let refusal = StreamRefusal {
+        seq: 2,
+        failure: Some(StreamFailure {
+            reason: "STREAM_ERROR_REASON_UNSUPPORTED".to_string(),
+            message: "The Store refused it".to_string(),
+        }),
+    };
+    let marker = StreamFlushMarkerData {
+        refusals: vec![refusal],
+        ..core_flush_marker("s", 2, &offset, &[1, 2])
+    };
+    let history = starter.get_history().await;
+    assert_eq!(markers_by_task(&history)[0], [marker]);
+    let [first, second] = &results[..] else {
+        panic!("{results:?}");
+    };
+    assert_eq!(*first, flushed(1, offset));
+    let expected = ("stream_unsupported".to_string(), refused.message);
+    assert_eq!(failure_type(second), expected);
+    assert_eq!(bodies(&store, "s"), [1]);
+}
+
 // A Workflow Task records one marker with `seq` 0 for each Stream with appends that no flush
 // marker counts. The completion that ends the Workflow has one for append 7.
 #[tokio::test]
