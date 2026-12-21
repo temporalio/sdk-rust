@@ -1619,14 +1619,14 @@ impl Worker {
     }
 
     /// Sends Stream commands to Core before lang completes the activation that issued them, so the
-    /// Store receives their appends while Workflow code runs. Lang sends each `AppendToStream` and
-    /// `FlushStream` command once, in this call or in the completion, in the order that Workflow
-    /// code issued it.
+    /// Store receives their appends while Workflow code is still running. Lang sends each
+    /// `AppendToStream` and `FlushStream` command once, either in this call or in the completion,
+    /// in the order that Workflow code issued them.
     ///
-    /// If Core rejects a command, it drops that command and every later one of the activation, and
-    /// the completion of the activation fails the Workflow Task. In a Workflow Task with only an
-    /// Update, the commands wait for the completion. Core ignores a call while lang holds no
-    /// activation that can issue Stream commands.
+    /// If Core rejects a command, it drops that command and the later commands of the activation.
+    /// Then the completion of the activation fails the Workflow Task. In a Workflow Task with only
+    /// an Update, Core holds the commands until the completion. Core ignores the call if the run
+    /// has no outstanding activation that can issue Stream commands.
     pub fn submit_stream_commands(&self, run_id: &str, commands: Vec<WorkflowCommand>) {
         if let Some(workflows) = self.task_subsystems.workflows.as_ref() {
             workflows.submit_stream_commands(run_id, commands);

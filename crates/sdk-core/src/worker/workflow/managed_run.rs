@@ -115,8 +115,9 @@ pub(super) struct ManagedRun {
 struct EarlyStreamCommands {
     /// The commands that wait for the completion of the activation.
     held: Vec<WFCommand>,
-    /// The error of a command that Core rejected. Core drops that command and every later one of
-    /// the activation, and the completion of the activation fails the Workflow Task with it.
+    /// The error of a command that Core rejected. Core drops that command and the later commands of
+    /// the activation, and fails the Workflow Task with this error when lang completes the
+    /// activation.
     rejected: Option<WFMachinesError>,
 }
 
@@ -679,7 +680,7 @@ impl ManagedRun {
         is_auto_fail: bool,
         resp_chan: Option<oneshot::Sender<ActivationCompleteResult>>,
     ) -> RunUpdateAct {
-        // The failure drops the commands of the activation, also those that lang sent early.
+        // The failure drops the commands of the activation, including those that lang sent early.
         self.early_stream_commands = Default::default();
         let (tt, attempt) = if let Some(t) = self.wft.as_ref() {
             (t.info.task_token.clone(), t.info.attempt)
@@ -839,7 +840,7 @@ impl ManagedRun {
                     self.wfm.machines.handle_driven_results(vec![command])
                 } else {
                     // A Workflow Task with only an Update can't call the Store before it accepts
-                    // the Update. The completion checks these commands with its own.
+                    // the Update. The completion checks these commands along with its own.
                     self.early_stream_commands.held.push(command);
                     Ok(())
                 }
@@ -917,8 +918,8 @@ impl ManagedRun {
             let mut new_local_acts = self.wfm.drain_queued_local_activities();
             self.stamp_dispatching_task(&mut new_local_acts);
             self.sink_la_requests(new_local_acts)?;
-            // A task that ended can't resolve a `FlushStream`. The failure evicts the run, and the
-            // retry starts a new task.
+            // If the tokio task that calls the Store ended, no `FlushStream` can resolve. Failing
+            // the Workflow Task evicts the run, and the retry starts a new tokio task.
             if completing_la_heartbeat && self.run_streams.task_ended() {
                 return Err(fatal!(
                     "The task that calls the Store for the Stream appends of this run ended"
@@ -1037,7 +1038,8 @@ impl ManagedRun {
             // The resolved attempt leaving the LA manager may be what lets the eviction go out
             return self._check_more_activations();
         }
-        // A result from a task that the run stopped is for a call that the run dropped.
+        // A result from a tokio task that the run stopped is for a call that the run already
+        // dropped.
         if let LocalResolution::Stream(resolution) = &res
             && !self.run_streams.is_current(resolution)
         {
@@ -1045,7 +1047,8 @@ impl ManagedRun {
         }
         self.wfm.notify_of_local_result(res)?;
         if self.activation.is_none() {
-            // A result can make room for appends that a completed activation holds.
+            // A result can make room under `max_pending_append_bytes` for appends that the run
+            // holds.
             self.dispatch_store_requests();
             self._check_more_activations()
         } else {
@@ -1540,9 +1543,10 @@ impl ManagedRun {
         Ok(())
     }
 
-    /// Stops the run's Stream work and its task, for a run that is broken or about to be evicted.
-    /// Until Core drops the run, the Store could still write a pending append. The retry writes
-    /// the appends again as a new attempt, so the Store would write their Records twice.
+    /// Stops the run's Stream work and its tokio task, for a run that is broken or about to be
+    /// evicted. Otherwise the Store could still write a pending append until Core drops the run.
+    /// The retry sends the appends again under a new attempt, and the Store would write their
+    /// Records twice.
     fn stop_stream_work(&mut self) {
         self.wfm.machines.streams_mut().abandon();
         self.run_streams.close();

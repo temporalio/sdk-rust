@@ -106,10 +106,11 @@ impl TestHistoryBuilder {
         self.add_workflow_task_started();
     }
 
-    /// Add a workflow task scheduled event. Its attempt is one more than the failed and timed out
-    /// attempts since the last completed workflow task. That matches the server when each failure
-    /// before this task is in the history, which is not true of a transient task's later failures,
-    /// or of a failure on a sticky queue, which keeps the attempt at 1.
+    /// Add a workflow task scheduled event. Its attempt is one more than the number of failed and
+    /// timed out attempts since the last completed workflow task. The server sets the same attempt
+    /// only when the history has every earlier failure. It doesn't for a transient task, whose
+    /// later failures aren't in the history, or after a failure on a sticky queue, which keeps the
+    /// attempt at 1.
     pub fn add_workflow_task_scheduled(&mut self) {
         let retries = self
             .events

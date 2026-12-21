@@ -50,7 +50,7 @@ static TASK_IDS: AtomicU64 = AtomicU64::new(0);
 /// A report from the task of a run about the appends to one Stream.
 #[derive(Debug)]
 pub(crate) struct StreamResolution {
-    /// The task that sent it.
+    /// The id of the task that sent it.
     pub(super) task: u64,
     pub(super) stream: StreamKey,
     pub(super) outcome: Outcome,
@@ -58,8 +58,8 @@ pub(crate) struct StreamResolution {
 
 #[derive(Debug)]
 pub(crate) enum Outcome {
-    /// The result of append `seq`: the last offset that the Store returned (empty if none), or the
-    /// refusal.
+    /// The result of append `seq`, which is the last offset that the Store returned or the refusal.
+    /// The offset is empty if the Store returned none.
     Resolved {
         seq: u32,
         result: Result<Vec<u8>, AppendError>,
@@ -94,7 +94,7 @@ pub(crate) struct StreamManager {
 }
 
 impl StreamManager {
-    /// Call it on the Worker's tokio runtime, which runs the tasks.
+    /// Must be called on the Worker's tokio runtime, which runs the tasks.
     pub(in crate::worker::workflow) fn new(
         runtimes: StreamRuntimes,
         local_tx: UnboundedSender<LocalInput>,
@@ -126,7 +126,7 @@ impl StreamManager {
     }
 }
 
-/// The run's end of its task. Dropping it stops the task, which drops the pending calls.
+/// The run's handle to its task. Dropping it stops the task, which drops the pending calls.
 pub(super) struct RunCalls {
     id: u64,
     calls: UnboundedSender<StreamCall>,
@@ -176,8 +176,8 @@ struct Line {
     /// A `FlushStream` waits for the appends up to this `seq`. An outage sets it to 0, so the next
     /// outage needs a new `FlushStream`.
     flush_waits: u32,
-    /// When the oldest pending call became the oldest one: at its call if no earlier call was
-    /// pending, or else when the last earlier pending call received its result.
+    /// When the oldest pending call became the oldest. It's the time of its call if no earlier call
+    /// was pending. Otherwise it's when the last earlier pending call received its result.
     since: Instant,
 }
 

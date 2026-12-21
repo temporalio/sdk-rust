@@ -48,10 +48,10 @@ import "temporal/sdk/core/nexus/nexus.proto";
 //  in that same activation (prime example: cancelling not-wait-for-cancel activities). So, we do
 //  this to ensure the LA resolution happens after that cancel (or whatever else it may be) as it
 //  normally would have when executing.
-// * Stream flush results share the local activity slot, for the same reason. Within the slot,
+// * Stream flush results go in the local activity slot, for the same reason. Within the slot,
 //  results of both kinds are in the order Core receives them. Each result's marker records the
-//  index of its activation (counted from 0 within its workflow task) and its position in the slot,
-//  and replay delivers the result in the activation with that index, at that position.
+//  index of its activation (counted from 0 within its workflow task) and its position in the slot.
+//  Replay delivers the result in the activation with that index, at that position.
 // * Queries always go last (and, in fact, always come in their own activation)
 // * Evictions also always come in their own activation
 //
@@ -448,18 +448,18 @@ message ResolveStreamFlush {
     uint32 seq = 1;
     oneof status {
         StreamFlushed flushed = 2;
-        // The first refusal among the appends that this `FlushStream` reports on. If there is
-        // none, and the oldest pending append to the Stream reached the outage deadline, the
-        // reason is `STORE_UNAVAILABLE`. The failure has an `ApplicationFailureInfo` with type
-        // `stream_<reason>` (such as `stream_fenced`), and `non_retryable` is set unless the
-        // reason is `STORE_UNAVAILABLE`. Its details are one `binary/protobuf` payload holding a
-        // `temporal.api.stream.v1.StreamErrorDetails`.
+        // The first refusal among the appends whose results this `FlushStream` reports. If the
+        // Store refused none of them, and the oldest pending append to the Stream reached the
+        // outage deadline, the reason is `STORE_UNAVAILABLE`. The failure has an
+        // `ApplicationFailureInfo` with type `stream_<reason>`, such as `stream_fenced`, and
+        // `non_retryable` is set unless the reason is `STORE_UNAVAILABLE`. Its details are one
+        // `binary/protobuf` payload that holds a `temporal.api.stream.v1.StreamErrorDetails`.
         temporal.api.failure.v1.Failure failed = 3;
     }
 }
 
 message StreamFlushed {
-    // The last offset that the Store returned for an append of the run to the Stream before the
-    // flush, empty if it returned none.
+    // The last offset that the Store returned for the run's appends to the Stream before the flush.
+    // Empty if the Store returned none.
     bytes last_offset = 1;
 }
