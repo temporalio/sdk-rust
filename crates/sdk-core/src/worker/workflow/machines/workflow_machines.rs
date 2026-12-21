@@ -2052,6 +2052,30 @@ impl WorkflowMachines {
         self.streams.end_workflow();
     }
 
+    /// Adds the markers with `seq` 0 of a completion before the command that ends the Workflow,
+    /// which must be the last command.
+    fn add_completion_markers(
+        &mut self,
+        markers: impl IntoIterator<Item = NewMachineWithCommand>,
+    ) -> Result<()> {
+        let ends = self.commands.back().is_some_and(|c| {
+            matches!(
+                self.machine(c.machine),
+                Machines::CompleteWorkflowMachine(_)
+                    | Machines::FailWorkflowMachine(_)
+                    | Machines::CancelWorkflowMachine(_)
+                    | Machines::ContinueAsNewWorkflowMachine(_)
+            )
+        });
+        let end = ends.then(|| self.commands.pop_back()).flatten();
+        for marker in markers {
+            self.add_cmd_to_wf_task(marker, Default::default(), CommandIdKind::CoreInternal);
+        }
+        self.prepare_commands()?;
+        self.commands.extend(end);
+        Ok(())
+    }
+
     /// Add a new command/machines for that command to the current workflow task
     fn add_cmd_to_wf_task(
         &mut self,
@@ -2242,27 +2266,11 @@ impl WFTResponsePreview<'_> {
 
     pub(crate) fn commit(self) -> CommittedWFTResponse {
         let me = self.me;
-        // The command that ends the Workflow must be the last one, so the markers go before it.
-        let ends = me.commands.back().is_some_and(|c| {
-            matches!(
-                me.machine(c.machine),
-                Machines::CompleteWorkflowMachine(_)
-                    | Machines::FailWorkflowMachine(_)
-                    | Machines::CancelWorkflowMachine(_)
-                    | Machines::ContinueAsNewWorkflowMachine(_)
-            )
-        });
-        let end = ends.then(|| me.commands.pop_back()).flatten();
         // `prepare_commands` runs after every activation, even when the task stays open. Only a
         // completion that will be sent to the server needs these markers.
-        for data in me.streams.take_completion_markers() {
-            let marker = me.add_new_command_machine(stream_marker(data), Default::default());
-            me.machine_mut(marker.machine)
-                .handle_command(marker.command.command_type())
-                .expect("A new Stream marker machine takes its command");
-            me.commands.push_back(marker.prepared());
-        }
-        me.commands.extend(end);
+        let markers = me.streams.take_completion_markers();
+        me.add_completion_markers(markers.into_iter().map(stream_marker))
+            .expect("A new Stream marker machine takes its command");
         CommittedWFTResponse {
             commands: me.take_commands_for_report(),
             messages: me.message_outbox.drain(..).collect(),
