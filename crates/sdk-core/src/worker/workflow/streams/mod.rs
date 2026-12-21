@@ -1154,13 +1154,21 @@ fn failure_of(recorded: &StreamFailure) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::worker::workflow::{LocalResolution, LocalResolutionMsg};
+    use crate::{
+        test_help::stream_store::MemoryStore,
+        worker::workflow::{LocalResolution, LocalResolutionMsg},
+    };
     use futures_util::future::BoxFuture;
     use prost::Message;
     use rand::{RngExt, SeedableRng, rngs::StdRng};
-    use std::time::Duration;
+    use std::{
+        collections::{BTreeSet, VecDeque},
+        sync::atomic::{AtomicU64, Ordering},
+        time::Duration,
+    };
     use temporalio_streams::{
-        AppendError, CreateError, DescribeError, ReadError, StreamRuntime, StreamStore,
+        AnyError, AnyReason, AppendError, AppendReason, CreateError, DescribeError, ReadError,
+        StreamRuntime, StreamStore,
         proto::{
             AppendRecordsResponse, CreateStreamRequest, CreateStreamResponse,
             DescribeStreamRequest, DescribeStreamResponse, ReadRecordsRequest, ReadRecordsResponse,
@@ -1169,6 +1177,11 @@ mod tests {
         record::StoreLimits,
     };
     use tokio::sync::mpsc;
+
+    fn runtimes(store: Arc<MemoryStore>) -> StreamRuntimes {
+        let runtime = StreamRuntime::new(store, StoreLimits::default());
+        StreamRuntimes::new([(String::new(), Arc::new(runtime))]).unwrap()
+    }
 
     /// The state of a live run, in Workflow Task 1.
     fn live_state(runtimes: StreamRuntimes) -> WorkflowStreamState {
@@ -1199,6 +1212,26 @@ mod tests {
         }
     }
 
+    /// The result of append `seq` to Stream "s", refused with `refusal` if any.
+    fn result(seq: u32, refusal: Option<AppendError>) -> StreamResolution {
+        StreamResolution {
+            task: 0,
+            stream: (String::new(), "s".to_string()),
+            outcome: Outcome::Resolved {
+                seq,
+                result: refusal.map_or(Ok(vec![]), Err),
+            },
+        }
+    }
+
+    /// The `seq` of each append among `calls`.
+    fn appends_of(calls: Vec<StreamCall>) -> impl Iterator<Item = u32> {
+        calls.into_iter().filter_map(|call| match call {
+            StreamCall::Append { seq, .. } => Some(seq),
+            StreamCall::FlushWaits { .. } => None,
+        })
+    }
+
     /// The Store calls of run "r", and the receiver of what its task reports.
     fn task(runtimes: StreamRuntimes) -> (RunStreams, mpsc::UnboundedReceiver<LocalInput>) {
         let (local_tx, local_rx) = mpsc::unbounded_channel();
@@ -1219,6 +1252,18 @@ mod tests {
             panic!("The task sends only Stream results");
         };
         resolution
+    }
+
+    /// A Store with Stream "s", which doesn't respond on it until the test releases it.
+    async fn held_store() -> Arc<MemoryStore> {
+        let store = Arc::new(MemoryStore::default());
+        let create = CreateStreamRequest {
+            stream_id: "s".to_string(),
+            ..Default::default()
+        };
+        store.create_stream(&create, "s").await.unwrap();
+        store.hold_stream("s");
+        store
     }
 
     /// A failure message of at least `bytes` bytes, mixing 1- to 4-byte characters so a cut can
@@ -1300,6 +1345,98 @@ mod tests {
             };
             assert_eq!(read_back, expected, "seed {seed}: {reason:?}");
         }
+    }
+
+    /// Returns the reason of the failure of the one result in `results`.
+    fn failure_of_flush(results: &[StreamFlushMarkerData]) -> String {
+        let [result] = results else {
+            panic!("{results:?}");
+        };
+        let Some(stream_flush_marker_data::Result::Failure(failure)) = &result.result else {
+            panic!("{result:?}");
+        };
+        failure.reason.clone()
+    }
+
+    // Append 1, `FlushStream` 1, append 2 and an append with no Record wait through an outage.
+    // At `outage_deadline`, `FlushStream` 1 fails with `StoreUnavailable`, and the task keeps every
+    // call. A new `FlushStream` fails immediately, because the deadline didn't restart. After the
+    // outage, the Store writes appends 1 and 2, the runtime refuses the empty append, and the next
+    // `FlushStream` reports that refusal.
+    #[tokio::test(start_paused = true)]
+    async fn an_outage_fails_the_flush_streams_that_wait_and_keeps_the_appends() {
+        let store = held_store().await;
+        let settings = StreamSettings::builder()
+            .outage_deadline(Duration::from_secs(10))
+            .build();
+        let runtimes = runtimes(store.clone()).with_settings(settings);
+        let (mut streams, mut local_rx) = task(runtimes.clone());
+        let mut state = live_state(runtimes);
+        state.append(append(1), false).unwrap();
+        state.flush(flush(1), false, 0).unwrap();
+        state.append(append(2), false).unwrap();
+        let empty = AppendToStream {
+            bodies: vec![],
+            ..append(3)
+        };
+        state.append(empty, false).unwrap();
+        streams.push(state.take_calls());
+        let outage = next_report(&mut local_rx).await;
+        assert!(matches!(outage.outcome, Outcome::Outage(_)), "{outage:?}");
+        state.resolved(outage, 0).unwrap();
+        let unavailable = "STREAM_ERROR_REASON_STORE_UNAVAILABLE";
+        assert_eq!(failure_of_flush(&state.take_results(1)), unavailable);
+        state.flush(flush(2), false, 0).unwrap();
+        let issued = tokio::time::Instant::now();
+        streams.push(state.take_calls());
+        let outage = next_report(&mut local_rx).await;
+        assert!(matches!(outage.outcome, Outcome::Outage(_)), "{outage:?}");
+        assert_eq!(issued.elapsed(), Duration::ZERO);
+        state.resolved(outage, 0).unwrap();
+        assert_eq!(failure_of_flush(&state.take_results(2)), unavailable);
+        store.release_stream("s");
+        let mut results = vec![];
+        for _ in 1..=3 {
+            let report = next_report(&mut local_rx).await;
+            let Outcome::Resolved { seq, result } = &report.outcome else {
+                panic!("{report:?}");
+            };
+            results.push((*seq, result.as_ref().err().map(|error| error.reason)));
+            state.resolved(report, 0).unwrap();
+        }
+        let invalid = AppendReason::Other(AnyReason::InvalidArgument);
+        assert_eq!(results, [(1, None), (2, None), (3, Some(invalid))]);
+        state.flush(flush(3), false, 0).unwrap();
+        let invalid = "STREAM_ERROR_REASON_INVALID_ARGUMENT";
+        assert_eq!(failure_of_flush(&state.take_results(3)), invalid);
+        assert_eq!(store.records("s").len(), 2);
+    }
+
+    // With an `outage_deadline` that `Instant` can't represent, Core waits through any outage.
+    #[tokio::test(start_paused = true)]
+    async fn the_longest_outage_deadline_waits_through_any_outage() {
+        let store = held_store().await;
+        let settings = StreamSettings::builder()
+            .outage_deadline(Duration::MAX)
+            .build();
+        let runtimes = runtimes(store.clone()).with_settings(settings);
+        let (mut streams, mut local_rx) = task(runtimes.clone());
+        let mut state = live_state(runtimes);
+        state.append(append(1), false).unwrap();
+        state.flush(flush(1), false, 0).unwrap();
+        streams.push(state.take_calls());
+        let year = Duration::from_secs(365 * 24 * 3600);
+        let mut report = async || tokio::time::timeout(year, next_report(&mut local_rx)).await;
+        assert!(report().await.is_err());
+        store.release_stream("s");
+        let written = report().await.expect("The task reports append 1");
+        let Outcome::Resolved {
+            seq: 1,
+            result: Ok(_),
+        } = written.outcome
+        else {
+            panic!("{written:?}");
+        };
     }
 
     /// A Store that writes its appends one at a time, in call order, and takes `each` for each one.
@@ -1392,6 +1529,364 @@ mod tests {
                 Some(stream_flush_marker_data::Result::Failure(_))
             );
             assert_eq!(failure, failed, "{each:?}");
+        }
+    }
+
+    /// Counts the warnings while it is the default subscriber.
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<AtomicU64>);
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    impl Warnings {
+        fn set_default(&self) -> (tracing::subscriber::DefaultGuard, tracing::Dispatch) {
+            // While only one dispatcher is registered, tracing asks the first thread that reaches
+            // a new callsite, and a thread with no subscriber turns that callsite off for all.
+            (
+                tracing::subscriber::set_default(self.clone()),
+                tracing::Dispatch::new(self.clone()),
+            )
+        }
+    }
+
+    // Workflow code appends to Stream "s" and issues `FlushStream` commands among the appends, the
+    // Store writes or refuses each append, outages fail the `FlushStream` commands that wait, and
+    // the Workflow may end. Each `FlushStream` reports on the earlier appends that no `FlushStream`
+    // with a lower `seq` reported on. It fails with the first refusal among them, or with
+    // `StoreUnavailable` if an outage finds no such refusal. Core warns for a refusal that it keeps
+    // while no `FlushStream` waits, and for each failure that the end of the Workflow drops. The
+    // marker with `seq` 0 keeps the refusal that no `FlushStream` reported, and the next
+    // `FlushStream` fails with it, also in a run that restores the markers and sends no append
+    // again.
+    #[test]
+    fn a_flush_stream_reports_the_first_refusal_that_no_earlier_one_reported() {
+        /// The expected results for one Stream.
+        #[derive(Default)]
+        struct Model {
+            /// The refusal of each append with a result, by `seq`.
+            refused: BTreeMap<u32, StreamFailure>,
+            /// The appends up to this `seq` have a result.
+            resolved: u32,
+            /// The refusals that a `FlushStream` reported on.
+            reported: BTreeSet<u32>,
+            /// The `FlushStream` commands with no result, as (`seq`, `appended_through`).
+            waiting: VecDeque<(u32, u32)>,
+            /// The result of each `FlushStream` with one: its failure, if any.
+            results: BTreeMap<u32, Option<StreamFailure>>,
+        }
+        impl Model {
+            fn first_unreported(&self) -> Option<(u32, StreamFailure)> {
+                let mut refused = self.refused.iter();
+                let unreported = refused.find(|(seq, _)| !self.reported.contains(seq));
+                unreported.map(|(seq, failure)| (*seq, failure.clone()))
+            }
+
+            /// Resolves the first waiting `FlushStream` with the first refusal that it reports on,
+            /// or else with `outage`.
+            fn resolve_first(&mut self, outage: Option<&StreamFailure>) {
+                let (seq, through) = self.waiting.pop_front().unwrap();
+                let refused = self.refused.range(..=through).map(|(seq, _)| *seq);
+                let unreported: Vec<u32> =
+                    refused.filter(|seq| !self.reported.contains(seq)).collect();
+                let failure = unreported.first().map(|seq| self.refused[seq].clone());
+                self.reported.extend(unreported);
+                self.results
+                    .insert(seq, failure.or_else(|| outage.cloned()));
+            }
+
+            /// Resolves each `FlushStream` whose appends all have a result, in `seq` order.
+            fn resolve(&mut self) {
+                while let Some(&(_, through)) = self.waiting.front()
+                    && through <= self.resolved
+                {
+                    self.resolve_first(None);
+                }
+            }
+        }
+        enum Issued {
+            Append(u32),
+            Flush(u32),
+        }
+        let refusals = [
+            None,
+            Some(AnyError::store_unavailable("down")),
+            Some(AnyError::store_corrupt("broken")),
+            Some(AnyError::invalid_argument("bad")),
+        ];
+        let failure = |data: &StreamFlushMarkerData| match &data.result {
+            Some(stream_flush_marker_data::Result::Failure(failure)) => Some(failure.clone()),
+            _ => None,
+        };
+        for seed in 0..500 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let warnings = Warnings::default();
+            let _default = warnings.set_default();
+            let runtimes = runtimes(Arc::new(MemoryStore::default()));
+            let mut state = live_state(runtimes.clone());
+            let mut model = Model::default();
+            let (mut appends, mut flushes, mut issued) = (vec![], 0, vec![]);
+            // The `seq` of each append that has no result yet.
+            let mut pending: VecDeque<u32> = VecDeque::new();
+            let (mut delivered, mut activation, mut expected_warnings) = (vec![], 0, 0);
+            let (mut steps, mut ended) = (rng.random_range(1..30u32), false);
+            let ends = rng.random_bool(0.5);
+            loop {
+                let step = match steps {
+                    0 if !pending.is_empty() => 6,
+                    0 if ends && !ended => 10,
+                    0 => break,
+                    _ => rng.random_range(0..12),
+                };
+                steps = steps.saturating_sub(1);
+                match step {
+                    0..=3 if !ended => {
+                        let seq = appends.len() as u32 + 1;
+                        appends.push(refusals[rng.random_range(0..refusals.len())].clone());
+                        state.append(append(seq), false).unwrap();
+                        issued.push(Issued::Append(seq));
+                    }
+                    4..=5 if !ended => {
+                        flushes += 1;
+                        state.flush(flush(flushes), false, 0).unwrap();
+                        issued.push(Issued::Flush(flushes));
+                        model.waiting.push_back((flushes, appends.len() as u32));
+                        model.resolve();
+                    }
+                    6..=8 => {
+                        let Some(seq) = pending.pop_front() else {
+                            continue;
+                        };
+                        let refused = appends[seq as usize - 1].clone().map(AppendError::from);
+                        model.resolved = seq;
+                        if let Some(refused) = &refused {
+                            let kept = model.first_unreported().is_none();
+                            expected_warnings += u64::from(kept && model.waiting.is_empty());
+                            model.refused.insert(seq, recorded(refused));
+                        }
+                        model.resolve();
+                        state.resolved(result(seq, refused), 0).unwrap();
+                    }
+                    9 if !ended => {
+                        delivered.extend(state.take_results(activation));
+                        activation += 1;
+                    }
+                    10 if ends && !ended => {
+                        // The end warns for each failure that it drops, and for the refusal that a
+                        // pending `FlushStream` would report.
+                        let received: BTreeSet<u32> =
+                            delivered.iter().map(|data| data.seq).collect();
+                        let dropped = model.results.iter();
+                        let failed = dropped
+                            .filter(|(seq, failure)| !received.contains(seq) && failure.is_some())
+                            .count();
+                        let waits = !model.waiting.is_empty() && model.first_unreported().is_some();
+                        expected_warnings += failed as u64 + u64::from(waits);
+                        model.waiting.clear();
+                        state.end_workflow();
+                        ended = true;
+                    }
+                    11 if !ended => {
+                        let error = AppendError::store_unavailable("The Store is down");
+                        while !model.waiting.is_empty() {
+                            model.resolve_first(Some(&recorded(&error)));
+                        }
+                        let outage = StreamResolution {
+                            outcome: Outcome::Outage(error),
+                            ..result(0, None)
+                        };
+                        state.resolved(outage, 0).unwrap();
+                    }
+                    _ => {}
+                }
+                pending.extend(appends_of(state.take_calls()));
+            }
+            assert_eq!(
+                warnings.0.load(Ordering::Relaxed),
+                expected_warnings,
+                "seed {seed}"
+            );
+            if ended {
+                continue;
+            }
+            delivered.extend(state.take_results(activation));
+            let results: BTreeMap<u32, Option<StreamFailure>> = delivered
+                .iter()
+                .map(|data| (data.seq, failure(data)))
+                .collect();
+            assert_eq!(results, model.results, "seed {seed}");
+            let kept = model.first_unreported();
+            let markers = state.take_completion_markers();
+            let refusals: Vec<_> = markers.iter().flat_map(|marker| &marker.refusals).collect();
+            let expected = kept.clone().map(|(seq, failure)| StreamRefusal {
+                seq,
+                failure: Some(failure),
+            });
+            assert_eq!(refusals, Vec::from_iter(expected.as_ref()), "seed {seed}");
+
+            // Issues the next `FlushStream`, which has no append to wait for, and returns its
+            // failure.
+            let next_flush = |state: &mut WorkflowStreamState, activation| {
+                state.flush(flush(flushes + 1), false, 0).unwrap();
+                let sent: Vec<u32> = appends_of(state.take_calls()).collect();
+                assert_eq!(
+                    sent,
+                    Vec::<u32>::new(),
+                    "seed {seed}: appends after a replay"
+                );
+                let results = state.take_results(activation);
+                let [result] = &results[..] else {
+                    panic!("seed {seed}: {} results", results.len());
+                };
+                failure(result)
+            };
+            let mut replayed = live_state(runtimes);
+            let history: Vec<_> = delivered.into_iter().chain(markers).collect();
+            for data in &history {
+                replayed.peeked(data.clone()).unwrap();
+            }
+            for command in &issued {
+                match *command {
+                    Issued::Append(seq) => replayed.append(append(seq), true),
+                    Issued::Flush(seq) => replayed.flush(flush(seq), true, 0),
+                }
+                .unwrap();
+            }
+            replayed.take_results(activation);
+            for data in &history {
+                replayed.history_marker(data).unwrap();
+            }
+            replayed.start_unrecorded_operations(0).unwrap();
+            let kept = kept.map(|(_, failure)| failure);
+            assert_eq!(
+                next_flush(&mut replayed, activation + 1),
+                kept,
+                "seed {seed}"
+            );
+            assert_eq!(next_flush(&mut state, activation + 1), kept, "seed {seed}");
+            assert_eq!(
+                warnings.0.load(Ordering::Relaxed),
+                expected_warnings,
+                "seed {seed}"
+            );
+        }
+
+        // A `FlushStream` that waits for History has no live result, so the end logs no warning.
+        let warnings = Warnings::default();
+        let _default = warnings.set_default();
+        let mut replayed = live_state(runtimes(Arc::new(MemoryStore::default())));
+        let failure = recorded(&AppendError::from(AnyError::store_corrupt("broken")));
+        let marker = StreamFlushMarkerData {
+            stream_id: "s".to_string(),
+            result: Some(stream_flush_marker_data::Result::Flushed(Default::default())),
+            appended_through: 1,
+            refusals: vec![StreamRefusal {
+                seq: 1,
+                failure: Some(failure),
+            }],
+            ..Default::default()
+        };
+        replayed.peeked(marker.clone()).unwrap();
+        replayed.append(append(1), true).unwrap();
+        replayed.flush(flush(1), true, 0).unwrap();
+        replayed.history_marker(&marker).unwrap();
+        replayed.end_workflow();
+        assert_eq!(warnings.0.load(Ordering::Relaxed), 0);
+    }
+
+    // Replay holds appends 1 and 3 to Stream "s", append 2 to Stream "t" and `FlushStream` 1 of
+    // "s". A marker raises the watermark of "s" to 3, so appends 1 and 3 no longer wait. The rest
+    // wait in command order, and the marker still counts both appends to "s".
+    #[test]
+    fn a_marker_drops_the_replayed_appends_that_it_resolves() {
+        let mut state = live_state(runtimes(Arc::new(MemoryStore::default())));
+        let to_t = AppendToStream {
+            stream: Some(StreamRef {
+                id: "t".to_string(),
+                store: String::new(),
+            }),
+            ..append(2)
+        };
+        state.append(append(1), true).unwrap();
+        state.append(to_t, true).unwrap();
+        state.append(append(3), true).unwrap();
+        state.flush(flush(1), true, 0).unwrap();
+        let marker = StreamFlushMarkerData {
+            stream_id: "s".to_string(),
+            result: Some(stream_flush_marker_data::Result::Flushed(Default::default())),
+            appended_through: 3,
+            count: Some(2),
+            ..Default::default()
+        };
+        state.peeked(marker.clone()).unwrap();
+        let waiting: Vec<_> = state
+            .waiting
+            .iter()
+            .map(|waiting| match waiting {
+                Waiting::Append { seq, stream, .. } => format!("append {seq} to {}", stream.id),
+                Waiting::Flush(seq) => format!("flush {seq}"),
+            })
+            .collect();
+        assert_eq!(waiting, ["append 2 to t", "flush 1"]);
+        state.history_marker(&marker).unwrap();
+    }
+
+    // The Store writes append 1 and refuses append 2, so `FlushStream` 1 fails. Its marker has no
+    // offset, so the marker with `seq` 0 keeps the offset of append 1. `FlushStream` 2 returns that
+    // offset, also in a run that restores the markers.
+    #[test]
+    fn a_flush_after_a_failed_one_returns_the_offset_before_it() {
+        let runtimes = runtimes(Arc::new(MemoryStore::default()));
+        let mut state = live_state(runtimes.clone());
+        state.append(append(1), false).unwrap();
+        state.append(append(2), false).unwrap();
+        state.flush(flush(1), false, 0).unwrap();
+        let written = StreamResolution {
+            outcome: Outcome::Resolved {
+                seq: 1,
+                result: Ok(vec![7]),
+            },
+            ..result(1, None)
+        };
+        state.resolved(written, 0).unwrap();
+        let refused = AnyError::store_corrupt("broken").into();
+        state.resolved(result(2, Some(refused)), 0).unwrap();
+        let mut markers = state.take_results(1);
+        markers.extend(state.take_completion_markers());
+        let mut replayed = live_state(runtimes);
+        for data in markers {
+            replayed.peeked(data).unwrap();
+        }
+        replayed.append(append(1), true).unwrap();
+        replayed.append(append(2), true).unwrap();
+        replayed.flush(flush(1), true, 0).unwrap();
+        replayed.take_results(1);
+        replayed.start_unrecorded_operations(0).unwrap();
+        for state in [&mut state, &mut replayed] {
+            state.flush(flush(2), false, 0).unwrap();
+            let results = state.take_results(2);
+            let [result] = &results[..] else {
+                panic!("{results:?}");
+            };
+            let Some(stream_flush_marker_data::Result::Flushed(flushed)) = &result.result else {
+                panic!("{result:?}");
+            };
+            assert_eq!(flushed.last_offset, [7]);
         }
     }
 }
