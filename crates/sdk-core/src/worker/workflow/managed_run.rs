@@ -1553,7 +1553,7 @@ impl ManagedRun {
     }
 
     fn dispatch_store_requests(&mut self) {
-        let calls = self.wfm.machines.streams_mut().take_calls();
+        let calls = self.wfm.machines.drain_stream_calls();
         self.run_streams.push(calls);
     }
 
@@ -3673,13 +3673,9 @@ mod tests {
             })
         }
 
-        fn take_calls(run: &mut WorkflowManager) -> Vec<StreamCall> {
-            run.machines.streams_mut().take_calls()
-        }
-
         /// The `seq` of each append among the Store calls of `run`.
         fn sent_appends(run: &mut WorkflowManager) -> Vec<u32> {
-            let calls = take_calls(run).into_iter();
+            let calls = run.machines.drain_stream_calls().into_iter();
             calls
                 .filter_map(|call| match call {
                     StreamCall::Append { seq, .. } => Some(seq),
@@ -3824,7 +3820,7 @@ mod tests {
             }));
             run.push_commands_and_iterate(vec![append(1), flush(1), append(2), empty])
                 .unwrap();
-            streams.push(take_calls(&mut run));
+            streams.push(run.machines.drain_stream_calls());
             let outage = next_report(&mut local_rx).await;
             assert!(matches!(outage.outcome, Outcome::Outage(_)), "{outage:?}");
             run.notify_of_local_result(LocalResolution::Stream(outage))
@@ -3834,7 +3830,7 @@ mod tests {
             assert_eq!(failure_types(&activation), [(1, unavailable.clone())]);
             run.push_commands_and_iterate(vec![flush(2)]).unwrap();
             let issued = tokio::time::Instant::now();
-            streams.push(take_calls(&mut run));
+            streams.push(run.machines.drain_stream_calls());
             let outage = next_report(&mut local_rx).await;
             assert!(matches!(outage.outcome, Outcome::Outage(_)), "{outage:?}");
             assert_eq!(issued.elapsed(), Duration::ZERO);
@@ -3873,7 +3869,7 @@ mod tests {
                 run_with_task(runtimes(store.clone()).with_settings(settings));
             run.push_commands_and_iterate(vec![append(1), flush(1)])
                 .unwrap();
-            streams.push(take_calls(&mut run));
+            streams.push(run.machines.drain_stream_calls());
             let year = Duration::from_secs(365 * 24 * 3600);
             let mut report = async || tokio::time::timeout(year, next_report(&mut local_rx)).await;
             assert!(report().await.is_err());
@@ -3955,7 +3951,7 @@ mod tests {
                 let mut commands = Vec::from_iter((1..=10).map(append));
                 commands.push(flush(1));
                 run.push_commands_and_iterate(commands).unwrap();
-                streams.push(take_calls(&mut run));
+                streams.push(run.machines.drain_stream_calls());
                 let mut results = vec![];
                 while results.len() < 10 {
                     let report = next_report(&mut local_rx).await;
