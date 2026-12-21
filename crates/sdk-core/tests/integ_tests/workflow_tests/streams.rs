@@ -1749,6 +1749,38 @@ async fn an_append_that_no_flush_stream_waits_for_outlasts_a_store_outage() {
     assert_eq!(markers_by_task(&history), expected);
 }
 
+// With an `outage_deadline` that `Instant` can't represent, Core waits through any outage.
+#[tokio::test]
+async fn the_longest_outage_deadline_waits_through_any_outage() {
+    let (store, runtimes) = store(&["s"]).await;
+    store.hold_stream("s");
+    let settings = StreamSettings::builder()
+        .outage_deadline(Duration::MAX)
+        .build();
+    let runtimes = runtimes.with_settings(settings);
+    let mut starter = CoreWfStarter::new("longest_outage_deadline");
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    let core = starter.get_core_worker().await;
+    starter.start_wf().await;
+    let init = [append(1, "s", STORE), flush(1, "s", STORE)];
+    let release = async {
+        store.wait_until(|store| store.pending_calls() == 1).await;
+        store.release_stream("s");
+        std::future::pending::<()>().await
+    };
+    let (results, _) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::select! {
+            driven = drive_flushes(&core, &init, 1) => driven,
+            () = release => unreachable!(),
+        }
+    })
+    .await
+    .unwrap();
+
+    let offset = store.records("s")[0].offset.clone();
+    assert_eq!(results.concat(), [flushed(1, offset)]);
+}
+
 // Flush 1 fails in a Store outage, and the run leaves the cache. With no result in History, the
 // next run sends append 1 again with its first request id, and flush 2 returns its offset.
 #[tokio::test]
