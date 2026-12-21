@@ -326,8 +326,9 @@ impl Task {
                 self.line(&stream).calls.push_back(call);
             }
             StreamCall::FlushWaits { stream, through } => {
-                let line = self.line(&stream);
-                line.flush_waits = line.flush_waits.max(through);
+                // The run sends the `FlushWaits` of a Stream in command order, so `through` never
+                // goes down.
+                self.line(&stream).flush_waits = through;
             }
         }
     }
@@ -552,6 +553,8 @@ mod tests {
             let mut reported: HashMap<String, usize> = HashMap::new();
             // The outages that the task reported and that the run hasn't received yet.
             let mut outages = 0;
+            // The `through` of the last `FlushWaits` of each Stream.
+            let mut waited: HashMap<String, u32> = HashMap::new();
             let (mut seq, steps) = (0, rng.random_range(1..80));
             for step in 0.. {
                 let draining = step >= steps;
@@ -578,10 +581,12 @@ mod tests {
                     }
                     8 if !draining => {
                         // A `FlushStream` waits for some of the appends so far, and
-                        // `outage_deadline` may pass.
+                        // `outage_deadline` may pass. Like the run, it never waits for less.
+                        let waited = waited.entry(id.to_string()).or_default();
+                        *waited = rng.random_range(*waited..=seq);
                         let waits = StreamCall::FlushWaits {
                             stream: stream.clone(),
-                            through: rng.random_range(0..=seq),
+                            through: *waited,
                         };
                         take(&mut task, waits);
                         let outage = task.lines.get(&stream).and_then(Line::outage_at);
