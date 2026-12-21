@@ -429,6 +429,17 @@ mod tests {
     struct ManualStore {
         /// The sender of each call that has no response yet, with the `seq` of its append.
         calls: Mutex<Vec<(u32, oneshot::Sender<Option<Response>>)>>,
+        /// The `seq` of each call whose future ended or was dropped, in that order.
+        ended: Mutex<Vec<u32>>,
+    }
+
+    /// Adds its `seq` to [`ManualStore::ended`] when the future of its call ends or is dropped.
+    struct Ended<'a>(u32, &'a Mutex<Vec<u32>>);
+
+    impl Drop for Ended<'_> {
+        fn drop(&mut self) {
+            self.1.lock().push(self.0);
+        }
     }
 
     impl StreamStore for ManualStore {
@@ -449,6 +460,7 @@ mod tests {
             let seq = request_id.parse().expect("The request id is the seq");
             self.calls.lock().push((seq, sender));
             Box::pin(async move {
+                let _ended = Ended(seq, &self.ended);
                 let response = response.await.expect("The test responds to each call");
                 response.expect("The Store broke")
             })
@@ -515,8 +527,9 @@ mod tests {
     // outages. Each append receives one result, in the append order of its Stream, and an append
     // whose call panicked receives `StoreCorrupt`. An outage keeps every call, and the next one
     // needs a new `FlushStream`. Only a result of the oldest pending append of a Stream restarts
-    // its outage deadline. The test runs outside tokio because it doesn't yield, and tokio's task
-    // budget would then delay the responses of the Store calls.
+    // its outage deadline. If the run stops, the task drops the pending calls of each Stream newest
+    // first, so a Store never writes an append without the earlier ones. The test runs outside
+    // tokio because it doesn't yield, and tokio's task budget would then delay the Store responses.
     #[test]
     fn each_append_receives_one_result_in_order() {
         for seed in 0..500 {
@@ -645,6 +658,32 @@ mod tests {
                             outages -= 1;
                         }
                     }
+                }
+                if step + 1 == steps && rng.random_bool(0.5) {
+                    let pending: Vec<(String, Vec<u32>)> = task
+                        .lines
+                        .iter()
+                        .map(|((_, id), line)| {
+                            (id.clone(), line.pending().map(|c| c.seq).collect())
+                        })
+                        .collect();
+                    let kept = kept(&task);
+                    let before = store.ended.lock().len();
+                    drop(task);
+                    let dropped = store.ended.lock()[before..].to_vec();
+                    let mut all = dropped.clone();
+                    all.sort_unstable();
+                    assert_eq!(all, kept, "seed {seed}: the stopped task kept calls");
+                    for (id, mut seqs) in pending {
+                        seqs.reverse();
+                        let of_stream: Vec<_> = dropped
+                            .iter()
+                            .copied()
+                            .filter(|seq| seqs.contains(seq))
+                            .collect();
+                        assert_eq!(of_stream, seqs, "seed {seed}: {id}");
+                    }
+                    break;
                 }
                 if draining && reported.values().sum::<usize>() == seq as usize {
                     assert_eq!(
