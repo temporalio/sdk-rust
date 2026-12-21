@@ -278,11 +278,7 @@ impl Task {
                 request,
                 request_id,
             } => {
-                let line = self.line(&stream);
-                if line.pending().next().is_none() {
-                    line.since = Instant::now();
-                }
-                let runtime = line.runtime.clone();
+                let runtime = self.line(&stream).runtime.clone();
                 let (run_id, (store, stream_id)) = (self.run_id.clone(), stream.clone());
                 let append = async move { runtime.append_records(&request, &request_id).await };
                 let future: BoxFuture<'static, Response> = Box::pin(async move {
@@ -348,6 +344,8 @@ impl Task {
                 outage_deadline: runtimes.settings(store).outage_deadline,
                 calls: VecDeque::new(),
                 flush_waits: 0,
+                // `report` drops a line once none of its calls is pending, so the call that
+                // creates a line starts its deadline.
                 since: Instant::now(),
             }
         })
