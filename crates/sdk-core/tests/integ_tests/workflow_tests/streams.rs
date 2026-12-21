@@ -12,9 +12,9 @@ use std::{
     time::Duration,
 };
 use temporalio_client::{
-    Client, UntypedQuery, UntypedSignal, UntypedUpdate, UntypedWorkflow,
+    Client, NamespacedClient, UntypedQuery, UntypedSignal, UntypedUpdate, UntypedWorkflow,
     WorkflowExecuteUpdateOptions, WorkflowFetchHistoryOptions, WorkflowQueryOptions,
-    WorkflowSignalOptions,
+    WorkflowSignalOptions, grpc::WorkflowService,
 };
 use temporalio_common::{
     data_converters::RawValue,
@@ -46,13 +46,19 @@ use temporalio_common::{
             enums::v1::{EventType, WorkflowTaskFailedCause},
             failure::v1::{Failure, failure::FailureInfo},
             history::v1::{History, history_event::Attributes},
+            sdk::v1::WorkflowTaskCompletedMetadata,
+            taskqueue::v1::TaskQueue,
+            workflowservice::v1::{
+                PollWorkflowTaskQueueRequest, RespondWorkflowTaskCompletedRequest,
+            },
         },
     },
     worker::WorkerTaskTypes,
 };
 use temporalio_sdk_core::{
-    StreamRuntimes, StreamSettings, Worker, WorkflowErrorType, prost_dur, replay::HistoryForReplay,
-    test_help::stream_store::MemoryStore,
+    StreamRuntimes, StreamSettings, Worker, WorkflowErrorType, prost_dur,
+    replay::HistoryForReplay,
+    test_help::{CoreInternalFlags, stream_store::MemoryStore},
 };
 use temporalio_streams::{
     AnyReason, AppendError, AppendReason, CreateError, DescribeError, ReadError, StreamError,
@@ -67,6 +73,7 @@ use temporalio_streams::{
     record::StoreLimits,
 };
 use tokio::sync::{Notify, mpsc, oneshot};
+use tonic::IntoRequest;
 
 const STORE: &str = "mem";
 
@@ -1729,6 +1736,104 @@ async fn appends_handed_over_early_reach_the_store_before_the_completion() {
     let replayed: Vec<_> = replayed.iter().map(summary).collect();
     assert_eq!(replayed, [["init"], ["flush 1"]]);
     assert_eq!(evicted, EvictionReason::LangRequested);
+}
+
+// An older SDK completed the first Workflow Tasks of the run, each after a Signal, so the run has
+// chunking on. An append in Signal `go` fails its Workflow Task, live or in replay.
+#[rstest::rstest]
+#[case::live(&[(false, "go")], false)]
+#[case::after_a_later_completion_turns_it_off(&[(false, "other"), (true, "go")], false)]
+#[case::in_replay(&[(false, "go"), (false, "later")], true)]
+#[tokio::test]
+async fn an_append_fails_its_workflow_task_in_a_run_with_chunking_on(
+    #[case] older_tasks: &[(bool, &str)],
+    #[case] replayed: bool,
+) {
+    let (store, runtimes) = store(&["s"]).await;
+    let mut starter = CoreWfStarter::new("append_with_chunking_on");
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    let core = starter.get_core_worker().await;
+    let client = starter.get_core_client().await;
+    let run_id = starter.start_wf().await;
+    let handle = client.get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
+    let task_queue = TaskQueue {
+        name: starter.get_task_queue().to_owned(),
+        ..Default::default()
+    };
+    // Core polls only once the test asks it for an activation, so the test takes these Workflow
+    // Tasks.
+    for (turns_chunking_off, signal) in older_tasks {
+        let poll = PollWorkflowTaskQueueRequest {
+            namespace: client.namespace().to_owned(),
+            task_queue: Some(task_queue.clone()),
+            identity: "older-sdk".to_owned(),
+            ..Default::default()
+        };
+        let task = client
+            .clone()
+            .poll_workflow_task_queue(poll.into_request())
+            .await
+            .unwrap()
+            .into_inner();
+        let flags = WorkflowTaskCompletedMetadata {
+            core_used_flags: vec![CoreInternalFlags::DisableWorkflowTaskChunking as u32],
+            ..Default::default()
+        };
+        let completion = RespondWorkflowTaskCompletedRequest {
+            namespace: client.namespace().to_owned(),
+            task_token: task.task_token,
+            identity: "older-sdk".to_owned(),
+            sdk_metadata: turns_chunking_off.then_some(flags),
+            ..Default::default()
+        };
+        client
+            .clone()
+            .respond_workflow_task_completed(completion.into_request())
+            .await
+            .unwrap();
+        let options = WorkflowSignalOptions::default();
+        handle
+            .signal(UntypedSignal::new(*signal), RawValue::empty(), options)
+            .await
+            .unwrap();
+    }
+    let run = async {
+        let mut go = vec![];
+        loop {
+            let activation = core.poll_workflow_activation().await.unwrap();
+            let evicted = matches!(activation.jobs[0].variant, Some(Job::RemoveFromCache(_)));
+            let mut commands = vec![];
+            for job in &activation.jobs {
+                if let Some(Job::SignalWorkflow(signal)) = &job.variant
+                    && signal.signal_name == "go"
+                {
+                    go.push(activation.is_replaying);
+                    commands.push(append(1, "s", STORE));
+                }
+            }
+            let completion = WorkflowActivationCompletion::from_cmds(run_id.clone(), commands);
+            core.complete_workflow_activation(completion).await.unwrap();
+            if evicted {
+                return go;
+            }
+        }
+    };
+    let go = tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .unwrap();
+
+    assert_eq!(go, [replayed]);
+    assert_eq!(store.requests(), []);
+    let history = starter.get_history().await;
+    let failure = history
+        .events
+        .iter()
+        .find_map(|event| match &event.attributes {
+            Some(Attributes::WorkflowTaskFailedEventAttributes(failed)) => failed.failure.clone(),
+            _ => None,
+        });
+    let message = failure.map(|failure| failure.message).unwrap_or_default();
+    assert!(message.contains("this run has it on"), "{history:?}");
 }
 
 // Core rejects a command that lang hands over early. The append before it reaches the Store, and
