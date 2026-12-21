@@ -164,6 +164,27 @@ impl StreamProgress {
         let counted = self.uncounted.partition_point(|seq| *seq <= through);
         (counted as u32, seq_hash(self.uncounted.drain(..counted)))
     }
+
+    /// Returns the state of the appends up to `through`, for a `FlushStream` after them.
+    fn appends(&self, through: u32) -> Appends {
+        let refusal = self.refusal.as_ref();
+        let refusal = refusal.filter(|(appended, _)| *appended <= through);
+        Appends {
+            waits: self.pending.front().is_some_and(|(first, _)| *first <= through),
+            refusal: refusal.map(|(_, failure)| failure.clone()),
+            last_offset: self.last_offset.clone().unwrap_or_default(),
+        }
+    }
+}
+
+/// The state of the appends to a Stream up to the last one before a `FlushStream`.
+struct Appends {
+    /// Set if one of the appends has no result yet.
+    waits: bool,
+    /// The kept refusal of one of the appends, which the `FlushStream` reports.
+    refusal: Option<StreamFailure>,
+    /// The last offset that the Store returned for the run's appends to the Stream.
+    last_offset: Vec<u8>,
 }
 
 /// A `FlushStream` until Workflow code receives its result.
@@ -357,20 +378,11 @@ impl WorkflowStreamState {
         held: bool,
         local_results: u32,
     ) -> Result<(), WFMachinesError> {
-        if self.work != Work::Running {
+        let seq = command.seq;
+        let Some((stream, appended_through)) = self.checked_flush(command)? else {
             return Ok(());
-        }
-        let FlushStream { seq, stream } = command;
-        if seq <= self.last_flush {
-            return Err(WFMachinesError::Fatal(format!(
-                "Stream flush has seq {seq}, and it must be greater than {}",
-                self.last_flush
-            )));
-        }
-        self.last_flush = seq;
-        let stream = checked(stream, || format!("Stream flush {seq}"))?;
+        };
         let stream_key = key(&stream);
-        let appended_through = self.streams.entry(stream_key.clone()).or_default().issued;
         let mut flush = Flush {
             stream,
             appended_through,
@@ -392,6 +404,29 @@ impl WorkflowStreamState {
         self.flushes.insert(seq, flush);
         self.resolve_flushes(&stream_key, local_results, None);
         Ok(())
+    }
+
+    /// Checks a new `FlushStream` command, and returns its Stream and the `seq` of the last append
+    /// to that Stream before it. Returns `None` once a command ended the Workflow or the run
+    /// stopped its Stream work, which ignores the command.
+    pub(crate) fn checked_flush(
+        &mut self,
+        command: FlushStream,
+    ) -> Result<Option<(StreamRef, u32)>, WFMachinesError> {
+        if self.work != Work::Running {
+            return Ok(None);
+        }
+        let FlushStream { seq, stream } = command;
+        if seq <= self.last_flush {
+            return Err(WFMachinesError::Fatal(format!(
+                "Stream flush has seq {seq}, and it must be greater than {}",
+                self.last_flush
+            )));
+        }
+        self.last_flush = seq;
+        let stream = checked(stream, || format!("Stream flush {seq}"))?;
+        let appended_through = self.streams.entry(key(&stream)).or_default().issued;
+        Ok(Some((stream, appended_through)))
     }
 
     /// Handles a report from the run's task about the appends to one Stream. See [`Self::flush`]
@@ -467,28 +502,27 @@ impl WorkflowStreamState {
         let Some(progress) = self.streams.get_mut(stream) else {
             return;
         };
-        let first_pending = progress.pending.front().map(|(seq, _)| *seq);
         for (seq, flush) in &mut self.flushes {
             if !flush.is_for(stream) || !matches!(flush.state, FlushState::Pending) {
                 continue;
             }
-            let waits = first_pending.is_some_and(|first| first <= flush.appended_through);
+            let appends = progress.appends(flush.appended_through);
             // A later `FlushStream` of the Stream waits for the same append.
-            if waits && outage.is_none() {
+            if appends.waits && outage.is_none() {
                 break;
+            }
+            if appends.refusal.is_some() {
+                progress.refusal = None;
             }
             // The refusal is of an append before the oldest pending one, so the flush reports it
             // and not the outage.
-            let refusal = progress
-                .refusal
-                .take_if(|(appended, _)| *appended <= flush.appended_through);
-            let result = match (refusal, outage) {
-                (Some((_, failure)), _) => stream_flush_marker_data::Result::Failure(failure),
-                (None, Some(outage)) if waits => {
+            let result = match (appends.refusal, outage) {
+                (Some(failure), _) => stream_flush_marker_data::Result::Failure(failure),
+                (None, Some(outage)) if appends.waits => {
                     stream_flush_marker_data::Result::Failure(outage.clone())
                 }
                 (None, _) => stream_flush_marker_data::Result::Flushed(StreamFlushOffset {
-                    last_offset: progress.last_offset.clone().unwrap_or_default(),
+                    last_offset: appends.last_offset,
                 }),
             };
             flush.state = FlushState::Resolved(StreamFlushMarkerData {
