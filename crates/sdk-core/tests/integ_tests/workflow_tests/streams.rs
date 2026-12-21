@@ -2064,6 +2064,89 @@ async fn appends_over_the_limit_fail_the_workflow_task_and_the_retry_writes_them
     assert!(of_s.appended_through >= 1, "{retry:?}");
 }
 
+// The next run sends append 1 again once Workflow code accepts an Update, and that append counts as
+// pending. Core holds append 2 of the Update handler, so the Workflow Task fails at its heartbeat.
+#[tokio::test]
+async fn an_append_that_a_new_run_sends_again_counts_as_pending() {
+    let (store, runtimes) = store(&["s"]).await;
+    store.hold_stream("s");
+    let settings = StreamSettings::builder()
+        .max_pending_append_bytes(1)
+        .build();
+    let runtimes = runtimes.with_settings(settings);
+    let mut starter = CoreWfStarter::new("resent_append_counts_as_pending");
+    starter.workflow_options.task_timeout = Some(HEARTBEAT_TASK_TIMEOUT);
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    let core = starter.get_core_worker().await;
+    let client = starter.get_core_client().await;
+    let run_id = starter.start_wf().await;
+    let handle = client.get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
+    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
+        match activation.jobs[0].variant.as_ref() {
+            Some(Job::InitializeWorkflow(_)) => vec![append(1, "s", STORE)],
+            Some(Job::DoUpdate(update)) => vec![
+                UpdateResponse {
+                    protocol_instance_id: update.protocol_instance_id.clone(),
+                    response: Some(update_response::Response::Accepted(())),
+                }
+                .into(),
+                append(2, "s", STORE),
+                flush(1, "s", STORE),
+            ],
+            _ => vec![],
+        }
+    };
+    let next = async || {
+        let activation = core.poll_workflow_activation().await.unwrap();
+        let completion = WorkflowActivationCompletion::from_cmds(
+            activation.run_id.clone(),
+            workflow(&activation),
+        );
+        core.complete_workflow_activation(completion).await.unwrap();
+        activation
+    };
+    let evicted = |activation: &WorkflowActivation| {
+        matches!(activation.jobs[0].variant, Some(Job::RemoveFromCache(_)))
+    };
+    let update = async {
+        let update = UntypedUpdate::<UntypedWorkflow>::new("u");
+        let options = WorkflowExecuteUpdateOptions::default();
+        let _ = handle
+            .execute_update(update, RawValue::empty(), options)
+            .await;
+        std::future::pending::<()>().await
+    };
+    let run = async {
+        next().await;
+        store.wait_until(|store| store.pending_calls() == 1).await;
+        core.request_workflow_eviction(&run_id);
+        assert!(evicted(&next().await));
+        // The run stopped its held call, so only the next run's call of append 1 can wait.
+        store.wait_until(|store| store.pending_calls() == 0).await;
+        tokio::select! {
+            () = async { while !evicted(&next().await) {} } => {}
+            () = update => unreachable!(),
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .unwrap();
+
+    let requests = store.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(requests[0], requests[1]);
+    let history = starter.get_history().await;
+    let failed = history
+        .events
+        .iter()
+        .find_map(|event| match &event.attributes {
+            Some(Attributes::WorkflowTaskFailedEventAttributes(failed)) => Some(failed.cause()),
+            _ => None,
+        });
+    let cause = WorkflowTaskFailedCause::PendingStreamAppendsLimitExceeded;
+    assert_eq!(failed, Some(cause));
+}
+
 // Core ends the Workflow without waiting for appends that the Store or `max_pending_append_bytes`
 // holds. It drops them, and the markers with `seq` 0 record that appends 1, 3 and 4 have no result.
 #[tokio::test]
