@@ -1981,11 +1981,38 @@ async fn the_workflow_ends_immediately_without_its_pending_appends() {
         store.release_stream("after");
         let history = starter.get_history().await;
         let (replayed, evicted) = replay_with_no_store(&history, &workflow).await;
-        (live, history, replayed, evicted)
+        // Appends 3 and 4 swap Streams. Each Stream keeps its count, so only the `seq` hash
+        // catches the change.
+        let swapped = |activation: &WorkflowActivation| {
+            let mut commands = workflow(activation);
+            if let [
+                Command::AppendToStream(third),
+                ..,
+                Command::AppendToStream(fourth),
+            ] = &mut commands[..]
+            {
+                std::mem::swap(&mut third.stream, &mut fourth.stream);
+            }
+            commands
+        };
+        // No marker counts an append to Stream `other`.
+        let added = |activation: &WorkflowActivation| {
+            let mut commands = workflow(activation);
+            if commands.contains(&complete()) {
+                commands.push(append(5, "other", STORE));
+            }
+            commands
+        };
+        let changed = [
+            replay_with_no_store(&history, swapped).await.1,
+            replay_with_no_store(&history, added).await.1,
+        ];
+        (live, history, replayed, evicted, changed)
     };
-    let (live, history, replayed, evicted) = tokio::time::timeout(Duration::from_secs(60), run)
-        .await
-        .unwrap();
+    let (live, history, replayed, evicted, changed) =
+        tokio::time::timeout(Duration::from_secs(60), run)
+            .await
+            .unwrap();
 
     assert_eq!(live, [vec!["init"], vec!["flush 1"]]);
     let written = [
@@ -2023,6 +2050,7 @@ async fn the_workflow_ends_immediately_without_its_pending_appends() {
     let replayed: Vec<_> = replayed.iter().map(summary).collect();
     assert_eq!(replayed, live);
     assert_eq!(evicted, EvictionReason::LangRequested);
+    assert_eq!(changed, [EvictionReason::Nondeterminism; 2]);
 }
 
 // A retry of a failed Workflow Task writes its append with a later attempt of the same Producer,
