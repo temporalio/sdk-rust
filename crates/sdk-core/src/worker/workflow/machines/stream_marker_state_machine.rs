@@ -11,12 +11,10 @@ use super::{
 };
 use crate::worker::workflow::{
     WFMachinesError,
-    streams::{marker_details, peeked_marker},
+    streams::{peeked_marker, record_marker},
 };
 use temporalio_common::protos::{
-    constants::STREAM_FLUSH_MARKER_NAME,
-    coresdk::external_data::StreamFlushMarkerData,
-    temporal::api::{command::v1::RecordMarkerCommandAttributes, enums::v1::CommandType},
+    coresdk::external_data::StreamFlushMarkerData, temporal::api::enums::v1::CommandType,
 };
 
 fsm! {
@@ -31,13 +29,8 @@ fsm! {
 
 /// Creates the machine and command for a marker that records `data`.
 pub(super) fn stream_marker(data: StreamFlushMarkerData) -> NewMachineWithCommand {
-    let attrs = RecordMarkerCommandAttributes {
-        marker_name: STREAM_FLUSH_MARKER_NAME.to_owned(),
-        details: marker_details(&data),
-        ..Default::default()
-    };
     NewMachineWithCommand {
-        command: attrs.into(),
+        command: record_marker(&data).into(),
         machine: StreamMarkerMachine::from_parts(Created.into(), data.seq).into(),
     }
 }

@@ -1839,6 +1839,7 @@ enum CommandID {
     SignalExternal(u32),
     CancelExternal(u32),
     NexusOperation(u32),
+    StreamFlush(u32),
 }
 
 /// Details remembered from the workflow execution started event that we may need to recall later.
@@ -1878,9 +1879,10 @@ impl OutgoingJob {
         }
     }
 
-    fn is_local_activity_result(&self) -> bool {
+    fn is_local_result(&self) -> bool {
         match &self.variant {
             workflow_activation_job::Variant::ResolveActivity(result) => result.is_local,
+            workflow_activation_job::Variant::ResolveStreamFlush(_) => true,
             _ => false,
         }
     }

@@ -27,7 +27,7 @@ use std::{
 use temporalio_common::protos::{
     constants::STREAM_FLUSH_MARKER_NAME,
     coresdk::{
-        ActivityTaskCompletion,
+        ActivityTaskCompletion, FromJsonPayloadExt,
         activity_result::ActivityExecutionResult,
         activity_task::activity_task,
         external_data::{StreamFlushMarkerData, StreamFlushOffset, stream_flush_marker_data},
@@ -867,6 +867,95 @@ async fn a_cached_run_that_missed_a_task_fails_the_task_after_a_legacy_query() {
     );
 }
 
+// Workflow code issues `FlushStream` 1 with a query answer, after the Store wrote append 1. The
+// flush resolves in that completion of Workflow Task 2, so its marker is there too, and lang
+// receives the result in Workflow Task 3. A replay has no query activation, so the same Workflow
+// code doesn't issue the flush and fails at its marker. Workflow code that issues the flush at the
+// Signal replays, and receives the result in Workflow Task 2, where the marker puts it.
+#[tokio::test]
+async fn a_flush_issued_with_a_query_answer_records_its_marker_in_that_completion() {
+    let store = store(&["s"]).await;
+    let mut opts = StartOpts::new(&store);
+    let mut completions = 0;
+    opts.eager = Some(Box::new(move |_, t| {
+        completions += 1;
+        match completions {
+            1 => {
+                t.add_we_signaled("go", vec![]);
+                let mut task = next_task(t);
+                task.queries.insert("q1".to_string(), query());
+                Some(task)
+            }
+            2 => Some(next_task(t)),
+            _ => None,
+        }
+    }));
+    let run = start(history(Duration::from_secs(60)), opts);
+    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![append(1, "s")],
+        Some(Job::QueryWorkflow(_)) => {
+            let mut commands = Vec::from_iter(answer(activation));
+            commands.push(flush(1, "s"));
+            commands
+        }
+        _ if flushes(activation, 1) => vec![complete()],
+        _ => vec![],
+    };
+    let init = run.worker.poll_workflow_activation().await.unwrap();
+    respond(&run.worker, &init, workflow).await;
+    store.wait_for_answers(1).await;
+    let jobs = run.drive(workflow).await;
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    let sent = run.sent();
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert_eq!(sent[1].query_responses.len(), 1);
+    assert!(sent[1].force_create_new_workflow_task);
+    let markers = |completion: &WorkflowTaskCompletion| {
+        let commands = completion.commands.iter();
+        Vec::from_iter(commands.filter_map(|command| match &command.attributes {
+            Some(Attributes::RecordMarkerCommandAttributes(marker))
+                if marker.marker_name == STREAM_FLUSH_MARKER_NAME =>
+            {
+                let data = &marker.details["data"].payloads[0];
+                Some(StreamFlushMarkerData::from_json_payload(data).unwrap())
+            }
+            _ => None,
+        }))
+    };
+    let recorded = markers(&sent[1]);
+    let [marker] = &recorded[..] else {
+        panic!("{recorded:?}");
+    };
+    assert_eq!(marker.seq, 1, "{marker:?}");
+    assert!(markers(&sent[2]).is_empty(), "{:?}", sent[2]);
+    let summaries = |jobs: &[Vec<Job>]| Vec::from_iter(jobs.iter().map(|jobs| summary(&jobs[0])));
+    assert_eq!(
+        summaries(&jobs),
+        ["SignalWorkflow", "QueryWorkflow", "flush 1"]
+    );
+    let mut opts = StartOpts::new(&store);
+    opts.replay = true;
+    let replay = start(run.history.lock().clone(), opts);
+    let (jobs, evicted) = drive_until_evicted(&replay.worker, workflow).await;
+    replay.worker.drain_pollers_and_shutdown_ref().await;
+    assert_eq!(evicted, Some(EvictionReason::Nondeterminism), "{jobs:?}");
+    let moved: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![append(1, "s")],
+        Some(Job::SignalWorkflow(_)) => vec![flush(1, "s")],
+        _ if flushes(activation, 1) => vec![complete()],
+        _ => vec![],
+    };
+    let mut opts = StartOpts::new(&store);
+    opts.replay = true;
+    let replay = start(run.history.lock().clone(), opts);
+    let (jobs, evicted) = drive_until_evicted(&replay.worker, moved).await;
+    replay.worker.drain_pollers_and_shutdown_ref().await;
+    assert_eq!(evicted, Some(EvictionReason::LangRequested), "{jobs:?}");
+    assert_eq!(
+        summaries(&jobs),
+        ["InitializeWorkflow", "SignalWorkflow", "flush 1"]
+    );
+}
 // With chunking on, Workflow Task 1 has the markers of Local Activities 1 and 2 from activation 2
 // and of Local Activity 3 from activation 3, as after Workflow code rejected an Update in
 // activation 1. A replay delivers the three results in activation 1, in the order of their

@@ -18,6 +18,7 @@ use temporalio_common::protos::{
         workflow_activation::{ResolveStreamFlush, StreamFlushed, resolve_stream_flush},
     },
     temporal::api::{
+        command::v1::RecordMarkerCommandAttributes,
         common::v1::Payloads,
         history::v1::{HistoryEvent, MarkerRecordedEventAttributes, history_event},
     },
@@ -43,6 +44,15 @@ pub(crate) fn flush_job(data: &StreamFlushMarkerData) -> ResolveStreamFlush {
     ResolveStreamFlush {
         seq: data.seq,
         status,
+    }
+}
+
+/// Builds the marker command that records `data`.
+pub(crate) fn record_marker(data: &StreamFlushMarkerData) -> RecordMarkerCommandAttributes {
+    RecordMarkerCommandAttributes {
+        marker_name: STREAM_FLUSH_MARKER_NAME.to_owned(),
+        details: marker_details(data),
+        ..Default::default()
     }
 }
 
