@@ -56,7 +56,7 @@ use temporalio_streams::{
     AnyReason, StreamError, StreamRuntime, StreamStore,
     attempt::{attempt_key, producer_key},
     proto::{
-        CreateStreamRequest, Producer, WorkflowProducer, WorkflowTaskAttempt,
+        AppendRecordsRequest, CreateStreamRequest, Producer, WorkflowProducer, WorkflowTaskAttempt,
         producer::Kind as ProducerKind, sdk::StreamRef,
     },
     record::StoreLimits,
@@ -1471,28 +1471,162 @@ async fn a_slow_store_holds_up_only_its_own_appends() {
     assert_eq!(count_of(&history, EventType::WorkflowTaskFailed), 0);
 }
 
-// Core sends the command that ends the Workflow immediately, while the Store holds appends 2 and
-// 3 and flush 2 waits. Core drops the appends, so the Store has no Record of them after the
-// release. Flush 2 has no job or marker, and the markers with `seq` 0 record that appends 2 and 3
-// have no result.
+// With a `max_pending_append_bytes` of 1, Core holds the new appends of an activation if a Store
+// they go to has a pending append. Append 1 to Store `mem` goes past the limit alone, the Store
+// holds it, and append 2 to Store `other` still goes out. Core holds append 3, which lang hands
+// over early, and append 4, so Workflow Task 3 fails at its heartbeat. The retry sends append 1
+// again with its first request id, and appends 3 and 4 once the Store writes it, so the Store
+// writes each Record once.
+#[tokio::test]
+async fn appends_over_the_limit_fail_the_workflow_task_and_the_retry_writes_them_once() {
+    let store = Arc::new(MemoryStore::default());
+    for id in ["s", "t"] {
+        create(&store, id).await;
+    }
+    store.hold_stream("s");
+    let runtime = || Arc::new(StreamRuntime::new(store.clone(), StoreLimits::default()));
+    let runtimes = [
+        (STORE.to_string(), runtime()),
+        ("other".to_string(), runtime()),
+    ];
+    let settings = StreamSettings::builder()
+        .max_pending_append_bytes(1)
+        .build();
+    let runtimes = StreamRuntimes::new(runtimes)
+        .unwrap()
+        .with_settings(settings);
+    let mut starter = CoreWfStarter::new("pending_append_limit");
+    starter.workflow_options.task_timeout = Some(HEARTBEAT_TASK_TIMEOUT);
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    let core = starter.get_core_worker().await;
+    let client = starter.get_core_client().await;
+    starter.start_wf().await;
+    let handle = client.get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
+    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
+        match activation.jobs[0].variant.as_ref() {
+            Some(Job::InitializeWorkflow(_)) => vec![append(1, "s", STORE)],
+            Some(Job::SignalWorkflow(signal)) if signal.signal_name == "a" => {
+                vec![append(2, "t", "other")]
+            }
+            Some(Job::SignalWorkflow(signal)) if signal.signal_name == "b" => {
+                let early = vec![append(3, "s", STORE).into()];
+                core.submit_stream_commands(&activation.run_id, early);
+                vec![append(4, "t", "other")]
+            }
+            Some(Job::SignalWorkflow(_)) => vec![complete()],
+            Some(Job::RemoveFromCache(_)) => vec![],
+            other => panic!("unexpected job {other:?}"),
+        }
+    };
+    let next = async || {
+        let activation = core.poll_workflow_activation().await.unwrap();
+        let commands = workflow(&activation);
+        let completion =
+            WorkflowActivationCompletion::from_cmds(activation.run_id.clone(), commands);
+        core.complete_workflow_activation(completion).await.unwrap();
+        activation
+    };
+    let signal = async |name: &str| {
+        let options = WorkflowSignalOptions::default();
+        handle
+            .signal(UntypedSignal::new(name), RawValue::empty(), options)
+            .await
+            .unwrap();
+    };
+    // The `seq` of the append of each Store call, in call order.
+    let called = |store: &MemoryStore| -> Vec<u32> {
+        let calls = store.calls().into_iter();
+        let body = |call: AppendRecordsRequest| call.records[0].body.clone().unwrap().data;
+        calls
+            .map(|call| u32::from_be_bytes(body(call).try_into().unwrap()))
+            .collect()
+    };
+    let run = async {
+        next().await;
+        store.wait_until(|store| called(store) == [1]).await;
+        signal("a").await;
+        next().await;
+        store
+            .wait_until(|store| store.records("t").len() == 1)
+            .await;
+        signal("b").await;
+        next().await;
+        let evicted = next().await;
+        let eviction = matches!(evicted.jobs[0].variant, Some(Job::RemoveFromCache(_)));
+        assert!(eviction, "{evicted:?}");
+        assert_eq!(called(&store), [1, 2]);
+        // The retry replays Workflow Tasks 1 and 2, and holds appends 3 and 4 behind append 1.
+        for _ in 0..3 {
+            next().await;
+        }
+        let resent = |store: &MemoryStore| called(store).iter().filter(|seq| **seq == 1).count();
+        store.wait_until(|store| resent(store) == 2).await;
+        store.release_stream("s");
+        let written = |store: &MemoryStore| [store.records("s").len(), store.records("t").len()];
+        store.wait_until(|store| written(store) == [2, 2]).await;
+        signal("c").await;
+        next().await;
+    };
+    tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .unwrap();
+
+    assert_eq!([bodies(&store, "s"), bodies(&store, "t")], [[1, 3], [2, 4]]);
+    let history = starter.get_history().await;
+    let failures: Vec<_> = history
+        .events
+        .iter()
+        .filter_map(|event| match &event.attributes {
+            Some(Attributes::WorkflowTaskFailedEventAttributes(failed)) => Some(failed),
+            _ => None,
+        })
+        .collect();
+    let [failed] = &failures[..] else {
+        panic!("{history:?}");
+    };
+    assert_eq!(
+        failed.cause(),
+        WorkflowTaskFailedCause::PendingStreamAppendsLimitExceeded
+    );
+    let message = &failed.failure.as_ref().unwrap().message;
+    assert!(message.contains("Store `mem`"), "{message}");
+    // The retry completes its Workflow Task once the Store writes append 1, so its marker for `s`
+    // records that result.
+    let retry = &markers_by_task(&history)[2];
+    let of_s = retry.iter().find(|marker| marker.stream_id == "s").unwrap();
+    assert!(of_s.appended_through >= 1, "{retry:?}");
+}
+
+// Core sends the command that ends the Workflow immediately, while the Store holds append 1, Core
+// holds appends 3 and 4 for `max_pending_append_bytes`, and flush 2 waits. Core drops the appends,
+// so the Store has no Record of them after the release. Flush 2 has no job or marker, and the
+// markers with `seq` 0 record that appends 1, 3 and 4 have no result.
 #[tokio::test]
 async fn the_workflow_ends_immediately_without_its_pending_appends() {
     let (store, runtimes) = store(&["a", "before", "after"]).await;
     store.hold_stream("before");
     store.hold_stream("after");
+    let settings = StreamSettings::builder()
+        .max_pending_append_bytes(1)
+        .build();
+    let runtimes = runtimes.with_settings(settings);
     let mut starter = CoreWfStarter::new("ends_without_pending_appends");
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
     let core = starter.get_core_worker().await;
     let run_id = starter.start_wf().await;
-    // Append 3 comes after the last command, and Core moves the last command to the end.
+    // Append 4 comes after the last command, and Core moves the last command to the end.
     let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
         match activation.jobs[0].variant.as_ref() {
-            Some(Job::InitializeWorkflow(_)) => vec![append(1, "a", STORE), flush(1, "a", STORE)],
+            Some(Job::InitializeWorkflow(_)) => vec![
+                append(1, "before", STORE),
+                append(2, "a", STORE),
+                flush(1, "a", STORE),
+            ],
             Some(Job::ResolveStreamFlush(_)) => vec![
-                append(2, "before", STORE),
+                append(3, "before", STORE),
                 flush(2, "before", STORE),
                 complete(),
-                append(3, "after", STORE),
+                append(4, "after", STORE),
             ],
             other => panic!("unexpected job {other:?}"),
         }
@@ -1530,7 +1664,7 @@ async fn the_workflow_ends_immediately_without_its_pending_appends() {
         bodies(&store, "before"),
         bodies(&store, "after"),
     ];
-    assert_eq!(written, [vec![1], vec![], vec![]]);
+    assert_eq!(written, [vec![2], vec![], vec![]]);
     let completed = history
         .events
         .iter()
@@ -1553,8 +1687,8 @@ async fn the_workflow_ends_immediately_without_its_pending_appends() {
     };
     assert_eq!((flush.seq, flush.count), (1, Some(1)));
     let dropped = [
-        core_flush_marker("after", 0, &[], &[3]),
-        core_flush_marker("before", 0, &[], &[2]),
+        core_flush_marker("after", 0, &[], &[4]),
+        core_flush_marker("before", 0, &[], &[1, 3]),
     ];
     assert_eq!(made_by_core, dropped);
     let replayed: Vec<_> = replayed.iter().map(summary).collect();
