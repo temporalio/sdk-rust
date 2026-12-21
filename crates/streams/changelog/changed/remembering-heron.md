@@ -1,0 +1,1 @@
+A Store remembers the request ids of each attempt of a Workflow Producer on each Stream, so it writes an append once when a later Worker sends it again. A Store that fences can forget an older attempt once a later one writes.
