@@ -3383,7 +3383,7 @@ async fn a_new_run_drops_the_late_result_of_a_stopped_call() {
     let answer_late = async {
         store.wait_until(|store| store.pending_calls() == 2).await;
         release.send(()).unwrap();
-        // The stopped task sends its answer before it ends and drops its own call of append 2.
+        // The stopped task sends its result before it ends, and drops its own call of append 2.
         dropped_calls.recv().await.unwrap();
         store.release_stream("s");
         std::future::pending::<()>().await
