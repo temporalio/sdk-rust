@@ -1352,6 +1352,98 @@ async fn an_update_handlers_flush_replays_as_its_first_run() {
     assert_eq!(evicted, EvictionReason::LangRequested);
 }
 
+// Workflow Task 1 completes at its heartbeat while the Store holds flush 1. Workflow code rejects
+// an Update, which leaves no event, and flush 1 resolves next. A replay keeps the activations.
+#[tokio::test]
+async fn a_flush_after_a_rejected_update_replays_as_its_first_run() {
+    let (store, runtimes) = store(&["s"]).await;
+    store.hold_stream("s");
+    let mut starter = CoreWfStarter::new("flush_after_rejected_update");
+    starter.workflow_options.task_timeout = Some(HEARTBEAT_TASK_TIMEOUT);
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    let core = starter.get_core_worker().await;
+    let client = starter.get_core_client().await;
+    starter.start_wf().await;
+    let handle = client.get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
+    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
+        match &activation.jobs[0].variant {
+            Some(Job::InitializeWorkflow(_)) => vec![append(1, "s", STORE), flush(1, "s", STORE)],
+            Some(Job::DoUpdate(update)) => vec![
+                UpdateResponse {
+                    protocol_instance_id: update.protocol_instance_id.clone(),
+                    response: Some(update_response::Response::Rejected(Failure::default())),
+                }
+                .into(),
+            ],
+            Some(Job::ResolveStreamFlush(_)) => vec![complete()],
+            _ => vec![],
+        }
+    };
+    let with_events = |activations: &[WorkflowActivation]| -> Vec<Vec<String>> {
+        let activations = activations.iter();
+        let kept = activations.filter(|a| !matches!(a.jobs[0].variant, Some(Job::DoUpdate(_))));
+        kept.map(summary).collect()
+    };
+    let run = async {
+        let init = core.poll_workflow_activation().await.unwrap();
+        let completion =
+            WorkflowActivationCompletion::from_cmds(init.run_id.clone(), workflow(&init));
+        core.complete_workflow_activation(completion).await.unwrap();
+        // The server keeps the Update for the Workflow Task after the heartbeat.
+        let update = async {
+            let update = UntypedUpdate::<UntypedWorkflow>::new("u");
+            let options = WorkflowExecuteUpdateOptions::default();
+            let _ = handle
+                .execute_update(update, RawValue::empty(), options)
+                .await;
+            std::future::pending::<()>().await
+        };
+        let drive = async {
+            let mut live = vec![init];
+            loop {
+                let activation = core.poll_workflow_activation().await.unwrap();
+                let commands = workflow(&activation);
+                let completion =
+                    WorkflowActivationCompletion::from_cmds(activation.run_id.clone(), commands);
+                core.complete_workflow_activation(completion).await.unwrap();
+                if matches!(activation.jobs[0].variant, Some(Job::DoUpdate(_))) {
+                    store.release_stream("s");
+                }
+                let done = matches!(activation.jobs[0].variant, Some(Job::ResolveStreamFlush(_)));
+                live.push(activation);
+                if done {
+                    return live;
+                }
+            }
+        };
+        let live = tokio::select! {
+            live = drive => live,
+            () = update => unreachable!(),
+        };
+        let history = starter.get_history().await;
+        let (replayed, _) = replay_with_no_store(&history, workflow).await;
+        (live, history, replayed)
+    };
+    let (live, history, replayed) = tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .unwrap();
+
+    let kinds: Vec<_> = live.iter().map(|a| a.jobs[0].variant.clone()).collect();
+    assert!(
+        matches!(
+            kinds[..],
+            [
+                Some(Job::InitializeWorkflow(_)),
+                Some(Job::DoUpdate(_)),
+                Some(Job::ResolveStreamFlush(_))
+            ]
+        ),
+        "{live:?}"
+    );
+    assert_eq!(count_of(&history, EventType::WorkflowTaskCompleted), 2);
+    assert_eq!(with_events(&replayed), with_events(&live));
+}
+
 // An append's `seq` is part of its request id, so a Store would take a repeated `seq` for a
 // resend. That, an invalid Stream id, or a Store with no runtime fails the Workflow Task.
 #[rstest::rstest]
