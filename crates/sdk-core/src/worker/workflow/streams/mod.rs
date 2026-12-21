@@ -3,7 +3,8 @@
 //! [`WorkflowStreamState`] turns the commands of a run into calls, in command order, and
 //! [`RunStreams`] sends the calls to the run's tokio task. The task calls the Store for each append
 //! immediately, and sends each result back to the run as a local input. A `FlushStream` doesn't
-//! call the Store. Core delivers its result once every earlier append to its Stream has a result.
+//! call the Store. Its state machine, `StreamFlushMachine`, resolves once every earlier append to
+//! its Stream has a result, like a Local Activity.
 //! Lang can also send Stream commands before it completes the activation, with
 //! `Worker::submit_stream_commands`. The `manager` module runs the tasks, `marker` encodes the
 //! History markers, and `runtimes` holds the Worker's Stream runtimes and settings.
@@ -36,7 +37,8 @@
 //! the `seq` up to which every append has a result, and the refusal that the next `FlushStream`
 //! reports. Each marker also counts the appends to its Stream since the previous marker, and hashes
 //! their `seq` values. With the count and the hash, replay fails as nondeterministic if Workflow
-//! code added, removed or moved an append. Replay doesn't compare the Records.
+//! code added, removed or moved an append. Replay doesn't compare the Records. `StreamFlushMachine`
+//! issues the marker of a `FlushStream`, and `StreamMarkerMachine` a marker with `seq` 0.
 //!
 //! # `FlushStream` results
 //!
@@ -56,8 +58,9 @@
 //! [`WorkflowStreamState::peeked`], which raises the watermarks. The run skips each replayed append
 //! up to the watermark of its Stream. It delivers each replayed `FlushStream` result in the
 //! activation that its marker records (see `activation_order`). When replay ends, the run queues a
-//! call for each remaining command, in command order. Each append keeps the Producer attempt of the
-//! Workflow Task that issued it, so its request id is the same as in the first run.
+//! call for each remaining append, in command order, and then for each `FlushStream` that still
+//! waits. Each append keeps the Producer attempt of the Workflow Task that issued it, so its
+//! request id is the same as in the first run.
 
 pub(super) mod manager;
 pub(super) mod marker;

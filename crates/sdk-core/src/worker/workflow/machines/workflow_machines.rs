@@ -47,7 +47,7 @@ use crate::{
             nondeterminism,
             streams::{
                 StreamEffect, StreamKey, WorkflowStreamState, WorkflowTask, key as stream_key,
-                peeked_marker,
+                manager::StreamCall, peeked_marker,
             },
         },
     },
@@ -540,6 +540,11 @@ impl WorkflowMachines {
             .take_all_reqs(&self.workflow_type, &self.workflow_id, &self.run_id)
     }
 
+    /// Takes the Store calls to send to the run's task, in command order.
+    pub(crate) fn drain_stream_calls(&mut self) -> Vec<StreamCall> {
+        self.streams.take_calls()
+    }
+
     /// Returns the number of local activities we know we need to execute but have not yet finished
     pub(crate) fn outstanding_local_activity_count(&self) -> usize {
         self.local_activity_data.outstanding_la_count()
@@ -558,10 +563,6 @@ impl WorkflowMachines {
 
     pub(crate) fn streams(&self) -> &WorkflowStreamState {
         &self.streams
-    }
-
-    pub(crate) fn streams_mut(&mut self) -> &mut WorkflowStreamState {
-        &mut self.streams
     }
 
     /// Returns true if the run can start a Local Activity or call a Store now. A replay Worker
