@@ -988,6 +988,18 @@ impl WorkflowMachines {
             self.next_started_event_id = last_event.event_id;
         }
 
+        // Replay creates the machines of the markers with `seq` 0 that lookahead found in this
+        // batch, so each marker event meets a command.
+        if let Some(last) = events.last() {
+            let markers = self
+                .streams
+                .take_peeked_markers(self.last_processed_event, last.event_id);
+            let markers = markers
+                .into_iter()
+                .map(|(data, replayed)| stream_marker(data, replayed));
+            self.add_completion_markers(markers)?;
+        }
+
         let mut update_admitted_event_messages = HashMap::<String, IncomingProtocolMessage>::new();
         let mut do_handle_event = true;
         let mut history = events.into_iter().peekable();
@@ -1091,7 +1103,7 @@ impl WorkflowMachines {
         enum DelayedAction {
             LocalActivityMarker(Box<CompleteLocalActivityData>),
             ProtocolMessage(IncomingProtocolMessage),
-            StreamMarker(StreamFlushMarkerData),
+            StreamMarker(i64, StreamFlushMarkerData),
         }
         let mut delayed_actions = vec![];
         let flush_results = self.queued_flush_results();
@@ -1131,7 +1143,7 @@ impl WorkflowMachines {
             } else if let Some(data) = peeked_marker(e) {
                 let data = data?;
                 self.activation_order.observe_stream_marker();
-                delayed_actions.push(DelayedAction::StreamMarker(data));
+                delayed_actions.push(DelayedAction::StreamMarker(e.event_id, data));
             } else if let Some(
                 history_event::Attributes::WorkflowExecutionUpdateAcceptedEventAttributes(ref atts),
             ) = e.attributes
@@ -1168,7 +1180,7 @@ impl WorkflowMachines {
                 DelayedAction::ProtocolMessage(pm) => {
                     self.handle_protocol_message(pm)?;
                 }
-                DelayedAction::StreamMarker(data) => {
+                DelayedAction::StreamMarker(event_id, data) => {
                     let flush = self.get_machine_key(CommandID::StreamFlush(data.seq));
                     if let Ok(mk) = flush
                         && let Machines::StreamFlushMachine(machine) = self.machine(mk)
@@ -1181,7 +1193,7 @@ impl WorkflowMachines {
                             data.seq
                         ));
                     }
-                    self.streams.peeked(data);
+                    self.streams.peeked(event_id, data);
                 }
             }
         }
@@ -1367,18 +1379,6 @@ impl WorkflowMachines {
                 };
                 if flush.marker_should_get_special_handling()? {
                     self.submachine_handle_event(mkey, event_dat)?;
-                    return Ok(EventHandlingOutcome::Normal);
-                }
-            } else {
-                // Replay creates no command for a marker with `seq` 0. A live run that receives
-                // the events of its own completion may have created one, and then it's at the
-                // front of the queue.
-                let sent = matches!(
-                    self.commands.front().map(|c| self.machine(c.machine)),
-                    Some(Machines::StreamMarkerMachine(_))
-                );
-                if !sent {
-                    self.streams.history_marker(&data)?;
                     return Ok(EventHandlingOutcome::Normal);
                 }
             }
@@ -2436,7 +2436,8 @@ impl WFTResponsePreview<'_> {
         // `prepare_commands` runs after every activation, even when the task stays open. Only a
         // completion that will be sent to the server needs these markers.
         let markers = me.streams.take_completion_markers();
-        me.add_completion_markers(markers.into_iter().map(stream_marker))
+        let markers = markers.into_iter().map(|data| stream_marker(data, None));
+        me.add_completion_markers(markers)
             .expect("A new Stream marker machine takes its command");
         CommittedWFTResponse {
             commands: me.take_commands_for_report(),

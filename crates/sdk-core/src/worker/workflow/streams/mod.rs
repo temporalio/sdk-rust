@@ -192,6 +192,16 @@ pub(in crate::worker::workflow) struct Appends {
     pub(in crate::worker::workflow) slot: LocalResultSlot,
 }
 
+/// The replayed appends to a Stream that a marker with `seq` 0 in History checks.
+#[derive(Debug, Clone)]
+pub(in crate::worker::workflow) struct ReplayedAppends {
+    /// The `seq` of the last append to the Stream.
+    pub(in crate::worker::workflow) issued: u32,
+    /// The number and `seq` hash of the appends that the marker counts.
+    pub(in crate::worker::workflow) count: u32,
+    pub(in crate::worker::workflow) seq_hash: [u8; 8],
+}
+
 /// A change to the Stream state of a run, from the state machine of a Stream command.
 #[derive(Debug)]
 pub(in crate::worker::workflow) enum StreamEffect {
@@ -208,6 +218,11 @@ pub(in crate::worker::workflow) enum StreamEffect {
         stream: StreamKey,
         through: u32,
         flushed: bool,
+    },
+    /// A marker with `seq` 0 in History keeps `refusal` for `stream`.
+    RefusalRestored {
+        stream: StreamKey,
+        refusal: Option<(u32, StreamFailure)>,
     },
 }
 
@@ -248,6 +263,9 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     held_for: Option<String>,
     /// Maps `seq` to the result in History of a `FlushStream`, until replay hands it to the flush.
     peeked_flushes: BTreeMap<u32, StreamFlushMarkerData>,
+    /// Maps the event id of each marker with `seq` 0 that lookahead found to its data, until
+    /// replay creates its machine.
+    peeked_markers: BTreeMap<i64, StreamFlushMarkerData>,
 }
 
 impl WorkflowStreamState {
@@ -275,6 +293,7 @@ impl WorkflowStreamState {
             replayed: 0,
             held_for: None,
             peeked_flushes: BTreeMap::new(),
+            peeked_markers: BTreeMap::new(),
         }
     }
 
@@ -489,14 +508,18 @@ impl WorkflowStreamState {
                     progress.recorded = progress.recorded.max(through);
                 }
             }
+            StreamEffect::RefusalRestored { stream, refusal } => {
+                self.streams.entry(stream).or_default().refusal = refusal;
+            }
         }
         Ok(())
     }
 
     /// Handles a marker found during History lookahead. A marker with a `flushed` result raises the
     /// watermark of its Stream, drops the waiting appends up to it, and restores the last offset. A
-    /// `FlushStream` result waits until replay hands it to its flush.
-    pub(crate) fn peeked(&mut self, data: StreamFlushMarkerData) {
+    /// `FlushStream` result waits until replay hands it to its flush, and a marker with `seq` 0 at
+    /// event `event_id` waits until replay creates its machine.
+    pub(crate) fn peeked(&mut self, event_id: i64, data: StreamFlushMarkerData) {
         let progress = self
             .streams
             .entry((data.store.clone(), data.stream_id.clone()))
@@ -516,7 +539,37 @@ impl WorkflowStreamState {
         });
         if data.seq != 0 {
             self.peeked_flushes.insert(data.seq, data);
+        } else {
+            self.peeked_markers.insert(event_id, data);
         }
+    }
+
+    /// Takes the markers with `seq` 0 that lookahead found among the events after `after` up to
+    /// `through`, in event order, with the replayed appends that each one checks. An abandoned run
+    /// has no appends to check.
+    pub(in crate::worker::workflow) fn take_peeked_markers(
+        &mut self,
+        after: i64,
+        through: i64,
+    ) -> Vec<(StreamFlushMarkerData, Option<ReplayedAppends>)> {
+        // A marker whose event the run already applied needs no machine.
+        self.peeked_markers.retain(|event_id, _| *event_id > after);
+        let later = self.peeked_markers.split_off(&(through + 1));
+        let markers = mem::replace(&mut self.peeked_markers, later);
+        let markers = markers.into_values().map(|data| {
+            let replayed = (self.work != Work::Abandoned).then(|| {
+                let stream = (data.store.clone(), data.stream_id.clone());
+                let progress = self.streams.entry(stream).or_default();
+                let (count, seq_hash) = progress.count_through(u32::MAX);
+                ReplayedAppends {
+                    issued: progress.issued,
+                    count,
+                    seq_hash,
+                }
+            });
+            (data, replayed)
+        });
+        markers.collect()
     }
 
     /// Returns true if lookahead found the result of `FlushStream` `seq` in History.
@@ -686,52 +739,6 @@ impl WorkflowStreamState {
             }
         }
         markers
-    }
-
-    /// Checks a marker with `seq` 0 in History that this run didn't send, at the marker's event.
-    /// Fails as nondeterministic if the replayed appends don't match its watermark, count or `seq`
-    /// hash. It also restores the refusal of its Stream.
-    pub(crate) fn history_marker(
-        &mut self,
-        data: &StreamFlushMarkerData,
-    ) -> Result<(), WFMachinesError> {
-        if self.work == Work::Abandoned {
-            return Ok(());
-        }
-        let stream = (data.store.clone(), data.stream_id.clone());
-        let progress = self.streams.entry(stream).or_default();
-        // Changed Workflow code moved or removed an append that has a result in History.
-        if progress.issued < data.appended_through {
-            return Err(WFMachinesError::Nondeterminism(format!(
-                "The last append of Workflow code to Stream `{}` is {}, and History has results \
-                 for the appends to that Stream up to {}",
-                data.stream_id, progress.issued, data.appended_through
-            )));
-        }
-        let marker = "the Workflow Task completion";
-        let (counted, hashed) = progress.count_through(u32::MAX);
-        if let Some(count) = data.count
-            && counted != count
-        {
-            return Err(WFMachinesError::Nondeterminism(format!(
-                "Workflow code issued {counted} appends to Stream `{}` before the marker of \
-                 {marker}, and History has {count}",
-                data.stream_id
-            )));
-        }
-        if !data.seq_hash.is_empty() && data.seq_hash != hashed {
-            return Err(WFMachinesError::Nondeterminism(format!(
-                "Workflow code sent other appends to Stream `{}` than History has in the marker of \
-                 {marker}",
-                data.stream_id
-            )));
-        }
-        // Lookahead would be too early to restore the refusal. A `FlushStream` that failed in an
-        // outage can come before this marker, and replay delivers its result before this event.
-        let mut refusals = data.refusals.iter();
-        progress.refusal =
-            refusals.find_map(|refusal| Some((refusal.seq, refusal.failure.clone()?)));
-        Ok(())
     }
 
     /// Fails as nondeterministic if the replayed Workflow code issued an append that no marker in

@@ -1,20 +1,20 @@
-//! The state machine of one `core_stream_flush` marker command.
+//! The state machine of one `core_stream_flush` marker with `seq` 0, which a Workflow Task
+//! completion records for each Stream with new appends or results.
 //!
-//! The machine checks that the marker event in History has the `seq` of its command. In replay,
-//! Core creates the same marker commands for the `FlushStream` results as in the first run, from
-//! the results that lookahead found. Replay creates no command for a marker with `seq` 0, so
-//! `WorkflowMachines` handles that event without a machine.
+//! The first run sends the marker with its completion. Replay creates the same command from the
+//! marker that lookahead found, and checks the marker against the replayed appends at its event.
 
 use super::{
     EventInfo, HistEventData, NewMachineWithCommand, StateMachine, TransitionResult,
     WFMachinesAdapter, fsm, workflow_machines::MachineResponse,
 };
 use crate::worker::workflow::{
-    WFMachinesError,
-    streams::{peeked_marker, record_marker},
+    WFMachinesError, nondeterminism,
+    streams::{ReplayedAppends, StreamEffect, StreamKey, peeked_marker, record_marker},
 };
 use temporalio_common::protos::{
-    coresdk::external_data::StreamFlushMarkerData, temporal::api::enums::v1::CommandType,
+    coresdk::external_data::{StreamFailure, StreamFlushMarkerData},
+    temporal::api::enums::v1::CommandType,
 };
 
 fsm! {
@@ -24,19 +24,39 @@ fsm! {
     shared_state u32;
 
     Created --(CommandRecordMarker) --> CommandIssued;
-    CommandIssued --(MarkerRecorded(u32), shared on_marker_recorded) --> MarkerCommandRecorded;
+    CommandIssued --(MarkerRecorded(StreamFlushMarkerData), shared on_marker_recorded)
+      --> MarkerCommandRecorded;
+
+    Replaying --(CommandRecordMarker) --> CommandIssuedReplaying;
+    CommandIssuedReplaying --(MarkerRecorded(StreamFlushMarkerData), shared on_marker_recorded)
+      --> MarkerCommandRecorded;
 }
 
-/// Creates the machine and command for a marker that records `data`.
-pub(super) fn stream_marker(data: StreamFlushMarkerData) -> NewMachineWithCommand {
+/// Creates the machine and command for a marker that records `data`. Replay passes the
+/// `replayed` appends that the marker checks.
+pub(super) fn stream_marker(
+    data: StreamFlushMarkerData,
+    replayed: Option<ReplayedAppends>,
+) -> NewMachineWithCommand {
+    let state = match replayed {
+        Some(appends) => Replaying(appends).into(),
+        None => Created.into(),
+    };
     NewMachineWithCommand {
         command: record_marker(&data).into(),
-        machine: StreamMarkerMachine::from_parts(Created.into(), data.seq).into(),
+        machine: StreamMarkerMachine::from_parts(state, data.seq).into(),
     }
 }
 
 #[derive(Debug, derive_more::Display)]
-pub(super) enum StreamMarkerCommand {}
+pub(super) enum StreamMarkerCommand {
+    /// Restores the refusal that the marker keeps for its Stream.
+    #[display("RestoreRefusal")]
+    RestoreRefusal {
+        stream: StreamKey,
+        refusal: Option<(u32, StreamFailure)>,
+    },
+}
 
 #[derive(Debug, Default, Clone, derive_more::Display)]
 pub(super) struct Created;
@@ -47,37 +67,119 @@ pub(super) struct CommandIssued;
 #[derive(Debug, Default, Clone, derive_more::Display)]
 pub(super) struct MarkerCommandRecorded;
 
+#[derive(Debug, Clone, derive_more::Display)]
+#[display("Replaying")]
+pub(super) struct Replaying(ReplayedAppends);
+
+#[derive(Debug, Clone, derive_more::Display)]
+#[display("CommandIssuedReplaying")]
+pub(super) struct CommandIssuedReplaying(ReplayedAppends);
+
 impl From<Created> for CommandIssued {
     fn from(_: Created) -> Self {
         Self
     }
 }
 
+impl From<Replaying> for CommandIssuedReplaying {
+    fn from(Replaying(appends): Replaying) -> Self {
+        Self(appends)
+    }
+}
+
+/// Fails as nondeterministic if the marker in History isn't the one that this run sent.
+fn check_seq(sent: u32, recorded: u32) -> Result<(), WFMachinesError> {
+    if recorded == sent {
+        return Ok(());
+    }
+    // The Workflow code changed and issued a `FlushStream` in a different activation than
+    // History has.
+    Err(nondeterminism!(
+        "History has the marker of Stream flush {recorded}, and this run sent the marker of \
+         Stream flush {sent}"
+    ))
+}
+
 impl CommandIssued {
     fn on_marker_recorded(
         self,
         sent: &mut u32,
-        recorded: u32,
+        data: StreamFlushMarkerData,
     ) -> StreamMarkerMachineTransition<MarkerCommandRecorded> {
-        if recorded == *sent {
-            return TransitionResult::default();
+        match check_seq(*sent, data.seq) {
+            Ok(()) => TransitionResult::default(),
+            Err(e) => TransitionResult::Err(e),
         }
-        // The Workflow code changed and issued a `FlushStream` in a different activation than
-        // History has.
-        TransitionResult::Err(WFMachinesError::Nondeterminism(format!(
-            "History has the marker of Stream flush {recorded}, and this run sent the marker of \
-             Stream flush {sent}"
-        )))
+    }
+}
+
+impl CommandIssuedReplaying {
+    fn on_marker_recorded(
+        self,
+        sent: &mut u32,
+        data: StreamFlushMarkerData,
+    ) -> StreamMarkerMachineTransition<MarkerCommandRecorded> {
+        if let Err(e) = check_seq(*sent, data.seq) {
+            return TransitionResult::Err(e);
+        }
+        let ReplayedAppends {
+            issued,
+            count,
+            seq_hash,
+        } = self.0;
+        let marker = "the Workflow Task completion";
+        // Changed Workflow code moved or removed an append that has a result in History.
+        if issued < data.appended_through {
+            return TransitionResult::Err(nondeterminism!(
+                "The last append of Workflow code to Stream `{}` is {issued}, and History has \
+                 results for the appends to that Stream up to {}",
+                data.stream_id,
+                data.appended_through
+            ));
+        }
+        if let Some(recorded) = data.count
+            && recorded != count
+        {
+            return TransitionResult::Err(nondeterminism!(
+                "Workflow code issued {count} appends to Stream `{}` before the marker of \
+                 {marker}, and History has {recorded}",
+                data.stream_id
+            ));
+        }
+        if !data.seq_hash.is_empty() && data.seq_hash != seq_hash {
+            return TransitionResult::Err(nondeterminism!(
+                "Workflow code sent other appends to Stream `{}` than History has in the marker of \
+                 {marker}",
+                data.stream_id
+            ));
+        }
+        // Lookahead would be too early to restore the refusal. A `FlushStream` that failed in an
+        // outage can come before this marker, and replay delivers its result before this event.
+        let mut refusals = data.refusals.iter();
+        let refusal = refusals.find_map(|refusal| Some((refusal.seq, refusal.failure.clone()?)));
+        TransitionResult::ok(
+            [StreamMarkerCommand::RestoreRefusal {
+                stream: (data.store, data.stream_id),
+                refusal,
+            }],
+            MarkerCommandRecorded,
+        )
     }
 }
 
 impl WFMachinesAdapter for StreamMarkerMachine {
     fn adapt_response(
         &self,
-        _my_command: Self::Command,
+        my_command: Self::Command,
         _event_info: Option<EventInfo>,
     ) -> Result<Vec<MachineResponse>, Self::Error> {
-        Ok(vec![])
+        match my_command {
+            StreamMarkerCommand::RestoreRefusal { stream, refusal } => {
+                Ok(vec![MachineResponse::Stream(
+                    StreamEffect::RefusalRestored { stream, refusal },
+                )])
+            }
+        }
     }
 }
 
@@ -86,7 +188,7 @@ impl TryFrom<HistEventData> for StreamMarkerMachineEvents {
 
     fn try_from(e: HistEventData) -> Result<Self, Self::Error> {
         match peeked_marker(&e.event) {
-            Some(data) => Ok(Self::MarkerRecorded(data?.seq)),
+            Some(data) => Ok(Self::MarkerRecorded(data?)),
             None => Err(WFMachinesError::Nondeterminism(format!(
                 "StreamMarkerMachine does not handle {}",
                 e.event
