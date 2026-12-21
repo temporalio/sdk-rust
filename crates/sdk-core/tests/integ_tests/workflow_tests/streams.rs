@@ -51,7 +51,7 @@ use temporalio_common::{
     worker::WorkerTaskTypes,
 };
 use temporalio_sdk_core::{
-    StreamRuntimes, StreamSettings, Worker, prost_dur, replay::HistoryForReplay,
+    StreamRuntimes, StreamSettings, Worker, WorkflowErrorType, prost_dur, replay::HistoryForReplay,
     test_help::stream_store::MemoryStore,
 };
 use temporalio_streams::{
@@ -1729,6 +1729,137 @@ async fn appends_handed_over_early_reach_the_store_before_the_completion() {
     let replayed: Vec<_> = replayed.iter().map(summary).collect();
     assert_eq!(replayed, [["init"], ["flush 1"]]);
     assert_eq!(evicted, EvictionReason::LangRequested);
+}
+
+// Core rejects a command that lang hands over early. The append before it reaches the Store, and
+// the completion of the activation fails the Workflow Task with the reason.
+#[rstest::rstest]
+#[case::not_a_stream_command(StartTimer::default().into(), "isn't a Stream command")]
+#[case::a_seq_that_isnt_greater(append(1, "s", STORE), "must be greater than 1")]
+#[tokio::test]
+async fn a_rejected_early_command_fails_the_workflow_task_at_completion(
+    #[case] rejected: Command,
+    #[case] reason: &str,
+) {
+    let (store, runtimes) = store(&["s"]).await;
+    let mut starter = CoreWfStarter::new("rejected_early_command");
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    let core = starter.get_core_worker().await;
+    let run_id = starter.start_wf().await;
+    let run = async {
+        core.poll_workflow_activation().await.unwrap();
+        let early = [append(1, "s", STORE), rejected, append(2, "s", STORE)];
+        core.submit_stream_commands(&run_id, early.into_iter().map(Into::into).collect());
+        store.wait_for_answers(1).await;
+        let completion =
+            WorkflowActivationCompletion::from_cmds(run_id.clone(), vec![append(3, "s", STORE)]);
+        core.complete_workflow_activation(completion).await.unwrap();
+        // The retry ends the Workflow.
+        loop {
+            let activation = core.poll_workflow_activation().await.unwrap();
+            let init = matches!(activation.jobs[0].variant, Some(Job::InitializeWorkflow(_)));
+            let commands = if init { vec![complete()] } else { vec![] };
+            let completion = WorkflowActivationCompletion::from_cmds(run_id.clone(), commands);
+            core.complete_workflow_activation(completion).await.unwrap();
+            if init {
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .unwrap();
+
+    assert_eq!(bodies(&store, "s"), [1]);
+    let history = starter.get_history().await;
+    let failures: Vec<_> = history
+        .events
+        .iter()
+        .filter_map(|event| match &event.attributes {
+            Some(Attributes::WorkflowTaskFailedEventAttributes(failed)) => failed.failure.clone(),
+            _ => None,
+        })
+        .collect();
+    let [failure] = &failures[..] else {
+        panic!("{history:?}");
+    };
+    assert!(failure.message.contains(reason), "{failure:?}");
+}
+
+// Lang hands over an append after it completed the activation, while it holds none. Core drops the
+// append, so nothing reaches the Store, and the next Workflow Task completes.
+#[tokio::test]
+async fn an_append_handed_over_with_no_activation_changes_nothing() {
+    let (store, runtimes) = store(&["s"]).await;
+    let mut starter = CoreWfStarter::new("early_append_with_no_activation");
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    let core = starter.get_core_worker().await;
+    let client = starter.get_core_client().await;
+    let run_id = starter.start_wf().await;
+    let handle = client.get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
+    let run = async {
+        core.poll_workflow_activation().await.unwrap();
+        let completion = WorkflowActivationCompletion::empty(run_id.clone());
+        core.complete_workflow_activation(completion).await.unwrap();
+        core.submit_stream_commands(&run_id, vec![append(1, "s", STORE).into()]);
+        let options = WorkflowSignalOptions::default();
+        handle
+            .signal(UntypedSignal::new("go"), RawValue::empty(), options)
+            .await
+            .unwrap();
+        let signaled = core.poll_workflow_activation().await.unwrap();
+        let completion = WorkflowActivationCompletion::from_cmds(run_id.clone(), vec![complete()]);
+        core.complete_workflow_activation(completion).await.unwrap();
+        signaled
+    };
+    let signaled = tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .unwrap();
+
+    assert_eq!(summary(&signaled), ["signal"]);
+    assert_eq!(store.requests(), []);
+    let history = starter.get_history().await;
+    assert_eq!(count_of(&history, EventType::WorkflowTaskFailed), 0);
+    assert_eq!(count_of(&history, EventType::WorkflowExecutionCompleted), 1);
+}
+
+// Lang hands over a command that Core rejects, and then fails the activation as nondeterministic,
+// on a Worker that fails the Workflow on nondeterminism. Core fails the Workflow as without it.
+#[rstest::rstest]
+#[case::with_a_rejected_early_command(true)]
+#[case::without_an_early_command(false)]
+#[tokio::test]
+async fn a_failed_activation_drops_the_commands_handed_over_early(#[case] early: bool) {
+    let (_, runtimes) = store(&[]).await;
+    let mut starter = CoreWfStarter::new("failed_activation_drops_early_commands");
+    starter.set_core_cfg_mutator(move |config| {
+        config.stream_runtimes = runtimes.clone();
+        config.workflow_failure_errors = HashSet::from([WorkflowErrorType::Nondeterminism]);
+    });
+    let core = starter.get_core_worker().await;
+    let client = starter.get_core_client().await;
+    let run_id = starter.start_wf().await;
+    let workflow_id = starter.get_wf_id().to_string();
+    let run = async {
+        core.poll_workflow_activation().await.unwrap();
+        if early {
+            let timer = Command::from(StartTimer::default());
+            core.submit_stream_commands(&run_id, vec![timer.into()]);
+        }
+        let failed = WorkflowActivationCompletion::fail(
+            run_id.clone(),
+            "changed".into(),
+            Some(WorkflowTaskFailedCause::NonDeterministicError),
+        );
+        core.complete_workflow_activation(failed).await.unwrap();
+        wait_for_events(&client, &workflow_id, EventType::WorkflowExecutionFailed, 1).await;
+    };
+    tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .unwrap();
+
+    let history = starter.get_history().await;
+    assert_eq!(count_of(&history, EventType::WorkflowTaskFailed), 0);
 }
 
 // A slow Store delays only its own appends. Store `slow` holds appends 1 and 2 until the test
