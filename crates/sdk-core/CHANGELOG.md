@@ -64,6 +64,8 @@ relevant information.
   delivery of ready activations for other runs on the worker.
 * Legacy Queries on running Workflows no longer process pending inputs before the next
   Workflow Task starts. This keeps Workflow time consistent between live execution and replay.
+* A cached run that fails to apply new History events for a legacy Query leaves the cache.
+  Before, the broken run stayed cached and took no later Workflow Task.
 * Core can now replay histories in which a Child Workflow with `WAIT_CANCELLATION_REQUESTED`
   resolved as canceled when the server acknowledged the cancellation request. Workflows adopt this
   behavior starting with Core 0.15.

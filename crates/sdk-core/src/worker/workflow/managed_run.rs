@@ -681,7 +681,8 @@ impl ManagedRun {
                 EvictionReason::Unspecified | EvictionReason::PaginationOrHistoryFetch
             );
 
-        let rur = if is_no_report_query_fail {
+        // A broken run can't serve the query when the server retries it, so it leaves the cache.
+        let rur = if is_no_report_query_fail && !self.am_broken {
             None
         } else {
             // Blow up any cached data associated with the workflow
