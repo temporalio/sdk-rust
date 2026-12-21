@@ -828,8 +828,8 @@ async fn a_new_run_restores_a_refusal_until_a_flush_reports_it() {
     assert_eq!(store.requests().len(), 1);
 }
 
-// History has the offset of append 1 and the refusal of append 2. A new run of Workflow code that
-// adds a flush after each append gives flush 1 that offset, and flush 2 the refusal.
+// A new run of Workflow code that adds a flush after each append takes the flush results from
+// History. Flush 1 returns the offset of append 1, and flush 2 fails with the refusal of append 2.
 #[tokio::test]
 async fn flushes_that_a_new_run_adds_take_their_results_from_history() {
     let (store, runtimes) = store(&["s"]).await;
@@ -1434,8 +1434,8 @@ async fn an_update_handlers_flush_replays_as_its_first_run() {
     assert_eq!(evicted, EvictionReason::LangRequested);
 }
 
-// Workflow Task 1 completes at its heartbeat while the Store holds flush 1. Workflow code rejects
-// an Update, which leaves no event, and flush 1 resolves next. A replay keeps the activations.
+// A replay resolves flush 1 in the same activation as the first run, after a rejected Update that
+// left no event. Workflow Task 1 completes at its heartbeat while the Store holds flush 1.
 #[tokio::test]
 async fn a_flush_after_a_rejected_update_replays_as_its_first_run() {
     let (store, runtimes) = store(&["s"]).await;
@@ -1781,8 +1781,8 @@ async fn the_longest_outage_deadline_waits_through_any_outage() {
     assert_eq!(results.concat(), [flushed(1, offset)]);
 }
 
-// Flush 1 fails in a Store outage, and the run leaves the cache. With no result in History, the
-// next run sends append 1 again with its first request id, and flush 2 returns its offset.
+// After an outage fails flush 1 and the run leaves the cache, the next run sends append 1 again
+// with its first request id, since History has no result for it. Flush 2 returns its offset.
 #[tokio::test]
 async fn a_new_run_sends_the_appends_that_were_pending_after_an_outage() {
     let (store, runtimes) = store(&["s"]).await;
@@ -1944,8 +1944,8 @@ async fn appends_handed_over_early_reach_the_store_before_the_completion() {
     assert_eq!(evicted, EvictionReason::LangRequested);
 }
 
-// An older SDK completed the first Workflow Tasks of the run, each after a Signal, so the run has
-// chunking on. An append in Signal `go` fails its Workflow Task, live or in replay.
+// An append in Signal `go` fails its Workflow Task in a run with chunking on, live or in replay.
+// An older SDK completed the run's first Workflow Tasks, each after a Signal, so chunking is on.
 #[rstest::rstest]
 #[case::live(&[(false, "go")], false)]
 #[case::after_a_later_completion_turns_it_off(&[(false, "other"), (true, "go")], false)]
@@ -2042,8 +2042,8 @@ async fn an_append_fails_its_workflow_task_in_a_run_with_chunking_on(
     assert!(message.contains("this run has it on"), "{history:?}");
 }
 
-// Core rejects a command that lang hands over early. The append before it reaches the Store, and
-// the completion of the activation fails the Workflow Task with the reason.
+// A command that Core rejects at an early hand-off fails the Workflow Task when the activation
+// completes. The append handed over before it still reaches the Store.
 #[rstest::rstest]
 #[case::not_a_stream_command(StartTimer::default().into(), "isn't a Stream command")]
 #[case::a_seq_that_isnt_greater(append(1, "s", STORE), "must be greater than 1")]
@@ -2065,7 +2065,6 @@ async fn a_rejected_early_command_fails_the_workflow_task_at_completion(
         let completion =
             WorkflowActivationCompletion::from_cmds(run_id.clone(), vec![append(3, "s", STORE)]);
         core.complete_workflow_activation(completion).await.unwrap();
-        // The retry ends the Workflow.
         loop {
             let activation = core.poll_workflow_activation().await.unwrap();
             let init = matches!(activation.jobs[0].variant, Some(Job::InitializeWorkflow(_)));
@@ -2097,8 +2096,8 @@ async fn a_rejected_early_command_fails_the_workflow_task_at_completion(
     assert!(failure.message.contains(reason), "{failure:?}");
 }
 
-// Lang hands over an append after it completed the activation, while it holds none. Core drops the
-// append, so nothing reaches the Store, and the next Workflow Task completes.
+// Core drops an append that lang hands over after it completed the activation. Nothing reaches
+// the Store, and the next Workflow Task completes.
 #[tokio::test]
 async fn an_append_handed_over_with_no_activation_changes_nothing() {
     let (store, runtimes) = store(&["s"]).await;
@@ -2134,8 +2133,8 @@ async fn an_append_handed_over_with_no_activation_changes_nothing() {
     assert_eq!(count_of(&history, EventType::WorkflowExecutionCompleted), 1);
 }
 
-// Lang hands over a command that Core rejects, and then fails the activation as nondeterministic,
-// on a Worker that fails the Workflow on nondeterminism. Core fails the Workflow as without it.
+// When lang fails an activation as nondeterministic, Core drops a command that it rejected at an
+// early hand-off. The Workflow fails as it would without the command.
 #[rstest::rstest]
 #[case::with_a_rejected_early_command(true)]
 #[case::without_an_early_command(false)]
@@ -2375,8 +2374,8 @@ async fn appends_over_the_limit_fail_the_workflow_task_and_the_retry_writes_them
     assert!(of_s.appended_through >= 1, "{retry:?}");
 }
 
-// In a Workflow Task with only an Update, lang hands an append over and rejects the Update. A
-// rejected Update can't issue commands, so the Workflow Task fails, and nothing reaches the Store.
+// An append that comes with a rejected Update fails its Workflow Task, and nothing reaches the
+// Store. The Workflow Task has only the Update, and a rejected Update can't issue commands.
 #[rstest::rstest]
 #[case::early(true)]
 #[case::in_the_completion(false)]
@@ -2448,8 +2447,8 @@ async fn an_append_with_a_rejected_update_fails_the_workflow_task(#[case] early:
     assert_eq!(failed, Some(cause), "{history:?}");
 }
 
-// A new run holds append 1, which has no result in History, until Workflow code accepts an Update.
-// It rejects the Update, so the completion asks for a new Workflow Task, which sends append 1.
+// A new run that holds append 1 sends it in a new Workflow Task when Workflow code rejects an
+// Update. Append 1 has no result in History, and a rejected Update's Workflow Task can't send it.
 #[tokio::test]
 async fn an_append_held_for_a_rejected_update_goes_out_in_a_new_workflow_task() {
     let (store, runtimes) = store(&["s"]).await;
@@ -3289,8 +3288,8 @@ async fn a_batching_store_keeps_the_order_and_stops_with_the_run() {
     assert_eq!(count_of(&history, EventType::WorkflowTaskTimedOut), 0);
 }
 
-// The first call of append 1 blocks its thread while the run leaves the cache, and the next run
-// calls the Store again. The Store then refuses the first call, and the next run drops that result.
+// A new run drops the late refusal of a call that the previous run stopped. That call of append 1
+// blocks its thread while the run leaves the cache, and the next run calls the Store again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_run_drops_the_late_result_of_a_stopped_call() {
     // The first call blocks the thread that polls it, so its task reports it after the eviction.
