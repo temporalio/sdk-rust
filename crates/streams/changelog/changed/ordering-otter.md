@@ -1,0 +1,1 @@
+Core calls `StreamStore::append_records` for each append of Workflow code immediately, without waiting for the earlier calls. A Store writes the calls for one Stream in call order, and retries an append through an outage.

@@ -37,10 +37,10 @@ use futures_util::future::BoxFuture;
 /// may still take effect. Handle a resend even when the first try is still running. Reuse a
 /// connection only after consuming its pending response.
 ///
-/// Return [`AnyReason::StoreUnavailable`](crate::AnyReason::StoreUnavailable) for an outage that
-/// a later try may resolve. Core retries Workflow appends and fails the Workflow Task if the
-/// Store is still unavailable at its heartbeat. A read outage at the read limit or final check
-/// also fails the task.
+/// Return [`AnyReason::StoreUnavailable`](crate::AnyReason::StoreUnavailable) from a create, a
+/// describe or a read for an outage that a retry may resolve. A Store retries an append through an
+/// outage instead (see [`Self::append_records`]). A read outage at the read limit or final check
+/// fails the Workflow Task.
 ///
 /// # Runtime checks
 ///
@@ -87,9 +87,36 @@ pub trait StreamStore: Send + Sync + 'static {
     ///    [`AppendReason::Fenced`](crate::AppendReason::Fenced).
     /// 4. Otherwise write the batch and restart Retention.
     ///
-    /// Keep a configurable window of recent batches per Stream and Producer. It should hold more
-    /// than one batch. A retry outside that window can write again. An empty request id always
-    /// bypasses resend detection.
+    /// For a Workflow Producer, remember the request ids of each attempt on each Stream, with their
+    /// last offsets, until the Store's retention of an idle Producer ends. After a new Worker
+    /// replaces another on a run, Core can send any append of an attempt again, with its request
+    /// id. A Store that fences can forget the request ids of an older attempt once a later attempt
+    /// writes, because it refuses the older attempt anyway. For any other Producer, keep a
+    /// configurable window of recent batches per Stream, which should hold more than one batch. A
+    /// retry outside that window can write again. An empty request id always bypasses resend
+    /// detection.
+    ///
+    /// # Concurrent calls
+    ///
+    /// Core calls this method for each append of Workflow code immediately, without waiting for
+    /// the results of the earlier calls. Core doesn't retry a call, and it treats an error as the
+    /// refusal of that append. A Store handles these cases:
+    ///
+    /// - **Order:** write the calls for one Stream in the order of the calls. The order is fixed
+    ///   when the caller calls this method, not when it first polls the future.
+    /// - **Batching:** a Store can send several waiting calls in one request. It still recognizes
+    ///   a repeat of each call by its own request id, because a later Worker can send the same
+    ///   appends again in other groups.
+    /// - **Refusal:** return the refusal for one call, and continue with the calls after it.
+    /// - **Outage:** keep the waiting calls and retry them, so their futures stay pending until
+    ///   the Store responds. If the Store returned `StoreUnavailable` instead, the later calls
+    ///   could reach the Stream first, so `StreamRuntime::append_records` returns `StoreCorrupt`.
+    /// - **Drop:** if the caller drops the future of a call, don't write that call, unless the
+    ///   Store already sent the request for it. Core drops the calls of a run newest first, so the
+    ///   Store doesn't write a later call without the earlier ones.
+    ///
+    /// A Store that doesn't batch can queue each call for its Stream when the caller makes the
+    /// call, and keep the call in that queue while it retries.
     fn append_records<'a>(
         &'a self,
         request: &'a AppendRecordsRequest,

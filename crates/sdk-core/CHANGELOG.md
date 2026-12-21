@@ -37,6 +37,22 @@ relevant information.
 ## Unreleased
 
 ### Added
+* [lang-internal] `AppendToStream` has no result. Core calls the Store for each append
+  immediately, in command order, and a pending append doesn't hold the Workflow Task or the end of
+  the Workflow.
+* [lang-internal] The new `FlushStream` command returns the last offset of the earlier appends to
+  its Stream, or their first refusal, in a `ResolveStreamFlush` job that lang must handle. A pending
+  `FlushStream` holds the Workflow Task like a running Local Activity.
+* [lang-internal] `Worker::submit_stream_commands` sends Core the Stream commands of an activation
+  before lang completes it, so the Store receives the appends while Workflow code runs. Lang sends
+  each command once, in that call or in the completion.
+* [lang-internal] `StreamSettings` has `outage_deadline`, after which a pending `FlushStream` fails
+  with `StoreUnavailable`, and `max_pending_append_bytes`, past which Core holds new appends and
+  fails the Workflow Task with `PendingStreamAppendsLimitExceeded` at its heartbeat. Set them with
+  `StreamRuntimes::with_settings` or `StreamRuntimes::with_store_settings`.
+* [lang-internal] Streams need a Workflow run with Workflow Task chunking off, which needs a Core
+  built with the `disable_workflow_task_chunking` feature and a server that supports SDK metadata.
+  A Stream command in a run with chunking on fails the Workflow Task.
 * [lang-internal] The `evict_cached_workflows_on_shutdown` worker option makes Core evict each cached workflow run after shutdown starts, when that run has no pending work. These evictions have the new `WORKER_SHUTDOWN` reason, and shutdown waits until lang completes them.
 * When a Child Workflow completes as cancelled with details, the parent's cancellation error now
   carries them.

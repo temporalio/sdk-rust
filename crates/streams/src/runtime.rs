@@ -61,24 +61,41 @@ impl StreamRuntime {
     /// Appends one batch of at least one Record from one Producer. Every try of one append passes
     /// the same `request_id`, so the Store writes the batch once while it remembers the id. If this
     /// fails with [`AnyReason::StoreCorrupt`], the batch may still be in the Stream, because the
-    /// runtime can only check the response after the write.
-    pub async fn append_records(
-        &self,
-        request: &AppendRecordsRequest,
-        request_id: &str,
-    ) -> Result<AppendRecordsResponse, AppendError> {
-        self.limits.validate_append(request)?;
-        let appended = self.store.append_records(request, request_id).await?;
-        // The offset is optional. A flush returns the last one the Store set, so only check it
-        // when the Store set one.
-        if !appended.last_offset.is_empty() {
-            validate_offset(
-                &appended.last_offset,
-                "An offset from the Store",
-                AnyReason::StoreCorrupt,
-            )?;
+    /// runtime can only check the response after the write. A Store retries an append through an
+    /// outage, so the runtime returns `StoreCorrupt` for a `StoreUnavailable` from the Store.
+    ///
+    /// This method calls the Store before it returns, not at the first poll, because the Store
+    /// writes concurrent appends to one Stream in the order of its calls.
+    pub fn append_records<'a>(
+        &'a self,
+        request: &'a AppendRecordsRequest,
+        request_id: &'a str,
+    ) -> impl Future<Output = Result<AppendRecordsResponse, AppendError>> + Send + 'a {
+        let appended = self
+            .limits
+            .validate_append(request)
+            .map(|()| self.store.append_records(request, request_id));
+        async move {
+            let appended = appended?.await.map_err(|error| {
+                if error.reason != AnyReason::StoreUnavailable.into() {
+                    return error;
+                }
+                StreamError::store_corrupt(format!(
+                    "The Store returned StoreUnavailable for an append instead of retrying it: {}",
+                    error.message
+                ))
+            })?;
+            // The offset is optional. A flush returns the last one the Store set, so only check
+            // it when the Store set one.
+            if !appended.last_offset.is_empty() {
+                validate_offset(
+                    &appended.last_offset,
+                    "An offset from the Store",
+                    AnyReason::StoreCorrupt,
+                )?;
+            }
+            Ok(appended)
         }
-        Ok(appended)
     }
 
     /// Reads one page of Records after `after_offset`. A `max_records` or `max_bytes` of 0 leaves
@@ -342,6 +359,17 @@ mod tests {
         }
     }
 
+    // A Store writes concurrent appends to one Stream in the order of its calls, so the runtime
+    // calls it when the caller does, and not at the first poll.
+    #[test]
+    fn an_append_calls_the_store_before_its_first_poll() {
+        let (store, runtime) = runtime();
+        let request = valid_append();
+        let unpolled = runtime.append_records(&request, "r");
+        assert_eq!(*store.received.lock(), [Received::Append]);
+        drop(unpolled);
+    }
+
     #[tokio::test]
     async fn a_bad_request_fails_before_the_store() {
         let store = Arc::new(Scripted::default());
@@ -602,6 +630,27 @@ mod tests {
                 })
             );
             assert!(runtime.read_records_with_more(&valid_read()).await.is_err());
+        }
+    }
+
+    // A Store retries an append through an outage, so an outage that it returns for an append
+    // breaks its contract. The runtime passes each other refusal through.
+    #[tokio::test]
+    async fn an_outage_that_the_store_returns_for_an_append_is_corrupt() {
+        let (store, runtime) = runtime();
+        for reason in enum_iterator::all::<AppendReason>() {
+            let refusal = StreamError::new(reason, "Refused");
+            store.answers.lock().refusal = Some(refusal.clone());
+            let expected = if reason == AnyReason::StoreUnavailable.into() {
+                StreamError::store_corrupt(
+                    "The Store returned StoreUnavailable for an append instead of retrying it: \
+                     Refused",
+                )
+            } else {
+                refusal
+            };
+            let result = runtime.append_records(&valid_append(), "r").await;
+            assert_eq!(result, Err(expected), "{reason:?}");
         }
     }
 
