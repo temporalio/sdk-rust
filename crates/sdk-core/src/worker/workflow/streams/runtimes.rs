@@ -161,16 +161,18 @@ impl StreamRuntimes {
 #[non_exhaustive]
 pub struct StreamSettings {
     /// How long the oldest pending append to a Stream can stay the oldest before Core fails the
-    /// `FlushStream` commands that wait for it, 1 minute by default. They fail with
-    /// `StoreUnavailable`, or with an earlier refusal, and the appends stay pending. The deadline
-    /// restarts when the oldest pending append receives its result, and not at a `FlushStream`.
+    /// `FlushStream` commands that wait for it. Defaults to 1 minute. They fail with an earlier
+    /// refusal if there is one, or else with `StoreUnavailable`, and the appends stay pending. The
+    /// deadline restarts when the oldest pending append receives its result, not at a
+    /// `FlushStream`.
     #[builder(default = Duration::from_secs(60))]
     pub outage_deadline: Duration,
-    /// How many bytes of Records a run can have in pending appends to the Store, 64 MiB by default.
-    /// If other appends to the Store are pending and new ones would pass the limit, Core holds the
-    /// new ones and keeps the Workflow Task open until they fit. If they don't fit by the Workflow
-    /// Task heartbeat, Core fails the Workflow Task with `PendingStreamAppendsLimitExceeded`. A run
-    /// with no other pending append to the Store can append past the limit.
+    /// The maximum size in bytes of the Records in a run's pending appends to the Store. Defaults
+    /// to 64 MiB. If other appends to the Store are pending and new ones would exceed the limit,
+    /// Core holds the new ones and keeps the Workflow Task open until they fit. If they still don't
+    /// fit at the Workflow Task heartbeat, Core fails the Workflow Task with
+    /// `PendingStreamAppendsLimitExceeded`. A run with no other pending append to the Store can
+    /// append past the limit.
     #[builder(default = 64 * 1024 * 1024)]
     pub max_pending_append_bytes: usize,
 }

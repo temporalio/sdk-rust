@@ -1,60 +1,63 @@
-//! The Stream commands of Workflow code.
+//! Handles the `AppendToStream` and `FlushStream` commands of Workflow code.
 //!
-//! [`WorkflowStreamState`] turns `AppendToStream` and `FlushStream` commands into calls, in command
-//! order, and [`RunStreams`] sends the calls to the task of the run. The task calls the Store for
-//! each append immediately, and sends each result back to the run as a local input. A
-//! `FlushStream` doesn't call the Store. Core delivers its result once every earlier append to its
-//! Stream has a result. Lang can also send Stream commands before it completes the activation,
-//! with `Worker::submit_stream_commands`. `manager` runs the tasks, `marker` encodes the History
-//! markers, and `runtimes` holds the Worker's Stream runtimes and settings.
+//! [`WorkflowStreamState`] turns the commands of a run into calls, in command order, and
+//! [`RunStreams`] sends the calls to the run's tokio task. The task calls the Store for each append
+//! immediately, and sends each result back to the run as a local input. A `FlushStream` doesn't
+//! call the Store. Core delivers its result once every earlier append to its Stream has a result.
+//! Lang can also send Stream commands before it completes the activation, with
+//! `Worker::submit_stream_commands`. The `manager` module runs the tasks, `marker` encodes the
+//! History markers, and `runtimes` holds the Worker's Stream runtimes and settings.
 //!
 //! # Workflow Task
 //!
-//! Core completes the Workflow Task without waiting for the results of its appends. A pending
-//! `FlushStream` keeps the Workflow Task open, like a running Local Activity, and at the heartbeat
-//! Core completes the Workflow Task and forces a new one. A completion also forces a new Workflow
-//! Task while the run has an append that it couldn't send, as in a Workflow Task with only an
-//! Update. Core sends a command that ends the Workflow immediately, and the run drops its pending
-//! appends, newest first, when it leaves the cache.
+//! Core completes a Workflow Task without waiting for the results of its appends. A pending
+//! `FlushStream` keeps the Workflow Task open, like a running Local Activity. At the heartbeat,
+//! Core completes the Workflow Task and forces a new one. Core also forces a new Workflow Task if
+//! the run has an append that it couldn't send yet, such as one from a Workflow Task with only an
+//! Update. When Workflow code ends the Workflow, Core sends that command without waiting for
+//! pending appends. The run drops its pending appends, newest first, when it leaves the cache.
 //!
 //! # Pending append limit
 //!
 //! An append is pending from when the run queues it until it has a result. Before Core sends the
-//! appends of an early hand-off or a completion, it checks `max_pending_append_bytes` of each
-//! Store. If a Store has other pending appends and the new ones would pass its limit, the run
-//! holds every unsent call of the activation, which keeps the Workflow Task open. Each Store
-//! result checks again. If the run still holds them at the heartbeat, Core fails the Workflow Task
-//! with `PendingStreamAppendsLimitExceeded`, and the retry writes again the appends of the failed
-//! Workflow Task that Core already sent. Core sends the appends that replay queues without a
-//! check, because their Workflow Task already completed.
+//! appends of a `Worker::submit_stream_commands` call or a completion, it checks
+//! `max_pending_append_bytes` for each Store. If a Store has other pending appends, and the new
+//! ones would put it over its limit, the run holds every unsent call of the activation and the
+//! Workflow Task stays open. Core checks again after each Store result. If the run still holds the
+//! calls at the heartbeat, Core fails the Workflow Task with `PendingStreamAppendsLimitExceeded`.
+//! The retry repeats, under its own attempt, any append that Core already sent in the failed
+//! Workflow Task. Core doesn't check the limit for the appends that replay queues, because their
+//! Workflow Task already completed.
 //!
 //! # Markers
 //!
 //! A `core_stream_flush` marker records the result of one `FlushStream`. A marker with `seq` 0
-//! records the watermark of one Stream at a Workflow Task completion, which is the `seq` up to
-//! which every append has a result, and the refusal that the next `FlushStream` reports. Each
-//! marker also counts the appends to its Stream since the previous marker and hashes their `seq`s.
-//! Replay fails as nondeterministic if Workflow code added, removed or moved an append. It doesn't
-//! check the Records.
+//! records the state of one Stream at a Workflow Task completion. It has the watermark, which is
+//! the `seq` up to which every append has a result, and the refusal that the next `FlushStream`
+//! reports. Each marker also counts the appends to its Stream since the previous marker, and hashes
+//! their `seq` values. With the count and the hash, replay fails as nondeterministic if Workflow
+//! code added, removed or moved an append. Replay doesn't compare the Records.
 //!
 //! # `FlushStream` results
 //!
-//! A `FlushStream` reports on the earlier appends to its Stream that no previous `FlushStream`
-//! reported on. It fails with the first refusal among them, and the run keeps only that refusal
-//! for the Stream. Otherwise it returns the last offset that the Store returned for an append of
-//! the run to the Stream. If the oldest pending append has been the oldest for `outage_deadline`,
-//! the `FlushStream` fails with `StoreUnavailable`, or with an earlier refusal. The appends stay
-//! pending, and the next `FlushStream` reports on them again. A refusal doesn't fail the Workflow
-//! Task, and Core logs one that no `FlushStream` reports.
+//! A `FlushStream` reports the results of the earlier appends to its Stream that no previous
+//! `FlushStream` reported. If the Store refused any of them, it fails with the first refusal.
+//! Otherwise it returns the last offset that the Store returned for the run's appends to the
+//! Stream. The run keeps only the first refusal of a Stream until a `FlushStream` reports it.
+//!
+//! If the oldest pending append has been the oldest for `outage_deadline`, the `FlushStream` fails
+//! with an earlier refusal if there is one, or else with `StoreUnavailable`. The appends stay
+//! pending, and the next `FlushStream` waits for them again. A refusal doesn't fail the Workflow
+//! Task. Core logs a refusal that arrives while no `FlushStream` of its Stream waits for it.
 //!
 //! # Replay
 //!
 //! Replay doesn't call the Store. Lookahead passes the markers of each Workflow Task to
-//! [`WorkflowStreamState::peeked`], which raises the watermarks. The run skips a replayed append up
-//! to the watermark of its Stream, and delivers each replayed `FlushStream` result in the
-//! activation that its marker records (see `activation_order`). Once replay ends, the run queues a
-//! call for each remaining command, in command order. An append keeps the Producer attempt of the
-//! Workflow Task that issued it, so its request id is the one of the first run.
+//! [`WorkflowStreamState::peeked`], which raises the watermarks. The run skips each replayed append
+//! up to the watermark of its Stream. It delivers each replayed `FlushStream` result in the
+//! activation that its marker records (see `activation_order`). When replay ends, the run queues a
+//! call for each remaining command, in command order. Each append keeps the Producer attempt of the
+//! Workflow Task that issued it, so its request id is the same as in the first run.
 
 pub(super) mod manager;
 pub(super) mod marker;
@@ -114,14 +117,14 @@ enum Waiting {
         seq: u32,
         stream: StreamRef,
         bodies: Vec<Payload>,
-        /// The Workflow Task that issued the append, for the Producer of the append.
+        /// The Workflow Task that issued the append. It identifies the append's Producer.
         task: WorkflowTask,
     },
     /// A `FlushStream`, which waits in `flushes`.
     Flush(u32),
 }
 
-/// The appends of the run to one Stream.
+/// The run's appends to one Stream.
 #[derive(Default)]
 struct StreamProgress {
     /// The `seq` of the last append that Workflow code issued.
@@ -131,12 +134,13 @@ struct StreamProgress {
     pending: VecDeque<(u32, usize)>,
     /// The `seq` of the last append with a result.
     resolved: u32,
-    /// The watermark in the markers, including those that the server hasn't recorded yet.
+    /// The highest watermark in the run's markers, including those that the server hasn't recorded
+    /// yet.
     recorded: u32,
-    /// The first refusal that no `FlushStream` reported, with the `seq` of its append. The run
-    /// keeps no later one.
+    /// The first refusal that no `FlushStream` reported yet, with the `seq` of its append. The run
+    /// drops later refusals while it keeps this one.
     refusal: Option<(u32, StreamFailure)>,
-    /// The last offset that the Store returned for an append of the run.
+    /// The last offset that the Store returned for the run's appends.
     last_offset: Option<Vec<u8>>,
     /// The `seq` of each append that no marker counts yet, in order.
     uncounted: VecDeque<u32>,
@@ -148,7 +152,8 @@ impl StreamProgress {
         self.resolved.max(self.recorded)
     }
 
-    /// Whether a marker with `seq` 0 would add a higher watermark or uncounted appends to History.
+    /// Returns true if a marker with `seq` 0 would add a higher watermark or uncounted appends to
+    /// History.
     fn needs_marker(&self) -> bool {
         self.watermark() > self.recorded || !self.uncounted.is_empty()
     }
@@ -170,7 +175,7 @@ struct Flush {
 }
 
 enum FlushState {
-    /// Replay waits for the result in History, or for replay to end.
+    /// Waits for its result in History, or for replay to end.
     WaitsForHistory,
     /// Waits for the results of its appends.
     Pending,
@@ -185,8 +190,8 @@ impl Flush {
         self.stream.store == *store && self.stream.id == *id
     }
 
-    /// Sets the result of flush `seq` from History. Fails as nondeterministic if History has
-    /// another Stream or Store for it, or another last append to its Stream before it.
+    /// Sets the result of flush `seq` from History. Fails as nondeterministic if History has a
+    /// different Stream or Store for it, or a different last append before it.
     fn record(&mut self, seq: u32, data: StreamFlushMarkerData) -> Result<(), WFMachinesError> {
         // Only a cached run can reach this, after another attempt or Worker completed the Workflow
         // Task. Changed Workflow code can't, so fail the Workflow Task and replay the run.
@@ -233,7 +238,7 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     producer: WorkflowProducer,
     runtimes: StreamRuntimes,
     /// The Workflow Task whose activations the run is processing, from its started event in
-    /// History. A live append's Producer has its attempt.
+    /// History. A live append uses it for its Producer.
     history_task: Option<WorkflowTask>,
     work: Work,
     /// The `seq` of the last append command. A new append's `seq` must be greater.
@@ -250,7 +255,8 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     /// The number of calls at the front of `calls` that replay queued. The run sends them without
     /// a check of `max_pending_append_bytes`.
     replayed: usize,
-    /// The Store whose `max_pending_append_bytes` the calls that the run holds would pass.
+    /// Set while the run holds its unsent calls, to the Store that is over its
+    /// `max_pending_append_bytes`.
     held_for: Option<String>,
     /// Maps `seq` to the result in History of a `FlushStream` that Workflow code hasn't issued yet.
     unmatched: HashMap<u32, StreamFlushMarkerData>,
@@ -293,8 +299,8 @@ impl WorkflowStreamState {
         self.history_task = Some(task);
     }
 
-    /// Handles a new `AppendToStream` command. The run can't send a `held` append yet: it waits for
-    /// a marker that resolves it, or for replay to end.
+    /// Handles a new `AppendToStream` command. The run can't send a `held` append yet. It waits for
+    /// a marker with its result, or for replay to end.
     pub(crate) fn append(
         &mut self,
         command: AppendToStream,
@@ -509,7 +515,8 @@ impl WorkflowStreamState {
             .count()
     }
 
-    /// Whether the activation with index `activation` has a `FlushStream` result to deliver.
+    /// Returns true if the activation with index `activation` has a `FlushStream` result to
+    /// deliver.
     pub(in crate::worker::workflow) fn has_jobs(&self, activation: u64) -> bool {
         self.work == Work::Running
             && self.flushes.values().any(|flush| match &flush.state {
@@ -648,7 +655,8 @@ impl WorkflowStreamState {
                 }
             }
         }
-        // Calls that the run already holds come first, and these calls wait behind them.
+        // If the run already holds unsent calls, these calls queue after them and wait for the same
+        // limit check.
         if self.replayed == queued {
             self.replayed = self.calls.len();
         }
@@ -721,8 +729,8 @@ impl WorkflowStreamState {
         pending.count() + usize::from(self.holding_store().is_some())
     }
 
-    /// Returns the Store whose `max_pending_append_bytes` holds appends of the run. A Workflow that
-    /// ended doesn't wait for its held appends.
+    /// Returns the Store that is over its `max_pending_append_bytes` while the run holds appends.
+    /// After the Workflow ends, Core doesn't wait for held appends.
     fn holding_store(&self) -> Option<&str> {
         let held_for = self.held_for.as_deref();
         held_for.filter(|_| self.work == Work::Running)
@@ -745,8 +753,9 @@ impl WorkflowStreamState {
         streams.map(|progress| progress.pending.len()).sum()
     }
 
-    /// Whether a completion must force a new Workflow Task: while Workflow code waits for a
-    /// `FlushStream` result, or while an append waits for a Workflow Task that can call the Store.
+    /// Returns true while Workflow code waits for a `FlushStream` result, or while an append waits
+    /// for a Workflow Task that can call the Store. A completion then has to force a new Workflow
+    /// Task.
     pub(crate) fn needs_next_task(&self) -> bool {
         let mut waiting = self.waiting.iter();
         self.work == Work::Running
@@ -754,7 +763,7 @@ impl WorkflowStreamState {
                 || waiting.any(|waiting| matches!(waiting, Waiting::Append { .. })))
     }
 
-    /// The index of the first activation with a result from History to deliver.
+    /// Returns the index of the first activation with a result from History to deliver.
     pub(crate) fn next_ready_activation(&self) -> Option<u64> {
         let recorded = self
             .flushes
@@ -766,8 +775,8 @@ impl WorkflowStreamState {
         recorded.min()
     }
 
-    /// Whether a completion records a marker with `seq` 0. The completion that ends the Workflow
-    /// records them too, so History shows which of the last appends have a result.
+    /// Returns true if a completion needs a marker with `seq` 0. The completion that ends the
+    /// Workflow records them too, so History shows which of the last appends have a result.
     pub(crate) fn needs_completion_markers(&self) -> bool {
         self.work != Work::Abandoned && self.streams.values().any(StreamProgress::needs_marker)
     }
@@ -849,8 +858,8 @@ impl WorkflowStreamState {
                 data.stream_id
             )));
         }
-        // Lookahead would be too early. The refusal can come after a flush that failed in an
-        // outage, and replay delivers the result of that flush before this event.
+        // Lookahead would be too early to restore the refusal. A `FlushStream` that failed in an
+        // outage can come before this marker, and replay delivers its result before this event.
         if data.seq == 0 {
             let mut refusals = data.refusals.iter();
             progress.refusal =
@@ -887,9 +896,9 @@ impl WorkflowStreamState {
         calls
     }
 
-    /// Returns a Store whose pending appends the appends in `calls` would take past its
+    /// Returns a Store that the unsent appends in `calls` would put over its
     /// `max_pending_append_bytes`. A Store with no other pending append isn't over its limit, so a
-    /// run makes progress with any limit.
+    /// run can make progress with any limit.
     fn over_limit(&self) -> Option<String> {
         let mut unsent: BTreeMap<&str, usize> = BTreeMap::new();
         for call in &self.calls {
@@ -998,7 +1007,7 @@ pub(crate) struct WorkflowTask {
 pub(super) struct RunStreams {
     manager: Arc<StreamManager>,
     run_id: String,
-    /// The task, from the first append of the run until the run stops its Stream work.
+    /// The run's tokio task, from the run's first call until the run stops its Stream work.
     calls: Option<RunCalls>,
 }
 
@@ -1028,15 +1037,15 @@ impl RunStreams {
         self.calls = None;
     }
 
-    /// Whether `resolution` comes from the current task of the run.
+    /// Returns true if `resolution` comes from the current task of the run.
     pub(super) fn is_current(&self, resolution: &StreamResolution) -> bool {
         self.calls
             .as_ref()
             .is_some_and(|calls| calls.id() == resolution.task)
     }
 
-    /// Whether the task of the run ended while the run still uses it. Only a bug in Core ends it,
-    /// and then no pending append of the run receives a result.
+    /// Returns true if the run's task ended while the run still uses it. Only a bug in Core can end
+    /// it, and then no pending append of the run receives a result.
     pub(super) fn task_ended(&self) -> bool {
         self.calls
             .as_ref()
@@ -1084,7 +1093,7 @@ impl WorkflowTask {
 /// of any size.
 const MAX_FAILURE_MESSAGE_BYTES: usize = 4096;
 
-/// Whether `error` is a Store outage, which a retry may resolve.
+/// Returns true if `error` is a Store outage, which a retry may resolve.
 fn is_outage<R: Copy + Into<StreamErrorReason>>(error: &StreamError<R>) -> bool {
     error.reason.into() == StreamErrorReason::StoreUnavailable
 }

@@ -1,10 +1,11 @@
-//! The `core_stream_flush` markers. A marker records the result of one `FlushStream`, or with
-//! `seq` 0 the watermark of one Stream at a Workflow Task completion. History keeps each marker, so
-//! later Core versions must still decode the JSON that this version writes.
+//! Encodes and decodes `core_stream_flush` markers. A marker records the result of one
+//! `FlushStream`, or, with `seq` 0, the watermark of one Stream at a Workflow Task completion.
+//! History keeps each marker, so later Core versions must still decode the JSON that this version
+//! writes.
 //!
 //! A marker needs `seq`, `stream_id`, `store`, `activation_index`, `activation_sub_index`, `result`
-//! and `appended_through`. `refusals`, `count`, `seq_hash` and each field added later are optional,
-//! and replay checks an optional field only in a marker that has it.
+//! and `appended_through`. `refusals`, `count`, `seq_hash` and any field added later are optional.
+//! Replay checks an optional field only in a marker that has it.
 
 use super::failure_of;
 use crate::worker::workflow::WFMachinesError;
@@ -68,9 +69,9 @@ pub(crate) fn peeked_marker(
     }
 }
 
-/// Hashes the `seq` of each append that a marker counts, in issue order, with 64-bit FNV-1a over
-/// the little-endian bytes of each `seq`, and returns the hash most significant byte first.
-/// History keeps the hash, so the algorithm can't change.
+/// Hashes the `seq` of each append that a marker counts, in issue order. It uses 64-bit FNV-1a over
+/// the little-endian bytes of each `seq`, and returns the hash with the most significant byte
+/// first. History keeps the hash, so the algorithm can't change.
 pub(crate) fn seq_hash(seqs: impl IntoIterator<Item = u32>) -> [u8; 8] {
     let bytes = seqs.into_iter().flat_map(u32::to_le_bytes);
     let hash = bytes.fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {

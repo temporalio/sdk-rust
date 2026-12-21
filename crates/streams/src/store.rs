@@ -102,18 +102,19 @@ pub trait StreamStore: Send + Sync + 'static {
     /// the results of the earlier calls. Core doesn't retry a call, and it treats an error as the
     /// refusal of that append. A Store handles these cases:
     ///
-    /// - **Order:** write the calls for one Stream in the order of the calls. The order is fixed
-    ///   when the caller calls this method, not when it first polls the future.
-    /// - **Batching:** a Store can send several waiting calls in one request. It still recognizes
-    ///   a repeat of each call by its own request id, because a later Worker can send the same
+    /// - Order: Write the calls for one Stream in the order of the calls. The order is fixed when
+    ///   the caller calls this method, not when it first polls the future.
+    /// - Batching: A Store can send several waiting calls in one request. It still recognizes a
+    ///   repeat of each call by its own request id, because a later Worker can send the same
     ///   appends again in other groups.
-    /// - **Refusal:** return the refusal for one call, and continue with the calls after it.
-    /// - **Outage:** keep the waiting calls and retry them, so their futures stay pending until
-    ///   the Store responds. If the Store returned `StoreUnavailable` instead, the later calls
-    ///   could reach the Stream first, so `StreamRuntime::append_records` returns `StoreCorrupt`.
-    /// - **Drop:** if the caller drops the future of a call, don't write that call, unless the
-    ///   Store already sent the request for it. Core drops the calls of a run newest first, so the
-    ///   Store doesn't write a later call without the earlier ones.
+    /// - Refusal: Return the refusal for one call, and continue with the calls after it.
+    /// - Outage: Keep the waiting calls and retry them. Their futures stay pending until the Store
+    ///   writes or refuses them. If the Store returned `StoreUnavailable` instead, a later call
+    ///   could reach the Stream before an earlier one, so `StreamRuntime::append_records` turns
+    ///   that error into `StoreCorrupt`.
+    /// - Drop: If the caller drops the future of a call, don't write that call, unless the Store
+    ///   already sent the request for it. Core drops the calls of a run newest first, so the Store
+    ///   doesn't write a later call without the earlier ones.
     ///
     /// A Store that doesn't batch can queue each call for its Stream when the caller makes the
     /// call, and keep the call in that queue while it retries.

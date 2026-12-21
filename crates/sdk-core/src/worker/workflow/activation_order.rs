@@ -31,13 +31,13 @@
 pub(super) struct ActivationOrder {
     /// Index of the next activation in the current Workflow Task.
     index: u64,
-    /// Set if History has a Stream marker in the current Workflow Task, even one without results.
-    /// Replay then puts each Local Activity result at its recorded position.
+    /// Set if History has a Stream marker in the current Workflow Task, including a marker with
+    /// `seq` 0. Replay then puts each Local Activity result at its recorded position.
     has_stream_marker: bool,
 }
 
 impl ActivationOrder {
-    /// Restarts the count for a batch of events.
+    /// Restarts the count for the next Workflow Task.
     pub(super) fn start_task(&mut self) {
         self.index = 0;
         self.has_stream_marker = false;

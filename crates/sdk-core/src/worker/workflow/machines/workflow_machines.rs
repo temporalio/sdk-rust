@@ -134,8 +134,9 @@ pub(crate) struct WorkflowMachines {
     /// Legacy queries cannot produce commands, so catching up on their history must not cause any
     /// side effects, like dispatching LA requests.
     preparing_legacy_query: bool,
-    /// The started event id of a Workflow Task that this run missed while it had Stream work in
-    /// flight. A legacy query can't fail a Workflow Task, so the next Workflow Task fails.
+    /// The started event id of a Workflow Task in History that this cached run didn't complete,
+    /// found while the run had Stream work in flight. A legacy query can't fail a Workflow Task, so
+    /// Core keeps the id and fails the next Workflow Task.
     missed_task_with_stream_work: Option<i64>,
     /// Rejection-only tasks can be discarded, so they must not release LAs waiting on replay.
     update_only_task: bool,
@@ -535,8 +536,9 @@ impl WorkflowMachines {
         self.local_activity_data.outstanding_la_count()
     }
 
-    /// Returns the number of outstanding Local Activities and pending Stream flushes, which keep
-    /// the Workflow Task open.
+    /// Returns the number of outstanding Local Activities and pending Stream flushes, plus one
+    /// while the run holds appends for `max_pending_append_bytes`. Each of them keeps the Workflow
+    /// Task open.
     pub(crate) fn outstanding_local_work(&self) -> usize {
         self.outstanding_local_activity_count() + self.streams.outstanding()
     }
@@ -788,10 +790,10 @@ impl WorkflowMachines {
             .gather_for_wft_complete()
     }
 
-    /// Returns whether this run has Workflow Task chunking off. It reads the mode that replay uses
-    /// to split History into Workflow Tasks, so the refusal of a Stream command matches that
-    /// replay. In the first Workflow Task of a new run, it turns chunking off when this SDK and the
-    /// server allow it.
+    /// Returns true if this run has Workflow Task chunking off. It reads the mode that replay uses
+    /// to split History into Workflow Tasks, so a replay rejects the same Stream commands as the
+    /// first run. In the first Workflow Task of a new run, it turns chunking off if this SDK and
+    /// the server allow it.
     fn chunking_off(&self) -> bool {
         let first_task = cfg!(feature = "disable_workflow_task_chunking")
             && !self.replaying
@@ -1166,8 +1168,8 @@ impl WorkflowMachines {
                 }
             }
         }
-        // A cached run that missed a Workflow Task would replay it with its own flushes and their
-        // results. Fail the Workflow Task, so that the run replays from History.
+        // A cached run that didn't complete a Workflow Task in History would replay it with its own
+        // flush results. Fail the Workflow Task, and the run replays from History.
         let last_completed = self.last_history_from_server.previous_wft_started_id;
         if last_completed > last_handled_wft_started_id
             && (self.streams.pending_appends() > 0 || self.streams.waiting_results() > 0)
@@ -1182,7 +1184,8 @@ impl WorkflowMachines {
                  complete, and the run has Stream work in flight"
             ));
         }
-        // The events of a new Workflow Task follow the markers of each earlier completion.
+        // The events just applied include the markers of every earlier completion, and those
+        // markers count each append that Workflow code issued so far.
         if num_events_to_process > 0 {
             self.streams.appends_are_counted()?;
         }
@@ -1335,8 +1338,9 @@ impl WorkflowMachines {
 
         if let Some(data) = peeked_marker(event) {
             let data = data?;
-            // Replay sends no marker with `seq` 0. A live run that receives its own completion sent
-            // one, and it is at the front of the queue.
+            // Replay creates no command for a marker with `seq` 0. A live run that receives the
+            // events of its own completion may have created one, and then it's at the front of the
+            // queue.
             let sent = matches!(
                 self.commands.front().map(|c| self.machine(c.machine)),
                 Some(Machines::StreamMarkerMachine(_))
@@ -1723,8 +1727,8 @@ impl WorkflowMachines {
                 variant,
                 WFCommandVariant::AppendToStream(_) | WFCommandVariant::FlushStream(_)
             );
-            // Replay gives Stream results the activations of the first run only when it applies
-            // each Workflow Task on its own.
+            // Replay delivers Stream results in the activations of the first run only when it
+            // applies each Workflow Task separately, which needs chunking off.
             if stream_command && !self.chunking_off() {
                 return Err(WFMachinesError::Stream(
                     "Streams need a Workflow run with Workflow Task chunking off, and this run has \
@@ -2204,7 +2208,8 @@ pub(crate) struct WFTResponsePreview<'a> {
     pub(crate) activation_needed: bool,
     pub(crate) have_seen_terminal_event: bool,
     pub(crate) have_pending_la_resolutions: bool,
-    /// If this Workflow Task completes, force a new one, because the run's Stream work continues.
+    /// Set if the completion must force a new Workflow Task, because the run's Stream work
+    /// continues.
     pub(crate) needs_replacement_task: bool,
 }
 
@@ -2222,7 +2227,8 @@ impl WFTResponsePreview<'_> {
             || self.needs_replacement_task
     }
 
-    /// Tests the buffered output, before committing any completion marker.
+    /// True if the response would have no commands or Stream markers, and all its messages reject
+    /// updates.
     pub(crate) fn only_rejects_updates(&self) -> bool {
         !self.me.has_reportable_commands()
             && !self.me.streams.needs_completion_markers()

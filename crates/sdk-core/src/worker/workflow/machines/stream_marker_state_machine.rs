@@ -1,9 +1,9 @@
 //! The state machine of one `core_stream_flush` marker command.
 //!
-//! This machine owns the marker command and checks that the marker in History has its `seq`.
-//! Replay sends the same marker commands for the `FlushStream` results as the first run, built
-//! from the results that lookahead found. It sends no marker with `seq` 0, so `WorkflowMachines`
-//! applies such an event with no command.
+//! The machine checks that the marker event in History has the `seq` of its command. In replay,
+//! Core creates the same marker commands for the `FlushStream` results as in the first run, from
+//! the results that lookahead found. Replay creates no command for a marker with `seq` 0, so
+//! `WorkflowMachines` handles that event without a machine.
 
 use super::{
     EventInfo, HistEventData, NewMachineWithCommand, StateMachine, TransitionResult,
@@ -69,7 +69,8 @@ impl CommandIssued {
         if recorded == *sent {
             return TransitionResult::default();
         }
-        // Changed Workflow code issued a `FlushStream` in another activation than History has.
+        // The Workflow code changed and issued a `FlushStream` in a different activation than
+        // History has.
         TransitionResult::Err(WFMachinesError::Nondeterminism(format!(
             "History has the marker of Stream flush {recorded}, and this run sent the marker of \
              Stream flush {sent}"
