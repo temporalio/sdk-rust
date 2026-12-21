@@ -1180,7 +1180,7 @@ async fn local_activity_and_flush_results_keep_their_order(#[case] results: Loca
                 vec!["flush 1"],
                 vec!["flush 3", "local 2", "flush 2", "local 1"],
             ],
-            vec![(1, 1, 0), (2, 2, 2), (3, 2, 0)],
+            vec![(1, 1, 0), (3, 2, 0), (2, 2, 2)],
             vec![(2, Some(2), Some(1)), (1, Some(2), Some(3))],
         ),
         LocalResults::CancelRunning | LocalResults::CancelQueued => (
@@ -1190,8 +1190,8 @@ async fn local_activity_and_flush_results_keep_their_order(#[case] results: Loca
         ),
     };
     assert_eq!(live, activations);
-    // Each flush marker records its activation and position. The markers of one activation come
-    // in `seq` order.
+    // Each flush marker records its activation and position. Flush markers come in the order that
+    // their results arrive.
     let place =
         |data: &StreamFlushMarkerData| (data.seq, data.activation_index, data.activation_sub_index);
     let recorded: Vec<_> = flush_markers(&history).iter().map(place).collect();

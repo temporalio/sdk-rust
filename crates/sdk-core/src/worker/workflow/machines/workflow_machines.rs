@@ -39,12 +39,16 @@ use crate::{
                 child_workflow_state_machine::ChildWorkflowMachine,
                 modify_workflow_properties_state_machine::modify_workflow_properties,
                 nexus_operation_state_machine::NexusOperationMachine,
+                stream_flush_state_machine::{KnownFlush, new_stream_flush},
                 stream_marker_state_machine::stream_marker,
                 update_state_machine::{REJECTION_TYPE_URL, UpdateMachine},
                 upsert_search_attributes_state_machine::upsert_search_attrs_internal,
             },
             nondeterminism,
-            streams::{WorkflowStreamState, WorkflowTask, flush_job, peeked_marker},
+            streams::{
+                StreamEffect, StreamKey, WorkflowStreamState, WorkflowTask, key as stream_key,
+                peeked_marker,
+            },
         },
     },
 };
@@ -53,7 +57,7 @@ use siphasher::sip::SipHasher13;
 use slotmap::{SlotMap, SparseSecondaryMap};
 use std::{
     cell::RefCell,
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     convert::TryInto,
     fmt,
     hash::{Hash, Hasher},
@@ -66,7 +70,7 @@ use temporalio_common::{
         VERSION_SEARCH_ATTR_KEY,
         coresdk::{
             common::{LocalActivityOrigin, NamespacedWorkflowExecution, VersioningIntent},
-            external_data::StreamFlushMarkerData,
+            external_data::{StreamFailure, StreamFlushMarkerData},
             workflow_activation::{
                 self, NotifyHasPatch, UpdateRandomSeed, WorkflowActivation, workflow_activation_job,
             },
@@ -205,6 +209,8 @@ pub(crate) struct WorkflowMachines {
     /// Per-run Stream state, kept with the machines so live and replayed flush results share
     /// activation ordering.
     streams: WorkflowStreamState,
+    /// Maps the `seq` of each `FlushStream` that waits for its result to its machine.
+    stream_flushes: BTreeMap<u32, MachineKey>,
     /// Lets replay deliver each marker's result in the activation it was originally delivered in.
     activation_order: ActivationOrder,
 
@@ -296,6 +302,10 @@ pub(super) enum MachineResponse {
     /// Set the workflow time to the provided time
     #[display("UpdateWFTime({_0:?})")]
     UpdateWFTime(Option<SystemTime>),
+
+    /// Changes the Stream state of the run
+    #[display("Stream({_0:?})")]
+    Stream(StreamEffect),
 }
 
 impl<T> From<T> for MachineResponse
@@ -385,6 +395,7 @@ impl WorkflowMachines {
             encountered_patch_markers: Default::default(),
             local_activity_data: LocalActivityData::default(),
             streams,
+            stream_flushes: BTreeMap::new(),
             activation_order: Default::default(),
             have_seen_terminal_event: false,
             worker_config: basics.worker_config,
@@ -480,8 +491,13 @@ impl WorkflowMachines {
                 self.local_activity_data.done_executing(seq);
             }
             LocalResolution::Stream(resolution) => {
-                let local_results = self.queued_local_results();
-                self.streams.resolved(resolution, local_results)?;
+                let waiting = self.waiting_flush_streams();
+                let resolved = self
+                    .streams
+                    .resolved(resolution, |stream| waiting.contains(stream));
+                if let Some((stream, outage)) = resolved {
+                    self.resolve_stream_flushes(Some(&stream), outage.as_ref())?;
+                }
             }
         }
         Ok(result_important)
@@ -491,18 +507,11 @@ impl WorkflowMachines {
     /// results of the next activation. Results keep their arrival order, so the position is the
     /// number already waiting for that activation.
     fn next_result_position(&self) -> u32 {
-        let waiting = u32::try_from(self.streams.waiting_results()).unwrap_or(u32::MAX);
-        self.queued_local_results().saturating_add(waiting)
-    }
-
-    /// Returns the number of Local Activity results queued for the next activation. No flush result
-    /// waits in this queue, because `get_wf_activation` queues and takes it in one call.
-    fn queued_local_results(&self) -> u32 {
         let queued = self
             .drive_me
             .peek_pending_jobs()
             .iter()
-            .filter(|job| job.is_local_activity_result())
+            .filter(|job| job.is_local_result())
             .count();
         u32::try_from(queued).unwrap_or(u32::MAX)
     }
@@ -540,7 +549,11 @@ impl WorkflowMachines {
     /// while the run holds appends for `max_pending_append_bytes`. Each of them keeps the Workflow
     /// Task open.
     pub(crate) fn outstanding_local_work(&self) -> usize {
-        self.outstanding_local_activity_count() + self.streams.outstanding()
+        let flushes = self.stream_flushes.values();
+        let pending = flushes.filter(|mk| {
+            matches!(self.machine(**mk), Machines::StreamFlushMachine(m) if m.waits_for_appends())
+        });
+        self.outstanding_local_activity_count() + pending.count() + self.streams.outstanding()
     }
 
     pub(crate) fn streams(&self) -> &WorkflowStreamState {
@@ -647,7 +660,9 @@ impl WorkflowMachines {
             activation_needed: self.activation_needed(),
             have_seen_terminal_event: self.have_seen_terminal_event,
             have_pending_la_resolutions: self.has_pending_la_resolutions(),
-            needs_replacement_task: self.streams.needs_next_task(),
+            needs_replacement_task: !self.stream_flushes.is_empty()
+                || self.queued_flush_results() > 0
+                || self.streams.needs_next_task(),
             me: self,
         }
     }
@@ -672,27 +687,12 @@ impl WorkflowMachines {
     }
 
     /// Returns the next activation that needs to be performed by the lang sdk. Things like unblock
-    /// timer, etc. This does *not* advance any machine in `all_machines`. It queues the Stream
-    /// flush results due in this activation here, because each result's marker records the index of
-    /// the activation that delivers it. Then it drains the outgoing queue of activation jobs.
+    /// timer, etc. This does *not* cause any advancement of the state machines, it merely drains
+    /// from the outgoing queue of activation jobs.
     ///
     /// The job list may be empty, in which case it is expected the caller handles what to do in a
     /// "no work" situation. Possibly, it may know about some work the machines don't, like queries.
     pub(crate) fn get_wf_activation(&mut self) -> WorkflowActivation {
-        let results = self
-            .streams
-            .take_results(self.activation_order.current_index());
-        for data in results {
-            let job = OutgoingJob::at(Some(data.activation_sub_index), flush_job(&data));
-            self.drive_me.send_job(job);
-            // Like a Local Activity marker, a flush marker command goes before the commands of
-            // this activation, because a command that ends the Workflow must be the last one.
-            self.add_cmd_to_wf_task(
-                stream_marker(data),
-                Default::default(),
-                CommandIdKind::CoreInternal,
-            );
-        }
         let jobs = if self.activation_needed() {
             self.drive_me.drain_jobs()
         } else {
@@ -760,7 +760,7 @@ impl WorkflowMachines {
                     job.variant,
                     workflow_activation_job::Variant::NotifyHasPatch(_)
                 )
-        }) || self.streams.has_jobs(self.activation_order.current_index())
+        })
     }
 
     fn has_non_update_jobs(jobs: &[OutgoingJob]) -> bool {
@@ -851,8 +851,8 @@ impl WorkflowMachines {
                 // Start the held Stream commands first, so a later command of the same Stream in
                 // this completion can't reach the Store before them.
                 if self.can_execute_local_work() {
-                    let local_results = self.queued_local_results();
-                    self.streams.start_unrecorded_operations(local_results)?;
+                    self.streams.start_unrecorded_operations()?;
+                    self.stream_flushes_go_live()?;
                 }
             } else if results.iter().any(|cmd| {
                 !matches!(
@@ -868,7 +868,11 @@ impl WorkflowMachines {
         }
         self.handle_driven_results(results)?;
         self.apply_local_activity_peeked_resolutions(false)?;
+        self.apply_peeked_stream_flushes()?;
         self.release_held_local_activity_resolutions_if_idle()?;
+        // A flush whose appends all have results resolves after the other commands of the
+        // completion, as if its result arrived from the Store.
+        self.resolve_stream_flushes(None, None)?;
         self.prepare_commands()?;
         if self.workflow_is_finished()
             && let Some(rt) = self.total_runtime()
@@ -1090,6 +1094,7 @@ impl WorkflowMachines {
             StreamMarker(StreamFlushMarkerData),
         }
         let mut delayed_actions = vec![];
+        let flush_results = self.queued_flush_results();
         // Scan through to the next WFT, searching for any patch / la markers, so that we can
         // pre-resolve them. This lookahead is necessary because we need these things to be already
         // resolved in the same activations they would have been resolved in during initial
@@ -1164,15 +1169,28 @@ impl WorkflowMachines {
                     self.handle_protocol_message(pm)?;
                 }
                 DelayedAction::StreamMarker(data) => {
-                    self.streams.peeked(data)?;
+                    let flush = self.get_machine_key(CommandID::StreamFlush(data.seq));
+                    if let Ok(mk) = flush
+                        && let Machines::StreamFlushMachine(machine) = self.machine(mk)
+                        && !machine.will_accept_resolve_marker()
+                    {
+                        // Only a cached run can reach this, after another attempt or Worker
+                        // completed the Workflow Task. Fail it, and the run replays from History.
+                        return Err(fatal!(
+                            "History has a result of Stream flush {}, which isn't waiting for one",
+                            data.seq
+                        ));
+                    }
+                    self.streams.peeked(data);
                 }
             }
         }
+        self.apply_peeked_stream_flushes()?;
         // A cached run that didn't complete a Workflow Task in History would replay it with its own
         // flush results. Fail the Workflow Task, and the run replays from History.
         let last_completed = self.last_history_from_server.previous_wft_started_id;
         if last_completed > last_handled_wft_started_id
-            && (self.streams.pending_appends() > 0 || self.streams.waiting_results() > 0)
+            && (self.streams.pending_appends() > 0 || flush_results > 0)
         {
             self.missed_task_with_stream_work = Some(last_completed);
         }
@@ -1198,8 +1216,7 @@ impl WorkflowMachines {
         // Wait for marker lookahead before starting LAs and Stream commands that History doesn't
         // have. A live task whose started event a legacy query already consumed waits too.
         if self.can_execute_local_work() {
-            let local_results = self.queued_local_results();
-            self.streams.start_unrecorded_operations(local_results)?;
+            self.streams.start_unrecorded_operations()?;
             let mut resps = vec![];
             for (k, mach) in self.all_machines.iter_mut() {
                 if let Machines::LocalActivityMachine(lam) = mach {
@@ -1209,6 +1226,8 @@ impl WorkflowMachines {
             for (mkey, resp_set) in resps {
                 self.process_machine_responses(mkey, resp_set)?;
             }
+            self.stream_flushes_go_live()?;
+            self.resolve_stream_flushes(None, None)?;
         }
 
         // Only record replay latency if we actually did replay work. This avoids recording
@@ -1338,18 +1357,30 @@ impl WorkflowMachines {
 
         if let Some(data) = peeked_marker(event) {
             let data = data?;
-            // Replay creates no command for a marker with `seq` 0. A live run that receives the
-            // events of its own completion may have created one, and then it's at the front of the
-            // queue.
-            let sent = matches!(
-                self.commands.front().map(|c| self.machine(c.machine)),
-                Some(Machines::StreamMarkerMachine(_))
-            );
-            if data.seq != 0 || !sent {
-                self.streams.history_marker(&data)?;
-            }
-            if data.seq == 0 && !sent {
-                return Ok(EventHandlingOutcome::Normal);
+            if data.seq != 0 {
+                let mkey = self.get_machine_key(CommandID::StreamFlush(data.seq))?;
+                let Machines::StreamFlushMachine(flush) = self.machine(mkey) else {
+                    return Err(fatal!(
+                        "Encountered a Stream flush marker but the associated machine was of the \
+                         wrong type! {event:?}"
+                    ));
+                };
+                if flush.marker_should_get_special_handling()? {
+                    self.submachine_handle_event(mkey, event_dat)?;
+                    return Ok(EventHandlingOutcome::Normal);
+                }
+            } else {
+                // Replay creates no command for a marker with `seq` 0. A live run that receives
+                // the events of its own completion may have created one, and then it's at the
+                // front of the queue.
+                let sent = matches!(
+                    self.commands.front().map(|c| self.machine(c.machine)),
+                    Some(Machines::StreamMarkerMachine(_))
+                );
+                if !sent {
+                    self.streams.history_marker(&data)?;
+                    return Ok(EventHandlingOutcome::Normal);
+                }
             }
         }
 
@@ -1687,6 +1718,9 @@ impl WorkflowMachines {
                         self.set_current_time(t);
                     }
                 }
+                MachineResponse::Stream(effect) => {
+                    self.streams.apply(effect)?;
+                }
             }
         }
         Ok(())
@@ -2005,9 +2039,20 @@ impl WorkflowMachines {
                     self.streams.append(attrs, !self.can_execute_local_work())?;
                 }
                 WFCommandVariant::FlushStream(attrs) => {
-                    let local_results = self.queued_local_results();
-                    self.streams
-                        .flush(attrs, !self.can_execute_local_work(), local_results)?;
+                    let seq = attrs.seq;
+                    let Some((stream, appended_through)) = self.streams.checked_flush(attrs)?
+                    else {
+                        continue;
+                    };
+                    // Lookahead found its result, or replay holds it until History has it.
+                    let replaying =
+                        !self.can_execute_local_work() || self.streams.has_peeked_flush(seq);
+                    let (machine, responses) =
+                        new_stream_flush(seq, stream, appended_through, replaying);
+                    let mkey = self.all_machines.insert(machine.into());
+                    self.id_to_machine.insert(CommandID::StreamFlush(seq), mkey);
+                    self.stream_flushes.insert(seq, mkey);
+                    self.process_machine_responses(mkey, responses)?;
                 }
             }
         }
@@ -2049,7 +2094,20 @@ impl WorkflowMachines {
         // Wipe out any pending / executing local activity data since we're about to terminate
         // and there's nothing to be done with them.
         self.local_activity_data.indicate_terminating();
-        self.streams.end_workflow();
+        let waiting = self
+            .stream_flushes
+            .values()
+            .filter_map(|mk| match self.machine(*mk) {
+                Machines::StreamFlushMachine(flush) if flush.waits_for_appends() => Some((
+                    flush.seq(),
+                    flush.stream().clone(),
+                    flush.appended_through(),
+                )),
+                _ => None,
+            });
+        let waiting = waiting.collect();
+        self.streams.end_workflow(waiting);
+        self.stream_flushes.clear();
     }
 
     /// Adds the markers with `seq` 0 of a completion before the command that ends the Workflow,
@@ -2172,6 +2230,7 @@ impl WorkflowMachines {
                         let stream = self.streams.next_ready_activation();
                         self.activation_order
                             .advance_to_next_result(Some(local), stream);
+                        self.apply_peeked_stream_flushes()?;
                     }
                     self.apply_local_activity_peeked_resolutions(false)?;
                 }
@@ -2179,6 +2238,7 @@ impl WorkflowMachines {
                 if !self.activation_needed() {
                     self.activation_order
                         .advance_to_next_result(None, self.streams.next_ready_activation());
+                    self.apply_peeked_stream_flushes()?;
                 }
             } else {
                 self.apply_local_activity_peeked_resolutions(true)?;
@@ -2220,6 +2280,113 @@ impl WorkflowMachines {
             }
         }
         Ok(())
+    }
+
+    /// Resolves each issued `FlushStream` whose result lookahead found in History, once replay
+    /// reaches the activation that delivered that result in the first run.
+    fn apply_peeked_stream_flushes(&mut self) -> Result<()> {
+        let activation = self.activation_order.current_index();
+        for data in self.streams.take_due_flushes(activation) {
+            let seq = data.seq;
+            let mkey = self.get_machine_key(CommandID::StreamFlush(seq))?;
+            let Machines::StreamFlushMachine(flush) = self.machine(mkey) else {
+                return Err(fatal!(
+                    "Peeked Stream flush marker but the associated machine was of the wrong type"
+                ));
+            };
+            let (count, seq_hash) = self
+                .streams
+                .counted(&stream_key(flush.stream()), flush.appended_through());
+            let Machines::StreamFlushMachine(flush) = self.machine_mut(mkey) else {
+                unreachable!("The machine is a Stream flush machine");
+            };
+            let responses = flush.resolve_with_known(KnownFlush {
+                data,
+                count,
+                seq_hash,
+            })?;
+            self.stream_flushes.remove(&seq);
+            self.process_machine_responses(mkey, responses)?;
+        }
+        Ok(())
+    }
+
+    /// Resolves the waiting `FlushStream` commands of `stream`, or of every Stream, in `seq`
+    /// order. A flush resolves once each append before it has a result, or when `outage` fails it.
+    fn resolve_stream_flushes(
+        &mut self,
+        stream: Option<&StreamKey>,
+        outage: Option<&StreamFailure>,
+    ) -> Result<()> {
+        // A later `FlushStream` of a Stream waits for the same appends as an earlier one.
+        let mut blocked = BTreeSet::new();
+        for (seq, mkey) in self.stream_flushes.clone() {
+            let Machines::StreamFlushMachine(flush) = self.machine(mkey) else {
+                continue;
+            };
+            let key = stream_key(flush.stream());
+            if !flush.waits_for_appends()
+                || stream.is_some_and(|stream| *stream != key)
+                || blocked.contains(&key)
+            {
+                continue;
+            }
+            let slot = self.next_local_result_slot();
+            let appends = self
+                .streams
+                .appends(&key, flush.appended_through(), outage, slot);
+            let Machines::StreamFlushMachine(flush) = self.machine_mut(mkey) else {
+                unreachable!("The machine is a Stream flush machine");
+            };
+            let responses = flush.appends_changed(appends)?;
+            if flush.waits_for_appends() {
+                blocked.insert(key);
+            } else {
+                self.stream_flushes.remove(&seq);
+            }
+            self.process_machine_responses(mkey, responses)?;
+        }
+        Ok(())
+    }
+
+    /// Starts the `FlushStream` commands that replay held, once the run reaches a Workflow Task
+    /// that isn't replayed.
+    fn stream_flushes_go_live(&mut self) -> Result<()> {
+        for mkey in self.stream_flushes.values().copied().collect::<Vec<_>>() {
+            if let Machines::StreamFlushMachine(flush) = self.machine_mut(mkey) {
+                let responses = flush.encountered_non_replay_wft()?;
+                self.process_machine_responses(mkey, responses)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the Streams that have a `FlushStream` waiting for its result.
+    fn waiting_flush_streams(&self) -> BTreeSet<StreamKey> {
+        let flushes = self.stream_flushes.values();
+        let flushes = flushes.filter_map(|mkey| match self.machine(*mkey) {
+            Machines::StreamFlushMachine(flush) => Some(stream_key(flush.stream())),
+            _ => None,
+        });
+        flushes.collect()
+    }
+
+    /// Returns the number of Stream flush results queued for the next activation.
+    fn queued_flush_results(&self) -> usize {
+        let jobs = self.drive_me.peek_pending_jobs().iter();
+        jobs.filter(|job| {
+            matches!(
+                job.variant,
+                workflow_activation_job::Variant::ResolveStreamFlush(_)
+            )
+        })
+        .count()
+    }
+
+    /// Stops the run's Stream work. Each pending `FlushStream` stays unresolved.
+    pub(crate) fn abandon_stream_work(&mut self) {
+        self.streams.abandon();
+        self.stream_flushes.clear();
     }
 }
 
