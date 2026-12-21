@@ -1471,12 +1471,8 @@ async fn a_slow_store_holds_up_only_its_own_appends() {
     assert_eq!(count_of(&history, EventType::WorkflowTaskFailed), 0);
 }
 
-// With a `max_pending_append_bytes` of 1, Core holds the new appends of an activation if a Store
-// they go to has a pending append. Append 1 to Store `mem` goes past the limit alone, the Store
-// holds it, and append 2 to Store `other` still goes out. Core holds append 3, which lang hands
-// over early, and append 4, so Workflow Task 3 fails at its heartbeat. The retry sends append 1
-// again with its first request id, and appends 3 and 4 once the Store writes it, so the Store
-// writes each Record once.
+// Appends over `max_pending_append_bytes` wait for the held append 1, so Workflow Task 3 fails at
+// its heartbeat. The retry sends append 1 again with its request id and writes each Record once.
 #[tokio::test]
 async fn appends_over_the_limit_fail_the_workflow_task_and_the_retry_writes_them_once() {
     let store = Arc::new(MemoryStore::default());
@@ -1597,10 +1593,8 @@ async fn appends_over_the_limit_fail_the_workflow_task_and_the_retry_writes_them
     assert!(of_s.appended_through >= 1, "{retry:?}");
 }
 
-// Core sends the command that ends the Workflow immediately, while the Store holds append 1, Core
-// holds appends 3 and 4 for `max_pending_append_bytes`, and flush 2 waits. Core drops the appends,
-// so the Store has no Record of them after the release. Flush 2 has no job or marker, and the
-// markers with `seq` 0 record that appends 1, 3 and 4 have no result.
+// Core ends the Workflow without waiting for appends that the Store or `max_pending_append_bytes`
+// holds. It drops them, and the markers with `seq` 0 record that appends 1, 3 and 4 have no result.
 #[tokio::test]
 async fn the_workflow_ends_immediately_without_its_pending_appends() {
     let (store, runtimes) = store(&["a", "before", "after"]).await;
