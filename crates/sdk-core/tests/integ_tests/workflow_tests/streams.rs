@@ -2343,6 +2343,159 @@ async fn appends_over_the_limit_fail_the_workflow_task_and_the_retry_writes_them
     assert!(of_s.appended_through >= 1, "{retry:?}");
 }
 
+// In a Workflow Task with only an Update, lang hands an append over and rejects the Update. A
+// rejected Update can't issue commands, so the Workflow Task fails, and nothing reaches the Store.
+#[rstest::rstest]
+#[case::early(true)]
+#[case::in_the_completion(false)]
+#[tokio::test]
+async fn an_append_with_a_rejected_update_fails_the_workflow_task(#[case] early: bool) {
+    let (store, runtimes) = store(&["s"]).await;
+    let mut starter = CoreWfStarter::new("append_with_rejected_update");
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    let core = starter.get_core_worker().await;
+    let client = starter.get_core_client().await;
+    let run_id = starter.start_wf().await;
+    let handle = client.get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
+    let run = async {
+        let init = core.poll_workflow_activation().await.unwrap();
+        let completion = WorkflowActivationCompletion::empty(init.run_id);
+        core.complete_workflow_activation(completion).await.unwrap();
+        // The Update comes after Workflow Task 1, so it has a Workflow Task of its own.
+        let update = async {
+            let update = UntypedUpdate::<UntypedWorkflow>::new("u");
+            let options = WorkflowExecuteUpdateOptions::default();
+            let _ = handle
+                .execute_update(update, RawValue::empty(), options)
+                .await;
+            std::future::pending::<()>().await
+        };
+        let drive = async {
+            loop {
+                let activation = core.poll_workflow_activation().await.unwrap();
+                let mut commands = vec![];
+                if let Some(Job::DoUpdate(update)) = &activation.jobs[0].variant {
+                    let rejected = UpdateResponse {
+                        protocol_instance_id: update.protocol_instance_id.clone(),
+                        response: Some(update_response::Response::Rejected(Failure::default())),
+                    };
+                    commands.push(rejected.into());
+                    if early {
+                        core.submit_stream_commands(&run_id, vec![append(1, "s", STORE).into()]);
+                    } else {
+                        commands.insert(0, append(1, "s", STORE));
+                    }
+                }
+                let evicted = matches!(activation.jobs[0].variant, Some(Job::RemoveFromCache(_)));
+                let completion = WorkflowActivationCompletion::from_cmds(run_id.clone(), commands);
+                core.complete_workflow_activation(completion).await.unwrap();
+                if evicted {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            () = drive => {}
+            () = update => unreachable!(),
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .unwrap();
+
+    assert_eq!(store.requests(), []);
+    let history = starter.get_history().await;
+    let failed = history
+        .events
+        .iter()
+        .find_map(|event| match &event.attributes {
+            Some(Attributes::WorkflowTaskFailedEventAttributes(failed)) => Some(failed.cause()),
+            _ => None,
+        });
+    let cause = WorkflowTaskFailedCause::NonDeterministicError;
+    assert_eq!(failed, Some(cause), "{history:?}");
+}
+
+// A new run holds append 1, which has no result in History, until Workflow code accepts an Update.
+// It rejects the Update, so the completion asks for a new Workflow Task, which sends append 1.
+#[tokio::test]
+async fn an_append_held_for_a_rejected_update_goes_out_in_a_new_workflow_task() {
+    let (store, runtimes) = store(&["s"]).await;
+    store.hold_stream("s");
+    let mut starter = CoreWfStarter::new("append_held_for_rejected_update");
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    let core = starter.get_core_worker().await;
+    let client = starter.get_core_client().await;
+    let run_id = starter.start_wf().await;
+    let handle = client.get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
+    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
+        match activation.jobs[0].variant.as_ref() {
+            Some(Job::InitializeWorkflow(_)) => vec![append(1, "s", STORE)],
+            Some(Job::DoUpdate(update)) => vec![
+                UpdateResponse {
+                    protocol_instance_id: update.protocol_instance_id.clone(),
+                    response: Some(update_response::Response::Rejected(Failure::default())),
+                }
+                .into(),
+            ],
+            Some(Job::SignalWorkflow(_)) => vec![complete()],
+            _ => vec![],
+        }
+    };
+    let next = async || {
+        let activation = core.poll_workflow_activation().await.unwrap();
+        let completion =
+            WorkflowActivationCompletion::from_cmds(run_id.clone(), workflow(&activation));
+        core.complete_workflow_activation(completion).await.unwrap();
+        activation
+    };
+    let rejected_then_signal = async {
+        let update = UntypedUpdate::<UntypedWorkflow>::new("u");
+        let options = WorkflowExecuteUpdateOptions::default();
+        let rejected = handle.execute_update(update, RawValue::empty(), options);
+        assert!(rejected.await.is_err());
+        store
+            .wait_until(|store| !store.records("s").is_empty())
+            .await;
+        let options = WorkflowSignalOptions::default();
+        handle
+            .signal(UntypedSignal::new("done"), RawValue::empty(), options)
+            .await
+            .unwrap();
+    };
+    let run = async {
+        next().await;
+        core.request_workflow_eviction(&run_id);
+        let evicted = next().await;
+        assert!(matches!(
+            evicted.jobs[0].variant,
+            Some(Job::RemoveFromCache(_))
+        ));
+        // The run stopped its call, so append 1 has no result in History.
+        store.wait_until(|store| store.pending_calls() == 0).await;
+        store.release_stream("s");
+        let drive = async {
+            loop {
+                let activation = next().await;
+                if matches!(activation.jobs[0].variant, Some(Job::SignalWorkflow(_))) {
+                    break;
+                }
+            }
+        };
+        tokio::join!(drive, rejected_then_signal);
+    };
+    tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .unwrap();
+
+    assert_eq!(bodies(&store, "s"), [1]);
+    let requests = store.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(requests[0], requests[1]);
+    let history = starter.get_history().await;
+    assert_eq!(count_of(&history, EventType::WorkflowExecutionCompleted), 1);
+}
+
 // The next run sends append 1 again once Workflow code accepts an Update, and that append counts as
 // pending. Core holds append 2 of the Update handler, so the Workflow Task fails at its heartbeat.
 #[tokio::test]
