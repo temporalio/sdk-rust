@@ -369,7 +369,6 @@ impl WFMachinesAdapter for StreamFlushMachine {
         _event_info: Option<EventInfo>,
     ) -> Result<Vec<MachineResponse>, WFMachinesError> {
         let shared = &self.shared_state;
-        let stream = (shared.stream.store.clone(), shared.stream.id.clone());
         let (data, marker) = match my_command {
             StreamFlushCommand::Wait { replayed } => {
                 return Ok(vec![MachineResponse::Stream(StreamEffect::FlushWaits {
@@ -393,7 +392,7 @@ impl WFMachinesAdapter for StreamFlushMachine {
         let mut responses = vec![MachineResponse::PushWFJob(job)];
         responses.extend(marker.map(MachineResponse::IssueNewCommand));
         responses.push(MachineResponse::Stream(StreamEffect::FlushResolved {
-            stream,
+            stream: (shared.stream.store.clone(), shared.stream.id.clone()),
             through: data.appended_through,
             flushed,
         }));
