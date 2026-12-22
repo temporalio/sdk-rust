@@ -519,7 +519,7 @@ impl WorkflowMachines {
         u32::try_from(queued).unwrap_or(u32::MAX)
     }
 
-    /// Returns the activation index and position of a Local Activity resolution.
+    /// Returns the activation index and position of a live result.
     fn next_local_result_slot(&self) -> LocalResultSlot {
         LocalResultSlot {
             activation_index: self.activation_order.current_index(),

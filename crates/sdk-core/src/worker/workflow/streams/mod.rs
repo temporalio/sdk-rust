@@ -4,10 +4,10 @@
 //! [`RunStreams`] sends the calls to the run's tokio task. The task calls the Store for each append
 //! immediately, and sends each result back to the run as a local input. A `FlushStream` doesn't
 //! call the Store. Its state machine, `StreamFlushMachine`, resolves once every earlier append to
-//! its Stream has a result, like a Local Activity.
-//! Lang can also send Stream commands before it completes the activation, with
-//! `Worker::submit_stream_commands`. The `manager` module runs the tasks, `marker` encodes the
-//! History markers, and `runtimes` holds the Worker's Stream runtimes and settings.
+//! its Stream has a result, like a Local Activity. Lang can also send Stream commands before it
+//! completes the activation, with `Worker::submit_stream_commands`. The `manager` module runs the
+//! tasks, `marker` encodes the History markers, and `runtimes` holds the Worker's Stream runtimes
+//! and settings.
 //!
 //! # Workflow Task
 //!
