@@ -185,12 +185,14 @@ async fn respond(worker: &Worker, run_id: &str, commands: Vec<Command>) {
         .unwrap();
 }
 
-/// Completes the next activation of `worker` with the commands of `workflow`, and returns it.
+/// Completes the next activation of `worker` with the commands of `workflow`, and returns it. A
+/// failed test shows the printed activations, which tell how far a stuck run got.
 async fn step(
     worker: &Worker,
     workflow: impl FnOnce(&WorkflowActivation) -> Vec<Command>,
 ) -> WorkflowActivation {
     let activation = worker.poll_workflow_activation().await.unwrap();
+    println!("{activation}");
     respond(worker, &activation.run_id, workflow(&activation)).await;
     activation
 }
@@ -1310,6 +1312,7 @@ async fn a_new_run_sends_the_append_that_was_pending_after_an_outage() {
     };
     let (live, next_run) = bounded(run).await;
 
+    assert_eq!([bodies(&store, "s"), bodies(&store, "t")], [[1], [2]]);
     let offsets = ["s", "t"].map(|id| store.records(id)[0].offset.clone());
     let [failed, written] = &live[..] else {
         panic!("{live:?}");
@@ -1322,7 +1325,6 @@ async fn a_new_run_sends_the_append_that_was_pending_after_an_outage() {
         flushed(3, offsets[0].clone()),
     ];
     assert_eq!(next_run, expected);
-    assert_eq!([bodies(&store, "s"), bodies(&store, "t")], [[1], [2]]);
     let requests = store.requests();
     assert_eq!(requests.len(), 3, "{requests:?}");
     assert_eq!(requests[0], requests[2]);

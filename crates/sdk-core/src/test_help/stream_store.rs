@@ -6,6 +6,7 @@ use parking_lot::Mutex;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     mem,
+    panic::Location,
     time::Duration,
 };
 use temporalio_streams::{
@@ -117,26 +118,31 @@ impl MemoryStore {
     }
 
     /// Waits until `done` holds for the Store, rechecking after every call, release and return.
-    /// Panics after 30 seconds so a stuck test fails instead of hanging.
-    pub async fn wait_until(&self, mut done: impl FnMut(&Self) -> bool) {
+    /// Panics with the line of the caller after 30 seconds, so a stuck test fails instead of
+    /// hanging.
+    #[track_caller]
+    pub fn wait_until(&self, mut done: impl FnMut(&Self) -> bool) -> impl Future<Output = ()> {
+        let caller = Location::caller();
         let mut changes = self.changes.subscribe();
-        let wait = async {
-            while !done(self) {
-                // The sender lives as long as the Store, so this can't fail.
-                let _ = changes.changed().await;
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(30), wait)
-            .await
-            .expect("The wait timed out");
+        async move {
+            let wait = async {
+                while !done(self) {
+                    // The sender lives as long as the Store, so this can't fail.
+                    let _ = changes.changed().await;
+                }
+            };
+            let Ok(()) = tokio::time::timeout(Duration::from_secs(30), wait).await else {
+                panic!("The wait at {caller} timed out");
+            };
+        }
     }
 
     /// Waits until `count` calls have returned. Core takes each result in the same tokio task as
     /// the call, so on a test's single-threaded runtime the results are on their way to the run
     /// when this returns.
-    pub async fn wait_for_answers(&self, count: usize) {
-        self.wait_until(|store| store.state.lock().answered >= count)
-            .await;
+    #[track_caller]
+    pub fn wait_for_answers(&self, count: usize) -> impl Future<Output = ()> {
+        self.wait_until(move |store| store.state.lock().answered >= count)
     }
 
     /// The number of calls that haven't returned. A call that Core dropped doesn't count.
