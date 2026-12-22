@@ -3,10 +3,10 @@
 //! replay against what it actually records.
 
 use crate::{
-    common::{CoreWfStarter, init_core_replay_preloaded},
+    common::{CoreWfStarter, integ_worker_config},
     integ_tests::update_tests::TicketedWftSlots,
 };
-use futures_util::{StreamExt, future::BoxFuture};
+use futures_util::{StreamExt, future::BoxFuture, stream};
 use parking_lot::Mutex;
 use prost::Message;
 use std::{
@@ -61,8 +61,9 @@ use temporalio_common::{
     worker::WorkerTaskTypes,
 };
 use temporalio_sdk_core::{
-    StreamRuntimes, StreamSettings, TunerBuilder, Worker, WorkflowErrorType, prost_dur,
-    replay::HistoryForReplay,
+    StreamRuntimes, StreamSettings, TunerBuilder, Worker, WorkflowErrorType, init_replay_worker,
+    prost_dur,
+    replay::{HistoryForReplay, ReplayWorkerInput},
     test_help::{CoreInternalFlags, WorkerExt, stream_store::MemoryStore},
 };
 use temporalio_streams::{
@@ -417,14 +418,26 @@ fn summary(activation: &WorkflowActivation) -> Vec<String> {
     .collect()
 }
 
-/// Replays `history` on a Worker with no Stream runtime, and completes each activation with the
-/// commands of `workflow`. Returns the activations before the eviction, and its reason.
+/// Replays `history` on a Worker with no Stream runtime. See [`replay`].
 async fn replay_with_no_store(
     history: &History,
+    workflow: impl FnMut(&WorkflowActivation) -> Vec<Command>,
+) -> (Vec<WorkflowActivation>, EvictionReason) {
+    replay(history, StreamRuntimes::default(), workflow).await
+}
+
+/// Replays `history` on a Worker with `runtimes`, and completes each activation with the commands
+/// of `workflow`. Returns the activations before the eviction, and its reason.
+async fn replay(
+    history: &History,
+    runtimes: StreamRuntimes,
     mut workflow: impl FnMut(&WorkflowActivation) -> Vec<Command>,
 ) -> (Vec<WorkflowActivation>, EvictionReason) {
     let history = HistoryForReplay::new(history.clone(), "fake".to_owned());
-    let worker = init_core_replay_preloaded("stream_replay", [history]);
+    let mut config = integ_worker_config("stream_replay");
+    config.stream_runtimes = runtimes;
+    let input = ReplayWorkerInput::new(config, stream::iter([history]));
+    let worker = init_replay_worker(input).unwrap();
     let mut activations = vec![];
     loop {
         let activation = worker.poll_workflow_activation().await.unwrap();
@@ -610,6 +623,40 @@ async fn appends_keep_their_order_and_replay_with_no_store() {
         let (_, evicted) = bounded(replay).await;
         assert_eq!(evicted, EvictionReason::Nondeterminism, "{changed:?}");
     }
+}
+
+// A replay of a Workflow that is still open writes nothing. Its History ends in a Workflow Task
+// that no Worker completed, and Core treats that task as live. If a replay Worker sent the appends
+// of that task, a replay of a running Workflow would add Records to its Stream.
+#[tokio::test]
+async fn a_replay_of_an_open_workflow_writes_nothing() {
+    let (store, runtimes) = store(&["s"]).await;
+    let mut starter = starter("replay_of_open_workflow", runtimes.clone());
+    let core = starter.get_core_worker().await;
+    let client = starter.get_core_client().await;
+    starter.start_wf().await;
+    let workflow_id = starter.get_wf_id().to_string();
+    let handle = client.get_workflow_handle::<UntypedWorkflow>(&workflow_id);
+    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
+        match &activation.jobs[0].variant {
+            Some(Job::InitializeWorkflow(_)) => vec![append(1, "s", STORE), flush(1, "s", STORE)],
+            Some(Job::SignalWorkflow(_)) => vec![append(2, "s", STORE), flush(2, "s", STORE)],
+            _ => vec![],
+        }
+    };
+    let run = async {
+        step(&core, &workflow).await;
+        step(&core, &workflow).await;
+        signal(&handle, "go").await;
+        wait_for_events(&client, &workflow_id, EventType::WorkflowTaskScheduled, 2).await;
+        replay(&starter.get_history().await, runtimes, &workflow).await
+    };
+    let (replayed, _) = bounded(run).await;
+
+    let replayed: Vec<_> = replayed.iter().map(summary).collect();
+    assert_eq!(replayed, [["init"], ["flush 1"], ["signal"]]);
+    // The only request is the one of the first run.
+    assert_eq!(store.requests().len(), 1);
 }
 
 // A flush fails with the first refusal among the appends of its Stream since the previous flush.
