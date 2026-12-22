@@ -2160,7 +2160,10 @@ async fn a_new_run_drops_the_late_result_of_a_stopped_call() {
             };
             let _ = entered.send(());
             Box::pin(std::future::poll_fn(move |_| {
-                released.recv().expect("The test releases the first call");
+                // The other tasks of this thread move to another one. If the task of the gRPC
+                // connection stayed here, it couldn't run, and the test would hang.
+                tokio::task::block_in_place(|| released.recv())
+                    .expect("The test releases the first call");
                 Poll::Ready(Err(AppendError::operation(AppendReason::NotFound, "Gone")))
             }))
         }
