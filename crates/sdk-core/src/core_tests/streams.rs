@@ -4,10 +4,15 @@
 
 use crate::{
     StreamRuntimes, Worker, init_replay_worker,
-    replay::{HistoryForReplay, ReplayWorkerInput, TestHistoryBuilder, default_act_sched},
+    replay::{
+        DEFAULT_ACTIVITY_TYPE, HistoryForReplay, ReplayWorkerInput, TestHistoryBuilder,
+        default_act_sched,
+    },
     test_help::{
         MockPollCfg, PollWFTRespExt, ResponseType, WorkerExt, build_mock_pollers,
-        hist_to_poll_resp, mock_worker, stream_store::MemoryStore, test_worker_cfg,
+        hist_to_poll_resp, mock_worker, schedule_local_activity_cmd, start_timer_cmd,
+        stream_store::{MemoryStore, append_cmd, flush_cmd},
+        test_worker_cfg,
     },
     worker::{
         client::WorkflowTaskCompletion,
@@ -32,9 +37,8 @@ use temporalio_common::protos::{
             workflow_activation_job::Variant as Job,
         },
         workflow_commands::{
-            ActivityCancellationType, AppendToStream, CompleteWorkflowExecution, FlushStream,
-            QueryResult, QuerySuccess, RequestCancelActivity, ScheduleActivity,
-            ScheduleLocalActivity, StartTimer, UpdateResponse, query_result, update_response,
+            ActivityCancellationType, CompleteWorkflowExecution, QueryResult, QuerySuccess,
+            RequestCancelActivity, ScheduleActivity, UpdateResponse, query_result, update_response,
             workflow_command::Variant as Command,
         },
         workflow_completion::WorkflowActivationCompletion,
@@ -51,26 +55,10 @@ use temporalio_common::protos::{
         },
     },
 };
-use temporalio_streams::{
-    StreamRuntime, StreamStore,
-    proto::{CreateStreamRequest, sdk::StreamRef},
-    record::StoreLimits,
-};
+use temporalio_streams::{StreamRuntime, StreamStore, record::StoreLimits};
 use tokio::sync::Notify;
 
 const STORE: &str = "mem";
-
-async fn store(ids: &[&str]) -> Arc<MemoryStore> {
-    let store = Arc::new(MemoryStore::default());
-    for id in ids {
-        let create = CreateStreamRequest {
-            stream_id: id.to_string(),
-            ..Default::default()
-        };
-        store.create_stream(&create, id).await.unwrap();
-    }
-    store
-}
 
 fn runtimes(store: Arc<dyn StreamStore>) -> StreamRuntimes {
     let runtime = StreamRuntime::new(store, StoreLimits::default());
@@ -252,33 +240,17 @@ async fn replay(
     jobs
 }
 
-fn stream_ref(id: &str) -> Option<StreamRef> {
-    Some(StreamRef {
-        id: id.to_string(),
-        store: STORE.to_string(),
-    })
-}
-
-/// Returns the command for append `seq` to Stream `id` in [`STORE`], with a single Record whose
-/// body is the seq.
 fn append(seq: u32, id: &str) -> Command {
-    AppendToStream {
-        seq,
-        stream: stream_ref(id),
-        bodies: vec![Payload {
-            data: vec![seq as u8],
-            ..Default::default()
-        }],
-    }
-    .into()
+    append_cmd(STORE, seq, id)
 }
 
 fn flush(seq: u32, id: &str) -> Command {
-    FlushStream {
-        seq,
-        stream: stream_ref(id),
-    }
-    .into()
+    flush_cmd(STORE, seq, id)
+}
+
+fn local_activity(seq: u32) -> Command {
+    let cancel = ActivityCancellationType::TryCancel;
+    schedule_local_activity_cmd(seq, &seq.to_string(), cancel, Duration::from_secs(60))
 }
 
 fn complete() -> Command {
@@ -293,23 +265,6 @@ fn variants(activation: &WorkflowActivation) -> Vec<Job> {
         .collect()
 }
 
-/// Returns the body of each Record of Stream `id`, which is the seq of its append.
-fn bodies(store: &MemoryStore, id: &str) -> Vec<u8> {
-    let records = store.records(id).into_iter();
-    records.map(|record| record.body.unwrap().data[0]).collect()
-}
-
-fn local_activity(seq: u32) -> Command {
-    let local_activity = ScheduleLocalActivity {
-        seq,
-        activity_id: seq.to_string(),
-        activity_type: "la".to_string(),
-        start_to_close_timeout: Some(Duration::from_secs(60).try_into().unwrap()),
-        ..Default::default()
-    };
-    local_activity.into()
-}
-
 /// Returns an Activity that Workflow code cancels when it schedules it. The Activity leaves no
 /// event, and its result arrives in an activation of its own.
 fn cancelled(seq: u32) -> [Command; 2] {
@@ -322,20 +277,12 @@ fn cancelled(seq: u32) -> [Command; 2] {
     [activity.into(), RequestCancelActivity { seq }.into()]
 }
 
-fn timer(seq: u32) -> Command {
-    let timer = StartTimer {
-        seq,
-        start_to_fire_timeout: Some(Duration::from_secs(1).try_into().unwrap()),
-    };
-    timer.into()
-}
-
 // Core evicts a run only after it reports the failed Workflow Task. If a Store call of the failed
 // attempt could still write during the retry, the Stream would have its Record twice. So the run
 // stops its calls before the report. An integration test can't pause Core between the two.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_task_stops_its_store_calls_before_core_reports_it() {
-    let store = store(&["a", "c"]).await;
+    let store = MemoryStore::with_streams(&["a", "c"]).await;
     store.hold_stream("a");
     // Blocks the report. Stream "a" stays held, so the call of append 2 can only end when the run
     // stops its calls.
@@ -381,13 +328,13 @@ async fn a_failed_task_stops_its_store_calls_before_core_reports_it() {
 // record one.
 #[tokio::test]
 async fn a_replay_with_chunking_keeps_the_order_of_local_activity_markers() {
-    let store = store(&[]).await;
+    let store = MemoryStore::with_streams(&[]).await;
     let mut t = history();
     t.add_workflow_task_completed();
     for (seq, activation, position) in [(1, 2, 0), (2, 2, 1), (3, 3, 0)] {
         let id = seq.to_string();
         t.add_local_activity_marker(seq, &id, Some(Payload::default()), None, |data| {
-            data.activity_type = "la".to_string();
+            data.activity_type = DEFAULT_ACTIVITY_TYPE.to_string();
             data.activation_index = Some(activation);
             data.activation_sub_index = Some(position);
         });
@@ -430,7 +377,7 @@ fn script(rng: &mut StdRng) -> Vec<Vec<Command>> {
                     }
                     11 => {
                         timers += 1;
-                        commands.push(timer(timers));
+                        commands.push(start_timer_cmd(timers, Duration::from_secs(1)));
                     }
                     _ => {
                         activities += 1;
@@ -629,7 +576,7 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
         let _seed = SeedOnPanic(seed);
         let mut rng = StdRng::seed_from_u64(seed);
         let script = script(&mut rng);
-        let store = store(&ids).await;
+        let store = MemoryStore::with_streams(&ids).await;
         // Each Workflow Task has a Signal, and some a query or an Update. A task that a completion
         // asks for has no new event. Once per run, the next task may go to a new Worker.
         let (handover, handed_over) = (Arc::new(Notify::new()), Arc::new(Mutex::new(false)));
@@ -759,7 +706,7 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
             for command in script.iter().flatten() {
                 match command {
                     Command::AppendToStream(append) if append.stream.as_ref().unwrap().id == id => {
-                        appended.push(u8::try_from(append.seq).unwrap());
+                        appended.push(append.seq);
                     }
                     Command::FlushStream(flush)
                         if flush.stream.as_ref().unwrap().id == id
@@ -770,7 +717,7 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
                     _ => {}
                 }
             }
-            let written = bodies(&store, id);
+            let written = store.bodies(id);
             assert!(
                 appended.starts_with(&written) && written.len() >= reported,
                 "seed {seed}: {id} has {written:?} of {appended:?}"
