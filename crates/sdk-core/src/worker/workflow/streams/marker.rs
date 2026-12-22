@@ -13,7 +13,6 @@
 //! `seq_hash` are optional, and so is any field added later. Replay checks an optional field only
 //! in a marker that has it.
 
-use super::failure_of;
 use crate::worker::workflow::WFMachinesError;
 use std::collections::HashMap;
 use temporalio_common::protos::{
@@ -21,7 +20,9 @@ use temporalio_common::protos::{
     coresdk::{
         AsJsonPayloadExt, FromJsonPayloadExt,
         external_data::{StreamFlushMarkerData, stream_flush_marker_data},
-        workflow_activation::{ResolveStreamFlush, StreamFlushed, resolve_stream_flush},
+        workflow_activation::{
+            ResolveStreamFlush, StreamFlushFailure, StreamFlushed, resolve_stream_flush,
+        },
     },
     temporal::api::{
         command::v1::RecordMarkerCommandAttributes,
@@ -44,7 +45,12 @@ pub(crate) fn flush_job(data: &StreamFlushMarkerData) -> ResolveStreamFlush {
             })
         }
         stream_flush_marker_data::Result::Failure(failure) => {
-            resolve_stream_flush::Status::Failed(failure_of(failure))
+            let reason = StreamErrorReason::from_str_name(&failure.reason)
+                .expect("The decode of a marker checks the reason of each failure");
+            resolve_stream_flush::Status::Failed(StreamFlushFailure {
+                reason: reason.into(),
+                message: failure.message.clone(),
+            })
         }
     });
     ResolveStreamFlush {

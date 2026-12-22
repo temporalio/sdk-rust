@@ -144,7 +144,7 @@ use futures_util::future::{AbortRegistration, Abortable};
 use manager::{Outcome, RunCalls, StreamCall};
 use prost::Message;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     mem,
     sync::Arc,
     time::{Instant, SystemTime},
@@ -157,11 +157,7 @@ use temporalio_common::protos::{
         },
         workflow_commands::{AppendToStream, FlushStream},
     },
-    temporal::api::{
-        common::v1::{Payload, Payloads},
-        failure::v1::{ApplicationFailureInfo, Failure, failure::FailureInfo},
-        stream::v1::WorkflowTaskAttempt,
-    },
+    temporal::api::{common::v1::Payload, stream::v1::WorkflowTaskAttempt},
 };
 use temporalio_streams::{
     StreamError,
@@ -1060,11 +1056,6 @@ impl WorkflowTask {
 /// of any size.
 const MAX_FAILURE_MESSAGE_BYTES: usize = 4096;
 
-/// Returns true if `error` is a Store outage, which a retry may resolve.
-fn is_outage<R: Copy + Into<StreamErrorReason>>(error: &StreamError<R>) -> bool {
-    error.reason.into() == StreamErrorReason::StoreUnavailable
-}
-
 /// Converts `error` to the reason and message that a marker records. A message over
 /// [`MAX_FAILURE_MESSAGE_BYTES`] is cut on a character boundary and ends in `...`.
 fn recorded<R: Copy + Into<StreamErrorReason>>(error: &StreamError<R>) -> StreamFailure {
@@ -1080,40 +1071,5 @@ fn recorded<R: Copy + Into<StreamErrorReason>>(error: &StreamError<R>) -> Stream
     StreamFailure {
         reason: error.reason.into().as_str_name().to_string(),
         message,
-    }
-}
-
-/// Builds the failure that Workflow code receives for `recorded`. It uses only the fields in the
-/// marker, so replay gives the same failure as the first run.
-fn failure_of(recorded: &StreamFailure) -> Failure {
-    let reason = StreamErrorReason::from_str_name(&recorded.reason)
-        .expect("The decode of a marker checks the reason of each failure");
-    let error = StreamError {
-        reason,
-        message: recorded.message.clone(),
-    };
-    Failure {
-        message: recorded.message.clone(),
-        failure_info: Some(FailureInfo::ApplicationFailureInfo(
-            ApplicationFailureInfo {
-                r#type: error.token(),
-                non_retryable: !is_outage(&error),
-                details: Some(Payloads {
-                    payloads: vec![Payload {
-                        metadata: HashMap::from([
-                            ("encoding".to_string(), b"binary/protobuf".to_vec()),
-                            (
-                                "messageType".to_string(),
-                                b"temporal.api.stream.v1.StreamErrorDetails".to_vec(),
-                            ),
-                        ]),
-                        data: error.details(),
-                        ..Default::default()
-                    }],
-                }),
-                ..Default::default()
-            },
-        )),
-        ..Default::default()
     }
 }

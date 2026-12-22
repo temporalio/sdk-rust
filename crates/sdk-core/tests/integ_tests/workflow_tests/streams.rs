@@ -8,7 +8,6 @@ use crate::{
     integ_tests::update_tests::TicketedWftSlots,
 };
 use futures_util::{StreamExt, stream};
-use prost::Message;
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -48,7 +47,7 @@ use temporalio_common::{
         temporal::api::{
             common::v1::Payload,
             enums::v1::{EventType, WorkflowTaskFailedCause},
-            failure::v1::{Failure, failure::FailureInfo},
+            failure::v1::Failure,
             history::v1::{History, history_event::Attributes},
             sdk::v1::WorkflowTaskCompletedMetadata,
             taskqueue::v1::TaskQueue,
@@ -71,7 +70,7 @@ use temporalio_streams::{
     AnyReason, StreamError, StreamRuntime, StreamStore,
     attempt::{attempt_key, producer_key},
     proto::{
-        Producer, StreamErrorDetails, WorkflowProducer, WorkflowTaskAttempt,
+        Producer, StreamErrorReason as Reason, WorkflowProducer, WorkflowTaskAttempt,
         producer::Kind as ProducerKind, sdk::StreamRef,
     },
     record::StoreLimits,
@@ -486,26 +485,12 @@ fn flushed(seq: u32, last_offset: Vec<u8>) -> ResolveStreamFlush {
     }
 }
 
-/// Returns the type and the message of the failure of `result`, or panics if it succeeded.
-fn failure_of(result: &ResolveStreamFlush) -> [String; 2] {
-    let Some(resolve_stream_flush::Status::Failed(Failure {
-        message,
-        failure_info: Some(FailureInfo::ApplicationFailureInfo(info)),
-        ..
-    })) = &result.status
-    else {
+/// Returns the reason and the message of the failure of `result`, or panics if it succeeded.
+fn failure_of(result: &ResolveStreamFlush) -> (Reason, &str) {
+    let Some(resolve_stream_flush::Status::Failed(failure)) = &result.status else {
         panic!("{result:?} didn't fail");
     };
-    // An outage can end, so only its failure is retryable.
-    assert_eq!(
-        info.non_retryable,
-        info.r#type != "stream_store_unavailable"
-    );
-    let details = &info.details.as_ref().unwrap().payloads[0];
-    let details = StreamErrorDetails::decode(&details.data[..]).unwrap();
-    let reason = details.reason().as_str_name().to_ascii_lowercase();
-    assert_eq!(reason, format!("stream_error_reason_{}", &info.r#type[7..]));
-    [info.r#type.clone(), message.clone()]
+    (failure.reason(), &failure.message)
 }
 
 fn count_of(history: &History, event_type: EventType) -> usize {
@@ -679,7 +664,7 @@ async fn appends_keep_their_order_and_replay_with_no_store() {
     results.sort_by_key(|result| result.seq);
     assert_eq!(results[0], flushed(1, store.offset("s", 2)));
     assert_eq!(results[1], flushed(2, store.offset("t", 1)));
-    assert_eq!(failure_of(&results[2])[0], "stream_not_found");
+    assert_eq!(failure_of(&results[2]).0, Reason::NotFound);
     assert_eq!(results[3], flushed(4, vec![]));
 
     // Core sent every append in the run's first Workflow Task, so each Record has the Producer of
@@ -843,7 +828,7 @@ async fn a_flush_returns_the_first_refusal_or_the_last_offset_of_its_stream() {
     assert_eq!(store.bodies("s"), [1, 3, 5, 7]);
     let mut results = flush_results(&live);
     results.sort_by_key(|result| result.seq);
-    let no_record = ["stream_invalid_argument", "The batch has no Record"];
+    let no_record = (Reason::InvalidArgument, "The batch has no Record");
     assert_eq!(failure_of(&results[0]), no_record);
     let third = store.offset("s", 1);
     let expected = [
@@ -853,7 +838,7 @@ async fn a_flush_returns_the_first_refusal_or_the_last_offset_of_its_stream() {
     ];
     assert_eq!(results[1..4], expected);
     let cut = "€".repeat(1364) + "...";
-    assert_eq!(failure_of(&results[4]), ["stream_unsupported", &cut]);
+    assert_eq!(failure_of(&results[4]), (Reason::Unsupported, &cut[..]));
     assert_eq!(results[5], flushed(6, store.offset("s", 3)));
     assert_replays(&run.history().await, &workflow, &live).await;
 }
@@ -871,7 +856,7 @@ async fn a_store_panic_fails_one_flush_and_an_append_with_no_offset_keeps_the_la
     let results = flush_results(&run.drive(completes_after(2, init)).await);
 
     assert_eq!(store.bodies("s"), [2, 3]);
-    let corrupt = ["stream_store_corrupt", "The Store panicked in this append"];
+    let corrupt = (Reason::StoreCorrupt, "The Store panicked in this append");
     assert_eq!(failure_of(&results[0]), corrupt);
     assert_eq!(results[1], flushed(2, store.offset("s", 0)));
 }
@@ -908,7 +893,7 @@ async fn a_new_run_restores_a_refusal_until_a_flush_reports_it() {
         ..core_flush_marker("missing", 1, &[], &[])
     };
     assert_eq!(markers_by_task(&run.history().await)[1], [kept]);
-    assert_eq!(failure_of(&refused[0]), ["stream_not_found", message]);
+    assert_eq!(failure_of(&refused[0]), (Reason::NotFound, message));
     assert_eq!(last_run, [refused[0].clone(), flushed(2, vec![])]);
     assert_eq!(store.requests().len(), 1);
 }
@@ -943,7 +928,7 @@ async fn flushes_that_a_new_run_adds_take_their_results_from_history() {
     };
     assert_eq!(markers_by_task(&run.history().await)[0], [marker]);
     assert_eq!(results[0], flushed(1, first));
-    assert_eq!(failure_of(&results[1]), ["stream_unsupported", message]);
+    assert_eq!(failure_of(&results[1]), (Reason::Unsupported, message));
     assert_eq!(store.bodies("s"), [1]);
 }
 
@@ -1172,7 +1157,7 @@ async fn a_store_outage_completes_the_task_at_its_heartbeat_with_no_local_activi
     let written = run.step(&workflow).await;
 
     let failed = flush_results([&failed]);
-    assert_eq!(failure_of(&failed[0])[0], "stream_store_unavailable");
+    assert_eq!(failure_of(&failed[0]).0, Reason::StoreUnavailable);
     let expected = [flushed(2, store.offset("s", 1))];
     assert_eq!(flush_results([&written]), expected);
     assert_eq!(store.requests().len(), 2);
@@ -1217,7 +1202,7 @@ async fn a_new_run_sends_the_append_that_was_pending_after_an_outage() {
 
     assert_eq!(ids.map(|id| store.bodies(id)), [[1], [2]]);
     let mut expected = flush_results(&live);
-    assert_eq!(failure_of(&expected[0])[0], "stream_store_unavailable");
+    assert_eq!(failure_of(&expected[0]).0, Reason::StoreUnavailable);
     assert_eq!(expected[1..], [flushed(2, store.offset("t", 0))]);
     expected.push(flushed(3, store.offset("s", 0)));
     assert_eq!(next_run, expected);
