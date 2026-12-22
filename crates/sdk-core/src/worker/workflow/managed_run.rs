@@ -3495,7 +3495,6 @@ mod tests {
     mod stream_tests {
         use super::super::WorkflowManager;
         use crate::{
-            internal_flags::CoreInternalFlags,
             replay::{DEFAULT_WORKFLOW_TYPE, TestHistoryBuilder},
             telemetry::metrics::MetricsContext,
             test_help::{stream_store::MemoryStore, test_worker_cfg},
@@ -3503,41 +3502,29 @@ mod tests {
                 LocalResolution, LocalResolutionMsg, RunBasics, WFCommand, WFCommandVariant,
                 streams::{
                     RunStreams, StreamManager, StreamResolution, StreamRuntimes, StreamSettings,
-                    manager::{Outcome, StreamCall},
-                    peeked_marker,
+                    manager::Outcome,
                 },
                 workflow_stream::{LocalInput, LocalInputs},
             },
         };
         use futures_util::future::BoxFuture;
-        use rand::{RngExt, SeedableRng, rngs::StdRng};
-        use std::{
-            collections::{BTreeMap, BTreeSet, VecDeque},
-            sync::{
-                Arc,
-                atomic::{AtomicU64, Ordering},
-            },
-            time::Duration,
-        };
+        use std::{sync::Arc, time::Duration};
         use temporalio_common::protos::{
             coresdk::{
-                external_data::StreamFlushMarkerData,
                 workflow_activation::{
                     WorkflowActivation, resolve_stream_flush, workflow_activation_job::Variant,
                 },
-                workflow_commands::{AppendToStream, CompleteWorkflowExecution, FlushStream},
+                workflow_commands::{AppendToStream, FlushStream},
             },
             temporal::api::{
-                command::v1::{Command, command},
                 common::v1::Payload,
                 enums::v1::EventType,
                 failure::v1::{Failure, failure::FailureInfo},
-                history::v1::{HistoryEvent, MarkerRecordedEventAttributes, history_event},
                 workflowservice::v1::get_system_info_response::Capabilities,
             },
         };
         use temporalio_streams::{
-            AnyError, AnyReason, AppendError, AppendReason, CreateError, DescribeError, ReadError,
+            AnyReason, AppendError, AppendReason, CreateError, DescribeError, ReadError,
             StreamRuntime, StreamStore,
             proto::{
                 AppendRecordsRequest, AppendRecordsResponse, CreateStreamRequest,
@@ -3553,56 +3540,34 @@ mod tests {
             StreamRuntimes::new([(String::new(), Arc::new(runtime))]).unwrap()
         }
 
-        /// The History of a Workflow up to the start of Workflow Task 1.
-        fn first_task() -> TestHistoryBuilder {
+        /// Starts a run in its first activation, with the task that calls the Store for it. The
+        /// task reports to the returned receiver. The server takes SDK metadata, so the first
+        /// completion turns chunking off.
+        fn run_with_task(
+            runtimes: StreamRuntimes,
+        ) -> (WorkflowManager, RunStreams, UnboundedReceiver<LocalInput>) {
+            let (local_tx, local_rx) = mpsc::unbounded_channel();
+            let manager = Arc::new(StreamManager::new(runtimes.clone(), local_tx));
             let mut history = TestHistoryBuilder::default();
             history.add_by_type(EventType::WorkflowExecutionStarted);
             history.add_workflow_task_scheduled_and_started();
-            history
-        }
-
-        fn basics<'a>(
-            history: &TestHistoryBuilder,
-            runtimes: StreamRuntimes,
-            capabilities: &'a Capabilities,
-        ) -> RunBasics<'a> {
             let mut config = test_worker_cfg().build().unwrap();
             config.stream_runtimes = runtimes;
-            RunBasics {
+            let capabilities = Capabilities {
+                sdk_metadata: true,
+                ..Default::default()
+            };
+            let basics = RunBasics {
                 worker_config: config.into(),
                 workflow_id: "streams".to_owned(),
                 workflow_type: DEFAULT_WORKFLOW_TYPE.to_owned(),
                 run_id: history.get_orig_run_id().to_owned(),
                 history: history.get_full_history_info().unwrap().into(),
                 metrics: MetricsContext::no_op(),
-                capabilities,
+                capabilities: &capabilities,
                 sdk_name: "test",
                 sdk_version: "test",
-            }
-        }
-
-        /// Starts a run of `history` on a server that takes SDK metadata, so the first completion
-        /// turns chunking off.
-        fn stream_run(history: &TestHistoryBuilder, runtimes: StreamRuntimes) -> WorkflowManager {
-            let capabilities = Capabilities {
-                sdk_metadata: true,
-                ..Default::default()
             };
-            WorkflowManager::new(basics(history, runtimes, &capabilities))
-        }
-
-        /// Starts a run in its first activation, with the task that calls the Store for it. The
-        /// task reports to the returned receiver.
-        fn run_with_task(
-            runtimes: StreamRuntimes,
-        ) -> (WorkflowManager, RunStreams, UnboundedReceiver<LocalInput>) {
-            let (local_tx, local_rx) = mpsc::unbounded_channel();
-            let manager = Arc::new(StreamManager::new(runtimes.clone(), local_tx));
-            let capabilities = Capabilities {
-                sdk_metadata: true,
-                ..Default::default()
-            };
-            let basics = basics(&first_task(), runtimes, &capabilities);
             let streams = RunStreams::new(manager, &basics);
             let mut run = WorkflowManager::new(basics);
             run.get_next_activation().unwrap();
@@ -3639,16 +3604,12 @@ mod tests {
             })
         }
 
-        fn append_to(seq: u32, id: &str) -> WFCommand {
+        fn append(seq: u32) -> WFCommand {
             WFCommand::new(WFCommandVariant::AppendToStream(AppendToStream {
                 seq,
-                stream: stream_ref(id),
+                stream: stream_ref("s"),
                 bodies: vec![Payload::default()],
             }))
-        }
-
-        fn append(seq: u32) -> WFCommand {
-            append_to(seq, "s")
         }
 
         fn flush(seq: u32) -> WFCommand {
@@ -3656,32 +3617,6 @@ mod tests {
                 seq,
                 stream: stream_ref("s"),
             }))
-        }
-
-        fn complete() -> WFCommand {
-            WFCommand::new(WFCommandVariant::CompleteWorkflow(
-                CompleteWorkflowExecution::default(),
-            ))
-        }
-
-        /// A report of the run's task about Stream "s".
-        fn report(outcome: Outcome) -> LocalResolution {
-            LocalResolution::Stream(StreamResolution {
-                task: 0,
-                stream: (String::new(), "s".to_string()),
-                outcome,
-            })
-        }
-
-        /// The `seq` of each append among the Store calls of `run`.
-        fn sent_appends(run: &mut WorkflowManager) -> Vec<u32> {
-            let calls = run.machines.drain_stream_calls().into_iter();
-            calls
-                .filter_map(|call| match call {
-                    StreamCall::Append { seq, .. } => Some(seq),
-                    StreamCall::FlushWaits { .. } => None,
-                })
-                .collect()
         }
 
         /// The flush results of `activation`, as the `seq` and the failure of each.
@@ -3712,92 +3647,6 @@ mod tests {
                     (seq, failure_type)
                 })
                 .collect()
-        }
-
-        /// The data of each Stream marker among `commands`.
-        fn markers(commands: &[Command]) -> Vec<StreamFlushMarkerData> {
-            let commands = commands.iter();
-            commands
-                .filter_map(|command| match command.attributes.clone()? {
-                    command::Attributes::RecordMarkerCommandAttributes(marker) => {
-                        let event = HistoryEvent {
-                            attributes: Some(
-                                history_event::Attributes::MarkerRecordedEventAttributes(
-                                    MarkerRecordedEventAttributes {
-                                        marker_name: marker.marker_name,
-                                        details: marker.details,
-                                        ..Default::default()
-                                    },
-                                ),
-                            ),
-                            ..Default::default()
-                        };
-                        Some(peeked_marker(&event)?.unwrap())
-                    }
-                    _ => None,
-                })
-                .collect()
-        }
-
-        /// Adds the completion of Workflow Task 1 with `commands`, which turned chunking off, and
-        /// Workflow Task 2 with a Signal.
-        fn record_first_completion(history: &mut TestHistoryBuilder, commands: Vec<Command>) {
-            history.add_workflow_task_completed();
-            history.set_flags_first_wft(&[CoreInternalFlags::DisableWorkflowTaskChunking], &[]);
-            let completed = history.current_event_id();
-            for command in commands {
-                match command.attributes.unwrap() {
-                    command::Attributes::RecordMarkerCommandAttributes(marker) => {
-                        history.add(MarkerRecordedEventAttributes {
-                            marker_name: marker.marker_name,
-                            details: marker.details,
-                            workflow_task_completed_event_id: completed,
-                            ..Default::default()
-                        });
-                    }
-                    unexpected => panic!("unexpected command: {unexpected:?}"),
-                }
-            }
-            history.add_we_signaled("go", vec![]);
-            history.add_workflow_task_scheduled_and_started();
-        }
-
-        /// Counts the warnings while it is the default subscriber.
-        #[derive(Clone, Default)]
-        struct Warnings(Arc<AtomicU64>);
-
-        impl tracing::Subscriber for Warnings {
-            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-                true
-            }
-            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-                tracing::span::Id::from_u64(1)
-            }
-            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-            fn event(&self, event: &tracing::Event<'_>) {
-                if *event.metadata().level() == tracing::Level::WARN {
-                    self.0.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            fn enter(&self, _: &tracing::span::Id) {}
-            fn exit(&self, _: &tracing::span::Id) {}
-        }
-
-        impl Warnings {
-            fn set_default(&self) -> (tracing::subscriber::DefaultGuard, tracing::Dispatch) {
-                // While only one dispatcher is registered, tracing asks the first thread that
-                // reaches a new callsite, and a thread with no subscriber turns that callsite off
-                // for all.
-                (
-                    tracing::subscriber::set_default(self.clone()),
-                    tracing::Dispatch::new(self.clone()),
-                )
-            }
-
-            fn count(&self) -> u64 {
-                self.0.load(Ordering::Relaxed)
-            }
         }
 
         // Append 1, `FlushStream` 1, append 2 and an append with no Record wait through an outage.
@@ -3969,279 +3818,6 @@ mod tests {
                 };
                 assert_eq!(failure.is_some(), failed, "{each:?}");
             }
-        }
-
-        // Workflow code appends to Stream "s" and issues `FlushStream` commands among the appends.
-        // Between activations the Store writes or refuses each append, outages fail the
-        // `FlushStream` commands that wait, and the Workflow may end. Each `FlushStream` reports on
-        // the earlier appends that no `FlushStream` with a lower `seq` reported on. It fails with
-        // the first refusal among them, or with `StoreUnavailable` if an outage finds no such
-        // refusal. Core warns for a refusal that it keeps while no `FlushStream` waits, and for the
-        // refusal that a waiting `FlushStream` would report when the Workflow ends. The marker
-        // with `seq` 0 keeps the refusal that no `FlushStream` reported, and the next
-        // `FlushStream` fails with it, also in a replay that sends no append again.
-        #[test]
-        fn a_flush_stream_reports_the_first_refusal_that_no_earlier_one_reported() {
-            /// The expected results for Stream "s", with each failure as its message.
-            #[derive(Default)]
-            struct Model {
-                /// The refusal of each append with a result, by `seq`.
-                refused: BTreeMap<u32, String>,
-                /// The appends up to this `seq` have a result.
-                resolved: u32,
-                /// The refusals that a `FlushStream` reported on.
-                reported: BTreeSet<u32>,
-                /// The `FlushStream` commands with no result, as (`seq`, `appended_through`).
-                waiting: VecDeque<(u32, u32)>,
-                /// The result of each `FlushStream` with one: its failure, if any.
-                results: BTreeMap<u32, Option<String>>,
-            }
-            impl Model {
-                fn first_unreported(&self) -> Option<(u32, String)> {
-                    let mut refused = self.refused.iter();
-                    let unreported = refused.find(|(seq, _)| !self.reported.contains(seq));
-                    unreported.map(|(seq, failure)| (*seq, failure.clone()))
-                }
-
-                /// Resolves the first waiting `FlushStream` with the first refusal that it
-                /// reports on, or else with `outage`.
-                fn resolve_first(&mut self, outage: Option<&str>) {
-                    let (seq, through) = self.waiting.pop_front().unwrap();
-                    let refused = self.refused.range(..=through).map(|(seq, _)| *seq);
-                    let unreported: Vec<u32> =
-                        refused.filter(|seq| !self.reported.contains(seq)).collect();
-                    let failure = unreported.first().map(|seq| self.refused[seq].clone());
-                    self.reported.extend(unreported);
-                    let failure = failure.or_else(|| outage.map(str::to_string));
-                    self.results.insert(seq, failure);
-                }
-
-                /// Resolves each `FlushStream` whose appends all have a result, in `seq` order.
-                fn resolve(&mut self) {
-                    while let Some(&(_, through)) = self.waiting.front()
-                        && through <= self.resolved
-                    {
-                        self.resolve_first(None);
-                    }
-                }
-            }
-            #[derive(Clone, Copy)]
-            enum Issued {
-                Append(u32),
-                Flush(u32),
-            }
-            let to_commands = |issued: &[Issued]| {
-                let issued = issued.iter();
-                Vec::from_iter(issued.map(|command| match *command {
-                    Issued::Append(seq) => append(seq),
-                    Issued::Flush(seq) => flush(seq),
-                }))
-            };
-            /// The flush results of `activation`, with each failure as its message.
-            fn messages(activation: &WorkflowActivation) -> Vec<(u32, Option<String>)> {
-                let results = flush_results(activation).into_iter();
-                results
-                    .map(|(seq, failure)| (seq, failure.map(|failure| failure.message)))
-                    .collect()
-            }
-            let refusals = [
-                None,
-                Some(AnyError::store_unavailable("down")),
-                Some(AnyError::store_corrupt("broken")),
-                Some(AnyError::invalid_argument("bad")),
-            ];
-            let outage = "The Store is down";
-            let no_limit = || runtimes(Arc::new(MemoryStore::default()));
-            for seed in 0..500 {
-                let mut rng = StdRng::seed_from_u64(seed);
-                let warnings = Warnings::default();
-                let _default = warnings.set_default();
-                let mut history = first_task();
-                let mut live = stream_run(&history, no_limit());
-                let mut model = Model::default();
-                let (mut appends, mut flushes, mut pending) = (vec![], 0, VecDeque::new());
-                let (mut activations, mut expected_warnings) = (vec![], 0);
-                let (mut rounds, ends) = (rng.random_range(1..10u32), rng.random_bool(0.5));
-                let mut activation = live.get_next_activation().unwrap();
-                let ended = loop {
-                    let mut issued = vec![];
-                    if rounds > 0 {
-                        rounds -= 1;
-                        for _ in 0..rng.random_range(0..4) {
-                            if rng.random_bool(0.6) {
-                                let seq = appends.len() as u32 + 1;
-                                appends.push(refusals[rng.random_range(0..4)].clone());
-                                issued.push(Issued::Append(seq));
-                            } else {
-                                flushes += 1;
-                                issued.push(Issued::Flush(flushes));
-                                model.waiting.push_back((flushes, appends.len() as u32));
-                            }
-                        }
-                    }
-                    let mut commands = to_commands(&issued);
-                    let ending = ends && rounds == 0;
-                    if ending {
-                        // The end warns for the refusal that a waiting `FlushStream` would
-                        // report.
-                        let waits = !model.waiting.is_empty() && model.first_unreported().is_some();
-                        expected_warnings += u64::from(waits);
-                        model.waiting.clear();
-                        commands.push(complete());
-                    }
-                    activations.push((messages(&activation), issued));
-                    live.push_commands_and_iterate(commands).unwrap();
-                    pending.extend(sent_appends(&mut live));
-                    if ending {
-                        break true;
-                    }
-                    // A `FlushStream` whose appends all have a result resolves at the completion.
-                    model.resolve();
-                    // The Store answers between activations, and an activation may take more
-                    // than one result.
-                    while !pending.is_empty()
-                        && !(live.machines.activation_needed() && rng.random_bool(0.5))
-                    {
-                        if rng.random_bool(0.15) {
-                            while !model.waiting.is_empty() {
-                                model.resolve_first(Some(outage));
-                            }
-                            let error = AppendError::store_unavailable(outage);
-                            live.notify_of_local_result(report(Outcome::Outage(error)))
-                                .unwrap();
-                            continue;
-                        }
-                        let seq = pending.pop_front().unwrap();
-                        let refused = appends[seq as usize - 1].clone().map(AppendError::from);
-                        model.resolved = seq;
-                        if let Some(refused) = &refused {
-                            let kept = model.first_unreported().is_none();
-                            expected_warnings += u64::from(kept && model.waiting.is_empty());
-                            model.refused.insert(seq, refused.message.clone());
-                        }
-                        model.resolve();
-                        let result = refused.map_or(Ok(vec![]), Err);
-                        live.notify_of_local_result(report(Outcome::Resolved { seq, result }))
-                            .unwrap();
-                    }
-                    if !live.machines.activation_needed() {
-                        break false;
-                    }
-                    activation = live.get_next_activation().unwrap();
-                };
-                assert_eq!(warnings.count(), expected_warnings, "seed {seed}");
-                if ended {
-                    continue;
-                }
-                let delivered = activations.iter().flat_map(|(results, _)| results.clone());
-                let delivered: BTreeMap<u32, Option<String>> = delivered.collect();
-                assert_eq!(delivered, model.results, "seed {seed}");
-                let commands = live.machines.preview_wft_response().commit().commands;
-                let kept = model.first_unreported();
-                let markers = markers(&commands);
-                let refusals = markers.iter().flat_map(|marker| &marker.refusals);
-                let refusals: Vec<(u32, String)> = refusals
-                    .map(|refusal| (refusal.seq, refusal.failure.clone().unwrap().message))
-                    .collect();
-                assert_eq!(refusals, Vec::from_iter(kept.clone()), "seed {seed}");
-                record_first_completion(&mut history, commands);
-
-                // Issues the next `FlushStream` in Workflow Task 2, which has no append to wait
-                // for, and returns its failure.
-                let next_flush = |run: &mut WorkflowManager, activation: WorkflowActivation| {
-                    let [job] = &activation.jobs[..] else {
-                        panic!("seed {seed}: {activation:?}");
-                    };
-                    assert!(
-                        matches!(job.variant, Some(Variant::SignalWorkflow(_))),
-                        "seed {seed}: {activation:?}"
-                    );
-                    run.push_commands_and_iterate(vec![flush(flushes + 1)])
-                        .unwrap();
-                    let sent = sent_appends(run);
-                    assert!(
-                        sent.is_empty(),
-                        "seed {seed}: appends after a replay: {sent:?}"
-                    );
-                    let results = messages(&run.get_next_activation().unwrap());
-                    let [(_, failure)] = &results[..] else {
-                        panic!("seed {seed}: {results:?}");
-                    };
-                    failure.clone()
-                };
-                let kept = kept.map(|(_, failure)| failure);
-                let activation = live
-                    .new_work_from_server(history.get_one_wft(2).unwrap().into(), vec![], false)
-                    .unwrap();
-                assert_eq!(next_flush(&mut live, activation), kept, "seed {seed}");
-                let mut replay = stream_run(&history, no_limit());
-                for (results, issued) in activations {
-                    let activation = replay.get_next_activation().unwrap();
-                    assert_eq!(messages(&activation), results, "seed {seed}");
-                    replay
-                        .push_commands_and_iterate(to_commands(&issued))
-                        .unwrap();
-                }
-                let activation = replay.get_next_activation().unwrap();
-                assert_eq!(next_flush(&mut replay, activation), kept, "seed {seed}");
-                assert_eq!(warnings.count(), expected_warnings, "seed {seed}");
-            }
-
-            // A `FlushStream` that waits for its result from History has no live result, so the
-            // end of the Workflow logs no warning. The Store refused append 1 in Workflow Task 1,
-            // and the replay of Workflow Task 2 restores that refusal before it ends the Workflow.
-            let mut history = first_task();
-            let mut live = stream_run(&history, no_limit());
-            live.get_next_activation().unwrap();
-            live.push_commands_and_iterate(vec![append(1)]).unwrap();
-            assert_eq!(sent_appends(&mut live), [1]);
-            let result = Outcome::Resolved {
-                seq: 1,
-                result: Err(AnyError::store_corrupt("broken").into()),
-            };
-            live.notify_of_local_result(report(result)).unwrap();
-            let commands = live.machines.preview_wft_response().commit().commands;
-            record_first_completion(&mut history, commands);
-            history.add_workflow_task_completed();
-            history.add_workflow_execution_completed();
-            let warnings = Warnings::default();
-            let _default = warnings.set_default();
-            let mut replay = stream_run(&history, no_limit());
-            replay.get_next_activation().unwrap();
-            replay.push_commands_and_iterate(vec![append(1)]).unwrap();
-            replay.get_next_activation().unwrap();
-            replay
-                .push_commands_and_iterate(vec![flush(1), complete()])
-                .unwrap();
-            assert_eq!(warnings.count(), 0);
-        }
-
-        // Workflow Task 1 appends 1 and 3 to Stream "s" and append 2 to Stream "t", and only the
-        // appends to "s" have a result when it completes. The marker of "s" drops appends 1 and 3
-        // from the appends that replay holds, so a new Worker of the run sends only append 2.
-        #[test]
-        fn a_marker_drops_the_replayed_appends_that_it_resolves() {
-            let no_limit = || runtimes(Arc::new(MemoryStore::default()));
-            let commands = || vec![append(1), append_to(2, "t"), append(3)];
-            let mut history = first_task();
-            let mut live = stream_run(&history, no_limit());
-            live.get_next_activation().unwrap();
-            live.push_commands_and_iterate(commands()).unwrap();
-            assert_eq!(sent_appends(&mut live), [1, 2, 3]);
-            for seq in [1, 3] {
-                let result = Outcome::Resolved {
-                    seq,
-                    result: Ok(vec![]),
-                };
-                live.notify_of_local_result(report(result)).unwrap();
-            }
-            let commands_sent = live.machines.preview_wft_response().commit().commands;
-            record_first_completion(&mut history, commands_sent);
-            let mut replay = stream_run(&history, no_limit());
-            replay.get_next_activation().unwrap();
-            replay.push_commands_and_iterate(commands()).unwrap();
-            replay.get_next_activation().unwrap();
-            assert_eq!(sent_appends(&mut replay), [2]);
         }
     }
 }

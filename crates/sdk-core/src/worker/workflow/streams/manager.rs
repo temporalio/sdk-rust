@@ -51,8 +51,8 @@ static TASK_IDS: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug)]
 pub(crate) struct StreamResolution {
     /// The id of the task that sent it.
-    pub(in crate::worker::workflow) task: u64,
-    pub(in crate::worker::workflow) stream: StreamKey,
+    pub(super) task: u64,
+    pub(super) stream: StreamKey,
     pub(in crate::worker::workflow) outcome: Outcome,
 }
 
