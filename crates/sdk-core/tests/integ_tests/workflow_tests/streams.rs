@@ -455,6 +455,10 @@ async fn appends_keep_their_order_and_replay_with_no_store() {
     one_append_more.insert(6, append(7, "s", ""));
     let mut one_append_less = init.clone();
     one_append_less.remove(4);
+    // Each Stream keeps its number of appends and its last one, so only the `seq` hash differs.
+    let mut swapped_appends = init.clone();
+    swapped_appends[1] = append(2, "s", "");
+    swapped_appends[2] = append(3, "t", "");
     let mut other_empty_stream = init.clone();
     other_empty_stream[9] = flush(4, "v", "");
     let mut ends_early = init.clone();
@@ -464,6 +468,7 @@ async fn appends_keep_their_order_and_replay_with_no_store() {
         other_store,
         one_append_more,
         one_append_less,
+        swapped_appends,
         other_empty_stream,
         init[..6].to_vec(),
         ends_early,
