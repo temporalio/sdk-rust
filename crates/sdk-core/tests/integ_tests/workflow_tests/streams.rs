@@ -1098,9 +1098,10 @@ async fn local_activity_and_flush_results_keep_their_order(#[case] results: Loca
                 flushed_append(2, "s").to_vec(),
             ]
             .concat(),
-            (Some(Job::InitializeWorkflow(_)), _) => {
-                [flushed_append(1, "t"), flushed_append(2, "s")].concat()
-            }
+            (
+                Some(Job::InitializeWorkflow(_)),
+                LocalResults::CancelQueued | LocalResults::CancelAfterFlush,
+            ) => [flushed_append(1, "t"), flushed_append(2, "s")].concat(),
             _ if activation.jobs.len() > 1 => vec![complete()],
             (_, LocalResults::Interleave) => vec![],
             (_, LocalResults::CancelRunning) => vec![cancel()],
