@@ -4,8 +4,11 @@ use crate::worker::workflow::WFMachinesError;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use temporalio_streams::{StreamRuntime, proto::sdk::StreamRef};
 
-/// Markers in History include the Store name, so this limit keeps them small. A command with a
-/// longer Store name fails its Workflow Task, since [`StreamRuntimes::new`] refuses such names.
+/// Maximum length of a Store name in bytes. Markers in History include the Store name, so this
+/// limit keeps them small.
+///
+/// [`StreamRuntimes::new`] refuses a longer name, so a command with a longer Store name finds no
+/// runtime and fails its Workflow Task.
 const MAX_STORE_NAME_BYTES: usize = 4096;
 
 /// Errors from building [`StreamRuntimes`] or changing their [`StreamSettings`].
@@ -41,8 +44,10 @@ pub enum StreamRuntimesError {
 }
 
 /// A Worker's Stream runtimes keyed by Store name, plus the settings for Core's calls to each
-/// Store. A Stream command with no Store name uses the runtime registered under the empty name.
-/// Each Store uses its own settings if it has them, and the Worker's settings if not.
+/// Store.
+///
+/// A Stream command with no Store name uses the runtime registered under the empty name. Each
+/// Store uses its own settings if it has them, and the Worker's settings if not.
 ///
 /// Each method that sets a value checks it.
 #[derive(Clone, Debug, Default)]
@@ -98,9 +103,11 @@ impl StreamRuntimes {
         self
     }
 
-    /// Sets all the settings of one Store. The Store doesn't use the settings from
-    /// [`Self::with_settings`], not even for fields that `settings` leaves at their defaults. To
-    /// change one field, start from [`Self::settings`] for the Store.
+    /// Sets all the settings of one Store.
+    ///
+    /// The Store then uses none of the settings from [`Self::with_settings`], not even for a field
+    /// that `settings` leaves at its default. To change one field, start from [`Self::settings`]
+    /// for the Store.
     ///
     /// # Errors
     ///
@@ -161,18 +168,24 @@ impl StreamRuntimes {
 #[non_exhaustive]
 pub struct StreamSettings {
     /// How long the oldest pending append to a Stream can stay the oldest before Core fails the
-    /// `FlushStream` commands that wait for it. Defaults to 1 minute. They fail with an earlier
-    /// refusal if there is one, or else with `StoreUnavailable`, and the appends stay pending. The
-    /// deadline restarts when the oldest pending append receives its result, not at a
-    /// `FlushStream`.
+    /// `FlushStream` commands that wait for it. Defaults to 1 minute.
+    ///
+    /// The `FlushStream` commands fail with an earlier refusal if there is one, or else with
+    /// `StoreUnavailable`. The appends stay pending.
+    ///
+    /// The deadline restarts when the oldest pending append receives its result. A new
+    /// `FlushStream` doesn't restart it.
     #[builder(default = Duration::from_secs(60))]
     pub outage_deadline: Duration,
     /// The maximum size in bytes of the Records in a run's pending appends to the Store. Defaults
-    /// to 64 MiB. If other appends to the Store are pending and new ones would exceed the limit,
-    /// Core holds the new ones and keeps the Workflow Task open until they fit. If they still don't
-    /// fit at the Workflow Task heartbeat, Core fails the Workflow Task with
-    /// `PendingStreamAppendsLimitExceeded`. A run with no other pending append to the Store can
-    /// append past the limit.
+    /// to 64 MiB.
+    ///
+    /// If other appends to the Store are pending and new ones would exceed the limit, Core holds
+    /// the new ones and keeps the Workflow Task open until they fit. If they still don't fit at
+    /// the Workflow Task heartbeat, Core fails the Workflow Task with
+    /// `PendingStreamAppendsLimitExceeded`.
+    ///
+    /// A run with no other pending append to the Store can append past the limit.
     #[builder(default = 64 * 1024 * 1024)]
     pub max_pending_append_bytes: usize,
 }

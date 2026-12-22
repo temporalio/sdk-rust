@@ -788,7 +788,7 @@ impl Workflows {
         });
     }
 
-    /// Passes the Stream commands that lang sends early to the run that issued them.
+    /// Passes the Stream commands that lang sends before a completion to the run that issued them.
     pub(super) fn submit_stream_commands(&self, run_id: &str, commands: Vec<WorkflowCommand>) {
         self.send_local(StreamCommandsMsg {
             run_id: run_id.to_string(),

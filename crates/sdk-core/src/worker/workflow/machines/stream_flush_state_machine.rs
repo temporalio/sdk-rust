@@ -2,9 +2,14 @@
 //!
 //! A flush resolves once every earlier append to its Stream has a result, or when an outage
 //! fails it. It then pushes its result to Workflow code and issues its marker command, like a
-//! Local Activity. Replay issues no marker command. It checks the result that lookahead found
-//! against the replayed Workflow code before Workflow code receives it, and the marker event finds
-//! the machine by its `seq`.
+//! Local Activity.
+//!
+//! In a replay, the flush takes its result from the marker that lookahead found:
+//!
+//! - The machine issues no marker command.
+//! - It checks the marker against the replayed Workflow code before Workflow code receives the
+//!   result.
+//! - The marker event finds the machine by the `seq` of the flush.
 
 use super::{
     EventInfo, HistEventData, MachineError, OnEventWrapper, StateMachine, TransitionResult,
@@ -50,7 +55,8 @@ fsm! {
       --> WaitingForAppends;
 }
 
-/// The result of a flush in History, and the count of the replayed appends that its marker counts.
+/// The result of a flush in History, with the number and the `seq` hash of the replayed appends
+/// that its marker counts. The machine checks the two values against the marker.
 pub(super) struct KnownFlush {
     pub(super) data: StreamFlushMarkerData,
     pub(super) count: u32,
@@ -193,8 +199,8 @@ pub(super) struct SharedState {
 
 #[derive(Debug, derive_more::Display)]
 pub(super) enum StreamFlushCommand {
-    /// Waits for the results of the appends before the flush. A flush that `replayed` starts
-    /// waiting with the appends that replay held.
+    /// Waits for the results of the appends before the flush. `replayed` is set for a flush that
+    /// waited for replay to end.
     #[display("Wait")]
     Wait { replayed: bool },
     /// The flush has its result.
@@ -244,8 +250,8 @@ impl WaitingForAppends {
         if waits && outage.is_none() {
             return TransitionResult::ok([], self.into());
         }
-        // The refusal is of an append before the oldest pending one, so the flush reports it and
-        // not the outage.
+        // A refusal comes from an append before the oldest pending one, so the flush reports the
+        // refusal and not the outage.
         let result = match (refusal, outage) {
             (Some(failure), _) => stream_flush_marker_data::Result::Failure(failure),
             (None, Some(outage)) if waits => stream_flush_marker_data::Result::Failure(outage),

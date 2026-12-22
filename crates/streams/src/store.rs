@@ -87,14 +87,17 @@ pub trait StreamStore: Send + Sync + 'static {
     ///    [`AppendReason::Fenced`](crate::AppendReason::Fenced).
     /// 4. Otherwise write the batch and restart Retention.
     ///
-    /// For a Workflow Producer, remember the request ids of each attempt on each Stream, with their
-    /// last offsets, until the Store's retention of an idle Producer ends. After a new Worker
-    /// replaces another on a run, Core can send any append of an attempt again, with its request
-    /// id. A Store that fences can forget the request ids of an older attempt once a later attempt
-    /// writes, because it refuses the older attempt anyway. For any other Producer, keep a
-    /// configurable window of recent batches per Stream, which should hold more than one batch. A
-    /// retry outside that window can write again. An empty request id always bypasses resend
-    /// detection.
+    /// How long to remember a batch depends on its Producer:
+    ///
+    /// - For a Workflow Producer, remember the request ids of each attempt on each Stream, with
+    ///   their last offsets, until the Store's retention of an idle Producer ends. After a new
+    ///   Worker replaces another on a run, Core can send any append of an attempt again, with its
+    ///   request id. A Store that fences can forget the request ids of an older attempt once a
+    ///   later attempt writes, because it refuses the older attempt anyway.
+    /// - For any other Producer, keep a configurable window of recent batches per Stream, which
+    ///   should hold more than one batch. A retry outside that window can write again.
+    ///
+    /// An empty request id always bypasses resend detection.
     ///
     /// # Concurrent calls
     ///

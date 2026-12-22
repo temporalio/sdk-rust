@@ -448,12 +448,19 @@ message ResolveStreamFlush {
     uint32 seq = 1;
     oneof status {
         StreamFlushed flushed = 2;
-        // The first refusal among the appends whose results this `FlushStream` reports. If the
-        // Store refused none of them, and the oldest pending append to the Stream reached the
-        // outage deadline, the reason is `STORE_UNAVAILABLE`. The failure has an
-        // `ApplicationFailureInfo` with type `stream_<reason>`, such as `stream_fenced`, and
-        // `non_retryable` is set unless the reason is `STORE_UNAVAILABLE`. Its details are one
-        // `binary/protobuf` payload that holds a `temporal.api.stream.v1.StreamErrorDetails`.
+        // The `FlushStream` failed, for one of these reasons:
+        //
+        // * The Store refused one of the appends whose results this `FlushStream` reports. The
+        //   failure is the first of those refusals.
+        // * The Store refused none of them, and an append has been the oldest pending one of the
+        //   Stream for the `outage_deadline` of the Store. The reason is `STORE_UNAVAILABLE`.
+        //
+        // The failure has an `ApplicationFailureInfo`:
+        //
+        // * `type` is `stream_<reason>`, such as `stream_fenced`.
+        // * `non_retryable` is set unless the reason is `STORE_UNAVAILABLE`.
+        // * `details` is one `binary/protobuf` payload that holds a
+        //   `temporal.api.stream.v1.StreamErrorDetails`.
         temporal.api.failure.v1.Failure failed = 3;
     }
 }
