@@ -84,9 +84,9 @@ use tonic::IntoRequest;
 const STORE: &str = "mem";
 
 /// The Workflow Task timeout of the tests that wait for a Workflow Task heartbeat. Core completes
-/// or fails the task at 80% of it, and the server times the task out at 100%. The 2 seconds
+/// or fails the task at 80% of it, and the server times the task out at 100%. The 4 seconds
 /// between them keep a slow runner from a timeout, which would give the append another attempt.
-const HEARTBEAT_TASK_TIMEOUT: Duration = Duration::from_secs(10);
+const HEARTBEAT_TASK_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Returns the command for append `seq` to Stream `id` in Store `store`, with a single Record whose
 /// body is the seq.
@@ -159,9 +159,12 @@ async fn store(ids: &[&str]) -> (Arc<MemoryStore>, StreamRuntimes) {
     (store, runtimes)
 }
 
-/// Returns a starter for a Workflow whose Worker has `runtimes`.
+/// Returns a starter for a Workflow whose Worker has `runtimes`. Most tests expect one attempt of
+/// each Workflow Task, and a slow server could time one out at the default of 10 seconds. The
+/// timeout is also short enough that a lost task comes back before [`bounded`] fails the test.
 fn starter(name: &str, runtimes: StreamRuntimes) -> CoreWfStarter {
     let mut starter = CoreWfStarter::new(name);
+    starter.workflow_options.task_timeout = Some(Duration::from_secs(30));
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
     starter
 }
@@ -665,7 +668,6 @@ async fn a_replay_of_an_open_workflow_writes_nothing() {
 async fn a_flush_returns_the_first_refusal_or_the_last_offset_of_its_stream() {
     let (store, runtimes) = store(&["s", "t"]).await;
     let mut starter = starter("flush_refusal_and_offset", runtimes);
-    starter.workflow_options.task_timeout = Some(Duration::from_secs(60));
     let core = starter.get_core_worker().await;
     let client = starter.get_core_client().await;
     let run_id = starter.start_wf().await;
@@ -970,8 +972,6 @@ async fn local_activity_and_flush_results_keep_their_order() {
     store.hold_stream("t");
     store.hold_stream("u");
     let mut starter = starter("local_activity_and_flush_order", runtimes);
-    // A heartbeat would split the run's single Workflow Task.
-    starter.workflow_options.task_timeout = Some(Duration::from_secs(60));
     let core = starter.get_core_worker().await;
     starter.start_wf().await;
     let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
@@ -1217,10 +1217,10 @@ async fn a_stream_command_that_is_not_valid_fails_its_workflow_task(
 async fn a_store_outage_completes_the_task_at_its_heartbeat_with_no_local_activity_manager() {
     let (store, runtimes) = store(&["s"]).await;
     store.hold_stream("s");
-    // `outage_deadline` passes after the heartbeat of Workflow Task 1, at 8 s, and before the
-    // heartbeat of Workflow Task 2.
+    // `outage_deadline` passes after the heartbeat of Workflow Task 1, at 16 s, and before the
+    // heartbeat of Workflow Task 2, at 32 s.
     let settings = StreamSettings::builder()
-        .outage_deadline(Duration::from_secs(11))
+        .outage_deadline(Duration::from_secs(24))
         .build();
     let runtimes = runtimes.with_settings(settings);
     let mut starter = starter("store_outage_at_heartbeat", runtimes);
@@ -1910,7 +1910,6 @@ async fn the_workflow_ends_immediately_without_its_pending_appends() {
 async fn a_retry_of_a_failed_workflow_task_writes_as_a_later_attempt() {
     let (store, runtimes) = store(&["s"]).await;
     let mut starter = starter("workflow_task_producers", runtimes);
-    starter.workflow_options.task_timeout = Some(Duration::from_secs(30));
     let core = starter.get_core_worker().await;
     let client = starter.get_core_client().await;
     let run_id = starter.start_wf().await;
