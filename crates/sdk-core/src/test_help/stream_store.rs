@@ -1,13 +1,19 @@
 //! An in-memory Stream Store for Core tests. Tests can make calls hang, fail or panic to exercise
 //! Core against a slow or broken Store.
 
-use futures_util::future::BoxFuture;
+use futures_util::future::{BoxFuture, poll_fn};
 use parking_lot::Mutex;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     mem,
     panic::Location,
+    sync::{Arc, mpsc},
+    task::Poll,
     time::Duration,
+};
+use temporalio_common::protos::{
+    coresdk::workflow_commands::{AppendToStream, FlushStream, workflow_command::Variant},
+    temporal::api::common::v1::Payload,
 };
 use temporalio_streams::{
     AnyError, AppendError, AppendReason, CreateError, DescribeError, ReadError, StreamStore,
@@ -15,10 +21,37 @@ use temporalio_streams::{
     proto::{
         AppendRecordsRequest, AppendRecordsResponse, CreateStreamRequest, CreateStreamResponse,
         DescribeStreamRequest, DescribeStreamResponse, ReadRecordsRequest, ReadRecordsResponse,
-        StreamRecord,
+        StreamRecord, sdk::StreamRef,
     },
 };
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
+
+fn stream_ref(store: &str, id: &str) -> Option<StreamRef> {
+    Some(StreamRef {
+        id: id.to_string(),
+        store: store.to_string(),
+    })
+}
+
+/// Returns the command for append `seq` to Stream `id` in Store `store`, with a single Record whose
+/// body is the seq. [`MemoryStore::bodies`] reads it back.
+pub fn append_cmd(store: &str, seq: u32, id: &str) -> Variant {
+    AppendToStream {
+        seq,
+        stream: stream_ref(store, id),
+        bodies: vec![Payload::from(seq.to_be_bytes().to_vec())],
+    }
+    .into()
+}
+
+/// Returns the command for flush `seq` of Stream `id` in Store `store`.
+pub fn flush_cmd(store: &str, seq: u32, id: &str) -> Variant {
+    FlushStream {
+        seq,
+        stream: stream_ref(store, id),
+    }
+    .into()
+}
 
 /// The batches that the latest attempt of a Producer wrote to a Stream. A resend with the same
 /// attempt key and request id receives the response of its batch instead of writing it again.
@@ -59,10 +92,14 @@ struct State {
     writes: usize,
     /// Calls that returned.
     answered: usize,
+    /// Calls that Core dropped before they returned.
+    dropped: usize,
     /// Whether the next call panics.
     panics: bool,
     /// Whether the next call panics with [`PanicsOnDrop`].
     panics_past_the_call: bool,
+    /// The channels of [`MemoryStore::block_next`].
+    blocks: Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>,
 }
 
 /// In-memory Store that detects resends and fences. On each Stream, it remembers every batch of the
@@ -79,6 +116,19 @@ pub struct MemoryStore {
 }
 
 impl MemoryStore {
+    /// Returns a Store that holds the empty Streams `ids`.
+    pub async fn with_streams(ids: &[&str]) -> Arc<Self> {
+        let store = Arc::new(Self::default());
+        for id in ids {
+            let create = CreateStreamRequest {
+                stream_id: id.to_string(),
+                ..Default::default()
+            };
+            store.create_stream(&create, id).await.unwrap();
+        }
+        store
+    }
+
     /// Blocks calls on Stream `id` until [`Self::release_stream`].
     pub fn hold_stream(&self, id: &str) {
         self.state.lock().held_streams.insert(id.to_string());
@@ -110,6 +160,16 @@ impl MemoryStore {
     /// panic is outside the Store call, so it ends Core's task like a bug in Core would.
     pub fn panic_past_the_call(&self) {
         self.state.lock().panics_past_the_call = true;
+    }
+
+    /// Makes the next call block the thread that polls it, so Core can't drop the call. Returns a
+    /// receiver that tells when Core made the call, and a sender that makes the call fail. The call
+    /// counts in no other method of the Store.
+    pub fn block_next(&self) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
+        let (entered, in_store) = oneshot::channel();
+        let (refuse, refused) = mpsc::channel();
+        self.state.lock().blocks = Some((entered, refused));
+        (in_store, refuse)
     }
 
     /// The request of each call with its request id, oldest first, also of the calls that wait.
@@ -150,6 +210,11 @@ impl MemoryStore {
         self.state.lock().lines.values().map(VecDeque::len).sum()
     }
 
+    /// The number of calls that Core dropped before they returned.
+    pub fn dropped_calls(&self) -> usize {
+        self.state.lock().dropped
+    }
+
     /// Records of Stream `id`, in order.
     pub fn records(&self, id: &str) -> Vec<StreamRecord> {
         let state = self.state.lock();
@@ -158,6 +223,18 @@ impl MemoryStore {
             .get(id)
             .map(|s| s.records.clone())
             .unwrap_or_default()
+    }
+
+    /// Returns the seq of the append of each Record of Stream `id`. See [`append_cmd`].
+    pub fn bodies(&self, id: &str) -> Vec<u32> {
+        let records = self.records(id).into_iter();
+        let seq = |body: Payload| u32::from_be_bytes(body.data.try_into().unwrap());
+        records.map(|record| seq(record.body.unwrap())).collect()
+    }
+
+    /// Returns the offset of the Record at `index` in Stream `id`.
+    pub fn offset(&self, id: &str, index: usize) -> Vec<u8> {
+        self.records(id)[index].offset.clone()
     }
 
     fn changed(&self) {
@@ -174,7 +251,7 @@ impl Drop for PanicsOnDrop {
     }
 }
 
-/// Takes a call out of the line of its Stream when it returns or when the caller drops it.
+/// Takes a call out of the line of its Stream when the caller drops it.
 struct Leave<'a> {
     store: &'a MemoryStore,
     stream_id: String,
@@ -185,7 +262,9 @@ impl Drop for Leave<'_> {
     fn drop(&mut self) {
         let mut state = self.store.state.lock();
         if let Some(line) = state.lines.get_mut(&self.stream_id) {
+            let calls = line.len();
             line.retain(|ticket| *ticket != self.ticket);
+            state.dropped += calls - line.len();
         }
         drop(state);
         self.store.changed();
@@ -290,6 +369,19 @@ impl StreamStore for MemoryStore {
             if mem::take(&mut state.panics_past_the_call) {
                 std::panic::panic_any(PanicsOnDrop);
             }
+            if let Some((entered, refused)) = state.blocks.take() {
+                let _ = entered.send(());
+                return Box::pin(poll_fn(move |_| {
+                    // The other tasks of this thread move to another one. If the task of the gRPC
+                    // connection stayed here, it couldn't run, and the test would hang.
+                    tokio::task::block_in_place(|| refused.recv())
+                        .expect("The test refuses the call");
+                    Poll::Ready(Err(AppendError::operation(
+                        AppendReason::NotFound,
+                        NOT_CREATED,
+                    )))
+                }));
+            }
             state
                 .requests
                 .push((request.clone(), request_id.to_string()));
@@ -314,6 +406,8 @@ impl StreamStore for MemoryStore {
                     let next = state.lines[&request.stream_id].front() == Some(&ticket);
                     if next && !state.held_streams.contains(&request.stream_id) {
                         state.answered += 1;
+                        // The call returned, so `Leave` doesn't count it as dropped.
+                        state.lines.get_mut(&request.stream_id).unwrap().pop_front();
                         return match state.refusal.take() {
                             Some(error) => Err(error.into()),
                             None => state.append(request, request_id),
