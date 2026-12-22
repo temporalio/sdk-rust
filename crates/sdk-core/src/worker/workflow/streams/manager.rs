@@ -1,17 +1,26 @@
-//! Calls the Store for the Stream appends of a Worker's runs. Each run that appends has a tokio
-//! task, so a slow Store doesn't block the thread that drives the runs.
+//! Calls the Store for the Stream appends of a Worker's runs.
 //!
-//! The task calls [`StreamRuntime::append_records`] for each append when the run sends it, and
-//! polls the returned futures. The Store writes the calls for one Stream in call order, and it
-//! batches and retries them. The task reports the results of a Stream to the run in append order.
+//! Each run that appends has a tokio task, so a slow Store doesn't block the thread that drives
+//! the runs. The task does two things:
+//!
+//! - It calls [`StreamRuntime::append_records`] for each append when the run sends it, and polls
+//!   the returned futures.
+//! - It reports the results of a Stream to the run in append order.
+//!
+//! The Store writes the calls for one Stream in call order. It also batches and retries them.
 //!
 //! # Outages
 //!
-//! The task keeps each call until the Store responds. If a `FlushStream` waits for the oldest
-//! pending call of a Stream, and that call has been the oldest for `outage_deadline`, the task
-//! reports an outage, and the run fails each `FlushStream` that waits. The deadline restarts when
-//! the oldest pending call receives its result, so a slow Store that makes progress isn't an
-//! outage. An outage drops no call.
+//! The task keeps each call until the Store responds. It reports an outage of a Stream when both
+//! of these are true:
+//!
+//! - A `FlushStream` waits for the oldest pending call of the Stream.
+//! - That call has been the oldest pending call for `outage_deadline`.
+//!
+//! The run then fails each `FlushStream` that waits. An outage drops no call.
+//!
+//! The deadline restarts when the oldest pending call receives its result, so a slow Store that
+//! makes progress isn't in an outage.
 
 use super::{StreamKey, StreamRuntimes};
 use crate::worker::workflow::{
@@ -64,8 +73,8 @@ pub(crate) enum Outcome {
         seq: u32,
         result: Result<Vec<u8>, AppendError>,
     },
-    /// The oldest pending append to the Stream has been the oldest for `outage_deadline` while a
-    /// `FlushStream` waits for it. The append stays pending.
+    /// The Stream has an outage. Its oldest pending append has been the oldest for
+    /// `outage_deadline` while a `FlushStream` waits for it. The append stays pending.
     Outage(AppendError),
 }
 
@@ -153,8 +162,8 @@ impl Drop for RunCalls {
 
 type Response = Result<AppendRecordsResponse, AppendError>;
 
-/// The future of one call. Its line shares it with the task, so that a dropped line can drop its
-/// calls newest first.
+/// The future of one call. The [`Line`] of the call shares it with the task, so that a dropped
+/// `Line` can drop its calls newest first.
 type Slot = Arc<Mutex<Option<BoxFuture<'static, Response>>>>;
 
 /// Polls the future of a [`Slot`], and returns the Store's response with the Stream and `seq` of
@@ -176,8 +185,10 @@ struct Line {
     /// A `FlushStream` waits for the appends up to this `seq`. An outage sets it to 0, so the next
     /// outage needs a new `FlushStream`.
     flush_waits: u32,
-    /// When the oldest pending call became the oldest. It's the time of its call if no earlier call
-    /// was pending. Otherwise it's when the last earlier pending call received its result.
+    /// When the oldest pending call became the oldest:
+    ///
+    /// - If no earlier call was pending, the time of the call.
+    /// - Otherwise, the time when the oldest pending call before it received its result.
     since: Instant,
 }
 
@@ -326,8 +337,8 @@ impl Task {
                 self.line(&stream).calls.push_back(call);
             }
             StreamCall::FlushWaits { stream, through } => {
-                // The run sends the `FlushWaits` of a Stream in command order, so `through` never
-                // goes down.
+                // The run sends the `FlushWaits` of a Stream in command order, so `through`
+                // doesn't go down.
                 self.line(&stream).flush_waits = through;
             }
         }
@@ -508,7 +519,8 @@ mod tests {
         }
     }
 
-    /// Gives `call` to the task like its loop. Taking a call doesn't wait for the Store.
+    /// Gives `call` to the task, as the loop of the task does. Taking a call doesn't wait for the
+    /// Store.
     fn take(task: &mut Task, call: StreamCall) {
         task.take(call)
             .now_or_never()
@@ -522,13 +534,19 @@ mod tests {
         kept.into_iter().map(|call| call.seq).collect()
     }
 
-    // Appends to Streams "s" and "t" of one Store, mixed with Store responses, Store panics and
-    // outages. Each append receives one result, in the append order of its Stream, and an append
-    // whose call panicked receives `StoreCorrupt`. An outage keeps every call, and the next one
-    // needs a new `FlushStream`. Only a result of the oldest pending append of a Stream restarts
-    // its outage deadline. If the run stops, the task drops the pending calls of each Stream newest
-    // first, so a Store never writes an append without the earlier ones. The test runs outside
-    // tokio because it doesn't yield, and tokio's task budget would then delay the Store responses.
+    // Runs generated steps on Streams "s" and "t" of one Store. A step is an append, a
+    // `FlushStream` that waits, an outage, a Store response or a Store panic. The test checks these
+    // rules:
+    //
+    // - Each append receives one result, in the append order of its Stream.
+    // - An append whose call panicked receives `StoreCorrupt`.
+    // - An outage keeps every call, and the next outage needs a new `FlushStream`.
+    // - Only a result of the oldest pending append of a Stream restarts its outage deadline.
+    // - If the run stops, the task drops the pending calls of each Stream newest first. A Store
+    //   then doesn't write an append without the earlier ones.
+    //
+    // The test runs outside tokio because it doesn't yield, and tokio's task budget would then
+    // delay the Store responses.
     #[test]
     fn each_append_receives_one_result_in_order() {
         for seed in 0..500 {
@@ -581,7 +599,8 @@ mod tests {
                     }
                     8 if !draining => {
                         // A `FlushStream` waits for some of the appends so far, and
-                        // `outage_deadline` may pass. Like the run, it never waits for less.
+                        // `outage_deadline` may pass. Like the run, the test doesn't lower
+                        // `through`.
                         let waited = waited.entry(id.to_string()).or_default();
                         *waited = rng.random_range(*waited..=seq);
                         let waits = StreamCall::FlushWaits {
@@ -630,7 +649,8 @@ mod tests {
                 // Take the responses that arrived and report, like the loop of the task.
                 while let Some(Some((stream, seq, response))) = task.polled.next().now_or_never() {
                     let line = task.lines.get_mut(&stream).unwrap();
-                    // Move the start of the deadline back, so a restart always changes it.
+                    // Move the start of the deadline back, so a restart changes it even if no
+                    // time passed.
                     line.since -= Duration::from_millis(1);
                     let since = line.since;
                     let oldest = line.pending().next().map(|call| call.seq);

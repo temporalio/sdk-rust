@@ -15,16 +15,19 @@
 //! Markers from older Core versions have no index, so their results are delivered as soon as
 //! possible.
 //!
-//! Within an activation, Stream flush and Local Activity results share one slot of the job order
-//! and keep the order they arrived in, because Workflow code that races the two can branch on
+//! Within an activation, Stream flush and Local Activity results share one slot of the job order.
+//! They keep the order they arrived in, because Workflow code that races the two can branch on
 //! which one comes first. Each marker records its result's position in that slot as
-//! `activation_sub_index`, and replay puts the result back there. For example, if Local Activity
-//! 1, flush 1 and Local Activity 2 complete in that order, Workflow code receives them in that
-//! order and their markers record positions 0, 1 and 2.
+//! `activation_sub_index`, and replay puts the result back there.
 //!
-//! In a Workflow Task without a Stream marker, replay can merge the results of several activations,
-//! so it ignores positions and queues Local Activity results in marker order. Markers from older
-//! Core versions have no position either.
+//! For example, if Local Activity 1, flush 1 and Local Activity 2 complete in that order, Workflow
+//! code receives them in that order, and their markers record positions 0, 1 and 2.
+//!
+//! Replay queues Local Activity results in marker order in two cases:
+//!
+//! - The Workflow Task has no Stream marker. Replay can then merge the results of several
+//!   activations, whose positions would clash.
+//! - The markers come from an older Core version that didn't record positions.
 
 /// Counts the activations of the current Workflow Task. See the module docs.
 #[derive(Default)]

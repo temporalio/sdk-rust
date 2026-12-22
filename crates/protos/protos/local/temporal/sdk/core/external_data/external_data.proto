@@ -50,15 +50,16 @@ message PatchedMarkerData {
 }
 
 // The data of a `core_stream_flush` marker. Core stores it as a JSON payload in the marker's
-// `data` detail, like `LocalActivityMarkerData`, so the Temporal UI can show it. Core records this
-// marker in two cases:
+// `data` detail, like `LocalActivityMarkerData`, so the Temporal UI can show it.
 //
-// * Flush result: The marker holds the result of one `FlushStream` command. Replay delivers the
-//   result from the marker.
-// * Workflow Task completion: The marker has `seq` 0 and holds the watermark of one Stream, which
-//   is the `seq` up to which every append to the Stream has a result. Core records one for each
-//   Stream whose watermark is higher than in History, or that has appends that no marker counts
-//   yet. Its result is `flushed`, and lang receives no job for it.
+// Core records this marker in two cases:
+//
+// * For the result of a `FlushStream`. The marker has the `seq` and the result of the
+//   `FlushStream`, and replay delivers the result from it.
+// * For a Workflow Task completion. The marker has `seq` 0, and lang receives no job for it. It
+//   records the watermark of one Stream, which is the `seq` up to which every append to the Stream
+//   has a result. Its result is `flushed`. Core records one for each Stream that has an append or
+//   an append result that no earlier marker records.
 message StreamFlushMarkerData {
   // The `seq` of the `FlushStream` command, or 0 for the marker of a Workflow Task completion.
   uint32 seq = 1;
@@ -79,24 +80,30 @@ message StreamFlushMarkerData {
     StreamFlushOffset flushed = 6;
     StreamFailure failure = 7;
   }
-  // The `seq` of the last `AppendToStream` to the Stream before the `FlushStream`, or 0 if there is
-  // none. Replay fails as nondeterministic if the command has a different last append. In a marker
-  // with `seq` 0, this is the watermark of the Stream. If the result is `flushed`, every append to
-  // the Stream up to this `seq` has a result, and replay skips those appends.
+  // In the marker of a `FlushStream`, the `seq` of the last `AppendToStream` to the Stream before
+  // the `FlushStream`, or 0 if there is none. Replay fails as nondeterministic if the replayed
+  // `FlushStream` comes after a different append.
+  //
+  // In a marker with `seq` 0, the watermark of the Stream.
+  //
+  // If the result is `flushed`, every append to the Stream up to this `seq` has a result, so Core
+  // doesn't send those appends again after a replay.
   uint32 appended_through = 8;
   // The first refused append of the Stream that no `FlushStream` reported yet. Only a marker with
   // `seq` 0 sets it. Replay restores the refusal, and the next `FlushStream` of the Stream reports
   // it.
   repeated StreamRefusal refusals = 9;
   // The number of appends to the Stream that no earlier marker counts. The marker of a
-  // `FlushStream` counts the appends up to `appended_through`, and a marker with `seq` 0 counts
-  // every append issued before the completion. Replay fails as nondeterministic if Workflow code
-  // issued a different number of appends.
+  // `FlushStream` counts them up to `appended_through`, and a marker with `seq` 0 counts them up
+  // to the completion.
+  //
+  // Replay fails as nondeterministic if Workflow code issued a different number of appends.
   optional uint32 count = 10;
   // A 64-bit FNV-1a hash of the `seq` of each append that `count` counts, in issue order. Each
   // `seq` is hashed as 4 little-endian bytes, and the hash is stored as 8 bytes, most significant
-  // first. Replay fails as nondeterministic if Workflow code issued different appends to the
-  // Stream.
+  // first.
+  //
+  // Replay fails as nondeterministic if Workflow code issued different appends to the Stream.
   bytes seq_hash = 11;
 }
 

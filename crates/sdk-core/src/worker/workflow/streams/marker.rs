@@ -1,11 +1,17 @@
-//! Encodes and decodes `core_stream_flush` markers. A marker records the result of one
-//! `FlushStream`, or, with `seq` 0, the watermark of one Stream at a Workflow Task completion.
+//! Encodes and decodes `core_stream_flush` markers.
+//!
+//! A marker records one of two things:
+//!
+//! - The result of one `FlushStream`.
+//! - With `seq` 0, the watermark of one Stream at a Workflow Task completion.
+//!
 //! History keeps each marker, so later Core versions must still decode the JSON that this version
 //! writes.
 //!
-//! A marker needs `seq`, `stream_id`, `store`, `activation_index`, `activation_sub_index`, `result`
-//! and `appended_through`. `refusals`, `count`, `seq_hash` and any field added later are optional.
-//! Replay checks an optional field only in a marker that has it.
+//! A marker needs these fields: `seq`, `stream_id`, `store`, `activation_index`,
+//! `activation_sub_index`, `result` and `appended_through`. The fields `refusals`, `count` and
+//! `seq_hash` are optional, and so is any field added later. Replay checks an optional field only
+//! in a marker that has it.
 
 use super::failure_of;
 use crate::worker::workflow::WFMachinesError;
@@ -79,9 +85,10 @@ pub(crate) fn peeked_marker(
     }
 }
 
-/// Hashes the `seq` of each append that a marker counts, in issue order. It uses 64-bit FNV-1a over
-/// the little-endian bytes of each `seq`, and returns the hash with the most significant byte
-/// first. History keeps the hash, so the algorithm can't change.
+/// Hashes the `seq` of each append that a marker counts, in issue order.
+///
+/// It uses 64-bit FNV-1a over the little-endian bytes of each `seq`, and returns the hash with the
+/// most significant byte first. History keeps the hash, so the algorithm can't change.
 pub(crate) fn seq_hash(seqs: impl IntoIterator<Item = u32>) -> [u8; 8] {
     let bytes = seqs.into_iter().flat_map(u32::to_le_bytes);
     let hash = bytes.fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
@@ -173,9 +180,11 @@ mod tests {
         String::from_utf8(data.data.clone()).unwrap()
     }
 
-    // History holds markers from earlier releases, so the JSON, its detail key and the `seq` hash
-    // must not change. An integration test decodes a marker with the same type that encodes it, so
-    // it would pass after a change of both.
+    // Checks the exact JSON of a marker, its detail key and the `seq` hash. History holds markers
+    // from earlier releases, so none of the three can change.
+    //
+    // An integration test can't catch such a change. It encodes and decodes a marker with the same
+    // type, so it still passes after a change of that type.
     #[test]
     fn the_details_of_a_known_marker_never_change() {
         let flushed = stream_flush_marker_data::Result::Flushed(StreamFlushOffset {
@@ -243,9 +252,10 @@ mod tests {
         }
     }
 
-    // A later Core version may record a result this one can't deliver. That must fail the
-    // Workflow Task rather than panic the Worker or count as nondeterminism. No Core records such a
-    // marker yet, so an integration test can't have one in its History.
+    // Checks that a marker which this Core can't deliver fails the Workflow Task. A later Core
+    // version may record such a marker. It must not panic the Worker, and it isn't nondeterminism.
+    //
+    // No Core records such a marker yet, so an integration test can't have one in its History.
     #[test]
     fn a_marker_that_this_core_cannot_deliver_fails_the_task() {
         let fatal_with = |seq: u32, result: Value, refusals: Value| {

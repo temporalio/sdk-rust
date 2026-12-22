@@ -926,8 +926,8 @@ impl ManagedRun {
                 ));
             }
             self.dispatch_store_requests();
-            // Core sent none of the held appends, so the retry of the Workflow Task writes them
-            // once.
+            // Fail the Workflow Task if the run still holds appends at the heartbeat. Core sent
+            // none of them, so only the retry writes their Records.
             if completing_la_heartbeat
                 && let Some(failure) = self.wfm.machines.streams().limit_failure()
             {
@@ -1239,8 +1239,8 @@ impl ManagedRun {
                                 if let Some(waiting) = self.waiting_on_la.take() {
                                     waiting.hb_timeout_handle.abort();
                                 }
-                                // Closing the task stops the run's Store calls. The machines keep
-                                // their watermarks for a completion that the eviction reports.
+                                // Closing the run's tokio task stops its Store calls. The machines
+                                // keep their watermarks for a completion that the eviction reports.
                                 self.run_streams.close();
                                 if let Err(e) =
                                     self.sink_la_requests(vec![LocalActRequest::CancelAllInRun(
@@ -1544,9 +1544,11 @@ impl ManagedRun {
     }
 
     /// Stops the run's Stream work and its tokio task, for a run that is broken or about to be
-    /// evicted. Otherwise the Store could still write a pending append until Core drops the run.
-    /// The retry sends the appends again under a new attempt, and the Store would write their
-    /// Records twice.
+    /// evicted.
+    ///
+    /// Without this, the Store could still write a pending append until Core drops the run. The
+    /// retry of the Workflow Task sends the same appends as a new attempt, so the Stream would
+    /// have their Records twice.
     fn stop_stream_work(&mut self) {
         self.wfm.machines.abandon_stream_work();
         self.run_streams.close();

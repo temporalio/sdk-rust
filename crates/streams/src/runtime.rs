@@ -61,8 +61,10 @@ impl StreamRuntime {
     /// Appends one batch of at least one Record from one Producer. Every try of one append passes
     /// the same `request_id`, so the Store writes the batch once while it remembers the id. If this
     /// fails with [`AnyReason::StoreCorrupt`], the batch may still be in the Stream, because the
-    /// runtime can only check the response after the write. A Store retries an append through an
-    /// outage, so the runtime returns `StoreCorrupt` for a `StoreUnavailable` from the Store.
+    /// runtime can only check the response after the write.
+    ///
+    /// A Store retries an append through an outage. If the Store returns `StoreUnavailable` for an
+    /// append instead, the runtime returns `StoreCorrupt`.
     ///
     /// This method calls the Store before it returns, not at the first poll, because the Store
     /// writes concurrent appends to one Stream in the order of its calls.

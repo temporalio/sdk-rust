@@ -1,6 +1,11 @@
-//! Tests for Workflow Stream appends and flushes that a dev server can't run. They need a pause
-//! inside a failure report, a History with chunking on, or many generated runs. The mock server
-//! writes each completion into History, so a replay Worker can replay the same run.
+//! Tests for Workflow Stream appends and flushes that a dev server can't run. Each test needs one
+//! of these:
+//!
+//! - A pause inside the report of a failed Workflow Task.
+//! - A History with Workflow Task chunking on.
+//! - Many generated runs.
+//!
+//! The mock server writes each completion into History, so a replay Worker can replay the same run.
 
 use crate::{
     StreamRuntimes, Worker, init_replay_worker,
@@ -91,9 +96,11 @@ struct Run {
     history: Arc<Mutex<TestHistoryBuilder>>,
 }
 
-/// Starts a Worker that polls the Workflow Task at the end of `t`. `next` returns the Workflow Task
-/// that the mock server returns with each completion, if any. If `on_fail` is set, the test expects
-/// one failed Workflow Task, and `on_fail` runs before the mock server answers the report.
+/// Starts a Worker that polls the Workflow Task at the end of `t`.
+///
+/// - `next` returns the Workflow Task that the mock server returns with each completion, if any.
+/// - If `on_fail` is set, the test expects one failed Workflow Task. `on_fail` runs before the mock
+///   server responds to the report of that failure.
 fn start(
     t: TestHistoryBuilder,
     store: &Arc<MemoryStore>,
@@ -266,7 +273,7 @@ fn variants(activation: &WorkflowActivation) -> Vec<Job> {
 }
 
 /// Returns an Activity that Workflow code cancels when it schedules it. The Activity leaves no
-/// event, and its result arrives in an activation of its own.
+/// event, and its result arrives in a separate activation.
 fn cancelled(seq: u32) -> [Command; 2] {
     let activity = ScheduleActivity {
         seq,
@@ -277,9 +284,13 @@ fn cancelled(seq: u32) -> [Command; 2] {
     [activity.into(), RequestCancelActivity { seq }.into()]
 }
 
-// Core evicts a run only after it reports the failed Workflow Task. If a Store call of the failed
-// attempt could still write during the retry, the Stream would have its Record twice. So the run
-// stops its calls before the report. An integration test can't pause Core between the two.
+// A run stops its Store calls before Core reports a failed Workflow Task to the server.
+//
+// Core evicts the run only after that report. If a Store call of the failed attempt could still
+// write during the retry, the Stream would have its Record twice.
+//
+// An integration test can't check this, because it can't pause Core between the stop and the
+// report.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_task_stops_its_store_calls_before_core_reports_it() {
     let store = MemoryStore::with_streams(&["a", "c"]).await;
@@ -320,12 +331,17 @@ async fn a_failed_task_stops_its_store_calls_before_core_reports_it() {
     run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
-// With chunking on, Workflow Task 1 has the markers of Local Activities 1 and 2 from activation 2
-// and of Local Activity 3 from activation 3, as after Workflow code rejected an Update in
-// activation 1. A replay delivers the three results in activation 1, in the order of their
-// markers, since their positions in activations 2 and 3 clash. Another order would break the replay
-// of a run that an older Core recorded. This Core turns chunking off, so an integration test can't
-// record one.
+// A replay of a History with Workflow Task chunking on delivers Local Activity results in the
+// order of their markers. Another order would break the replay of a run that an older Core
+// recorded.
+//
+// Workflow Task 1 has the markers of Local Activities 1 and 2 from activation 2, and of Local
+// Activity 3 from activation 3. An older Core records this after Workflow code rejects an Update
+// in activation 1. The replay delivers the three results together in activation 1, where the
+// positions that they had in activations 2 and 3 clash.
+//
+// This Core turns chunking off, so an integration test can't make it record such a History. The
+// test would have to write the same markers by hand, as this one does.
 #[tokio::test]
 async fn a_replay_with_chunking_keeps_the_order_of_local_activity_markers() {
     let store = MemoryStore::with_streams(&[]).await;
@@ -559,15 +575,17 @@ struct Reached {
     flush_results: usize,
     queries: usize,
     updates: usize,
-    /// Activations caused by cancelling an Activity whose command is never sent.
+    /// Activations caused by cancelling an Activity whose command Core doesn't send.
     cancels: usize,
     /// Runs that move to a new Worker.
     taken_over: usize,
 }
 
-// A replay of generated Workflow code delivers the jobs of the first run in the same order. Each
-// Stream has the first appends to it once, through the last one that a delivered `FlushStream`
-// reports on.
+// Runs generated Workflow code, and checks these rules:
+//
+// - A replay delivers the jobs of the first run in the same order, and doesn't call the Store.
+// - Each Stream has its Records in command order, and each Record once.
+// - A Stream can miss the last appends, but not those that a delivered `FlushStream` reports on.
 #[tokio::test]
 async fn a_replay_gives_the_activations_of_the_first_run() {
     let ids = ["s0", "s1", "s2"];
@@ -577,8 +595,9 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
         let mut rng = StdRng::seed_from_u64(seed);
         let script = script(&mut rng);
         let store = MemoryStore::with_streams(&ids).await;
-        // Each Workflow Task has a Signal, and some a query or an Update. A task that a completion
-        // asks for has no new event. Once per run, the next task may go to a new Worker.
+        // Each Workflow Task has a Signal, and some have a query or an Update. A Workflow Task that
+        // a completion forces has no new event. Once per run, the next Workflow Task may go to a
+        // new Worker.
         let (handover, handed_over) = (Arc::new(Notify::new()), Arc::new(Mutex::new(false)));
         let server = {
             let (handover, handed_over) = (handover.clone(), handed_over.clone());
@@ -689,10 +708,11 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
         for id in ids {
             store.release_stream(id);
         }
-        // Each Stream holds the first appends of the script to it once, in command order, even
-        // after a new Worker replays the run. A Workflow can end before the Store writes its last
-        // appends, but not before the ones that a delivered `FlushStream` reports on. Each Record's
-        // body is the seq of its append.
+        // Each Stream has the Records of the first appends of the script to it, once and in
+        // command order, even after a new Worker replays the run.
+        //
+        // A Workflow can end before the Store writes its last appends, but not before the ones
+        // that a delivered `FlushStream` reports on. Each Record's body is the seq of its append.
         let delivered: Vec<u32> = live
             .iter()
             .flatten()

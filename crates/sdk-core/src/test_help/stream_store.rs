@@ -53,8 +53,8 @@ pub fn flush_cmd(store: &str, seq: u32, id: &str) -> Variant {
     .into()
 }
 
-/// The batches that the latest attempt of a Producer wrote to a Stream. A resend with the same
-/// attempt key and request id receives the response of its batch instead of writing it again.
+/// The batches that the latest attempt of a Producer wrote to a Stream. A repeated call with the
+/// same attempt key and request id receives the response of its batch, and writes nothing.
 struct Latest {
     key: [u8; ATTEMPT_KEY_LEN],
     /// Maps each request id to the last offset of its batch, empty when the Store omitted it.
@@ -102,11 +102,13 @@ struct State {
     blocks: Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>,
 }
 
-/// In-memory Store that detects resends and fences. On each Stream, it remembers every batch of the
-/// latest attempt of each Producer, so a resend of one receives the response of that batch, until a
-/// later attempt of the Producer writes. Any write from an earlier attempt after that is FENCED.
+/// In-memory Store that recognizes repeated calls and fences older attempts.
 ///
-/// It performs the calls of each Stream one at a time, in the order of the calls.
+/// - On each Stream, it remembers every batch of the latest attempt of each Producer. A repeated
+///   call for one of these batches receives the response of that batch.
+/// - Once a later attempt of the Producer writes, the Store refuses any write from an earlier
+///   attempt as `FENCED`.
+/// - It performs the calls of each Stream one at a time, in the order of the calls.
 #[derive(Default)]
 pub struct MemoryStore {
     state: Mutex<State>,
@@ -157,14 +159,15 @@ impl MemoryStore {
     }
 
     /// Makes the next call panic with a payload that panics again when Core drops it. The second
-    /// panic is outside the Store call, so it ends Core's task like a bug in Core would.
+    /// panic is outside the Store call, so it ends the run's tokio task like a bug in Core would.
     pub fn panic_past_the_call(&self) {
         self.state.lock().panics_past_the_call = true;
     }
 
-    /// Makes the next call block the thread that polls it, so Core can't drop the call. Returns a
-    /// receiver that tells when Core made the call, and a sender that makes the call fail. The call
-    /// counts in no other method of the Store.
+    /// Makes the next call block the thread that polls it, so Core can't drop the call.
+    ///
+    /// Returns a receiver that tells when Core made the call, and a sender that makes the call
+    /// fail. The other methods of the Store don't count this call.
     pub fn block_next(&self) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
         let (entered, in_store) = oneshot::channel();
         let (refuse, refused) = mpsc::channel();

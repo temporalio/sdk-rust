@@ -1,8 +1,9 @@
-//! The state machine of one `core_stream_flush` marker with `seq` 0, which a Workflow Task
-//! completion records for each Stream with new appends or results.
+//! The state machine of one `core_stream_flush` marker with `seq` 0. A Workflow Task completion
+//! records such a marker for each Stream with new appends or results.
 //!
-//! The first run sends the marker with its completion. Replay creates the same command from the
-//! marker that lookahead found, and checks the marker against the replayed appends at its event.
+//! The first run sends the marker with its completion. A replay creates the same command from the
+//! marker that lookahead found. At the marker event, the replay checks the marker against the
+//! replayed appends.
 
 use super::{
     EventInfo, HistEventData, NewMachineWithCommand, StateMachine, TransitionResult,
@@ -101,9 +102,11 @@ pub(super) fn check_seq(sent: u32, recorded: u32) -> Result<(), WFMachinesError>
     ))
 }
 
-/// Fails as nondeterministic if a marker in History counts other appends than the `count` appends
-/// with `seq_hash` that the replayed Workflow code issued. `marker` names the marker in the
-/// message.
+/// Fails as nondeterministic if a marker in History counts other appends than the replayed
+/// Workflow code issued.
+///
+/// `count` and `seq_hash` describe the replayed appends. The error message uses `marker` to say
+/// which marker doesn't match.
 pub(super) fn check_counted(
     data: &StreamFlushMarkerData,
     count: u32,
@@ -168,8 +171,9 @@ impl CommandIssuedReplaying {
         if let Err(e) = check_counted(&data, count, seq_hash, "the Workflow Task completion") {
             return TransitionResult::Err(e);
         }
-        // Lookahead would be too early to restore the refusal. A `FlushStream` that failed in an
-        // outage can come before this marker, and replay delivers its result before this event.
+        // Restore the refusal at the marker event, and not at lookahead. A `FlushStream` that
+        // failed in an outage can come before this marker. Replay delivers its result before this
+        // event, and that result would clear a refusal that lookahead restored.
         let mut refusals = data.refusals.iter();
         let refusal = refusals.find_map(|refusal| Some((refusal.seq, refusal.failure.clone()?)));
         TransitionResult::ok(

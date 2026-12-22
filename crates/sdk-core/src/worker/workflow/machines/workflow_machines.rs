@@ -528,8 +528,10 @@ impl WorkflowMachines {
     }
 
     /// Drops the recorded position of a replayed Local Activity resolution if the Workflow Task has
-    /// no Stream marker. Without one, replay can merge the results of several activations, whose
-    /// positions would clash, so the resolutions are queued in marker order instead.
+    /// no Stream marker.
+    ///
+    /// Without a Stream marker, replay can merge the results of several activations, whose
+    /// positions would clash. Replay then queues the resolutions in marker order.
     fn replayed_resolution(&self, mut dat: ResolveDat) -> ResolveDat {
         if !self.activation_order.has_stream_marker() {
             dat.activation_sub_index = None;
@@ -543,7 +545,7 @@ impl WorkflowMachines {
             .take_all_reqs(&self.workflow_type, &self.workflow_id, &self.run_id)
     }
 
-    /// Takes the Store calls to send to the run's task, in command order.
+    /// Takes the Store calls to send to the run's tokio task, in command order.
     pub(crate) fn drain_stream_calls(&mut self) -> Vec<StreamCall> {
         self.streams.take_calls()
     }
@@ -568,9 +570,10 @@ impl WorkflowMachines {
         &self.streams
     }
 
-    /// Returns true if the run can start a Local Activity or call a Store now. A replay Worker
-    /// can't, because its History can end in a Workflow Task that doesn't complete. The machines
-    /// treat that Workflow Task as live, and a replay must not write to a Store.
+    /// Returns true if the run can start a Local Activity or call a Store now.
+    ///
+    /// A replay Worker can't. Its History can end in a Workflow Task that doesn't complete. The
+    /// machines treat that Workflow Task as live, and a replay must not write to a Store.
     pub(crate) fn can_execute_local_work(&self) -> bool {
         !self.replaying && !self.update_only_task && !self.worker_config.replay_only
     }
@@ -794,10 +797,11 @@ impl WorkflowMachines {
             .gather_for_wft_complete()
     }
 
-    /// Returns true if this run has Workflow Task chunking off. It reads the mode that replay uses
-    /// to split History into Workflow Tasks, so a replay rejects the same Stream commands as the
-    /// first run. In the first Workflow Task of a new run, it turns chunking off if this SDK and
-    /// the server allow it.
+    /// Returns true if this run has Workflow Task chunking off.
+    ///
+    /// It reads the mode that replay uses to split History into Workflow Tasks, so a replay
+    /// rejects the same Stream commands as the first run. In the first Workflow Task of a new run,
+    /// it also turns chunking off if this SDK and the server allow it.
     fn chunking_off(&self) -> bool {
         let first_task = cfg!(feature = "disable_workflow_task_chunking")
             && !self.replaying
@@ -1190,8 +1194,9 @@ impl WorkflowMachines {
                         && let Machines::StreamFlushMachine(machine) = self.machine(mk)
                         && !machine.will_accept_resolve_marker()
                     {
-                        // Only a cached run can reach this, after another attempt or Worker
-                        // completed the Workflow Task. Fail it, and the run replays from History.
+                        // Only a cached run can reach this, after another attempt or another
+                        // Worker completed the Workflow Task. Core fails the current Workflow
+                        // Task, and the run then replays from History.
                         return Err(fatal!(
                             "History has a result of Stream flush {}, which isn't waiting for one",
                             data.seq
@@ -1202,8 +1207,12 @@ impl WorkflowMachines {
             }
         }
         self.apply_peeked_stream_flushes()?;
-        // A cached run that didn't complete a Workflow Task in History would replay it with its own
-        // flush results. Fail the Workflow Task, and the run replays from History.
+        // History can have a Workflow Task that this cached run didn't complete. If the run also
+        // has a pending append or a flush result to deliver, it could deliver results in other
+        // activations than History has. Core then fails the Workflow Task, and the run replays
+        // from History.
+        //
+        // A legacy query can't fail a Workflow Task, so Core fails the next one instead.
         let last_completed = self.last_history_from_server.previous_wft_started_id;
         if last_completed > last_handled_wft_started_id
             && (self.streams.pending_appends() > 0 || flush_results > 0)
@@ -2427,8 +2436,8 @@ impl WFTResponsePreview<'_> {
 
     pub(crate) fn commit(self) -> CommittedWFTResponse {
         let me = self.me;
-        // `prepare_commands` runs after every activation, even when the task stays open. Only a
-        // completion that will be sent to the server needs these markers.
+        // `prepare_commands` runs after every activation, even when the Workflow Task stays open.
+        // Only a completion that will be sent to the server needs these markers.
         let markers = me.streams.take_completion_markers();
         let markers = markers.into_iter().map(|data| stream_marker(data, None));
         me.add_completion_markers(markers)
