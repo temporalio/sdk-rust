@@ -1805,9 +1805,10 @@ async fn the_longest_outage_deadline_waits_through_any_outage() {
 
 // After an outage fails flush 1 and the run leaves the cache, the next run sends append 1 again
 // with its first request id, since History has no result for it. Flush 2 returns its offset.
+// History has the result of the later append 2, but that one went to Stream `t`.
 #[tokio::test]
 async fn a_new_run_sends_the_appends_that_were_pending_after_an_outage() {
-    let (store, runtimes) = store(&["s"]).await;
+    let (store, runtimes) = store(&["s", "t"]).await;
     store.hold_stream("s");
     let settings = StreamSettings::builder()
         .outage_deadline(Duration::from_millis(100))
@@ -1821,7 +1822,11 @@ async fn a_new_run_sends_the_appends_that_were_pending_after_an_outage() {
     let handle = client.get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
     let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
         match activation.jobs[0].variant.as_ref() {
-            Some(Job::InitializeWorkflow(_)) => vec![append(1, "s", STORE), flush(1, "s", STORE)],
+            Some(Job::InitializeWorkflow(_)) => vec![
+                append(1, "s", STORE),
+                append(2, "t", STORE),
+                flush(1, "s", STORE),
+            ],
             Some(Job::SignalWorkflow(_)) => vec![flush(2, "s", STORE)],
             Some(Job::ResolveStreamFlush(result)) if result.seq == 2 => vec![complete()],
             _ => vec![],
@@ -1859,6 +1864,7 @@ async fn a_new_run_sends_the_appends_that_were_pending_after_an_outage() {
         .unwrap();
 
     assert_eq!(bodies(&store, "s"), [1]);
+    assert_eq!(bodies(&store, "t"), [2]);
     let [failed, replayed, written] = &results[..] else {
         panic!("{results:?}");
     };
@@ -1872,9 +1878,10 @@ async fn a_new_run_sends_the_appends_that_were_pending_after_an_outage() {
     assert_eq!(replayed, failed);
     let offset = store.records("s")[0].offset.clone();
     assert_eq!(*written, flushed(2, offset));
+    // The next run's request is the held request of append 1 again.
     let requests = store.requests();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0], requests[1]);
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    assert!(requests[..2].contains(&requests[2]), "{requests:?}");
 }
 
 // A Store panic that ends Core's Store task leaves flush 1 with no result, so Workflow Task 1 fails
