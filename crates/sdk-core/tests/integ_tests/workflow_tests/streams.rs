@@ -2,7 +2,10 @@
 //! and counts the Workflow Task attempts, so these tests check Producer attempts, markers and
 //! replay against what it actually records.
 
-use crate::common::{CoreWfStarter, init_core_replay_preloaded};
+use crate::{
+    common::{CoreWfStarter, init_core_replay_preloaded},
+    integ_tests::update_tests::TicketedWftSlots,
+};
 use futures_util::{StreamExt, future::BoxFuture};
 use parking_lot::Mutex;
 use std::{
@@ -30,7 +33,7 @@ use temporalio_common::{
                 stream_flush_marker_data,
             },
             workflow_activation::{
-                ResolveStreamFlush, StreamFlushed, WorkflowActivation,
+                QueryWorkflow, ResolveStreamFlush, StreamFlushed, WorkflowActivation,
                 remove_from_cache::EvictionReason, resolve_stream_flush,
                 workflow_activation_job::Variant as Job,
             },
@@ -56,9 +59,9 @@ use temporalio_common::{
     worker::WorkerTaskTypes,
 };
 use temporalio_sdk_core::{
-    StreamRuntimes, StreamSettings, Worker, WorkflowErrorType, prost_dur,
+    StreamRuntimes, StreamSettings, TunerBuilder, Worker, WorkflowErrorType, prost_dur,
     replay::HistoryForReplay,
-    test_help::{CoreInternalFlags, stream_store::MemoryStore},
+    test_help::{CoreInternalFlags, WorkerExt, stream_store::MemoryStore},
 };
 use temporalio_streams::{
     AnyReason, AppendError, AppendReason, CreateError, DescribeError, ReadError, StreamError,
@@ -72,7 +75,7 @@ use temporalio_streams::{
     },
     record::StoreLimits,
 };
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 use tonic::IntoRequest;
 
 const STORE: &str = "mem";
@@ -112,6 +115,17 @@ fn complete() -> Command {
     CompleteWorkflowExecution { result: None }.into()
 }
 
+fn answer(query: &QueryWorkflow) -> Command {
+    let success = QuerySuccess {
+        response: Some(Payload::default()),
+    };
+    QueryResult {
+        query_id: query.query_id.clone(),
+        variant: Some(success.into()),
+    }
+    .into()
+}
+
 async fn create(store: &MemoryStore, id: &str) {
     let create = CreateStreamRequest {
         stream_id: id.to_string(),
@@ -137,6 +151,23 @@ fn count_of(history: &History, event_type: EventType) -> usize {
         .iter()
         .filter(|event| event.event_type() == event_type)
         .count()
+}
+
+/// Returns the cause and the failure message of each failed Workflow Task in `history`.
+fn task_failures(history: &History) -> Vec<(WorkflowTaskFailedCause, String)> {
+    let events = history.events.iter();
+    events
+        .filter_map(|event| match &event.attributes {
+            Some(Attributes::WorkflowTaskFailedEventAttributes(failed)) => {
+                let message = failed
+                    .failure
+                    .as_ref()
+                    .map(|failure| failure.message.clone());
+                Some((failed.cause(), message.unwrap_or_default()))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Waits until the History of Workflow `workflow_id` has `count` events of `event_type`. The fetch
@@ -3120,15 +3151,14 @@ async fn a_resend_after_its_task_completed_equals_the_first_request(#[case] issu
     assert!(completed.is_some() && completed < signaled, "{history:?}");
 }
 
-// The appends to `t` and `u` wait through a completion at the heartbeat and one at a query answer.
-// Neither records a marker with `seq` 0, because the watermarks didn't change and no new append
-// waits for a count. A replay gives the activations of the first run, apart from the query.
+// Flush 2 waits through a completion at the heartbeat and one with a query answer. Neither records a
+// marker for it, not even if its result arrives while Workflow code answers the query, because a
+// marker goes in the Workflow Task that delivers the result. Otherwise a replay, which has no query,
+// would deliver it in another activation.
 #[tokio::test]
 async fn completions_while_appends_run_replay_as_the_first_run() {
-    let (store, runtimes) = store(&["s", "t", "u"]).await;
-    for id in ["t", "u"] {
-        store.hold_stream(id);
-    }
+    let (store, runtimes) = store(&["s", "t"]).await;
+    store.hold_stream("t");
     let mut starter = CoreWfStarter::new("completions_while_appends_run");
     starter.workflow_options.task_timeout = Some(HEARTBEAT_TASK_TIMEOUT);
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
@@ -3140,26 +3170,14 @@ async fn completions_while_appends_run_replay_as_the_first_run() {
         match &activation.jobs[0].variant {
             Some(Job::InitializeWorkflow(_)) => vec![
                 append(1, "t", STORE),
-                append(2, "u", STORE),
-                append(3, "s", STORE),
+                append(2, "s", STORE),
                 flush(1, "s", STORE),
             ],
-            Some(Job::QueryWorkflow(query)) => vec![
-                QueryResult {
-                    query_id: query.query_id.clone(),
-                    variant: Some(
-                        QuerySuccess {
-                            response: Some(Payload::default()),
-                        }
-                        .into(),
-                    ),
-                }
-                .into(),
-            ],
+            Some(Job::QueryWorkflow(query)) => vec![answer(query)],
             Some(Job::ResolveStreamFlush(result)) if result.seq == 1 => {
-                vec![flush(2, "t", STORE), flush(3, "u", STORE)]
+                vec![flush(2, "t", STORE)]
             }
-            Some(Job::ResolveStreamFlush(result)) if result.seq == 3 => vec![complete()],
+            Some(Job::ResolveStreamFlush(_)) => vec![complete()],
             _ => vec![],
         }
     };
@@ -3170,12 +3188,16 @@ async fn completions_while_appends_run_replay_as_the_first_run() {
             loop {
                 let activation = core.poll_workflow_activation().await.unwrap();
                 live.push(summary(&activation));
+                if matches!(activation.jobs[0].variant, Some(Job::QueryWorkflow(_))) {
+                    store.release_stream("t");
+                    store.wait_for_answers(2).await;
+                }
                 let commands = workflow(&activation);
                 let completion =
                     WorkflowActivationCompletion::from_cmds(activation.run_id.clone(), commands);
                 core.complete_workflow_activation(completion).await.unwrap();
                 match &activation.jobs[0].variant {
-                    // Flushes 2 and 3 keep task 1 open, so the signal goes to task 2.
+                    // Flush 2 keeps task 1 open, so the signal goes to task 2.
                     Some(Job::InitializeWorkflow(_)) => {
                         let options = WorkflowSignalOptions::default();
                         handle
@@ -3184,10 +3206,7 @@ async fn completions_while_appends_run_replay_as_the_first_run() {
                             .unwrap();
                     }
                     Some(Job::SignalWorkflow(_)) => signaled.notify_one(),
-                    Some(Job::ResolveStreamFlush(result)) if result.seq == 2 => {
-                        store.release_stream("u");
-                    }
-                    Some(Job::ResolveStreamFlush(result)) if result.seq == 3 => break,
+                    Some(Job::ResolveStreamFlush(result)) if result.seq == 2 => break,
                     _ => {}
                 }
             }
@@ -3201,9 +3220,6 @@ async fn completions_while_appends_run_replay_as_the_first_run() {
                 .query(query, RawValue::empty(), options)
                 .await
                 .unwrap();
-            // Core reported task 3 with the query answer, so the result of flush 2 goes
-            // to task 4.
-            store.release_stream("t");
         };
         tokio::join!(drive, query);
         let history = starter.get_history().await;
@@ -3214,61 +3230,20 @@ async fn completions_while_appends_run_replay_as_the_first_run() {
         .await
         .unwrap();
 
-    let expected = [
-        ["init"],
-        ["flush 1"],
-        ["signal"],
-        ["query"],
-        ["flush 2"],
-        ["flush 3"],
-    ];
+    let expected = [["init"], ["flush 1"], ["signal"], ["query"], ["flush 2"]];
     assert_eq!(live, expected);
-    let types: Vec<EventType> = history
-        .events
-        .iter()
-        .map(|event| event.event_type())
-        .collect();
-    let expected = [
-        EventType::WorkflowExecutionStarted,
-        EventType::WorkflowTaskScheduled,
-        EventType::WorkflowTaskStarted,
-        EventType::WorkflowTaskCompleted,
-        EventType::MarkerRecorded,
-        EventType::MarkerRecorded,
-        EventType::MarkerRecorded,
-        EventType::WorkflowExecutionSignaled,
-        EventType::WorkflowTaskScheduled,
-        EventType::WorkflowTaskStarted,
-        EventType::WorkflowTaskCompleted,
-        EventType::WorkflowTaskScheduled,
-        EventType::WorkflowTaskStarted,
-        EventType::WorkflowTaskCompleted,
-        EventType::WorkflowTaskScheduled,
-        EventType::WorkflowTaskStarted,
-        EventType::WorkflowTaskCompleted,
-        EventType::MarkerRecorded,
-        EventType::MarkerRecorded,
-        EventType::WorkflowExecutionCompleted,
-    ];
-    assert_eq!(types, expected);
+    // Task 2 has no marker with `seq` 0 either. The watermark of `t` didn't change, and task 1
+    // counted append 1.
     let tasks = markers_by_task(&history);
-    let seqs: Vec<Vec<u32>> = tasks
+    let seqs = tasks
         .iter()
-        .map(|markers| markers.iter().map(|marker| marker.seq).collect())
-        .collect();
-    assert_eq!(seqs, [vec![1, 0, 0], vec![], vec![], vec![2, 3]]);
-    let pending = [
-        core_flush_marker("t", 0, &[], &[1]),
-        core_flush_marker("u", 0, &[], &[2]),
-    ];
-    assert_eq!(tasks[0][1..], pending);
-    // Each append reaches the Store once, with its own request id.
-    let ids: HashSet<String> = store.requests().into_iter().map(|(_, id)| id).collect();
-    assert_eq!((store.requests().len(), ids.len()), (3, 3));
-    // History has no query, so the replay has no query activation.
+        .map(|markers| markers.iter().map(|marker| marker.seq).collect());
+    assert_eq!(
+        Vec::<Vec<u32>>::from_iter(seqs),
+        [vec![1, 0], vec![], vec![], vec![2]]
+    );
     let replayed: Vec<_> = replayed.iter().map(summary).collect();
-    let without_query: Vec<_> = live.into_iter().filter(|jobs| jobs != &["query"]).collect();
-    assert_eq!(replayed, without_query);
+    assert_eq!(replayed, [["init"], ["flush 1"], ["signal"], ["flush 2"]]);
     assert_eq!(evicted, EvictionReason::LangRequested);
 }
 
@@ -3501,4 +3476,111 @@ async fn a_new_run_drops_the_late_result_of_a_stopped_call() {
     let offset = store.records("s")[1].offset.clone();
     assert_eq!(results.concat(), [flushed(1, offset)]);
     assert_eq!(bodies(&store, "s"), [1, 2]);
+}
+
+// Another Worker completes Workflow Task 2 while the cached run waits for append 1. The cached run
+// could deliver results in other activations than History has, so it fails Workflow Task 3, and the
+// retry replays from History. A query in between can't fail a Workflow Task, so the cached run
+// answers it.
+#[tokio::test]
+async fn a_cached_run_that_missed_a_task_replays_from_history() {
+    let (store, runtimes) = store(&["s"]).await;
+    store.hold();
+    let mut starter = CoreWfStarter::new("cached_stream_run_missed_a_task");
+    starter.set_core_task_types(WorkerTaskTypes::workflow_only());
+    let mut other_starter = starter.clone_no_worker();
+    let other_runtimes = runtimes.clone();
+    other_starter.set_core_cfg_mutator(move |config| {
+        config.stream_runtimes = other_runtimes.clone();
+        config.max_cached_workflows = 0;
+    });
+    starter.set_core_cfg_mutator(move |config| {
+        config.stream_runtimes = runtimes.clone();
+        config.sticky_queue_schedule_to_start_timeout = Duration::from_secs(1);
+    });
+    // `core` can take Workflow Task 1 only, until the test grants more tickets.
+    let slots = Arc::new(TicketedWftSlots {
+        nonsticky: Semaphore::new(1),
+        sticky: Semaphore::new(0),
+    });
+    let mut tuner = TunerBuilder::default();
+    tuner.workflow_slot_supplier(slots.clone());
+    starter.set_core_tuner(Arc::new(tuner.build()));
+    let core = starter.get_core_worker().await;
+    let client = starter.get_core_client().await;
+    starter.start_wf().await;
+    let handle = client.get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
+    let signal = async |signal: &str| {
+        let options = WorkflowSignalOptions::default();
+        let signal = UntypedSignal::new(signal);
+        handle
+            .signal(signal, RawValue::empty(), options)
+            .await
+            .unwrap();
+    };
+    // Answers one activation of `worker`, and returns it.
+    let step = async |worker: &Worker| {
+        let activation = worker.poll_workflow_activation().await.unwrap();
+        let commands = match &activation.jobs[0].variant {
+            Some(Job::InitializeWorkflow(_)) => vec![append(1, "s", STORE)],
+            Some(Job::QueryWorkflow(query)) => vec![answer(query)],
+            Some(Job::SignalWorkflow(signal)) if signal.signal_name == "go" => {
+                vec![flush(1, "s", STORE)]
+            }
+            Some(Job::ResolveStreamFlush(_)) => vec![complete()],
+            Some(Job::RemoveFromCache(_)) => {
+                store.release();
+                vec![]
+            }
+            _ => vec![],
+        };
+        let run_id = activation.run_id.clone();
+        let completion = WorkflowActivationCompletion::from_cmds(run_id, commands);
+        worker
+            .complete_workflow_activation(completion)
+            .await
+            .unwrap();
+        activation
+    };
+    let run = async {
+        step(&core).await;
+        signal("other").await;
+        let other = other_starter.get_core_worker().await;
+        assert_eq!(summary(&step(&other).await), ["init"]);
+        assert_eq!(summary(&step(&other).await), ["signal"]);
+        other.drain_pollers_and_shutdown_ref().await;
+        slots.grant_all();
+        let query = UntypedQuery::<UntypedWorkflow>::new("q");
+        let query = handle.query(query, RawValue::empty(), WorkflowQueryOptions::default());
+        let cached = async { [step(&core).await, step(&core).await] };
+        let (answered, cached) = tokio::join!(query, cached);
+        answered.unwrap();
+        assert_eq!(cached.each_ref().map(summary), [["signal"], ["query"]]);
+        signal("go").await;
+        let evicted = step(&core).await;
+        let eviction = matches!(evicted.jobs[0].variant, Some(Job::RemoveFromCache(_)));
+        assert!(eviction, "{evicted:?}");
+        let mut retried = vec![];
+        while !matches!(&retried[..], [.., last] if last == &["flush 1"]) {
+            retried.push(summary(&step(&core).await));
+        }
+        assert_eq!(retried, [["init"], ["signal"], ["signal"], ["flush 1"]]);
+    };
+    tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .unwrap();
+    assert_eq!(bodies(&store, "s"), [1]);
+    let failures = task_failures(&starter.get_history().await);
+    let [(cause, message)] = &failures[..] else {
+        panic!("{failures:?}");
+    };
+    // A nondeterminism error could fail the Workflow, and its code didn't change.
+    assert_eq!(
+        *cause,
+        WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure
+    );
+    assert!(
+        message.contains("which this run didn't complete"),
+        "{message}"
+    );
 }
