@@ -12,6 +12,7 @@ use crate::worker::workflow::{
     WFMachinesError, nondeterminism,
     streams::{ReplayedAppends, StreamEffect, StreamKey, peeked_marker, record_marker},
 };
+use std::fmt::Display;
 use temporalio_common::protos::{
     coresdk::external_data::{StreamFailure, StreamFlushMarkerData},
     temporal::api::enums::v1::CommandType,
@@ -88,7 +89,7 @@ impl From<Replaying> for CommandIssuedReplaying {
 }
 
 /// Fails as nondeterministic if the marker in History isn't the one that this run sent.
-fn check_seq(sent: u32, recorded: u32) -> Result<(), WFMachinesError> {
+pub(super) fn check_seq(sent: u32, recorded: u32) -> Result<(), WFMachinesError> {
     if recorded == sent {
         return Ok(());
     }
@@ -98,6 +99,34 @@ fn check_seq(sent: u32, recorded: u32) -> Result<(), WFMachinesError> {
         "History has the marker of Stream flush {recorded}, and this run sent the marker of \
          Stream flush {sent}"
     ))
+}
+
+/// Fails as nondeterministic if a marker in History counts other appends than the `count` appends
+/// with `seq_hash` that the replayed Workflow code issued. `marker` names the marker in the
+/// message.
+pub(super) fn check_counted(
+    data: &StreamFlushMarkerData,
+    count: u32,
+    seq_hash: [u8; 8],
+    marker: impl Display,
+) -> Result<(), WFMachinesError> {
+    if let Some(recorded) = data.count
+        && recorded != count
+    {
+        return Err(nondeterminism!(
+            "Workflow code issued {count} appends to Stream `{}` before the marker of {marker}, \
+             and History has {recorded}",
+            data.stream_id
+        ));
+    }
+    if !data.seq_hash.is_empty() && data.seq_hash != seq_hash {
+        return Err(nondeterminism!(
+            "Workflow code sent other appends to Stream `{}` than History has in the marker of \
+             {marker}",
+            data.stream_id
+        ));
+    }
+    Ok(())
 }
 
 impl CommandIssued {
@@ -127,7 +156,6 @@ impl CommandIssuedReplaying {
             count,
             seq_hash,
         } = self.0;
-        let marker = "the Workflow Task completion";
         // Changed Workflow code moved or removed an append that has a result in History.
         if issued < data.appended_through {
             return TransitionResult::Err(nondeterminism!(
@@ -137,21 +165,8 @@ impl CommandIssuedReplaying {
                 data.appended_through
             ));
         }
-        if let Some(recorded) = data.count
-            && recorded != count
-        {
-            return TransitionResult::Err(nondeterminism!(
-                "Workflow code issued {count} appends to Stream `{}` before the marker of \
-                 {marker}, and History has {recorded}",
-                data.stream_id
-            ));
-        }
-        if !data.seq_hash.is_empty() && data.seq_hash != seq_hash {
-            return TransitionResult::Err(nondeterminism!(
-                "Workflow code sent other appends to Stream `{}` than History has in the marker of \
-                 {marker}",
-                data.stream_id
-            ));
+        if let Err(e) = check_counted(&data, count, seq_hash, "the Workflow Task completion") {
+            return TransitionResult::Err(e);
         }
         // Lookahead would be too early to restore the refusal. A `FlushStream` that failed in an
         // outage can come before this marker, and replay delivers its result before this event.

@@ -8,7 +8,9 @@
 
 use super::{
     EventInfo, HistEventData, MachineError, OnEventWrapper, StateMachine, TransitionResult,
-    WFMachinesAdapter, fsm, workflow_machines::MachineResponse,
+    WFMachinesAdapter, fsm,
+    stream_marker_state_machine::{check_counted, check_seq},
+    workflow_machines::MachineResponse,
 };
 use crate::worker::workflow::{
     OutgoingJob, ProtoCommandExt, WFMachinesError, fatal, nondeterminism,
@@ -288,17 +290,10 @@ impl ResultNotified {
         shared: &mut SharedState,
         data: StreamFlushMarkerData,
     ) -> StreamFlushMachineTransition<MarkerCommandRecorded> {
-        if data.seq == shared.seq {
-            return TransitionResult::default();
+        match check_seq(shared.seq, data.seq) {
+            Ok(()) => TransitionResult::default(),
+            Err(e) => TransitionResult::Err(e),
         }
-        // The Workflow code changed and issued a `FlushStream` in a different activation than
-        // History has.
-        TransitionResult::Err(nondeterminism!(
-            "History has the marker of Stream flush {}, and this run sent the marker of Stream \
-             flush {}",
-            data.seq,
-            shared.seq
-        ))
     }
 }
 
@@ -337,21 +332,8 @@ impl WaitingResolveFromMarkerLookAhead {
                 data.appended_through
             ));
         }
-        if let Some(recorded) = data.count
-            && recorded != count
-        {
-            return TransitionResult::Err(nondeterminism!(
-                "Workflow code issued {count} appends to Stream `{}` before the marker of Stream \
-                 flush {seq}, and History has {recorded}",
-                data.stream_id
-            ));
-        }
-        if !data.seq_hash.is_empty() && data.seq_hash != seq_hash {
-            return TransitionResult::Err(nondeterminism!(
-                "Workflow code sent other appends to Stream `{}` than History has in the marker of \
-                 Stream flush {seq}",
-                data.stream_id
-            ));
+        if let Err(e) = check_counted(&data, count, seq_hash, format_args!("Stream flush {seq}")) {
+            return TransitionResult::Err(e);
         }
         TransitionResult::ok(
             [StreamFlushCommand::Replayed(data)],
