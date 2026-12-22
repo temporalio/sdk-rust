@@ -118,8 +118,7 @@ message StreamFlushOffset {
   bytes last_offset = 1;
 }
 
-// The reason and message of a failed Stream call. Core builds the failure that Workflow code
-// receives from these two fields only.
+// The reason and message of a failed Stream call. Lang receives both in a `StreamFlushFailure`.
 message StreamFailure {
   // The name of a `temporal.api.enums.v1.StreamErrorReason` value, such as
   // `STREAM_ERROR_REASON_FENCED`. History keeps the name, so the enum can't rename a value.

@@ -15,6 +15,7 @@ import "temporal/api/nexus/v1/message.proto";
 import "temporal/api/update/v1/message.proto";
 import "temporal/api/common/v1/message.proto";
 import "temporal/api/enums/v1/failed_cause.proto";
+import "temporal/api/enums/v1/stream.proto";
 import "temporal/api/enums/v1/workflow.proto";
 import "temporal/sdk/core/activity_result/activity_result.proto";
 import "temporal/sdk/core/child_workflow/child_workflow.proto";
@@ -454,14 +455,7 @@ message ResolveStreamFlush {
         //   failure is the first of those refusals.
         // * The Store refused none of them, and an append has been the oldest pending one of the
         //   Stream for the `outage_deadline` of the Store. The reason is `STORE_UNAVAILABLE`.
-        //
-        // The failure has an `ApplicationFailureInfo`:
-        //
-        // * `type` is `stream_<reason>`, such as `stream_fenced`.
-        // * `non_retryable` is set unless the reason is `STORE_UNAVAILABLE`.
-        // * `details` is one `binary/protobuf` payload that holds a
-        //   `temporal.api.stream.v1.StreamErrorDetails`.
-        temporal.api.failure.v1.Failure failed = 3;
+        StreamFlushFailure failed = 3;
     }
 }
 
@@ -469,4 +463,12 @@ message StreamFlushed {
     // The last offset that the Store returned for the run's appends to the Stream before the flush.
     // Empty if the Store returned none.
     bytes last_offset = 1;
+}
+
+// The reason and message of a failed `FlushStream`. Lang builds its Stream error from these two
+// fields.
+message StreamFlushFailure {
+    temporal.api.enums.v1.StreamErrorReason reason = 1;
+    // The error message, truncated to 4096 bytes.
+    string message = 2;
 }
