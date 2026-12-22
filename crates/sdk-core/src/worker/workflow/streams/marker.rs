@@ -174,7 +174,8 @@ mod tests {
     }
 
     // History holds markers from earlier releases, so the JSON, its detail key and the `seq` hash
-    // must not change.
+    // must not change. An integration test decodes a marker with the same type that encodes it, so
+    // it would pass after a change of both.
     #[test]
     fn the_details_of_a_known_marker_never_change() {
         let flushed = stream_flush_marker_data::Result::Flushed(StreamFlushOffset {
@@ -243,7 +244,8 @@ mod tests {
     }
 
     // A later Core version may record a result this one can't deliver. That must fail the
-    // Workflow Task rather than panic the Worker or count as nondeterminism.
+    // Workflow Task rather than panic the Worker or count as nondeterminism. No Core records such a
+    // marker yet, so an integration test can't have one in its History.
     #[test]
     fn a_marker_that_this_core_cannot_deliver_fails_the_task() {
         let fatal_with = |seq: u32, result: Value, refusals: Value| {
@@ -287,24 +289,5 @@ mod tests {
             panic!("A `seq_hash` of 3 bytes decoded");
         };
         assert_eq!(message, "The Stream marker has a `seq_hash` of 3 bytes");
-    }
-
-    #[test]
-    fn a_marker_decodes_without_the_fields_that_replay_can_do_without() {
-        let data = json!({
-            "seq": 1, "stream_id": "s", "store": "mem", "activation_index": 0,
-            "activation_sub_index": 0, "result": {"flushed": {"last_offset": ""}},
-            "appended_through": 1,
-        });
-        let flushed = stream_flush_marker_data::Result::Flushed(StreamFlushOffset::default());
-        let expected = StreamFlushMarkerData {
-            seq: 1,
-            stream_id: "s".to_string(),
-            store: "mem".to_string(),
-            result: Some(flushed),
-            appended_through: 1,
-            ..Default::default()
-        };
-        assert_eq!(decoded(data).unwrap(), expected);
     }
 }

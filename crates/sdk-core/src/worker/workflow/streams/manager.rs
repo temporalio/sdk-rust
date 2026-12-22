@@ -591,7 +591,7 @@ mod tests {
                         take(&mut task, waits);
                         let outage = task.lines.get(&stream).and_then(Line::outage_at);
                         if outage.is_some() && rng.random_bool(0.5) {
-                            let before = kept(&task);
+                            let (before, since) = (kept(&task), task.lines[&stream].since);
                             task.outage(&stream);
                             outages += 1;
                             assert_eq!(
@@ -601,6 +601,8 @@ mod tests {
                             );
                             let after = task.lines.get(&stream).and_then(Line::outage_at);
                             assert_eq!(after, None, "seed {seed}: a second outage is due");
+                            let after = task.lines[&stream].since;
+                            assert_eq!(after, since, "seed {seed}: the deadline restarted");
                         }
                     }
                     _ => {
@@ -627,14 +629,18 @@ mod tests {
                 }
                 // Take the responses that arrived and report, like the loop of the task.
                 while let Some(Some((stream, seq, response))) = task.polled.next().now_or_never() {
-                    let line = task.lines.get(&stream);
-                    let oldest = line.and_then(|line| line.pending().next().map(|call| call.seq));
-                    let outage = line.and_then(Line::outage_at);
+                    let line = task.lines.get_mut(&stream).unwrap();
+                    // Move the start of the deadline back, so a restart always changes it.
+                    line.since -= Duration::from_millis(1);
+                    let since = line.since;
+                    let oldest = line.pending().next().map(|call| call.seq);
                     task.responded(&stream, seq, response);
-                    if oldest != Some(seq) {
-                        let after = task.lines.get(&stream).and_then(Line::outage_at);
-                        assert_eq!(after, outage, "seed {seed}: the result of append {seq}");
-                    }
+                    let restarted = task.lines[&stream].since > since;
+                    assert_eq!(
+                        restarted,
+                        oldest == Some(seq),
+                        "seed {seed}: the result of append {seq}"
+                    );
                 }
                 task.report();
                 while let Ok(input) = local_rx.try_recv() {
