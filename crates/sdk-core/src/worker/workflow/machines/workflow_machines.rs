@@ -491,10 +491,13 @@ impl WorkflowMachines {
                 self.local_activity_data.done_executing(seq);
             }
             LocalResolution::Stream(resolution) => {
-                let waiting = self.waiting_flush_streams();
-                let resolved = self
-                    .streams
-                    .resolved(resolution, |stream| waiting.contains(stream));
+                let flush_waits = |stream: &StreamKey| {
+                    self.stream_flushes.values().any(|mkey| {
+                        matches!(&self.all_machines[*mkey], Machines::StreamFlushMachine(flush)
+                            if stream_key(flush.stream()) == *stream)
+                    })
+                };
+                let resolved = self.streams.resolved(resolution, flush_waits);
                 if let Some((stream, outage)) = resolved {
                     self.resolve_stream_flushes(Some(&stream), outage.as_ref())?;
                 }
@@ -2360,16 +2363,6 @@ impl WorkflowMachines {
             }
         }
         Ok(())
-    }
-
-    /// Returns the Streams that have a `FlushStream` waiting for its result.
-    fn waiting_flush_streams(&self) -> BTreeSet<StreamKey> {
-        let flushes = self.stream_flushes.values();
-        let flushes = flushes.filter_map(|mkey| match self.machine(*mkey) {
-            Machines::StreamFlushMachine(flush) => Some(stream_key(flush.stream())),
-            _ => None,
-        });
-        flushes.collect()
     }
 
     /// Returns the number of Stream flush results queued for the next activation.
