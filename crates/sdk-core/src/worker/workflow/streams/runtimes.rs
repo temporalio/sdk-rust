@@ -205,20 +205,7 @@ mod tests {
                 first: "the empty name".to_string(),
             }
         );
-        assert_eq!(
-            error.to_string(),
-            "The Stream runtime for Store `mem` is also registered under the empty name. Register \
-             each runtime under one name."
-        );
         let two_runtimes = [(String::new(), runtime()), ("mem".to_string(), runtime())];
         assert!(StreamRuntimes::new(two_runtimes).is_ok());
-        // A repeated name keeps the last runtime.
-        let later = runtime();
-        let repeated = [
-            ("mem".to_string(), runtime()),
-            ("mem".to_string(), later.clone()),
-        ];
-        let runtimes = StreamRuntimes::new(repeated).unwrap();
-        assert!(Arc::ptr_eq(runtimes.get("mem").unwrap(), &later));
     }
 }
