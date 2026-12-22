@@ -1884,6 +1884,72 @@ async fn a_new_run_sends_the_appends_that_were_pending_after_an_outage() {
     assert!(requests[..2].contains(&requests[2]), "{requests:?}");
 }
 
+// Checks that a flush marker drops only the pending appends of its own Stream. If it dropped those
+// of every Stream in its Store, the next run would never send append 1 to Stream `s`, and that
+// Record would be lost. Append 1 has no result when the run leaves the cache, and the marker of
+// flush 1 for Stream `t` is in a later Workflow Task. Flush 2 returns the offset of append 1.
+#[tokio::test]
+async fn a_new_run_keeps_a_pending_append_through_the_marker_of_another_stream() {
+    let (store, runtimes) = store(&["s", "t"]).await;
+    store.hold_stream("s");
+    let mut starter = CoreWfStarter::new("pending_through_other_marker");
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    let core = starter.get_core_worker().await;
+    let client = starter.get_core_client().await;
+    let run_id = starter.start_wf().await;
+    let handle = client.get_workflow_handle::<UntypedWorkflow>(starter.get_wf_id());
+    let workflow = |activation: &WorkflowActivation| -> Vec<Command> {
+        match activation.jobs[0].variant.as_ref() {
+            Some(Job::InitializeWorkflow(_)) => vec![append(1, "s", STORE)],
+            Some(Job::SignalWorkflow(signal)) if signal.signal_name == "t" => {
+                vec![append(2, "t", STORE), flush(1, "t", STORE)]
+            }
+            Some(Job::SignalWorkflow(_)) => vec![flush(2, "s", STORE)],
+            Some(Job::ResolveStreamFlush(result)) if result.seq == 2 => vec![complete()],
+            _ => vec![],
+        }
+    };
+    let signal = async |name: &str| {
+        let options = WorkflowSignalOptions::default();
+        handle
+            .signal(UntypedSignal::new(name), RawValue::empty(), options)
+            .await
+            .unwrap();
+    };
+    let run = async {
+        loop {
+            let activation = core.poll_workflow_activation().await.unwrap();
+            let completion =
+                WorkflowActivationCompletion::from_cmds(run_id.clone(), workflow(&activation));
+            core.complete_workflow_activation(completion).await.unwrap();
+            match activation.jobs[0].variant.as_ref() {
+                Some(Job::InitializeWorkflow(_)) if !activation.is_replaying => signal("t").await,
+                Some(Job::ResolveStreamFlush(result)) if result.seq == 2 => {
+                    break flush_results(&activation);
+                }
+                Some(Job::ResolveStreamFlush(_)) if !activation.is_replaying => {
+                    core.request_workflow_eviction(&run_id);
+                }
+                Some(Job::RemoveFromCache(_)) => {
+                    // The run stopped its held call before the Store wrote it.
+                    store.wait_until(|store| store.pending_calls() == 0).await;
+                    store.release_stream("s");
+                    signal("s").await;
+                }
+                _ => {}
+            }
+        }
+    };
+    let written = tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .unwrap();
+
+    assert_eq!(bodies(&store, "s"), [1]);
+    let offset = store.records("s")[0].offset.clone();
+    assert_eq!(written, [flushed(2, offset)]);
+    assert_eq!(store.requests().len(), 3);
+}
+
 // A Store panic that ends Core's Store task leaves flush 1 with no result, so Workflow Task 1 fails
 // at its heartbeat. The retry starts a new task, which writes append 1.
 #[tokio::test]
