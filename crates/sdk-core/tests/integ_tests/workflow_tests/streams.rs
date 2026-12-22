@@ -8,6 +8,7 @@ use crate::{
 };
 use futures_util::{StreamExt, future::BoxFuture};
 use parking_lot::Mutex;
+use prost::Message;
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -71,8 +72,8 @@ use temporalio_streams::{
     proto::{
         AppendRecordsRequest, AppendRecordsResponse, CreateStreamRequest, CreateStreamResponse,
         DescribeStreamRequest, DescribeStreamResponse, Producer, ReadRecordsRequest,
-        ReadRecordsResponse, WorkflowProducer, WorkflowTaskAttempt, producer::Kind as ProducerKind,
-        sdk::StreamRef,
+        ReadRecordsResponse, StreamErrorDetails, WorkflowProducer, WorkflowTaskAttempt,
+        producer::Kind as ProducerKind, sdk::StreamRef,
     },
     record::StoreLimits,
 };
@@ -295,8 +296,8 @@ fn flushed(seq: u32, last_offset: Vec<u8>) -> ResolveStreamFlush {
     }
 }
 
-/// Returns the type of the failure of `result`, or panics if it succeeded.
-fn failure_type(result: &ResolveStreamFlush) -> (String, String) {
+/// Returns the type and the message of the failure of `result`, or panics if it succeeded.
+fn failure_of(result: &ResolveStreamFlush) -> (String, String) {
     let Some(resolve_stream_flush::Status::Failed(Failure {
         message,
         failure_info: Some(FailureInfo::ApplicationFailureInfo(info)),
@@ -305,7 +306,15 @@ fn failure_type(result: &ResolveStreamFlush) -> (String, String) {
     else {
         panic!("{result:?} didn't fail");
     };
-    assert!(info.non_retryable);
+    // An outage can end, so only its failure is retryable.
+    assert_eq!(
+        info.non_retryable,
+        info.r#type != "stream_store_unavailable"
+    );
+    let details = &info.details.as_ref().unwrap().payloads[0];
+    let details = StreamErrorDetails::decode(&details.data[..]).unwrap();
+    let reason = details.reason().as_str_name().to_ascii_lowercase();
+    assert_eq!(reason, format!("stream_error_reason_{}", &info.r#type[7..]));
     (info.r#type.clone(), message.clone())
 }
 
@@ -487,7 +496,7 @@ async fn appends_keep_their_order_and_replay_with_no_store() {
     let mut results = live.concat();
     results.sort_by_key(|result| result.seq);
     assert_eq!(results[..2], [flushed(1, last("s")), flushed(2, last("t"))]);
-    assert_eq!(failure_type(&results[2]).0, "stream_not_found");
+    assert_eq!(failure_of(&results[2]).0, "stream_not_found");
     assert_eq!(results[3], flushed(4, vec![]));
 
     // Every append went out in the run's first Workflow Task, so each Record has the Producer of
@@ -608,6 +617,8 @@ async fn a_flush_returns_the_first_refusal_or_the_last_offset_of_its_stream() {
         }
         .into()
     };
+    // Core cuts a failure message at 4,096 bytes, which is inside a character here.
+    let long_message = "€".repeat(2000);
     let has_result = |activation: &WorkflowActivation, seq: u32| {
         flush_results(activation)
             .iter()
@@ -654,8 +665,7 @@ async fn a_flush_returns_the_first_refusal_or_the_last_offset_of_its_stream() {
         loop {
             let activation = core.poll_workflow_activation().await.unwrap();
             if has_result(&activation, 4) {
-                let refused = StreamError::new(AnyReason::Unsupported, "The Store refused it");
-                store.fail(refused, 1);
+                store.fail(StreamError::new(AnyReason::Unsupported, &long_message), 1);
             }
             respond(&core, &run_id, workflow(&activation)).await;
             if matches!(activation.jobs[0].variant, Some(Job::InitializeWorkflow(_))) {
@@ -689,7 +699,7 @@ async fn a_flush_returns_the_first_refusal_or_the_last_offset_of_its_stream() {
     results.sort_by_key(|result| result.seq);
     let records = store.records("s");
     assert_eq!(
-        failure_type(&results[0]),
+        failure_of(&results[0]),
         (
             "stream_invalid_argument".to_string(),
             "The batch has no Record".to_string()
@@ -702,11 +712,8 @@ async fn a_flush_returns_the_first_refusal_or_the_last_offset_of_its_stream() {
     ];
     assert_eq!(results[1..4], expected);
     assert_eq!(
-        failure_type(&results[4]),
-        (
-            "stream_unsupported".to_string(),
-            "The Store refused it".to_string()
-        )
+        failure_of(&results[4]),
+        ("stream_unsupported".to_string(), "€".repeat(1364) + "...")
     );
     assert_eq!(results[5], flushed(6, records[3].offset.clone()));
     let replayed: Vec<_> = replayed.iter().map(flush_results).collect();
@@ -744,7 +751,7 @@ async fn a_store_panic_fails_one_flush_and_an_append_with_no_offset_keeps_the_la
         "stream_store_corrupt".to_string(),
         "The Store panicked in this append".to_string(),
     );
-    assert_eq!(failure_type(panicked), corrupt);
+    assert_eq!(failure_of(panicked), corrupt);
     let offset = store.records("s")[0].offset.clone();
     assert_eq!(*written, flushed(2, offset));
 }
@@ -825,7 +832,7 @@ async fn a_new_run_restores_a_refusal_until_a_flush_reports_it() {
         panic!("{live:?}");
     };
     let expected = ("stream_not_found".to_string(), not_found.message);
-    assert_eq!(failure_type(refused), expected);
+    assert_eq!(failure_of(refused), expected);
     assert_eq!(*flushed_after, flushed(2, vec![]));
     assert_eq!(store.requests().len(), 1);
 }
@@ -894,7 +901,7 @@ async fn flushes_that_a_new_run_adds_take_their_results_from_history() {
     };
     assert_eq!(*first, flushed(1, offset));
     let expected = ("stream_unsupported".to_string(), refused.message);
-    assert_eq!(failure_type(second), expected);
+    assert_eq!(failure_of(second), expected);
     assert_eq!(bodies(&store, "s"), [1]);
 }
 
