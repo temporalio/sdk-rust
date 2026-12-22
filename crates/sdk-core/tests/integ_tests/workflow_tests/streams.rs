@@ -1038,6 +1038,9 @@ enum LocalResults {
     /// Flush 1 resolves, and the activation schedules and cancels a `WaitCancellationCompleted`
     /// Local Activity, which is still queued, so it resolves immediately.
     CancelQueued,
+    /// Like `CancelQueued`, but the activation first issues flush 3, whose appends all have a
+    /// result. Flush 3 resolves after Core handles the cancel, so the Local Activity comes first.
+    CancelAfterFlush,
 }
 
 // Local Activity and flush results that arrive while an activation is outstanding go to the next
@@ -1046,6 +1049,7 @@ enum LocalResults {
 #[case::interleave(LocalResults::Interleave)]
 #[case::cancel_running(LocalResults::CancelRunning)]
 #[case::cancel_queued(LocalResults::CancelQueued)]
+#[case::cancel_after_flush(LocalResults::CancelAfterFlush)]
 #[tokio::test]
 async fn local_activity_and_flush_results_keep_their_order(#[case] results: LocalResults) {
     let (store, runtimes) = store(&["s", "t", "u"]).await;
@@ -1089,13 +1093,16 @@ async fn local_activity_and_flush_results_keep_their_order(#[case] results: Loca
                 flushed_append(2, "s").to_vec(),
             ]
             .concat(),
-            (Some(Job::InitializeWorkflow(_)), LocalResults::CancelQueued) => {
+            (Some(Job::InitializeWorkflow(_)), _) => {
                 [flushed_append(1, "t"), flushed_append(2, "s")].concat()
             }
             _ if activation.jobs.len() > 1 => vec![complete()],
             (_, LocalResults::Interleave) => vec![],
             (_, LocalResults::CancelRunning) => vec![cancel()],
             (_, LocalResults::CancelQueued) => vec![local_activity(1, wait), cancel()],
+            (_, LocalResults::CancelAfterFlush) => {
+                vec![flush(3, "s", STORE), local_activity(1, wait), cancel()]
+            }
         }
     };
     let run = async {
@@ -1108,7 +1115,7 @@ async fn local_activity_and_flush_results_keep_their_order(#[case] results: Loca
         let started = match results {
             LocalResults::Interleave => 2,
             LocalResults::CancelRunning => 1,
-            LocalResults::CancelQueued => 0,
+            LocalResults::CancelQueued | LocalResults::CancelAfterFlush => 0,
         };
         for _ in 0..started {
             let task = core.poll_activity_task().await.unwrap();
@@ -1186,6 +1193,15 @@ async fn local_activity_and_flush_results_keep_their_order(#[case] results: Loca
         LocalResults::CancelRunning | LocalResults::CancelQueued => (
             vec![vec!["init"], vec!["flush 2"], vec!["local 1", "flush 1"]],
             vec![(2, 1, 0), (1, 2, 1)],
+            vec![(1, Some(2), Some(0))],
+        ),
+        LocalResults::CancelAfterFlush => (
+            vec![
+                vec!["init"],
+                vec!["flush 2"],
+                vec!["local 1", "flush 3", "flush 1"],
+            ],
+            vec![(2, 1, 0), (3, 2, 1), (1, 2, 2)],
             vec![(1, Some(2), Some(0))],
         ),
     };
