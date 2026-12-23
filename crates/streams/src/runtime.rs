@@ -36,6 +36,11 @@ impl StreamRuntime {
         Self { store, limits }
     }
 
+    /// Returns true if `other` calls the same Store object.
+    pub fn same_store(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.store, &other.store)
+    }
+
     /// Create a Stream under the Store's [conflict and retry rules](StreamStore::create_stream).
     pub async fn create_stream(
         &self,

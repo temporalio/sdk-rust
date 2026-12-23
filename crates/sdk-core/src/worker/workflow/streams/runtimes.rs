@@ -23,13 +23,14 @@ pub enum StreamRuntimesError {
         /// The length of the longest Store name.
         bytes: usize,
     },
-    /// One runtime is registered under two Store names. Appends are ordered per Store name, so this
-    /// could reorder appends to one Stream.
+    /// One Store is registered under two Store names. Core orders and counts the appends to a
+    /// Stream per Store name. The Store could then receive two appends to one Stream out of order,
+    /// or take one of them for a repeat of the other and not write it.
     #[error(
-        "The Stream runtime for Store `{name}` is also registered under {first}. Register each \
-         runtime under one name."
+        "The Store of the Stream runtime `{name}` is also registered under {first}. Register each \
+         Store under one name."
     )]
-    RuntimeUnderTwoNames {
+    StoreUnderTwoNames {
         /// The later of the two names, in sorted order.
         name: String,
         /// The earlier name, quoted, or "the empty name".
@@ -64,7 +65,8 @@ impl StreamRuntimes {
     /// # Errors
     ///
     /// Returns [`StreamRuntimesError::StoreNameTooLong`] for a Store name over 4096 bytes, or
-    /// [`StreamRuntimesError::RuntimeUnderTwoNames`] if one runtime is registered under two names.
+    /// [`StreamRuntimesError::StoreUnderTwoNames`] if two names have the same Store object, in one
+    /// runtime or in two.
     pub fn new(
         runtimes: impl IntoIterator<Item = (String, Arc<StreamRuntime>)>,
     ) -> Result<Self, StreamRuntimesError> {
@@ -76,15 +78,15 @@ impl StreamRuntimes {
         // Sort the names, so the error reports the same pair for any map order.
         let mut sorted: Vec<_> = runtimes.iter().collect();
         sorted.sort_unstable_by_key(|(name, _)| *name);
-        let mut first_names = HashMap::with_capacity(sorted.len());
-        for (name, runtime) in sorted {
-            if let Some(first) = first_names.insert(Arc::as_ptr(runtime), name) {
+        for (index, &(name, runtime)) in sorted.iter().enumerate() {
+            let mut earlier = sorted[..index].iter();
+            if let Some((first, _)) = earlier.find(|(_, other)| other.same_store(runtime)) {
                 let first = if first.is_empty() {
                     "the empty name".to_string()
                 } else {
                     format!("`{first}`")
                 };
-                return Err(StreamRuntimesError::RuntimeUnderTwoNames {
+                return Err(StreamRuntimesError::StoreUnderTwoNames {
                     name: name.clone(),
                     first,
                 });
@@ -203,22 +205,25 @@ mod tests {
     use temporalio_streams::record::StoreLimits;
 
     #[test]
-    fn one_runtime_under_two_names_is_refused() {
-        let runtime = || {
-            let store = Arc::new(MemoryStore::default());
-            Arc::new(StreamRuntime::new(store, StoreLimits::default()))
+    fn one_store_under_two_names_is_refused() {
+        let runtime = |store: &Arc<MemoryStore>| {
+            Arc::new(StreamRuntime::new(store.clone(), StoreLimits::default()))
         };
-        let shared = runtime();
-        let two_names = [(String::new(), shared.clone()), ("mem".to_string(), shared)];
-        let error = StreamRuntimes::new(two_names).unwrap_err();
-        assert_eq!(
-            error,
-            StreamRuntimesError::RuntimeUnderTwoNames {
-                name: "mem".to_string(),
-                first: "the empty name".to_string(),
-            }
-        );
-        let two_runtimes = [(String::new(), runtime()), ("mem".to_string(), runtime())];
-        assert!(StreamRuntimes::new(two_runtimes).is_ok());
+        let (store, other) = (Arc::default(), Arc::default());
+        let first = runtime(&store);
+        // The second name has the same runtime, or another runtime of the same Store.
+        for second in [first.clone(), runtime(&store)] {
+            let two_names = [(String::new(), first.clone()), ("mem".to_string(), second)];
+            let error = StreamRuntimes::new(two_names).unwrap_err();
+            assert_eq!(
+                error,
+                StreamRuntimesError::StoreUnderTwoNames {
+                    name: "mem".to_string(),
+                    first: "the empty name".to_string(),
+                }
+            );
+        }
+        let two_stores = [(String::new(), first), ("mem".to_string(), runtime(&other))];
+        assert!(StreamRuntimes::new(two_stores).is_ok());
     }
 }
