@@ -81,23 +81,48 @@ pub trait StreamStore: Send + Sync + 'static {
     ///
     /// 1. Return [`AppendReason::NotFound`](crate::AppendReason::NotFound) or
     ///    [`AppendReason::Expired`](crate::AppendReason::Expired) for a missing or expired Stream.
-    /// 2. If the Producer, attempt and nonempty `request_id` match a batch that the Store
-    ///    remembers, return its original response. Do not compare the Records or extend Retention.
+    /// 2. If the nonempty `request_id` matches a batch that the Store remembers, return its
+    ///    original response. Do not compare the Records or extend Retention.
     /// 3. A Store that fences must reject an older attempt after a newer one wrote. Return
     ///    [`AppendReason::Fenced`](crate::AppendReason::Fenced).
-    /// 4. Otherwise write the batch and restart Retention.
+    /// 4. For a Workflow Producer, follow the `sequence` rule below.
+    /// 5. Otherwise write the batch and restart Retention.
     ///
-    /// How long to remember a batch depends on its Producer:
+    /// # Repeated appends
     ///
-    /// - For a Workflow Producer, remember the request ids of each attempt on each Stream, with
-    ///   their last offsets, until the Store's retention of an idle Producer ends. After a new
-    ///   Worker replaces another on a run, Core can send any append of an attempt again, with its
-    ///   request id. A Store that fences can forget the request ids of an older attempt once a
-    ///   later attempt writes, because it refuses the older attempt anyway.
-    /// - For any other Producer, keep a configurable window of recent batches per Stream, which
-    ///   should hold more than one batch. A retry outside that window can write again.
+    /// A Store gets an append a second time in two cases:
     ///
-    /// An empty request id always bypasses resend detection.
+    /// - The Store sends its own request again, for example through an outage. The request id
+    ///   identifies the batch. Remember the request ids of the batches that the Store can still
+    ///   send again, with their responses.
+    /// - Core replays a Workflow, for example on a new Worker, and sends an append again that
+    ///   History has no result for. The append has the same Producer, attempt and `sequence` as in
+    ///   the first run. This can be long after the first try, so the `sequence` identifies the
+    ///   batch.
+    ///
+    /// No other caller sends an append again. An empty request id matches no batch.
+    ///
+    /// # The `sequence` rule
+    ///
+    /// The `sequence` of a Workflow Producer's append is its position among the appends of its
+    /// Workflow Task attempt to the Stream, starting at 1. For each attempt on a Stream, keep the
+    /// first and the highest `sequence` that the Store wrote, and the offset of the batch with the
+    /// highest one.
+    ///
+    /// - If the Store has no values for the attempt, write the batch.
+    /// - If the `sequence` is one more than the highest, write the batch.
+    /// - If the `sequence` is from the first to the highest, the Store wrote the batch before.
+    ///   Write nothing and return success. Return the kept offset for the highest `sequence`, and
+    ///   an empty offset for a lower one.
+    /// - For any other `sequence`, return
+    ///   [`AppendReason::OutOfSequence`](crate::AppendReason::OutOfSequence).
+    ///
+    /// The batches that a Store wrote for an attempt then have no missing `sequence` between
+    /// them. The first one can have a `sequence` above 1. A run that starts with a Workflow reset
+    /// is a new Producer, and it sends only the appends that History has no result for.
+    ///
+    /// Keep the values until the Store's retention of an idle Producer ends. A Store that fences
+    /// can keep them for the newest attempt only, because it refuses the older attempts.
     ///
     /// # Concurrent calls
     ///
@@ -108,9 +133,11 @@ pub trait StreamStore: Send + Sync + 'static {
     /// - Order: Write the calls for one Stream in the order of the calls. The order is fixed when
     ///   the caller calls this method, not when it first polls the future.
     /// - Batching: A Store can send several waiting calls in one request. It still recognizes a
-    ///   repeat of each call by its own request id, because a later Worker can send the same
-    ///   appends again in other groups.
-    /// - Refusal: Return the refusal for one call, and continue with the calls after it.
+    ///   repeat of each call by itself, by its request id or its `sequence`, because a replay can
+    ///   send the same appends again in other groups.
+    /// - Refusal: Return the refusal for one call, and continue with the calls after it. If the
+    ///   Store already wrote a call of the same Workflow Task attempt to the Stream, the
+    ///   `sequence` rule then refuses the later ones.
     /// - Outage: Keep the waiting calls and retry them. Their futures stay pending until the Store
     ///   writes or refuses them. If the Store returned `StoreUnavailable` instead, a later call
     ///   could reach the Stream before an earlier one, so `StreamRuntime::append_records` turns
