@@ -50,9 +50,8 @@ relevant information.
   each command once, either in that call or in the completion.
 * [lang-internal] `StreamSettings` has two new fields. After `outage_deadline`, a pending
   `FlushStream` fails with `StoreUnavailable`. Over `max_pending_append_bytes`, Core holds new
-  appends, and fails the Workflow Task with `PendingStreamAppendsLimitExceeded` if they still don't
-  fit at its heartbeat. Set them with `StreamRuntimes::with_settings` or
-  `StreamRuntimes::with_store_settings`.
+  appends, and fails the Workflow Task with `StreamFailure` if they still don't fit at its
+  heartbeat. Set them with `StreamRuntimes::with_settings` or `StreamRuntimes::with_store_settings`.
 * [lang-internal] Stream commands need a Workflow run with Workflow Task chunking off. That needs a
   Core built with the `disable_workflow_task_chunking` feature and a server that supports SDK
   metadata. A Stream command in a run with chunking on fails the Workflow Task.

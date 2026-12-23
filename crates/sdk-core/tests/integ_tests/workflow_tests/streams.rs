@@ -1397,12 +1397,36 @@ async fn a_stream_command_that_is_not_valid_fails_its_workflow_task(
     run.step(|_| vec![complete()]).await;
 
     let (cause, failure) = task_failure(&run.history().await);
-    assert_eq!(
-        cause,
-        WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure
-    );
+    assert_eq!(cause, WorkflowTaskFailedCause::StreamFailure);
     assert!(failure.contains(message), "{failure}");
     assert_eq!(store.requests(), []);
+}
+
+// Core fails a Workflow Task with `StreamFailure` also when it refuses an append outside a
+// completion. Workflow code changed after the first run, and its replay issues append 1 with no
+// Record:
+//
+// - The replay ends in a Workflow Task that has only an Update, so Core holds the append.
+// - Workflow code rejects the Update, and Core forces a new Workflow Task to send the append.
+// - Core checks the append when that Workflow Task arrives, and fails it.
+#[tokio::test]
+async fn an_append_that_core_refuses_outside_a_completion_fails_with_the_stream_cause() {
+    let (store, run) = start("append_refused_outside_completion", &["s"]).await;
+    store.hold_stream("s");
+    run.step(|_| vec![append(1, "s")]).await;
+    run.evict().await;
+    let changed = script([
+        ("init", vec![append_bodies(vec![])]),
+        ("update rejected", vec![reject("rejected")]),
+    ]);
+    let rejected = async { assert!(run.update("rejected").await.is_err()) };
+    tokio::join!(rejected, run.until("update rejected", &changed));
+    run.evicted().await;
+
+    let (cause, message) = task_failure(&run.history().await);
+    assert_eq!(cause, WorkflowTaskFailedCause::StreamFailure);
+    assert!(message.contains("The batch has no Record"), "{message}");
+    assert_eq!(store.requests().len(), 1);
 }
 
 // During a Store outage, a Worker with no Local Activity manager still completes the Workflow Task
@@ -1715,8 +1739,7 @@ async fn appends_over_the_limit_fail_the_workflow_task_and_the_retry_writes_them
     assert_eq!([store.bodies("s"), other.bodies("t")], [[1, 3], [2, 4]]);
     let history = run.history().await;
     let (cause, message) = task_failure(&history);
-    let over_the_limit = WorkflowTaskFailedCause::PendingStreamAppendsLimitExceeded;
-    assert_eq!(cause, over_the_limit);
+    assert_eq!(cause, WorkflowTaskFailedCause::StreamFailure);
     assert!(message.contains("Store `mem`"), "{message}");
     // The retry completes its Workflow Task once the Store writes append 1, so its marker for `s`
     // records that result.
@@ -1835,9 +1858,9 @@ async fn an_append_that_a_new_run_sends_again_counts_as_pending() {
     let requests = store.requests();
     assert_eq!(requests.len(), 2, "{requests:?}");
     assert_eq!(requests[0], requests[1]);
-    let (cause, _) = task_failure(&run.history().await);
-    let over_the_limit = WorkflowTaskFailedCause::PendingStreamAppendsLimitExceeded;
-    assert_eq!(cause, over_the_limit);
+    let (cause, message) = task_failure(&run.history().await);
+    assert_eq!(cause, WorkflowTaskFailedCause::StreamFailure);
+    assert!(message.contains("max_pending_append_bytes"), "{message}");
 }
 
 // Core ends the Workflow without waiting for appends that the Store or `max_pending_append_bytes`

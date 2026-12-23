@@ -31,6 +31,9 @@
 //! Workflow Task. An append that isn't valid does, for example one with no Record, or one over the
 //! `StoreLimits` of its Store. Core doesn't call the Store for it.
 //!
+//! Core fails the Workflow Task with the cause `StreamFailure` for each Stream command that it
+//! refuses, and the failure message gives the reason.
+//!
 //! A pending `FlushStream` keeps the Workflow Task open, like a running Local Activity. At the
 //! Workflow Task heartbeat, Core completes the Workflow Task and forces a new one.
 //!
@@ -80,7 +83,7 @@
 //!    run holds every unsent call of the activation. The Workflow Task stays open.
 //! 2. Core checks again after each Store result, and sends the held calls once they fit.
 //! 3. If the run still holds the calls at the Workflow Task heartbeat, Core fails the Workflow
-//!    Task with `PendingStreamAppendsLimitExceeded`.
+//!    Task with `StreamFailure`.
 //!
 //! The retry of the failed Workflow Task issues its appends again, as a later attempt of the same
 //! Producer:
@@ -410,7 +413,7 @@ impl WorkflowStreamState {
         // A repeated `seq` would give two appends one request id, and a Store would treat the
         // second as a retry of the first.
         if seq <= self.last_append {
-            return Err(WFMachinesError::Fatal(format!(
+            return Err(WFMachinesError::Stream(format!(
                 "Stream append has seq {seq}, and it must be greater than {}",
                 self.last_append
             )));
@@ -457,7 +460,7 @@ impl WorkflowStreamState {
         }
         let FlushStream { seq, stream } = command;
         if seq <= self.last_flush {
-            return Err(WFMachinesError::Fatal(format!(
+            return Err(WFMachinesError::Stream(format!(
                 "Stream flush has seq {seq}, and it must be greater than {}",
                 self.last_flush
             )));
@@ -732,7 +735,7 @@ impl WorkflowStreamState {
     pub(crate) fn limit_failure(&self) -> Option<WFMachinesError> {
         let store = self.holding_store()?;
         let limit = self.runtimes.settings(store).max_pending_append_bytes;
-        Some(WFMachinesError::StreamAppendLimit(format!(
+        Some(WFMachinesError::Stream(format!(
             "The Stream appends of this Workflow Task would take the pending appends of the run \
              to Store `{store}` past max_pending_append_bytes ({limit}), and the Store didn't make \
              room by the Workflow Task heartbeat. Core sent none of the appends that it held."
@@ -943,9 +946,9 @@ fn checked(
     command: impl Fn() -> String,
 ) -> Result<StreamRef, WFMachinesError> {
     let stream =
-        stream.ok_or_else(|| WFMachinesError::Fatal(format!("{} has no Stream", command())))?;
+        stream.ok_or_else(|| WFMachinesError::Stream(format!("{} has no Stream", command())))?;
     validate_stream_id(&stream.id).map_err(|error| {
-        WFMachinesError::Fatal(format!("{} is invalid: {}", command(), error.message))
+        WFMachinesError::Stream(format!("{} is invalid: {}", command(), error.message))
     })?;
     Ok(stream)
 }
