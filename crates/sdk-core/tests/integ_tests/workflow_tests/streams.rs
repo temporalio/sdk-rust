@@ -1968,33 +1968,48 @@ async fn completions_while_appends_run_replay_as_the_first_run() {
     assert_replays(&history, &workflow, &live).await;
 }
 
-// A new run ignores the late result of a call that the previous run stopped.
+// A new run ignores the late result of a call that the previous run stopped, and the stopped run
+// makes no new call.
 //
-// The call of append 1 blocks its thread while the run leaves the cache, so Core can't drop it.
-// The next run calls the Store again for append 1. The first call then returns a refusal, and the
-// new run doesn't take it as the result of its own call.
+// The call of append 2 blocks its thread while the run leaves the cache, so Core can't drop it,
+// and append 3 waits for the tokio task of the run. The next run calls the Store again for the
+// three appends. The call of append 2 then returns a refusal:
+//
+// - The new run doesn't take it as the result of its own call.
+// - The stopped tokio task ends with no call for append 3.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_run_drops_the_late_result_of_a_stopped_call() {
     let (store, run) = start("late_result_of_stopped_call", &["s"]).await;
     store.hold_stream("s");
+    let init = vec![
+        append(1, "s"),
+        append(2, "s"),
+        append(3, "s"),
+        flush(1, "s"),
+    ];
+    run.poll().await;
+    run.hand_over([append(1, "s")]);
+    store.wait_until(|store| store.pending_calls() == 1).await;
     let (in_store, refuse) = store.block_next();
-    let init = vec![append(1, "s"), append(2, "s"), flush(1, "s")];
-    run.step(|_| init.clone()).await;
+    run.respond(init[1..].to_vec()).await;
     bounded(in_store).await.unwrap();
     run.evict().await;
     let answer_late = async {
-        store.wait_until(|store| store.pending_calls() == 2).await;
+        store.wait_until(|store| store.pending_calls() == 4).await;
         refuse.send(()).unwrap();
-        // The stopped tokio task sends the late result before it ends, and drops its own call of
-        // append 2.
+        // The stopped tokio task sends the late result before it ends, and drops its call of
+        // append 1.
         store.wait_until(|store| store.dropped_calls() == 1).await;
         store.release_stream("s");
     };
     let (next_run, ()) = tokio::join!(run.drive(completes_after(1, init)), answer_late);
 
-    let expected = [flushed(1, store.offset("s", 1))];
+    let expected = [flushed(1, store.offset("s", 2))];
     assert_eq!(flush_results(&next_run), expected);
-    assert_eq!(store.bodies("s"), [1, 2]);
+    assert_eq!(store.bodies("s"), [1, 2, 3]);
+    // The Store doesn't count the blocked call. A fifth request would be append 3 of the stopped
+    // tokio task.
+    assert_eq!(store.requests().len(), 4);
 }
 
 // If another Worker completes a Workflow Task while a cached run has a pending append, the cached

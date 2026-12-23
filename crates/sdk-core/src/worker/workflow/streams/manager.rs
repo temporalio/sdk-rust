@@ -255,8 +255,9 @@ impl Task {
                 // pending ones again.
                 biased;
                 call = received.recv() => {
-                    // The run stopped its Stream work.
-                    let Some(call) = call else { return };
+                    // The run stopped its Stream work. `recv` still returns the calls that wait in
+                    // the closed channel, and the task makes none of them.
+                    let Some(call) = call.filter(|_| !received.is_closed()) else { return };
                     self.take(call).await;
                 }
                 Some((stream, seq, response)) = self.polled.next(), if !self.polled.is_empty() => {
