@@ -288,8 +288,10 @@ pub struct WorkerConfig {
     /// live command with no Store name uses the runtime registered under `""`. If no runtime
     /// matches, the Workflow Task fails.
     ///
-    /// Register each Store under a single name. Appends to a Stream are ordered per Store name, so
-    /// a Store registered twice could receive appends to one Stream out of order.
+    /// Register each Store under a single name. Core orders and counts the appends to a Stream per
+    /// Store name. A Store under two names could receive two appends to one Stream out of order,
+    /// or take one of them for a repeat of the other and not write it. Core refuses two names for
+    /// one Store object. It can't tell if two Store objects write to the same place.
     ///
     /// Experimental.
     #[builder(default)]
