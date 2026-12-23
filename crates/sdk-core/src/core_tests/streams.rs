@@ -591,7 +591,7 @@ struct Reached {
 // Runs generated Workflow code, and checks these rules:
 //
 // - A replay delivers the jobs of the first run in the same order, and doesn't call the Store.
-// - Each Stream has each Record once.
+// - No Stream has the Record of an append twice.
 // - If a delivered `FlushStream` succeeded, its Stream has the Records of the appends since the
 //   previous `FlushStream` of the Stream.
 // - The appends of a Workflow Task to a Stream have the `sequence` 1, 2, 3 and so on. An append
