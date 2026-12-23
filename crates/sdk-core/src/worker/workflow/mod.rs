@@ -1902,14 +1902,10 @@ pub(crate) enum WFMachinesError {
     Nondeterminism(String),
     #[error("Fatal error in workflow machines: {0}")]
     Fatal(String),
-    /// A Stream command that this Worker can't serve, or a Stream command in a run with Workflow
-    /// Task chunking on. The Workflow Task fails with this message as is.
+    /// A Stream command that Core refuses. The Workflow Task fails with `StreamFailure` and this
+    /// message as is.
     #[error("{0}")]
     Stream(String),
-    /// The appends of the Workflow Task didn't fit in `max_pending_append_bytes` by its heartbeat.
-    /// The Workflow Task fails with `PendingStreamAppendsLimitExceeded`.
-    #[error("{0}")]
-    StreamAppendLimit(String),
 }
 
 /// Helper macro to create Nondeterminism errors
@@ -1944,13 +1940,15 @@ impl WFMachinesError {
     fn evict_reason(&self) -> EvictionReason {
         match self {
             WFMachinesError::Nondeterminism(_) => EvictionReason::Nondeterminism,
-            WFMachinesError::Fatal(_)
-            | WFMachinesError::Stream(_)
-            | WFMachinesError::StreamAppendLimit(_) => EvictionReason::Fatal,
+            WFMachinesError::Fatal(_) | WFMachinesError::Stream(_) => EvictionReason::Fatal,
         }
     }
 
     fn as_failure(&self) -> Failure {
+        let force_cause = match self {
+            WFMachinesError::Stream(_) => WorkflowTaskFailedCause::StreamFailure,
+            _ => self.evict_reason().into(),
+        };
         Failure {
             failure: Some(
                 temporalio_common::protos::temporal::api::failure::v1::Failure::application_failure(
@@ -1958,7 +1956,7 @@ impl WFMachinesError {
                     false,
                 ),
             ),
-            force_cause: WorkflowTaskFailedCause::from(self.evict_reason()) as i32,
+            force_cause: force_cause as i32,
         }
     }
 }

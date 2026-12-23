@@ -1311,10 +1311,8 @@ impl ManagedRun {
                         WFMachinesError::Nondeterminism(_) => {
                             WorkflowTaskFailedCause::NonDeterministicError
                         }
-                        WFMachinesError::StreamAppendLimit(_) => {
-                            WorkflowTaskFailedCause::PendingStreamAppendsLimitExceeded
-                        }
-                        WFMachinesError::Fatal(_) | WFMachinesError::Stream(_) => {
+                        WFMachinesError::Stream(_) => WorkflowTaskFailedCause::StreamFailure,
+                        WFMachinesError::Fatal(_) => {
                             WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure
                         }
                     };
