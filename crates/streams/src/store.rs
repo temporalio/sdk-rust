@@ -90,7 +90,7 @@ pub trait StreamStore: Send + Sync + 'static {
     ///
     /// # Repeated appends
     ///
-    /// A Store gets an append a second time in two cases:
+    /// A Store gets an append a second time in three cases:
     ///
     /// - The Store sends its own request again, for example through an outage. The request id
     ///   identifies the batch. Remember the request ids of the batches that the Store can still
@@ -99,6 +99,8 @@ pub trait StreamStore: Send + Sync + 'static {
     ///   History has no result for. The append has the same Producer, attempt and `sequence` as in
     ///   the first run. This can be long after the first try, so the `sequence` identifies the
     ///   batch.
+    /// - Core sends an append again after the Store returned an error for it. The append has the
+    ///   same request id, Producer, attempt and `sequence`.
     ///
     /// No other caller sends an append again. An empty request id matches no batch.
     ///
@@ -126,18 +128,23 @@ pub trait StreamStore: Send + Sync + 'static {
     ///
     /// # Concurrent calls
     ///
-    /// Core calls this method for each append of Workflow code immediately, without waiting for
-    /// the results of the earlier calls. Core doesn't retry a call, and it treats an error as the
-    /// refusal of that append. A Store handles these cases:
+    /// Core calls this method for an append of Workflow code after the Store wrote each earlier
+    /// append of the run to the Stream. The exception is one Workflow Task attempt: after the Store
+    /// wrote one of its appends, Core makes the calls for the rest of that attempt without waiting
+    /// for the results. If a call returns an error, Core makes the same call again later, and it
+    /// makes no new call for a later append of the run to the Stream until the Store wrote that
+    /// one. A Store handles these cases:
     ///
     /// - Order: Write the calls for one Stream in the order of the calls. The order is fixed when
     ///   the caller calls this method, not when it first polls the future.
     /// - Batching: A Store can send several waiting calls in one request. It still recognizes a
     ///   repeat of each call by itself, by its request id or its `sequence`, because a replay can
     ///   send the same appends again in other groups.
-    /// - Refusal: Return the refusal for one call, and continue with the calls after it. If the
-    ///   Store already wrote a call of the same Workflow Task attempt to the Stream, the
-    ///   `sequence` rule then refuses the later ones.
+    /// - Refusal: Return the refusal for one call, and continue with the calls after it. Keep
+    ///   nothing about the refused call, not its request id and not its `sequence`, because Core
+    ///   makes the call again with the same values. If the Store already wrote a call of the same
+    ///   Workflow Task attempt to the Stream, the `sequence` rule then refuses the later ones, and
+    ///   Core makes those calls again after the refused one.
     /// - Outage: Keep the waiting calls and retry them. Their futures stay pending until the Store
     ///   writes or refuses them. If the Store returned `StoreUnavailable` instead, a later call
     ///   could reach the Stream before an earlier one, so `StreamRuntime::append_records` turns
