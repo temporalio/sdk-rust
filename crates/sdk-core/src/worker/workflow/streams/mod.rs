@@ -27,7 +27,9 @@
 //! # Workflow Task
 //!
 //! A pending append doesn't keep the Workflow Task open. Core completes the Workflow Task without
-//! waiting for the results of its appends. A refused append doesn't fail the Workflow Task.
+//! waiting for the results of its appends. An append that the Store refuses doesn't fail the
+//! Workflow Task. An append that isn't valid does, for example one with no Record, or one over the
+//! `StoreLimits` of its Store. Core doesn't call the Store for it.
 //!
 //! A pending `FlushStream` keeps the Workflow Task open, like a running Local Activity. At the
 //! Workflow Task heartbeat, Core completes the Workflow Task and forces a new one.
@@ -435,8 +437,7 @@ impl WorkflowStreamState {
             return Ok(());
         }
         let task = self.live_task(&stream, || format!("Stream append {seq}"))?;
-        self.push_append(seq, stream, bodies, task, sequence);
-        Ok(())
+        self.push_append(seq, stream, bodies, task, sequence)
     }
 
     /// Checks a new `FlushStream` command. Returns its Stream and the `seq` of the last append to
@@ -679,7 +680,7 @@ impl WorkflowStreamState {
         } in mem::take(&mut self.waiting)
         {
             self.live_task(&stream, || format!("Stream append {seq}"))?;
-            self.push_append(seq, stream, bodies, task, sequence);
+            self.push_append(seq, stream, bodies, task, sequence)?;
         }
         // If the run already holds unsent calls, these calls queue after them and wait for the same
         // limit check.
@@ -846,6 +847,8 @@ impl WorkflowStreamState {
         })
     }
 
+    /// Queues the call for an append. Fails if the append isn't valid, because the Store would
+    /// refuse each call for it, and the later appends to the Stream would wait for it.
     fn push_append(
         &mut self,
         seq: u32,
@@ -853,7 +856,7 @@ impl WorkflowStreamState {
         bodies: Vec<Payload>,
         task: WorkflowTask,
         sequence: i64,
-    ) {
+    ) -> Result<(), WFMachinesError> {
         let producer = Producer {
             kind: Some(Kind::Workflow(WorkflowProducer {
                 workflow_task_id: task.workflow_task_id,
@@ -875,6 +878,10 @@ impl WorkflowStreamState {
                 .collect(),
             sequence,
         };
+        let limits = self.runtimes.check_store(&stream)?.limits();
+        limits.validate_append(&request).map_err(|error| {
+            WFMachinesError::Stream(format!("Stream append {seq} is invalid: {}", error.message))
+        })?;
         let stream = key(&stream);
         let bytes = request.records.iter().map(Message::encoded_len).sum();
         self.streams
@@ -888,6 +895,7 @@ impl WorkflowStreamState {
             request,
             request_id,
         });
+        Ok(())
     }
 
     /// Returns the Workflow Task of a live command, for the Producer of its append. Fails if the
