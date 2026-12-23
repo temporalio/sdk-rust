@@ -865,6 +865,27 @@ async fn a_flush_returns_the_first_refusal_or_the_last_offset_of_its_stream() {
     assert_replays(&history, &workflow, &live).await;
 }
 
+// A refusal that arrives while a flush waits for the next Workflow Task fails the next flush.
+//
+// The Stream doesn't exist, so the Store refuses both appends. Core receives the two results
+// together, with no activation outstanding. Flush 1 then waits for the next Workflow Task with the
+// refusal of append 1. The run keeps one refusal per Stream, so it holds the result of append 2
+// until flush 1 reports.
+#[tokio::test]
+async fn a_refusal_that_arrives_while_a_flush_waits_fails_the_next_flush() {
+    let (_, run) = start("refusal_behind_waiting_flush", &[]).await;
+    let init = vec![
+        append(1, "missing"),
+        flush(1, "missing"),
+        append(2, "missing"),
+        flush(2, "missing"),
+    ];
+    let results = flush_results(&run.drive(completes_after(2, init)).await);
+
+    assert_eq!(failure_of(&results[0]).0, Reason::NotFound);
+    assert_eq!(failure_of(&results[1]).0, Reason::NotFound);
+}
+
 // A Store panic in append 1 fails only flush 1, with `StoreCorrupt`. The Store returns no offset
 // for append 3, so flush 2 returns the offset of append 2.
 #[tokio::test]
