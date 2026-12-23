@@ -36,7 +36,9 @@
 //! `sequence` rule of `StreamStore::append_records`). So if the open Workflow Task issued an append
 //! to the Stream, Core completes it, forces a new one, and delivers the failure there. The appends
 //! that Workflow code issues after the failure are then the first ones of a new Workflow Task. A
-//! failure for an outage doesn't need this, because its appends stay pending.
+//! failure for an outage doesn't need this, because its appends stay pending. It still waits for
+//! that Workflow Task if an earlier `FlushStream` of the Stream does, so Workflow code receives the
+//! results in order.
 //!
 //! While the `FlushStream` waits for that Workflow Task, the run applies no Store result and no
 //! Local Activity result. The run keeps one refusal per Stream, and it would drop a later one.
@@ -271,6 +273,8 @@ pub(in crate::worker::workflow) struct Appends {
     pub(in crate::worker::workflow) slot: LocalResultSlot,
     /// Set if the current Workflow Task issued an append to the Stream.
     pub(in crate::worker::workflow) appended_in_task: bool,
+    /// Set if an earlier `FlushStream` of the Stream still waits. That flush reports first.
+    pub(in crate::worker::workflow) behind_flush: bool,
 }
 
 /// The replayed appends to a Stream that a marker with `seq` 0 in History checks.
@@ -531,6 +535,7 @@ impl WorkflowStreamState {
         stream: &StreamKey,
         through: u32,
         outage: Option<&StreamFailure>,
+        behind_flush: bool,
         slot: LocalResultSlot,
     ) -> Appends {
         let none = StreamProgress::default();
@@ -550,6 +555,7 @@ impl WorkflowStreamState {
             seq_hash,
             slot,
             appended_in_task: progress.task_appends > 0,
+            behind_flush,
         }
     }
 

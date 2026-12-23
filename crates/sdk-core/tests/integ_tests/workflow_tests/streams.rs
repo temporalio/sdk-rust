@@ -886,6 +886,34 @@ async fn a_refusal_that_arrives_while_a_flush_waits_fails_the_next_flush() {
     assert_eq!(failure_of(&results[1]).0, Reason::NotFound);
 }
 
+// An outage fails each flush that waits for the pending append, also a flush behind one that
+// reports a refusal in the next Workflow Task.
+//
+// The Store refuses append 1 and keeps append 2 pending. At `outage_deadline`, flush 1 has the
+// refusal of append 1 to report. Its Workflow Task issued appends to the Stream, so flush 1 reports
+// in the next one. Flush 2 then fails with `StoreUnavailable`.
+#[tokio::test]
+async fn an_outage_fails_the_flush_behind_one_that_reports_a_refusal() {
+    let settings = StreamSettings::builder()
+        .outage_deadline(Duration::from_millis(100))
+        .build();
+    let (store, run) = start_with("outage_behind_refusal", &["s"], settings, TASK_TIMEOUT).await;
+    store.refuse_next(StreamError::new(AnyReason::Unsupported, "refused"));
+    let init = vec![append(1, "s"), append(2, "s"), flush(1, "s"), flush(2, "s")];
+    let mut live = vec![run.poll().await];
+    run.hand_over([init[0].clone()]);
+    store.wait_for_answers(1).await;
+    store.hold_stream("s");
+    run.respond(init[1..].to_vec()).await;
+    live.extend(run.drive(completes_after(2, vec![])).await);
+
+    let results = flush_results(&live);
+    assert_eq!(failure_of(&results[0]), (Reason::Unsupported, "refused"));
+    assert_eq!(failure_of(&results[1]).0, Reason::StoreUnavailable);
+    assert_eq!(store.pending_calls(), 1);
+    assert_replays(&run.history().await, completes_after(2, init), &live).await;
+}
+
 // A Store panic in append 1 fails only flush 1, with `StoreCorrupt`. The Store returns no offset
 // for append 3, so flush 2 returns the offset of append 2.
 #[tokio::test]

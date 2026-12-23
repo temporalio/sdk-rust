@@ -2346,16 +2346,15 @@ impl WorkflowMachines {
                 continue;
             };
             let key = stream_key(flush.stream());
-            if !flush.is_outstanding()
-                || stream.is_some_and(|stream| *stream != key)
-                || blocked.contains(&key)
-            {
+            if !flush.is_outstanding() || stream.is_some_and(|stream| *stream != key) {
                 continue;
             }
             let slot = self.next_local_result_slot();
+            let through = flush.appended_through();
+            let behind_flush = blocked.contains(&key);
             let appends = self
                 .streams
-                .appends(&key, flush.appended_through(), outage, slot);
+                .appends(&key, through, outage, behind_flush, slot);
             let Machines::StreamFlushMachine(flush) = self.machine_mut(mkey) else {
                 unreachable!("The machine is a Stream flush machine");
             };

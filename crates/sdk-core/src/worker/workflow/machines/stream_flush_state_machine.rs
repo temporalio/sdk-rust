@@ -127,7 +127,7 @@ impl StreamFlushMachine {
         )
     }
 
-    /// Returns true while the flush has a refusal to report in the next Workflow Task.
+    /// Returns true while the flush has a failure to report in the next Workflow Task.
     pub(super) fn waits_for_next_task(&self) -> bool {
         matches!(self.state(), StreamFlushMachineState::WaitingForNextWFT(_))
     }
@@ -172,7 +172,8 @@ impl StreamFlushMachine {
 
     /// Hands the flush the current state of its appends. The flush resolves if none of them
     /// waits for a result, or if `appends` has an outage. With a refusal, it first waits for a
-    /// Workflow Task that issued no append to the Stream.
+    /// Workflow Task that issued no append to the Stream. Behind an earlier flush of the Stream
+    /// that still waits, it resolves after that flush.
     pub(super) fn appends_changed(
         &mut self,
         appends: Appends,
@@ -293,13 +294,19 @@ impl WaitingForAppends {
             seq_hash,
             slot,
             appended_in_task,
+            behind_flush,
         } = appends;
-        if waits && outage.is_none() {
+        if (waits || behind_flush) && outage.is_none() {
             return TransitionResult::ok([], self.into());
         }
         // A refusal comes from an append before the oldest pending one, so the flush reports the
         // refusal and not the outage.
         let result = match (refusal, outage) {
+            // An earlier flush of the Stream reports first, in the next Workflow Task. The run's
+            // task reports an outage once, so this flush keeps the outage until then.
+            (_, Some(failure)) if behind_flush => {
+                return TransitionResult::ok([], WaitingForNextWFT { failure }.into());
+            }
             (Some(failure), _) if appended_in_task => {
                 return TransitionResult::ok([], WaitingForNextWFT { failure }.into());
             }
@@ -319,6 +326,8 @@ impl WaitingForAppends {
 
 /// The flush has a refusal to report, and waits for a Workflow Task that issued no append to its
 /// Stream. After a refusal, the Store can refuse the later appends of the same Workflow Task.
+///
+/// A later flush of the Stream waits here with an outage, and reports it after the refusal.
 #[derive(Debug, Clone)]
 pub(super) struct WaitingForNextWFT {
     failure: StreamFailure,
