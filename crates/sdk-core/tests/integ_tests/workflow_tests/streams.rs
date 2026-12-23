@@ -36,8 +36,9 @@ use temporalio_common::{
                 workflow_activation_job::Variant as Job,
             },
             workflow_commands::{
-                ActivityCancellationType, CompleteWorkflowExecution, RequestCancelLocalActivity,
-                StartTimer, UpdateResponse, update_response, workflow_command::Variant as Command,
+                ActivityCancellationType, AppendToStream, CompleteWorkflowExecution,
+                RequestCancelLocalActivity, StartTimer, UpdateResponse, update_response,
+                workflow_command::Variant as Command,
             },
             workflow_completion::WorkflowActivationCompletion,
         },
@@ -46,7 +47,7 @@ use temporalio_common::{
             enums::v1::{EventType, WorkflowTaskFailedCause},
             failure::v1::Failure,
             history::v1::{History, history_event::Attributes},
-            sdk::v1::WorkflowTaskCompletedMetadata,
+            sdk::v1::{StreamRef, WorkflowTaskCompletedMetadata},
             taskqueue::v1::TaskQueue,
             workflowservice::v1::{
                 PollWorkflowTaskQueueRequest, ResetWorkflowExecutionRequest,
@@ -95,6 +96,20 @@ const HEARTBEAT_TASK_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn append(seq: u32, id: &str) -> Command {
     append_cmd(STORE, seq, id)
+}
+
+/// Returns the command for append 1 to Stream "s", with a Record for each of `bodies`.
+fn append_bodies(bodies: Vec<Payload>) -> Command {
+    let stream = Some(StreamRef {
+        id: "s".to_string(),
+        store: STORE.to_string(),
+    });
+    let command = AppendToStream {
+        seq: 1,
+        stream,
+        bodies,
+    };
+    command.into()
 }
 
 fn flush(seq: u32, id: &str) -> Command {
@@ -1343,8 +1358,9 @@ async fn flushes_around_updates_replay_as_the_first_run() {
     assert_replays(&run.history().await, &workflow, &live).await;
 }
 
-// A Stream command that isn't valid fails its Workflow Task. The cases are a repeated `seq`, an
-// invalid Stream id and a Store with no runtime.
+// A Stream command that isn't valid fails its Workflow Task, and the Store gets no call. The cases
+// are a repeated `seq`, an invalid Stream id, a Store with no runtime, an append with no Record and
+// an append over the limits of its Store.
 //
 // The `seq` of an append is part of its request id. A Store would treat an append with a repeated
 // `seq` as a retry of the earlier one, and wouldn't write it.
@@ -1352,6 +1368,14 @@ async fn flushes_around_updates_replay_as_the_first_run() {
 #[case::append_seq_twice(
     vec![append(1, "s"), append(1, "s")],
     "Stream append has seq 1, and it must be greater than 1"
+)]
+#[case::append_no_record(
+    vec![append_bodies(vec![])],
+    "Stream append 1 is invalid: The batch has no Record"
+)]
+#[case::append_over_the_record_limit(
+    vec![append_bodies(vec![Payload::default(), Payload::from(vec![0; 2 << 20])])],
+    "Stream append 1 is invalid: Record 1 of the batch has"
 )]
 #[case::flush_seq_twice(
     vec![append(1, "s"), flush(1, "s"), flush(1, "s")],

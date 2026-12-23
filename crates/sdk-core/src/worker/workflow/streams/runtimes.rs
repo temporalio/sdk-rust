@@ -145,12 +145,15 @@ impl StreamRuntimes {
             .unwrap_or(self.settings)
     }
 
-    /// Returns an error if the Worker has no runtime for the Store of `stream`. An empty Store name
-    /// selects the runtime registered under the empty name.
-    pub(crate) fn check_store(&self, stream: &StreamRef) -> Result<(), WFMachinesError> {
+    /// Returns the runtime for the Store of `stream`, or an error if the Worker has none. An empty
+    /// Store name selects the runtime registered under the empty name.
+    pub(crate) fn check_store(
+        &self,
+        stream: &StreamRef,
+    ) -> Result<&StreamRuntime, WFMachinesError> {
         let store = &stream.store;
-        if self.runtimes.contains_key(store) {
-            return Ok(());
+        if let Some(runtime) = self.runtimes.get(store) {
+            return Ok(runtime);
         }
         let message = if store.is_empty() {
             "A Stream command with no Store name needs a Stream runtime under the empty name"

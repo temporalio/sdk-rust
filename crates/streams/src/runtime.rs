@@ -36,6 +36,11 @@ impl StreamRuntime {
         Self { store, limits }
     }
 
+    /// Returns the limits of a batch and a Record.
+    pub fn limits(&self) -> &StoreLimits {
+        &self.limits
+    }
+
     /// Returns true if `other` calls the same Store object.
     pub fn same_store(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.store, &other.store)
