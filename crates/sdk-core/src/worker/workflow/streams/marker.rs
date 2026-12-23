@@ -9,9 +9,9 @@
 //! writes.
 //!
 //! A marker needs these fields: `seq`, `stream_id`, `store`, `activation_index`,
-//! `activation_sub_index`, `result` and `appended_through`. The fields `refusals`, `count` and
-//! `seq_hash` are optional, and so is any field added later. Replay checks an optional field only
-//! in a marker that has it.
+//! `activation_sub_index`, `result` and `appended_through`. The fields `count` and `seq_hash` are
+//! optional, and so is any field added later. Replay checks an optional field only in a marker that
+//! has it.
 
 use crate::worker::workflow::WFMachinesError;
 use std::collections::HashMap;
@@ -126,16 +126,10 @@ fn decode(
     if hash_size != 0 && hash_size != 8 {
         return Err(bad(format!("has a `seq_hash` of {hash_size} bytes")));
     }
-    let refused = data
-        .refusals
-        .iter()
-        .filter_map(|refusal| refusal.failure.as_ref());
     // A failure is built from its reason, and a later Core version may record a reason this one
     // doesn't know.
-    let unknown = failed
-        .into_iter()
-        .chain(refused)
-        .find(|failure| StreamErrorReason::from_str_name(&failure.reason).is_none());
+    let unknown =
+        failed.filter(|failure| StreamErrorReason::from_str_name(&failure.reason).is_none());
     if let Some(failure) = unknown {
         return Err(bad(format!(
             "has a failure with the reason `{}`, which this Worker doesn't know",
@@ -149,7 +143,7 @@ fn decode(
 mod tests {
     use super::{super::recorded, *};
     use serde_json::{Value, json};
-    use temporalio_common::protos::coresdk::external_data::{StreamFlushOffset, StreamRefusal};
+    use temporalio_common::protos::coresdk::external_data::StreamFlushOffset;
     use temporalio_streams::{AppendError, AppendReason};
 
     fn event(name: &str, details: HashMap<String, Payloads>) -> HistoryEvent {
@@ -206,7 +200,6 @@ mod tests {
             activation_sub_index: 2,
             result: Some(result),
             appended_through: 7,
-            refusals: vec![],
             count: Some(2),
             seq_hash: seq_hash([5, 7]).to_vec(),
         };
@@ -215,10 +208,6 @@ mod tests {
             activation_sub_index: 0,
             count: Some(1),
             seq_hash: seq_hash([7]).to_vec(),
-            refusals: vec![StreamRefusal {
-                seq: 5,
-                failure: Some(recorded(&fenced)),
-            }],
             ..flush(0, "orders", flushed.clone())
         };
         let cases = [
@@ -245,9 +234,7 @@ mod tests {
                 made_by_core,
                 concat!(
                     r#"{"seq":0,"stream_id":"orders","store":"redis","activation_index":0,"#,
-                    r#""activation_sub_index":0,"appended_through":7,"refusals":[{"seq":5,"#,
-                    r#""failure":{"reason":"STREAM_ERROR_REASON_FENCED","#,
-                    r#""message":"A later attempt wrote"}}],"count":1,"#,
+                    r#""activation_sub_index":0,"appended_through":7,"count":1,"#,
                     r#""seq_hash":"bTVyZpss3kI=","result":{"flushed":{"#,
                     r#""last_offset":"AAAAAAAAACs="}}}"#,
                 ),
@@ -264,38 +251,27 @@ mod tests {
     // No Core records such a marker yet, so an integration test can't have one in its History.
     #[test]
     fn a_marker_that_this_core_cannot_deliver_fails_the_task() {
-        let fatal_with = |seq: u32, result: Value, refusals: Value| {
+        let fatal = |result: Value| {
             let data = json!({
-                "seq": seq, "stream_id": "s", "store": "mem", "activation_index": 0,
+                "seq": 99, "stream_id": "s", "store": "mem", "activation_index": 0,
                 "activation_sub_index": 0, "result": result, "appended_through": 0,
-                "refusals": refusals,
             });
             match decoded(data) {
                 Err(WFMachinesError::Fatal(message)) => message,
                 other => panic!("expected a fatal marker error, received {other:?}"),
             }
         };
-        let fatal = |seq, result| fatal_with(seq, result, json!([]));
-        assert!(fatal(99, json!({"later": {}})).starts_with("The Stream marker doesn't decode:"));
+        assert!(fatal(json!({"later": {}})).starts_with("The Stream marker doesn't decode:"));
         assert_eq!(
-            fatal(99, Value::Null),
+            fatal(Value::Null),
             "The Stream marker has no result of flush 99"
         );
         assert_eq!(
-            fatal(
-                99,
-                json!({"failure": {"reason": "FUTURE", "message": "unknown"}})
-            ),
+            fatal(json!({"failure": {"reason": "FUTURE", "message": "unknown"}})),
             "The Stream marker has a failure with the reason `FUTURE`, which this Worker \
              doesn't know"
         );
         let flushed = json!({"flushed": {"last_offset": ""}});
-        let refused = json!([{"seq": 1, "failure": {"reason": "FUTURE", "message": "x"}}]);
-        assert_eq!(
-            fatal_with(0, flushed.clone(), refused),
-            "The Stream marker has a failure with the reason `FUTURE`, which this Worker \
-             doesn't know"
-        );
         let short_hash = json!({
             "seq": 0, "stream_id": "s", "store": "mem", "activation_index": 0,
             "activation_sub_index": 0, "result": flushed, "appended_through": 0,
