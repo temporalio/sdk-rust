@@ -31,6 +31,16 @@
 //! A pending `FlushStream` keeps the Workflow Task open, like a running Local Activity. At the
 //! Workflow Task heartbeat, Core completes the Workflow Task and forces a new one.
 //!
+//! A `FlushStream` that fails with a refusal can need a new Workflow Task first. After a refusal,
+//! the Store can refuse the later appends of the same Workflow Task to the Stream (see the
+//! `sequence` rule of `StreamStore::append_records`). So if the open Workflow Task issued an append
+//! to the Stream, Core completes it, forces a new one, and delivers the failure there. The appends
+//! that Workflow code issues after the failure are then the first ones of a new Workflow Task. A
+//! failure for an outage doesn't need this, because its appends stay pending.
+//!
+//! While the `FlushStream` waits for that Workflow Task, the run applies no Store result and no
+//! Local Activity result. The run keeps one refusal per Stream, and it would drop a later one.
+//!
 //! A Workflow Task that has only an Update can't call the Store if Workflow code rejects the
 //! Update. If the run still has an append to send after a replay, Core then forces a new Workflow
 //! Task and sends the append there.
@@ -62,13 +72,16 @@
 //! - Core may have sent an append of the failed Workflow Task before it started to hold. If the
 //!   Store wrote that append, the retry writes its Records a second time.
 //!
-//! The limit has two exceptions:
+//! The limit has three exceptions:
 //!
 //! - A Store with no other pending append isn't over its limit. A run can make progress even if
 //!   one append is larger than the limit.
 //! - Core doesn't hold the appends of replayed Workflow Tasks. Those Workflow Tasks already
 //!   completed, so Core can't keep them open or fail them. When replay ends, Core sends each of
 //!   their appends that has no result in History.
+//! - Held calls don't keep the Workflow Task open while a `FlushStream` waits for a new Workflow
+//!   Task with a refusal (see "Workflow Task" above). Core completes the Workflow Task, and checks
+//!   the held calls again in the next one.
 //!
 //! # Markers
 //!
@@ -94,8 +107,9 @@
 //! - Otherwise the `FlushStream` returns the last offset that the Store returned for the run's
 //!   appends to the Stream.
 //!
-//! A refusal doesn't fail the Workflow Task. Core logs a refusal that the run keeps, if no
-//! `FlushStream` of the Stream waits when it arrives.
+//! A refusal doesn't fail the Workflow Task. Core can deliver the failure in a new Workflow Task
+//! (see "Workflow Task" above). Core logs a refusal that the run keeps, if no `FlushStream` of the
+//! Stream waits when it arrives.
 //!
 //! # Outages
 //!
@@ -255,6 +269,8 @@ pub(in crate::worker::workflow) struct Appends {
     pub(in crate::worker::workflow) seq_hash: [u8; 8],
     /// Where Workflow code receives the result, if the `FlushStream` resolves.
     pub(in crate::worker::workflow) slot: LocalResultSlot,
+    /// Set if the current Workflow Task issued an append to the Stream.
+    pub(in crate::worker::workflow) appended_in_task: bool,
 }
 
 /// The replayed appends to a Stream that a marker with `seq` 0 in History checks.
@@ -533,6 +549,7 @@ impl WorkflowStreamState {
             count,
             seq_hash,
             slot,
+            appended_in_task: progress.task_appends > 0,
         }
     }
 

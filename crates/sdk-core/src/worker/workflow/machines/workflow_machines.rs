@@ -561,9 +561,17 @@ impl WorkflowMachines {
     pub(crate) fn outstanding_local_work(&self) -> usize {
         let flushes = self.stream_flushes.values();
         let pending = flushes.filter(|mk| {
-            matches!(self.machine(**mk), Machines::StreamFlushMachine(m) if m.waits_for_appends())
+            matches!(self.machine(**mk), Machines::StreamFlushMachine(m) if m.is_outstanding())
         });
         self.outstanding_local_activity_count() + pending.count() + self.streams.outstanding()
+    }
+
+    /// Returns true while a `FlushStream` waits for the next Workflow Task to report a refusal.
+    /// The run then completes the open Workflow Task and forces a new one.
+    pub(crate) fn stream_flush_waits_for_next_task(&self) -> bool {
+        self.stream_flushes.values().any(|mk| {
+            matches!(self.machine(*mk), Machines::StreamFlushMachine(m) if m.waits_for_next_task())
+        })
     }
 
     pub(crate) fn streams(&self) -> &WorkflowStreamState {
@@ -2111,7 +2119,7 @@ impl WorkflowMachines {
             .stream_flushes
             .values()
             .filter_map(|mk| match self.machine(*mk) {
-                Machines::StreamFlushMachine(flush) if flush.waits_for_appends() => Some((
+                Machines::StreamFlushMachine(flush) if flush.is_outstanding() => Some((
                     flush.seq(),
                     flush.stream().clone(),
                     flush.appended_through(),
@@ -2338,7 +2346,7 @@ impl WorkflowMachines {
                 continue;
             };
             let key = stream_key(flush.stream());
-            if !flush.waits_for_appends()
+            if !flush.is_outstanding()
                 || stream.is_some_and(|stream| *stream != key)
                 || blocked.contains(&key)
             {
@@ -2352,7 +2360,7 @@ impl WorkflowMachines {
                 unreachable!("The machine is a Stream flush machine");
             };
             let responses = flush.appends_changed(appends)?;
-            if flush.waits_for_appends() {
+            if flush.is_outstanding() {
                 blocked.insert(key);
             } else {
                 self.stream_flushes.remove(&seq);
