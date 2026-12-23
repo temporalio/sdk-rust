@@ -169,14 +169,13 @@ impl StreamRuntimes {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, bon::Builder)]
 #[non_exhaustive]
 pub struct StreamSettings {
-    /// How long the oldest pending append to a Stream can stay the oldest before Core fails the
+    /// How long the oldest pending append to a Stream can have no response before Core fails the
     /// `FlushStream` commands that wait for it. Defaults to 1 minute.
     ///
-    /// The `FlushStream` commands fail with an earlier refusal if there is one, or else with
-    /// `StoreUnavailable`. The appends stay pending.
+    /// The `FlushStream` commands fail with `StoreUnavailable`. The appends stay pending.
     ///
-    /// The deadline restarts when the oldest pending append receives its result. A new
-    /// `FlushStream` doesn't restart it.
+    /// The deadline restarts when the Store writes the oldest pending append, and when Core sends
+    /// a refused one again. A new `FlushStream` doesn't restart it.
     #[builder(default = Duration::from_secs(60))]
     pub outage_deadline: Duration,
     /// The maximum size in bytes of the Records in a run's pending appends to the Store. Defaults

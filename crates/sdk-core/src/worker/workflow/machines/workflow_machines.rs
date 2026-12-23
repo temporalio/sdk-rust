@@ -491,15 +491,8 @@ impl WorkflowMachines {
                 self.local_activity_data.done_executing(seq);
             }
             LocalResolution::Stream(resolution) => {
-                let flush_waits = |stream: &StreamKey| {
-                    self.stream_flushes.values().any(|mkey| {
-                        matches!(&self.all_machines[*mkey], Machines::StreamFlushMachine(flush)
-                            if stream_key(flush.stream()) == *stream)
-                    })
-                };
-                let resolved = self.streams.resolved(resolution, flush_waits);
-                if let Some((stream, outage)) = resolved {
-                    self.resolve_stream_flushes(Some(&stream), outage.as_ref())?;
+                if let Some((stream, failure)) = self.streams.resolved(resolution) {
+                    self.resolve_stream_flushes(Some(&stream), failure)?;
                 }
             }
         }
@@ -2333,11 +2326,12 @@ impl WorkflowMachines {
     }
 
     /// Resolves the waiting `FlushStream` commands of `stream`, or of every Stream, in `seq`
-    /// order. A flush resolves once each append before it has a result, or when `outage` fails it.
+    /// order. A flush resolves once the Store wrote each append before it, or when `failure` fails
+    /// it. `failure` has the `seq` of the last flush that it fails.
     fn resolve_stream_flushes(
         &mut self,
         stream: Option<&StreamKey>,
-        outage: Option<&StreamFailure>,
+        failure: Option<(u32, StreamFailure)>,
     ) -> Result<()> {
         // A later `FlushStream` of a Stream waits for the same appends as an earlier one.
         let mut blocked = BTreeSet::new();
@@ -2352,6 +2346,8 @@ impl WorkflowMachines {
             let slot = self.next_local_result_slot();
             let through = flush.appended_through();
             let behind_flush = blocked.contains(&key);
+            let outage = failure.as_ref().filter(|(last, _)| seq <= *last);
+            let outage = outage.map(|(_, failure)| failure);
             let appends = self
                 .streams
                 .appends(&key, through, outage, behind_flush, slot);

@@ -28,7 +28,7 @@ use futures_util::stream;
 use parking_lot::Mutex;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -577,9 +577,6 @@ async fn complete_local_activities(worker: &Worker, rng: &mut StdRng) {
 struct Reached {
     flush_results: usize,
     failed_flushes: usize,
-    /// Failed flushes that come after an append to their Stream in the same script step. Core
-    /// delivers their failure in a new Workflow Task.
-    failed_after_append: usize,
     queries: usize,
     updates: usize,
     /// Activations caused by cancelling an Activity whose command Core doesn't send.
@@ -591,18 +588,14 @@ struct Reached {
 // Runs generated Workflow code, and checks these rules:
 //
 // - A replay delivers the jobs of the first run in the same order, and doesn't call the Store.
-// - No Stream has the Record of an append twice.
-// - If a delivered `FlushStream` succeeded, its Stream has the Records of the appends since the
-//   previous `FlushStream` of the Stream.
+// - Each Stream has its Records in command order, each one time. A Stream can miss only the last
+//   appends.
+// - If a delivered `FlushStream` succeeded, its Stream has the Records of all appends before it.
 // - The appends of a Workflow Task to a Stream have the `sequence` 1, 2, 3 and so on. An append
-//   that a run sends again keeps its `sequence` and its Producer attempt.
+//   that Core sends again keeps its `sequence` and its Producer attempt.
 //
-// In half of the runs, the Store refuses some appends:
-//
-// - If the Store refuses none, each Stream has its Records in command order, and no `FlushStream`
-//   fails. A Stream can miss only the last appends.
-// - If it refuses some, the appends that Workflow code issues once it receives a failure are in a
-//   later Workflow Task than the earlier appends to the Stream.
+// In half of the runs, the Store refuses some appends and loses the response of others. In the
+// other half, no `FlushStream` fails.
 #[tokio::test]
 async fn a_replay_gives_the_activations_of_the_first_run() {
     let ids = ["s0", "s1", "s2"];
@@ -680,8 +673,13 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
                     if rng.random_bool(0.3) {
                         store.hold_stream(&append.stream.as_ref().unwrap().id);
                     }
-                    if refuses && rng.random_bool(0.5) {
-                        store.refuse_next(StreamError::new(AnyReason::Unsupported, "Refused"));
+                    match rng.random_range(0..4) {
+                        0 if refuses => {
+                            let refused = StreamError::new(AnyReason::Unsupported, "Refused");
+                            store.refuse_stream(&append.stream.as_ref().unwrap().id, refused);
+                        }
+                        1 if refuses => store.lose_next_response(),
+                        _ => {}
                     }
                 }
                 commands
@@ -692,8 +690,8 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
                 run.worker.request_workflow_eviction(&run_id);
                 std::future::pending().await
             };
-            // Releases the held Streams a random number of yields after a call waits at a hold, so
-            // the Store's responses reach the run in random order.
+            // Releases the Streams and accepts their appends a random number of yields after a call
+            // waits at a hold, so the Store's responses reach the run in random order.
             let release = async {
                 loop {
                     store.wait_until(|store| store.pending_calls() > 0).await;
@@ -701,6 +699,7 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
                         tokio::task::yield_now().await;
                     }
                     for id in ids {
+                        store.accept_stream(id);
                         store.release_stream(id);
                     }
                 }
@@ -731,13 +730,12 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
             store.release_stream(id);
         }
         let first = with_events(&live);
-        // Maps the seq of each delivered flush to its activation, and to whether it failed.
+        // Maps the seq of each delivered flush to whether it failed.
         let mut delivered = HashMap::new();
         for job in live.iter().flatten() {
             if let Job::ResolveStreamFlush(flush) = job {
                 let failed = matches!(flush.status, Some(resolve_stream_flush::Status::Failed(_)));
-                let at = first.iter().position(|jobs| jobs.contains(&summary(job)));
-                delivered.insert(flush.seq, (at.unwrap(), failed));
+                delivered.insert(flush.seq, failed);
             }
         }
         // Maps the seq of each append to the Producer attempt and the `sequence` of its request.
@@ -761,43 +759,22 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
                 }
                 _ => None,
             };
-            // The Producer attempts of the appends that `activations` issued to the Stream.
-            let attempts = |activations: &[Vec<usize>]| -> HashSet<_> {
-                let commands = activations.iter().flatten().flat_map(|step| &script[*step]);
-                let sent = commands.filter_map(|command| sent.get(&append_seq(command)?));
-                sent.map(|(attempt, _)| *attempt).collect()
-            };
             let written = store.bodies(id);
-            let (mut appended, mut reported) = (vec![], 0);
-            for step in &script {
-                let earlier = appended.len();
-                for command in step {
-                    appended.extend(append_seq(command));
-                    let Command::FlushStream(flush) = command else {
-                        continue;
-                    };
-                    let Some((at, failed)) = delivered.get(&flush.seq) else {
-                        continue;
-                    };
-                    if flush.stream.as_ref().unwrap().id != id {
-                        continue;
-                    }
-                    if *failed {
-                        let (before, after) = progress.taken.split_at(*at);
-                        assert!(
-                            attempts(before).is_disjoint(&attempts(after)),
-                            "seed {seed}: flush {} failed in the Workflow Task of an append",
-                            flush.seq
-                        );
-                        reached.failed_flushes += 1;
-                        reached.failed_after_append += usize::from(appended.len() > earlier);
-                    } else {
-                        let missing = appended[reported..]
-                            .iter()
-                            .find(|seq| !written.contains(seq));
-                        assert_eq!(missing, None, "seed {seed}: flush {}", flush.seq);
-                    }
-                    reported = appended.len();
+            let mut appended = vec![];
+            for command in script.iter().flatten() {
+                appended.extend(append_seq(command));
+                let Command::FlushStream(flush) = command else {
+                    continue;
+                };
+                if flush.stream.as_ref().unwrap().id != id {
+                    continue;
+                }
+                if delivered.get(&flush.seq) == Some(&false) {
+                    assert!(
+                        written.starts_with(&appended),
+                        "seed {seed}: flush {} succeeded with {written:?} of {appended:?}",
+                        flush.seq
+                    );
                 }
             }
             let mut last = None;
@@ -809,20 +786,14 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
                 assert_eq!(*sequence, position, "seed {seed}: {id}");
                 last = Some((attempt, position));
             }
-            let once: HashSet<_> = written.iter().collect();
-            assert_eq!(
-                once.len(),
-                written.len(),
-                "seed {seed}: {id} has {written:?}"
+            assert!(
+                appended.starts_with(&written),
+                "seed {seed}: {id} has {written:?} of {appended:?}"
             );
-            if !refuses {
-                assert!(
-                    appended.starts_with(&written),
-                    "seed {seed}: {id} has {written:?} of {appended:?}"
-                );
-            }
         }
-        assert!(refuses || delivered.values().all(|(_, failed)| !failed));
+        let failed = delivered.values().filter(|failed| **failed).count();
+        assert!(refuses || failed == 0);
+        reached.failed_flushes += failed;
         // A marker may come without a count or a hash, and replay then has nothing to check it
         // against.
         let (counted, hashed) = (rng.random_bool(0.5), rng.random_bool(0.5));
@@ -851,7 +822,6 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
     let Reached {
         flush_results,
         failed_flushes,
-        failed_after_append,
         queries,
         updates,
         cancels,
@@ -860,7 +830,6 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
     let counts = [
         flush_results,
         failed_flushes,
-        failed_after_append,
         queries,
         updates,
         cancels,

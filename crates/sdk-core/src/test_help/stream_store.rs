@@ -16,7 +16,8 @@ use temporalio_common::protos::{
     temporal::api::common::v1::Payload,
 };
 use temporalio_streams::{
-    AnyError, AppendError, AppendReason, CreateError, DescribeError, ReadError, StreamStore,
+    AnyError, AppendError, AppendReason, CreateError, DescribeError, ReadError, StreamError,
+    StreamStore,
     attempt::{ATTEMPT_KEY_LEN, attempt_key, producer_key},
     proto::{
         AppendRecordsRequest, AppendRecordsResponse, CreateStreamRequest, CreateStreamResponse,
@@ -42,6 +43,12 @@ pub fn append_cmd(store: &str, seq: u32, id: &str) -> Variant {
         bodies: vec![Payload::from(seq.to_be_bytes().to_vec())],
     }
     .into()
+}
+
+/// Returns the seq in the body of a Record of [`append_cmd`].
+fn seq_of(body: &Option<Payload>) -> u32 {
+    let body = body.clone().expect("The Record has a body");
+    u32::from_be_bytes(body.data.try_into().unwrap())
 }
 
 /// Returns the command for flush `seq` of Stream `id` in Store `store`.
@@ -89,7 +96,14 @@ struct State {
     /// The request of each call with its request id, in the order of the calls.
     requests: Vec<(AppendRecordsRequest, String)>,
     held_streams: HashSet<String>,
+    /// The tickets of the held calls that can still return.
+    released: HashSet<u64>,
+    /// Refuses the next append.
     refusal: Option<AnyError>,
+    /// Refuses each append to a Stream.
+    refused_streams: HashMap<String, AnyError>,
+    /// Whether the next append loses its response.
+    loses_response: bool,
     /// The first write whose response omits the offset, counting from 1.
     omit_offset_from: Option<usize>,
     /// Writes performed, to drive `omit_offset_from`.
@@ -111,7 +125,7 @@ struct State {
 /// - On each Stream, it keeps the first and the highest `sequence` that the latest attempt of each
 ///   Producer wrote. A repeated call inside that range writes nothing, and the Store refuses a
 ///   call that is out of sequence. It never sends a request again itself, so it remembers no
-///   request id.
+///   request id. It also remembers nothing about a refused call.
 /// - Once a later attempt of the Producer writes, the Store refuses any write from an earlier
 ///   attempt as `FENCED`.
 /// - It performs the calls of each Stream one at a time, in the order of the calls.
@@ -128,13 +142,18 @@ impl MemoryStore {
     pub async fn with_streams(ids: &[&str]) -> Arc<Self> {
         let store = Arc::new(Self::default());
         for id in ids {
-            let create = CreateStreamRequest {
-                stream_id: id.to_string(),
-                ..Default::default()
-            };
-            store.create_stream(&create, id).await.unwrap();
+            store.create(id).await;
         }
         store
+    }
+
+    /// Creates the empty Stream `id`.
+    pub async fn create(&self, id: &str) {
+        let create = CreateStreamRequest {
+            stream_id: id.to_string(),
+            ..Default::default()
+        };
+        self.create_stream(&create, id).await.unwrap();
     }
 
     /// Blocks calls on Stream `id` until [`Self::release_stream`].
@@ -148,9 +167,35 @@ impl MemoryStore {
         self.changed();
     }
 
+    /// Lets the oldest held call on Stream `id` return, and holds the others.
+    pub fn release_one(&self, id: &str) {
+        let mut state = self.state.lock();
+        let oldest = *state.lines[id].front().expect("The Store holds a call");
+        state.released.insert(oldest);
+        drop(state);
+        self.changed();
+    }
+
     /// Refuses the next append that the Store performs, with `error`.
     pub fn refuse_next(&self, error: AnyError) {
         self.state.lock().refusal = Some(error);
+    }
+
+    /// Refuses each append to Stream `id` with `error`, until [`Self::accept_stream`].
+    pub fn refuse_stream(&self, id: &str, error: AnyError) {
+        let mut state = self.state.lock();
+        state.refused_streams.insert(id.to_string(), error);
+    }
+
+    /// Ends [`Self::refuse_stream`] for Stream `id`.
+    pub fn accept_stream(&self, id: &str) {
+        self.state.lock().refused_streams.remove(id);
+    }
+
+    /// Writes the next append that the Store performs, and then fails its call with
+    /// `StoreUnavailable`, as if the response was lost.
+    pub fn lose_next_response(&self) {
+        self.state.lock().loses_response = true;
     }
 
     /// Returns no offset for the `call`-th write and later, counting writes from 1. The Store
@@ -173,17 +218,27 @@ impl MemoryStore {
     /// Makes the next call block the thread that polls it, so Core can't drop the call.
     ///
     /// Returns a receiver that tells when Core made the call, and a sender that makes the call
-    /// fail. The other methods of the Store don't count this call.
+    /// append and return. The other methods of the Store don't count this call.
     pub fn block_next(&self) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
         let (entered, in_store) = oneshot::channel();
-        let (refuse, refused) = mpsc::channel();
-        self.state.lock().blocks = Some((entered, refused));
-        (in_store, refuse)
+        let (unblock, unblocked) = mpsc::channel();
+        self.state.lock().blocks = Some((entered, unblocked));
+        (in_store, unblock)
     }
 
     /// The request of each call with its request id, oldest first, also of the calls that wait.
     pub fn requests(&self) -> Vec<(AppendRecordsRequest, String)> {
         self.state.lock().requests.clone()
+    }
+
+    /// Returns the seq of the append of each call on Stream `id`, in the order of the calls. See
+    /// [`append_cmd`].
+    pub fn called(&self, id: &str) -> Vec<u32> {
+        let requests = self.requests().into_iter();
+        let on_stream = requests.filter(|(request, _)| request.stream_id == id);
+        on_stream
+            .map(|(request, _)| seq_of(&request.records[0].body))
+            .collect()
     }
 
     /// Waits until `done` holds for the Store, rechecking after every call, release and return.
@@ -236,9 +291,8 @@ impl MemoryStore {
 
     /// Returns the seq of the append of each Record of Stream `id`. See [`append_cmd`].
     pub fn bodies(&self, id: &str) -> Vec<u32> {
-        let records = self.records(id).into_iter();
-        let seq = |body: Payload| u32::from_be_bytes(body.data.try_into().unwrap());
-        records.map(|record| seq(record.body.unwrap())).collect()
+        let records = self.records(id);
+        records.iter().map(|record| seq_of(&record.body)).collect()
     }
 
     /// Returns the offset of the Record at `index` in Stream `id`.
@@ -380,17 +434,14 @@ impl StreamStore for MemoryStore {
             if mem::take(&mut state.panics_past_the_call) {
                 std::panic::panic_any(PanicsOnDrop);
             }
-            if let Some((entered, refused)) = state.blocks.take() {
+            if let Some((entered, unblocked)) = state.blocks.take() {
                 let _ = entered.send(());
                 return Box::pin(poll_fn(move |_| {
                     // The other tasks of this thread move to another one. If the task of the gRPC
                     // connection stayed here, it couldn't run, and the test would hang.
-                    tokio::task::block_in_place(|| refused.recv())
-                        .expect("The test refuses the call");
-                    Poll::Ready(Err(AppendError::operation(
-                        AppendReason::NotFound,
-                        NOT_CREATED,
-                    )))
+                    tokio::task::block_in_place(|| unblocked.recv())
+                        .expect("The test unblocks the call");
+                    Poll::Ready(self.state.lock().append(request))
                 }));
             }
             state
@@ -414,15 +465,23 @@ impl StreamStore for MemoryStore {
             loop {
                 {
                     let mut state = self.state.lock();
-                    let next = state.lines[&request.stream_id].front() == Some(&ticket);
-                    if next && !state.held_streams.contains(&request.stream_id) {
+                    let id = &request.stream_id;
+                    let next = state.lines[id].front() == Some(&ticket);
+                    if next && (!state.held_streams.contains(id) || state.released.remove(&ticket))
+                    {
                         state.answered += 1;
                         // The call returned, so `Leave` doesn't count it as dropped.
-                        state.lines.get_mut(&request.stream_id).unwrap().pop_front();
-                        return match state.refusal.take() {
-                            Some(error) => Err(error.into()),
-                            None => state.append(request),
-                        };
+                        state.lines.get_mut(id).unwrap().pop_front();
+                        let refusal = state.refusal.take();
+                        let refusal = refusal.or_else(|| state.refused_streams.get(id).cloned());
+                        if let Some(error) = refusal {
+                            return Err(error.into());
+                        }
+                        let response = state.append(request);
+                        if response.is_ok() && mem::take(&mut state.loses_response) {
+                            return Err(StreamError::store_unavailable("The response was lost"));
+                        }
+                        return response;
                     }
                 }
                 // The sender lives as long as the Store, so this can't fail.
