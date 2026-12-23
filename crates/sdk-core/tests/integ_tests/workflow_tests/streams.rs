@@ -1725,6 +1725,32 @@ async fn appends_over_the_limit_fail_the_workflow_task_and_the_retry_writes_them
     assert!(of_s.appended_through >= 1, "{retry:?}");
 }
 
+// The pending append 1 fills the limit, so Core holds append 2. Core doesn't hold the flush, and
+// Workflow code ends the Workflow after the refusal. If Core held the flush, the Workflow Task
+// would fail at its heartbeat.
+#[tokio::test]
+async fn a_flush_fails_with_the_refusal_at_the_pending_append_limit() {
+    let settings = StreamSettings::builder()
+        .max_pending_append_bytes(1)
+        .build();
+    let (store, run) = start_with("refusal_at_the_limit", &["s"], settings, TASK_TIMEOUT).await;
+    store.refuse_stream("s", StreamError::new(AnyReason::Unsupported, "refused"));
+    let workflow = script([
+        ("init", vec![append(1, "s")]),
+        ("signal go", vec![append(2, "s"), flush(1, "s")]),
+        ("flush 1", vec![complete()]),
+    ]);
+    run.step(&workflow).await;
+    run.signal("go").await;
+    let results = flush_results(&run.drive(&workflow).await);
+
+    assert_eq!(failure_of(&results[0]), (Reason::Unsupported, "refused"));
+    assert!(store.called("s").iter().all(|seq| *seq == 1));
+    let history = run.history().await;
+    assert_eq!(count_of(&history, EventType::WorkflowTaskFailed), 0);
+    assert_eq!(count_of(&history, EventType::WorkflowExecutionCompleted), 1);
+}
+
 // An append that lang sends before it rejects an Update fails the Workflow Task, and nothing
 // reaches the Store. The Workflow Task has only the Update, and a rejected Update can't issue
 // commands.

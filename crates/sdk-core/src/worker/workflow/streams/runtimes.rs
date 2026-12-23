@@ -189,6 +189,10 @@ pub struct StreamSettings {
     /// the Workflow Task heartbeat, Core fails the Workflow Task with
     /// `PendingStreamAppendsLimitExceeded`.
     ///
+    /// A `FlushStream` can still fail while Core holds appends. That happens if Core already sent
+    /// the oldest pending append of the Stream, and the Store refuses it or has no response for
+    /// it. Workflow code can then end the Workflow, and Core drops the appends that it holds.
+    ///
     /// A run with no other pending append to the Store can append past the limit.
     #[builder(default = 64 * 1024 * 1024)]
     pub max_pending_append_bytes: usize,

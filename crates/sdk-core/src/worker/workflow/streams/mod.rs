@@ -89,13 +89,16 @@
 //! - Core may have sent an append of the failed Workflow Task before it started to hold. If the
 //!   Store wrote that append, the retry writes its Records a second time.
 //!
-//! The limit has two exceptions:
+//! The limit has three exceptions:
 //!
 //! - A Store with no other pending append isn't over its limit. A run can make progress even if
 //!   one append is larger than the limit.
 //! - Core doesn't hold the appends of replayed Workflow Tasks. Those Workflow Tasks already
 //!   completed, so Core can't keep them open or fail them. When replay ends, Core sends each of
 //!   their appends that has no result in History.
+//! - If Core already sent the oldest pending append of a Stream, it doesn't hold a `FlushStream` of
+//!   the Stream. If the Store refuses that append, the `FlushStream` fails, and Workflow code can
+//!   end the Workflow before the heartbeat.
 //!
 //! # Markers
 //!
@@ -167,7 +170,7 @@ use futures_util::future::{AbortRegistration, Abortable};
 use manager::{Outcome, RunCalls, StreamCall};
 use prost::Message;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     mem,
     sync::Arc,
     time::{Instant, SystemTime},
@@ -811,13 +814,34 @@ impl WorkflowStreamState {
     /// While a Store is over its `max_pending_append_bytes`, the run holds every call that replay
     /// didn't queue. The run receives Store results only between activations, so the later calls
     /// of the activation wait too.
+    ///
+    /// The run doesn't hold a `FlushWaits` if the task has the oldest pending append of the Stream.
+    /// A refusal of that append can keep the Store over its limit, and the `FlushStream` tells
+    /// Workflow code about it.
     pub(crate) fn take_calls(&mut self) -> Vec<StreamCall> {
         let mut calls: Vec<_> = self.calls.drain(..self.replayed).collect();
         self.replayed = 0;
         self.held_for = self.over_limit();
         if self.held_for.is_none() {
             calls.append(&mut self.calls);
+            return calls;
         }
+        let held: HashSet<u32> = self
+            .calls
+            .iter()
+            .filter_map(|call| match call {
+                StreamCall::Append { seq, .. } => Some(*seq),
+                StreamCall::FlushWaits { .. } => None,
+            })
+            .collect();
+        let streams = &self.streams;
+        calls.extend(self.calls.extract_if(.., |call| match call {
+            StreamCall::Append { .. } => false,
+            StreamCall::FlushWaits { stream, .. } => {
+                let pending = streams.get(stream).and_then(|of| of.pending.front());
+                pending.is_some_and(|(oldest, _)| !held.contains(oldest))
+            }
+        }));
         calls
     }
 
