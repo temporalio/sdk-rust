@@ -45,14 +45,15 @@ use temporalio_common::{
             workflow_completion::WorkflowActivationCompletion,
         },
         temporal::api::{
-            common::v1::Payload,
+            common::v1::{Payload, WorkflowExecution},
             enums::v1::{EventType, WorkflowTaskFailedCause},
             failure::v1::Failure,
             history::v1::{History, history_event::Attributes},
             sdk::v1::WorkflowTaskCompletedMetadata,
             taskqueue::v1::TaskQueue,
             workflowservice::v1::{
-                PollWorkflowTaskQueueRequest, RespondWorkflowTaskCompletedRequest,
+                PollWorkflowTaskQueueRequest, ResetWorkflowExecutionRequest,
+                RespondWorkflowTaskCompletedRequest,
             },
         },
     },
@@ -446,6 +447,7 @@ fn job_name(job: &Job) -> String {
         Job::DoUpdate(update) => format!("update {}", update.name),
         Job::QueryWorkflow(_) => "query".to_string(),
         Job::RemoveFromCache(_) => "evict".to_string(),
+        Job::UpdateRandomSeed(_) => "reseed".to_string(),
         other => panic!("unexpected job {other:?}"),
     }
 }
@@ -666,6 +668,13 @@ async fn appends_keep_their_order_and_replay_with_no_store() {
     assert_eq!(results[1], flushed(2, store.offset("t", 1)));
     assert_eq!(failure_of(&results[2]).0, Reason::NotFound);
     assert_eq!(results[3], flushed(4, vec![]));
+    // Each Stream has a separate count, in command order.
+    let requests = store.requests();
+    let sequences: Vec<_> = requests
+        .iter()
+        .map(|(request, _)| request.sequence)
+        .collect();
+    assert_eq!(sequences, [1, 1, 2, 2, 3, 1]);
 
     // Core sent every append in the run's first Workflow Task, so each Record has the Producer of
     // that Workflow Task as the server recorded it.
@@ -930,6 +939,99 @@ async fn flushes_that_a_new_run_adds_take_their_results_from_history() {
     assert_eq!(results[0], flushed(1, first));
     assert_eq!(failure_of(&results[1]), (Reason::Unsupported, message));
     assert_eq!(store.bodies("s"), [1]);
+}
+
+// A new run counts append 1, though History has its result and the run doesn't send it. Append 2
+// then has the same `sequence` as in the first run.
+//
+// If the run didn't count append 1, append 2 would have the `sequence` of append 1. The Store would
+// take it for a repeat, and the Stream would miss its Record.
+#[tokio::test]
+async fn a_new_run_counts_the_appends_that_history_has_results_for() {
+    let (store, run) = start("sequence_on_new_run", &["s"]).await;
+    let workflow = script([
+        ("init", vec![append(1, "s"), append(2, "s")]),
+        ("signal go", vec![flush(1, "s")]),
+        ("flush 1", vec![complete()]),
+    ]);
+    let init = run.poll().await;
+    let mut commands = workflow(&init);
+    // The marker of the completion has the result of append 1, and none for append 2.
+    run.hand_over(commands.drain(..1));
+    store.wait_for_answers(1).await;
+    store.hold_stream("s");
+    run.respond(commands).await;
+    run.evict().await;
+    store.wait_until(|store| store.pending_calls() == 0).await;
+    store.release_stream("s");
+    run.signal("go").await;
+    run.drive(&workflow).await;
+
+    assert_eq!(store.bodies("s"), [1, 2]);
+    let requests = store.requests();
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    assert_eq!(requests[1], requests[2]);
+    assert_eq!(requests[2].0.sequence, 2);
+}
+
+// The first append that the Store gets from a Producer can have a `sequence` above 1, and the Store
+// writes it.
+//
+// A Workflow reset starts a run with a new run id, so its Producers are new to the Store. The reset
+// point is after Workflow Task 1, whose marker has the result of append 1 and none for append 2.
+// The new run then sends only append 2. The first run wrote append 2 too, so the Stream has two
+// Records of it.
+#[tokio::test]
+async fn a_run_after_a_reset_starts_with_a_sequence_above_1() {
+    let (store, mut run) = start("sequence_after_reset", &["s"]).await;
+    let workflow = script([
+        ("init", vec![append(1, "s"), append(2, "s")]),
+        ("signal go", vec![flush(1, "s")]),
+        ("flush 1", vec![complete()]),
+    ]);
+    let init = run.poll().await;
+    let mut commands = workflow(&init);
+    run.hand_over(commands.drain(..1));
+    store.wait_for_answers(1).await;
+    store.hold_stream("s");
+    run.respond(commands).await;
+    store.release_stream("s");
+    run.signal("go").await;
+    run.drive(&workflow).await;
+    run.evicted().await;
+
+    // The new run starts with the events before the completion of the last Workflow Task.
+    let history = run.history().await;
+    let mut events = history.events.iter().rev();
+    let completed = events.find(|event| event.event_type() == EventType::WorkflowTaskCompleted);
+    let reset = ResetWorkflowExecutionRequest {
+        namespace: run.client.namespace(),
+        workflow_execution: Some(WorkflowExecution {
+            workflow_id: run.starter.get_wf_id().to_string(),
+            run_id: run.run_id.clone(),
+        }),
+        workflow_task_finish_event_id: completed.unwrap().event_id,
+        request_id: "reset".to_string(),
+        ..Default::default()
+    };
+    let mut client = run.client.clone();
+    let reset = client.reset_workflow_execution(reset.into_request()).await;
+    let first_run = std::mem::replace(&mut run.run_id, reset.unwrap().into_inner().run_id);
+    let results = flush_results(&run.drive(&workflow).await);
+
+    let requests = store.requests().into_iter();
+    let sent = requests.map(|(request, _)| match request.producer.unwrap().kind {
+        Some(ProducerKind::Workflow(producer)) => (producer.run_id, request.sequence),
+        other => panic!("{other:?} isn't a Workflow Producer"),
+    });
+    let expected = [
+        (first_run.clone(), 1),
+        (first_run, 2),
+        (run.run_id.clone(), 2),
+    ];
+    assert_eq!(Vec::from_iter(sent), expected);
+    assert_eq!(store.bodies("s"), [1, 2, 2]);
+    assert_eq!(results, [flushed(1, store.offset("s", 2))]);
 }
 
 // Local Activity results and flush results keep their order inside one activation, and a replay
@@ -1630,6 +1732,8 @@ async fn a_retry_of_a_failed_workflow_task_writes_as_a_later_attempt() {
     // retry as a repeat of append 2 of the failed attempt.
     let mut attempts = HashMap::new();
     for (request, request_id) in store.requests() {
+        // Each append is the first one of its Workflow Task attempt.
+        assert_eq!(request.sequence, 1);
         let attempt = attempt_key(request.producer.unwrap().kind.as_ref());
         assert_eq!(*attempts.entry(request_id).or_insert(attempt), attempt);
     }
