@@ -53,12 +53,16 @@ pub fn flush_cmd(store: &str, seq: u32, id: &str) -> Variant {
     .into()
 }
 
-/// The batches that the latest attempt of a Producer wrote to a Stream. A repeated call with the
-/// same attempt key and request id receives the response of its batch, and writes nothing.
+/// The `sequence` values that the latest attempt of a Producer wrote to a Stream. See the
+/// `sequence` rule of [`StreamStore::append_records`].
 struct Latest {
     key: [u8; ATTEMPT_KEY_LEN],
-    /// Maps each request id to the last offset of its batch, empty when the Store omitted it.
-    batches: HashMap<String, Vec<u8>>,
+    /// The first and the highest `sequence` that the attempt wrote. Both are 0 for a Producer that
+    /// isn't a Workflow.
+    first: i64,
+    highest: i64,
+    /// The last offset of the batch with the highest `sequence`, empty when the Store omitted it.
+    last_offset: Vec<u8>,
 }
 
 struct Stream {
@@ -104,8 +108,10 @@ struct State {
 
 /// In-memory Store that recognizes repeated calls and fences older attempts.
 ///
-/// - On each Stream, it remembers every batch of the latest attempt of each Producer. A repeated
-///   call for one of these batches receives the response of that batch.
+/// - On each Stream, it keeps the first and the highest `sequence` that the latest attempt of each
+///   Producer wrote. A repeated call inside that range writes nothing, and the Store refuses a
+///   call that is out of sequence. It never sends a request again itself, so it remembers no
+///   request id.
 /// - Once a later attempt of the Producer writes, the Store refuses any write from an earlier
 ///   attempt as `FENCED`.
 /// - It performs the calls of each Stream one at a time, in the order of the calls.
@@ -276,12 +282,12 @@ impl Drop for Leave<'_> {
 
 const NOT_CREATED: &str = "Nobody created the Stream";
 const FENCED: &str = "A later attempt of the Producer wrote";
+const OUT_OF_SEQUENCE: &str = "The append isn't the next one of its Workflow Task attempt";
 
 impl State {
     fn append(
         &mut self,
         request: &AppendRecordsRequest,
-        request_id: &str,
     ) -> Result<AppendRecordsResponse, AppendError> {
         let stream = self.streams.get_mut(&request.stream_id);
         let stream =
@@ -292,15 +298,25 @@ impl State {
             .expect("The runtime checks the Producer");
         let id = producer_key(producer).expect("The runtime checks the kind");
         let key = attempt_key(producer.kind.as_ref());
+        let sequence = request.sequence;
+        let mut first = sequence;
         if let Some(latest) = stream.producers.get(&id) {
-            let resent = latest.batches.get(request_id);
-            if let Some(last_offset) = resent.filter(|_| key == latest.key) {
-                return Ok(AppendRecordsResponse {
-                    last_offset: last_offset.clone(),
-                });
-            }
             if key < latest.key {
                 return Err(AppendError::operation(AppendReason::Fenced, FENCED));
+            }
+            if sequence != 0 && key == latest.key {
+                first = latest.first;
+                if sequence >= first && sequence <= latest.highest {
+                    let mut last_offset = vec![];
+                    if sequence == latest.highest {
+                        last_offset = latest.last_offset.clone();
+                    }
+                    return Ok(AppendRecordsResponse { last_offset });
+                }
+                if sequence != latest.highest + 1 {
+                    let refused = AppendReason::OutOfSequence;
+                    return Err(AppendError::operation(refused, OUT_OF_SEQUENCE));
+                }
             }
         }
         for record in &request.records {
@@ -319,21 +335,13 @@ impl State {
         {
             last_offset = Vec::new();
         }
-        let latest = stream.producers.entry(id).or_insert_with(|| Latest {
+        let latest = Latest {
             key,
-            batches: HashMap::new(),
-        });
-        if latest.key < key {
-            *latest = Latest {
-                key,
-                batches: HashMap::new(),
-            };
-        }
-        if !request_id.is_empty() {
-            latest
-                .batches
-                .insert(request_id.to_string(), last_offset.clone());
-        }
+            first,
+            highest: sequence,
+            last_offset: last_offset.clone(),
+        };
+        stream.producers.insert(id, latest);
         Ok(AppendRecordsResponse { last_offset })
     }
 }
@@ -413,7 +421,7 @@ impl StreamStore for MemoryStore {
                         state.lines.get_mut(&request.stream_id).unwrap().pop_front();
                         return match state.refusal.take() {
                             Some(error) => Err(error.into()),
-                            None => state.append(request, request_id),
+                            None => state.append(request),
                         };
                     }
                 }
