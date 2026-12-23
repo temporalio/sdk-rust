@@ -514,6 +514,7 @@ mod tests {
                     kind: Some(Kind::Workflow(producer)),
                 }),
                 records: records.collect(),
+                sequence: i64::from(seq),
             },
             request_id: seq.to_string(),
         }

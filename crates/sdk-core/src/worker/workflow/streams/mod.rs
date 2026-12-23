@@ -1,8 +1,9 @@
 //! Handles the `AppendToStream` and `FlushStream` commands of Workflow code.
 //!
 //! - An `AppendToStream` makes Core call the Store immediately. Core doesn't wait for the result.
-//!   The append has no separate History event, but a `core_stream_flush` marker counts it (see
-//!   "Markers" below).
+//!   Core gives each append its `sequence`, which is its position among the appends of its Workflow
+//!   Task to the Stream. The append has no separate History event, but a `core_stream_flush` marker
+//!   counts it (see "Markers" below).
 //! - A `FlushStream` doesn't call the Store. It waits until every earlier append to its Stream has
 //!   a result, and then tells Workflow code whether the Store wrote them. Its state machine,
 //!   `StreamFlushMachine`, works like the one of a Local Activity.
@@ -119,8 +120,8 @@
 //!    then for each `FlushStream` that still waits.
 //!
 //! An append that the run sends after replay keeps the Producer attempt of the Workflow Task that
-//! issued it. Its request id is then the same as in the first run, and the Store recognizes an
-//! append that it already wrote.
+//! issued it. Its `sequence` is also the same as in the first run, because the run counts the
+//! appends that it doesn't send. The Store then recognizes an append that it already wrote.
 
 pub(super) mod manager;
 pub(super) mod marker;
@@ -180,6 +181,8 @@ struct Waiting {
     bodies: Vec<Payload>,
     /// The Workflow Task that issued the append. It identifies the append's Producer.
     task: WorkflowTask,
+    /// The position of the append among the appends of `task` to the Stream, from 1.
+    sequence: i64,
 }
 
 /// The run's appends to one Stream.
@@ -202,6 +205,9 @@ struct StreamProgress {
     last_offset: Option<Vec<u8>>,
     /// The `seq` of each append that no marker counts yet, in order.
     uncounted: VecDeque<u32>,
+    /// The number of appends that the current Workflow Task issued to the Stream. The last one
+    /// has this number as its `sequence`.
+    task_appends: i64,
 }
 
 impl StreamProgress {
@@ -362,6 +368,9 @@ impl WorkflowStreamState {
 
     pub(crate) fn history_task_started(&mut self, task: WorkflowTask) {
         self.history_task = Some(task);
+        for progress in self.streams.values_mut() {
+            progress.task_appends = 0;
+        }
     }
 
     /// Handles a new `AppendToStream` command.
@@ -394,6 +403,8 @@ impl WorkflowStreamState {
         let progress = self.streams.entry(key(&stream)).or_default();
         progress.issued = seq;
         progress.uncounted.push_back(seq);
+        progress.task_appends += 1;
+        let sequence = progress.task_appends;
         if held {
             // History has a result for this append.
             if seq <= progress.recorded {
@@ -407,11 +418,12 @@ impl WorkflowStreamState {
                 stream,
                 bodies,
                 task,
+                sequence,
             });
             return Ok(());
         }
         let task = self.live_task(&stream, || format!("Stream append {seq}"))?;
-        self.push_append(seq, stream, bodies, task);
+        self.push_append(seq, stream, bodies, task, sequence);
         Ok(())
     }
 
@@ -680,10 +692,11 @@ impl WorkflowStreamState {
             stream,
             bodies,
             task,
+            sequence,
         } in mem::take(&mut self.waiting)
         {
             self.live_task(&stream, || format!("Stream append {seq}"))?;
-            self.push_append(seq, stream, bodies, task);
+            self.push_append(seq, stream, bodies, task, sequence);
         }
         // If the run already holds unsent calls, these calls queue after them and wait for the same
         // limit check.
@@ -885,6 +898,7 @@ impl WorkflowStreamState {
         stream: StreamRef,
         bodies: Vec<Payload>,
         task: WorkflowTask,
+        sequence: i64,
     ) {
         let producer = Producer {
             kind: Some(Kind::Workflow(WorkflowProducer {
@@ -905,6 +919,7 @@ impl WorkflowStreamState {
                 .into_iter()
                 .map(|body| AppendRecord { body: Some(body) })
                 .collect(),
+            sequence,
         };
         let stream = key(&stream);
         let bytes = request.records.iter().map(Message::encoded_len).sum();
