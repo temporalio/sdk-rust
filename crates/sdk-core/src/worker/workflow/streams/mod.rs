@@ -107,7 +107,8 @@
 //! - If the Store refused any of them, the `FlushStream` fails with the first refusal. The run
 //!   keeps only the first refusal of a Stream until a `FlushStream` reports it.
 //! - Otherwise the `FlushStream` returns the last offset that the Store returned for the run's
-//!   appends to the Stream.
+//!   appends to the Stream. The offset isn't of an append after the `FlushStream`, so a reader
+//!   that starts after it misses no Record of a later append. It can be empty.
 //!
 //! A refusal doesn't fail the Workflow Task. Core can deliver the failure in a new Workflow Task
 //! (see "Workflow Task" above). Core logs a refusal that the run keeps, if no `FlushStream` of the
@@ -217,8 +218,10 @@ struct StreamProgress {
     /// The first refusal that no `FlushStream` reported yet, with the `seq` of its append. The run
     /// drops later refusals while it keeps this one.
     refusal: Option<(u32, StreamFailure)>,
-    /// The last offset that the Store returned for the run's appends.
-    last_offset: Option<Vec<u8>>,
+    /// The last offset that the Store returned for the run's appends, with the `seq` of its
+    /// append. An offset from History has the watermark of its marker instead, because the marker
+    /// doesn't record the append.
+    last_offset: Option<(u32, Vec<u8>)>,
     /// The `seq` of each append that no marker counts yet, in order.
     uncounted: VecDeque<u32>,
     /// The number of appends that the current Workflow Task issued to the Stream. The last one
@@ -262,7 +265,7 @@ pub(in crate::worker::workflow) struct Appends {
     pub(in crate::worker::workflow) waits: bool,
     /// The kept refusal of one of the appends, which the `FlushStream` reports.
     pub(in crate::worker::workflow) refusal: Option<StreamFailure>,
-    /// The last offset that the Store returned for the run's appends to the Stream.
+    /// The last offset that the Store returned for the appends. Empty if the run knows none.
     pub(in crate::worker::workflow) last_offset: Vec<u8>,
     /// The outage that the Store reported for the Stream, if any.
     pub(in crate::worker::workflow) outage: Option<StreamFailure>,
@@ -499,7 +502,7 @@ impl WorkflowStreamState {
             Ok(last_offset) => {
                 // A Store may return no offset, and a flush returns the last one that it returned.
                 if !last_offset.is_empty() {
-                    progress.last_offset = Some(last_offset);
+                    progress.last_offset = Some((seq, last_offset));
                 }
             }
             Err(refused) if progress.refusal.is_none() => {
@@ -543,13 +546,17 @@ impl WorkflowStreamState {
         let refusal = progress.refusal.as_ref();
         let refusal = refusal.filter(|(appended, _)| *appended <= through);
         let (count, seq_hash) = progress.counted(through);
+        // The offset from History can be of an append after the flush, if changed Workflow code
+        // added the flush. A reader that starts after that offset would miss Records.
+        let last_offset = progress.last_offset.as_ref();
+        let last_offset = last_offset.filter(|(appended, _)| *appended <= through);
         Appends {
             waits: progress
                 .pending
                 .front()
                 .is_some_and(|(first, _)| *first <= through),
             refusal: refusal.map(|(_, failure)| failure.clone()),
-            last_offset: progress.last_offset.clone().unwrap_or_default(),
+            last_offset: last_offset.map_or(vec![], |(_, offset)| offset.clone()),
             outage: outage.cloned(),
             count,
             seq_hash,
@@ -639,7 +646,7 @@ impl WorkflowStreamState {
         if let Some(stream_flush_marker_data::Result::Flushed(flushed)) = &data.result {
             progress.recorded = progress.recorded.max(data.appended_through);
             if !flushed.last_offset.is_empty() {
-                progress.last_offset = Some(flushed.last_offset.clone());
+                progress.last_offset = Some((data.appended_through, flushed.last_offset.clone()));
             }
         }
         let recorded = progress.recorded;
@@ -831,8 +838,9 @@ impl WorkflowStreamState {
         for ((store, id), progress) in &mut self.streams {
             if progress.needs_marker() {
                 progress.recorded = progress.watermark();
+                let last_offset = progress.last_offset.as_ref();
                 let flushed = StreamFlushOffset {
-                    last_offset: progress.last_offset.clone().unwrap_or_default(),
+                    last_offset: last_offset.map_or(vec![], |(_, offset)| offset.clone()),
                 };
                 let (count, seq_hash) = progress.count_through(u32::MAX);
                 let refusals = progress.refusal.iter();
