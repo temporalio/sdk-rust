@@ -1,1 +1,1 @@
-A Store remembers the request ids of each attempt of a Workflow Producer on each Stream, so it writes an append once when a later Worker sends it again. A Store that fences can forget an older attempt once a later one writes.
+A Store recognizes an append that Core sends again after a replay by its `sequence`. For each attempt of a Workflow Producer on a Stream, it keeps the first and the highest `sequence` that it wrote, and it refuses an append that isn't the next one with `OutOfSequence`. A Store that fences can keep the values of the newest attempt only.
