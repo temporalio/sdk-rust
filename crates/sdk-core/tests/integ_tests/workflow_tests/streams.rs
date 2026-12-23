@@ -780,7 +780,8 @@ async fn a_replay_of_an_open_workflow_writes_nothing() {
 }
 
 // A flush fails with the first refusal among the appends of its Stream since the previous flush.
-// A refused append doesn't stop the later ones, so the next flush returns the last offset.
+// The Store refuses the appends of a Workflow Task that come after a missing one, and the next
+// flush reports that refusal.
 #[tokio::test]
 async fn a_flush_returns_the_first_refusal_or_the_last_offset_of_its_stream() {
     let (store, run) = start("flush_refusal_and_offset", &["s", "t"]).await;
@@ -811,8 +812,8 @@ async fn a_flush_returns_the_first_refusal_or_the_last_offset_of_its_stream() {
                 append(4, "s"),
                 append(5, "s"),
                 empty(6),
-                append(7, "s"),
                 flush(5, "s"),
+                append(7, "s"),
                 flush(6, "s"),
             ],
         ),
@@ -834,21 +835,23 @@ async fn a_flush_returns_the_first_refusal_or_the_last_offset_of_its_stream() {
     });
     live.extend(rest.await);
 
-    assert_eq!(store.bodies("s"), [1, 3, 5, 7]);
+    // Append 5 is the first one of its Workflow Task that the Store writes. Appends 3 and 7 come
+    // after a missing one.
+    assert_eq!(store.bodies("s"), [1, 5]);
     let mut results = flush_results(&live);
     results.sort_by_key(|result| result.seq);
     let no_record = (Reason::InvalidArgument, "The batch has no Record");
     assert_eq!(failure_of(&results[0]), no_record);
-    let third = store.offset("s", 1);
+    let first = store.offset("s", 0);
     let expected = [
-        flushed(2, third.clone()),
+        flushed(2, first.clone()),
         flushed(3, vec![]),
-        flushed(4, third),
+        flushed(4, first),
     ];
     assert_eq!(results[1..4], expected);
     let cut = "€".repeat(1364) + "...";
     assert_eq!(failure_of(&results[4]), (Reason::Unsupported, &cut[..]));
-    assert_eq!(results[5], flushed(6, store.offset("s", 3)));
+    assert_eq!(failure_of(&results[5]).0, Reason::OutOfSequence);
     assert_replays(&run.history().await, &workflow, &live).await;
 }
 
@@ -1742,10 +1745,10 @@ async fn a_retry_of_a_failed_workflow_task_writes_as_a_later_attempt() {
 }
 
 // When a new run sends an append again, the request equals the first one. The Store recognizes the
-// repeat only if both have the same Producer attempt and request id.
+// repeat only if both have the same Producer attempt and `sequence`.
 //
-// The first request takes the two values from the poll, and the new run takes them from History.
-// The test uses Workflow Tasks whose events the server writes only when they complete:
+// The first request takes the attempt from the poll, and the new run takes it from History. The
+// test uses Workflow Tasks whose events the server writes only when they complete:
 //
 // - Append 1 comes from a second attempt of a Workflow Task.
 // - Append 2 comes from a Workflow Task that has only an Update.
