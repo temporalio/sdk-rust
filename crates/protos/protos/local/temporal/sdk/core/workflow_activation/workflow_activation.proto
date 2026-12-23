@@ -462,7 +462,9 @@ message ResolveStreamFlush {
 
 message StreamFlushed {
     // The last offset that the Store returned for the run's appends to the Stream before the flush.
-    // Empty if the Store returned none.
+    // Empty if the Store returned none. Also empty after a replay, for a flush that new Workflow
+    // code adds before an append that History has a result for. Core then knows only the offset of
+    // a later append, and a reader that starts after that offset would miss Records.
     bytes last_offset = 1;
 }
 
