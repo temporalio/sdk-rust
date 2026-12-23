@@ -57,9 +57,9 @@ message PatchedMarkerData {
 // * For the result of a `FlushStream`. The marker has the `seq` and the result of the
 //   `FlushStream`, and replay delivers the result from it.
 // * For a Workflow Task completion. The marker has `seq` 0, and lang receives no job for it. It
-//   records the watermark of one Stream, which is the `seq` up to which every append to the Stream
-//   has a result. Its result is `flushed`. Core records one for each Stream that has an append or
-//   an append result that no earlier marker records.
+//   records the watermark of one Stream, which is the `seq` up to which the Store wrote every
+//   append to the Stream. Its result is `flushed`. Core records one for each Stream that has an
+//   append or an append result that no earlier marker records.
 message StreamFlushMarkerData {
   // The `seq` of the `FlushStream` command, or 0 for the marker of a Workflow Task completion.
   uint32 seq = 1;
@@ -86,13 +86,9 @@ message StreamFlushMarkerData {
   //
   // In a marker with `seq` 0, the watermark of the Stream.
   //
-  // If the result is `flushed`, every append to the Stream up to this `seq` has a result, so Core
-  // doesn't send those appends again after a replay.
+  // If the result is `flushed`, the Store wrote every append to the Stream up to this `seq`, so
+  // Core doesn't send those appends again after a replay.
   uint32 appended_through = 8;
-  // The first refused append of the Stream that no `FlushStream` reported yet. Only a marker with
-  // `seq` 0 sets it. Replay restores the refusal, and the next `FlushStream` of the Stream reports
-  // it.
-  repeated StreamRefusal refusals = 9;
   // The number of appends to the Stream that no earlier marker counts. The marker of a
   // `FlushStream` counts them up to `appended_through`, and a marker with `seq` 0 counts them up
   // to the completion.
@@ -105,13 +101,6 @@ message StreamFlushMarkerData {
   //
   // Replay fails as nondeterministic if Workflow code issued different appends to the Stream.
   bytes seq_hash = 11;
-}
-
-// One refused append.
-message StreamRefusal {
-  // The `seq` of the refused `AppendToStream`.
-  uint32 seq = 1;
-  StreamFailure failure = 2;
 }
 
 message StreamFlushOffset {

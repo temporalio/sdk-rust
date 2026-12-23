@@ -11,12 +11,11 @@ use super::{
 };
 use crate::worker::workflow::{
     WFMachinesError, nondeterminism,
-    streams::{ReplayedAppends, StreamEffect, StreamKey, peeked_marker, record_marker},
+    streams::{ReplayedAppends, peeked_marker, record_marker},
 };
 use std::fmt::Display;
 use temporalio_common::protos::{
-    coresdk::external_data::{StreamFailure, StreamFlushMarkerData},
-    temporal::api::enums::v1::CommandType,
+    coresdk::external_data::StreamFlushMarkerData, temporal::api::enums::v1::CommandType,
 };
 
 fsm! {
@@ -51,14 +50,7 @@ pub(super) fn stream_marker(
 }
 
 #[derive(Debug, derive_more::Display)]
-pub(super) enum StreamMarkerCommand {
-    /// Restores the refusal that the marker keeps for its Stream.
-    #[display("RestoreRefusal")]
-    RestoreRefusal {
-        stream: StreamKey,
-        refusal: Option<(u32, StreamFailure)>,
-    },
-}
+pub(super) enum StreamMarkerCommand {}
 
 #[derive(Debug, Default, Clone, derive_more::Display)]
 pub(super) struct Created;
@@ -168,21 +160,10 @@ impl CommandIssuedReplaying {
                 data.appended_through
             ));
         }
-        if let Err(e) = check_counted(&data, count, seq_hash, "the Workflow Task completion") {
-            return TransitionResult::Err(e);
+        match check_counted(&data, count, seq_hash, "the Workflow Task completion") {
+            Ok(()) => TransitionResult::default(),
+            Err(e) => TransitionResult::Err(e),
         }
-        // Restore the refusal at the marker event, and not at lookahead. A `FlushStream` that
-        // failed in an outage can come before this marker. Replay delivers its result before this
-        // event, and that result would clear a refusal that lookahead restored.
-        let mut refusals = data.refusals.iter();
-        let refusal = refusals.find_map(|refusal| Some((refusal.seq, refusal.failure.clone()?)));
-        TransitionResult::ok(
-            [StreamMarkerCommand::RestoreRefusal {
-                stream: (data.store, data.stream_id),
-                refusal,
-            }],
-            MarkerCommandRecorded,
-        )
     }
 }
 
@@ -192,13 +173,7 @@ impl WFMachinesAdapter for StreamMarkerMachine {
         my_command: Self::Command,
         _event_info: Option<EventInfo>,
     ) -> Result<Vec<MachineResponse>, Self::Error> {
-        match my_command {
-            StreamMarkerCommand::RestoreRefusal { stream, refusal } => {
-                Ok(vec![MachineResponse::Stream(
-                    StreamEffect::RefusalRestored { stream, refusal },
-                )])
-            }
-        }
+        match my_command {}
     }
 }
 

@@ -439,14 +439,6 @@ impl ManagedRun {
                 Ok(Some(ActivationOrAuto::Autocomplete {
                     run_id: self.run_id().to_string(),
                 }))
-            } else if self.wfm.machines.stream_flush_waits_for_next_task() {
-                // This completion isn't a Workflow Task heartbeat, so held appends don't fail it.
-                if let Some(waiting) = self.waiting_on_la.take() {
-                    waiting.hb_timeout_handle.abort();
-                }
-                Ok(Some(ActivationOrAuto::Autocomplete {
-                    run_id: self.run_id().to_string(),
-                }))
             } else {
                 Ok(None)
             }
@@ -975,14 +967,9 @@ impl ManagedRun {
                 if let Some(wola) = self.waiting_on_la.as_mut() {
                     wola.hb_timeout_handle.abort();
                 }
-                let flush_needs_next_task = self.wfm.machines.stream_flush_waits_for_next_task();
-                if completing_la_heartbeat
-                    || !data.query_responses.is_empty()
-                    || flush_needs_next_task
-                {
+                if completing_la_heartbeat || !data.query_responses.is_empty() {
                     // A query report while a Local Activity or Stream flush runs must request
                     // another Workflow Task, or the result could arrive with none to deliver it on.
-                    // A Stream flush that waits for the next Workflow Task needs one too.
                     let hb_timeout_handle = sink_heartbeat_timeout_start(
                         self.run_id().to_string(),
                         self.local_activity_request_sink.as_deref(),
@@ -1756,10 +1743,6 @@ struct WorkflowManager {
     /// is busy, or between WFTs, wait until then too. Otherwise their jobs would precede those
     /// produced by lang's response or the WFT's events, unlike during replay, and resolutions
     /// arriving between WFTs would be recorded with an index from the previous WFT.
-    ///
-    /// Resolutions also wait while a Stream flush waits for the next Workflow Task to report a
-    /// refusal. The run keeps one refusal per Stream, so it would drop a later refusal of that
-    /// Stream.
     deferred_local_resolutions: Vec<LocalResolution>,
 }
 
@@ -1807,7 +1790,7 @@ impl WorkflowManager {
     /// Let this workflow know that something we've been waiting locally on has resolved, like a
     /// local activity or side effect
     fn notify_of_local_result(&mut self, resolved: LocalResolution) -> Result<()> {
-        if self.defers_local_results() {
+        if self.awaiting_activation_completion || self.awaiting_next_wft {
             debug!(
                 resolution = ?resolved,
                 awaiting_activation_completion = self.awaiting_activation_completion,
@@ -1879,24 +1862,14 @@ impl WorkflowManager {
         self.awaiting_next_wft = true;
     }
 
-    /// Returns true while a local result has to wait. See `deferred_local_resolutions`.
-    fn defers_local_results(&self) -> bool {
-        self.awaiting_activation_completion
-            || self.awaiting_next_wft
-            || self.machines.stream_flush_waits_for_next_task()
-    }
-
     fn apply_deferred_local_resolutions(&mut self) -> Result<()> {
-        let mut deferred = mem::take(&mut self.deferred_local_resolutions).into_iter();
-        // A resolution can move a Stream flush to its wait for the next Workflow Task. The later
-        // resolutions then wait too.
-        while !self.defers_local_results()
-            && let Some(resolution) = deferred.next()
-        {
+        if self.awaiting_activation_completion || self.awaiting_next_wft {
+            return Ok(());
+        }
+        for resolution in mem::take(&mut self.deferred_local_resolutions) {
             debug!(resolution=?resolution, "Applying deferred local resolution");
             self.machines.local_resolution(resolution)?;
         }
-        self.deferred_local_resolutions = deferred.collect();
         Ok(())
     }
 

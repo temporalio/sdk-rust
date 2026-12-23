@@ -27,22 +27,10 @@
 //! # Workflow Task
 //!
 //! A pending append doesn't keep the Workflow Task open. Core completes the Workflow Task without
-//! waiting for the results of its appends.
+//! waiting for the results of its appends. A refused append doesn't fail the Workflow Task.
 //!
 //! A pending `FlushStream` keeps the Workflow Task open, like a running Local Activity. At the
 //! Workflow Task heartbeat, Core completes the Workflow Task and forces a new one.
-//!
-//! A `FlushStream` that fails with a refusal can need a new Workflow Task first. After a refusal,
-//! the Store can refuse the later appends of the same Workflow Task to the Stream (see the
-//! `sequence` rule of `StreamStore::append_records`). So if the open Workflow Task issued an append
-//! to the Stream, Core completes it, forces a new one, and delivers the failure there. The appends
-//! that Workflow code issues after the failure are then the first ones of a new Workflow Task. A
-//! failure for an outage doesn't need this, because its appends stay pending. It still waits for
-//! that Workflow Task if an earlier `FlushStream` of the Stream does, so Workflow code receives the
-//! results in order.
-//!
-//! While the `FlushStream` waits for that Workflow Task, the run applies no Store result and no
-//! Local Activity result. The run keeps one refusal per Stream, and it would drop a later one.
 //!
 //! A Workflow Task that has only an Update can't call the Store if Workflow code rejects the
 //! Update. If the run still has an append to send after a replay, Core then forces a new Workflow
@@ -99,16 +87,13 @@
 //! - Core may have sent an append of the failed Workflow Task before it started to hold. If the
 //!   Store wrote that append, the retry writes its Records a second time.
 //!
-//! The limit has three exceptions:
+//! The limit has two exceptions:
 //!
 //! - A Store with no other pending append isn't over its limit. A run can make progress even if
 //!   one append is larger than the limit.
 //! - Core doesn't hold the appends of replayed Workflow Tasks. Those Workflow Tasks already
 //!   completed, so Core can't keep them open or fail them. When replay ends, Core sends each of
 //!   their appends that has no result in History.
-//! - Held calls don't keep the Workflow Task open while a `FlushStream` waits for a new Workflow
-//!   Task with a refusal (see "Workflow Task" above). Core completes the Workflow Task, and checks
-//!   the held calls again in the next one.
 //!
 //! # Markers
 //!
@@ -117,8 +102,7 @@
 //! - The marker of a `FlushStream` records its result. `StreamFlushMachine` issues it.
 //! - A marker with `seq` 0 records the state of one Stream at a Workflow Task completion.
 //!   `StreamMarkerMachine` issues it. The marker has the watermark of the Stream, which is the
-//!   `seq` up to which every append has a result. It also has the refusal that the next
-//!   `FlushStream` reports.
+//!   `seq` up to which the Store wrote every append.
 //!
 //! Each marker also counts the appends to its Stream since the previous marker, and hashes their
 //! `seq` values. With the count and the hash, replay fails as nondeterministic if Workflow code
@@ -181,7 +165,7 @@ use futures_util::future::{AbortRegistration, Abortable};
 use manager::{Outcome, RunCalls, StreamCall};
 use prost::Message;
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     mem,
     sync::Arc,
     time::{Instant, SystemTime},
@@ -189,8 +173,7 @@ use std::{
 use temporalio_common::protos::{
     coresdk::{
         external_data::{
-            StreamFailure, StreamFlushMarkerData, StreamFlushOffset, StreamRefusal,
-            stream_flush_marker_data,
+            StreamFailure, StreamFlushMarkerData, StreamFlushOffset, stream_flush_marker_data,
         },
         workflow_commands::{AppendToStream, FlushStream},
     },
@@ -205,7 +188,7 @@ use temporalio_streams::{
         producer::Kind, sdk::StreamRef,
     },
 };
-use tracing::{Span, warn};
+use tracing::Span;
 
 /// A Stream, by Store name and Stream id.
 pub(in crate::worker::workflow) type StreamKey = (String, String);
@@ -229,14 +212,11 @@ struct StreamProgress {
     /// The pending appends, in order. Each entry has the `seq` of the append and the encoded size
     /// of its Records.
     pending: VecDeque<(u32, usize)>,
-    /// The `seq` of the last append with a result.
+    /// The `seq` of the last append that the Store wrote.
     resolved: u32,
     /// The highest watermark in the run's markers, including those that the server hasn't recorded
     /// yet.
     recorded: u32,
-    /// The first refusal that no `FlushStream` reported yet, with the `seq` of its append. The run
-    /// drops later refusals while it keeps this one.
-    refusal: Option<(u32, StreamFailure)>,
     /// The last offset that the Store returned for the run's appends, with the `seq` of its
     /// append. An offset from History has the watermark of its marker instead, because the marker
     /// doesn't record the append.
@@ -249,7 +229,7 @@ struct StreamProgress {
 }
 
 impl StreamProgress {
-    /// Returns the `seq` up to which every append has a result.
+    /// Returns the `seq` up to which the Store wrote every append.
     fn watermark(&self) -> u32 {
         self.resolved.max(self.recorded)
     }
@@ -280,23 +260,18 @@ impl StreamProgress {
 
 /// The state of the appends to a Stream up to the last one before a `FlushStream`.
 pub(in crate::worker::workflow) struct Appends {
-    /// Set if one of the appends has no result yet.
+    /// Set if one of the appends is pending.
     pub(in crate::worker::workflow) waits: bool,
-    /// The kept refusal of one of the appends, which the `FlushStream` reports.
-    pub(in crate::worker::workflow) refusal: Option<StreamFailure>,
     /// The last offset that the Store returned for the appends. Empty if the run knows none.
     pub(in crate::worker::workflow) last_offset: Vec<u8>,
-    /// The outage that the Store reported for the Stream, if any.
-    pub(in crate::worker::workflow) outage: Option<StreamFailure>,
+    /// The failure of the oldest pending append, which the `FlushStream` reports if it waits for
+    /// that append.
+    pub(in crate::worker::workflow) failure: Option<StreamFailure>,
     /// The number and `seq` hash of the appends that the marker of the `FlushStream` counts.
     pub(in crate::worker::workflow) count: u32,
     pub(in crate::worker::workflow) seq_hash: [u8; 8],
     /// Where Workflow code receives the result, if the `FlushStream` resolves.
     pub(in crate::worker::workflow) slot: LocalResultSlot,
-    /// Set if the current Workflow Task issued an append to the Stream.
-    pub(in crate::worker::workflow) appended_in_task: bool,
-    /// Set if an earlier `FlushStream` of the Stream still waits. That flush reports first.
-    pub(in crate::worker::workflow) behind_flush: bool,
 }
 
 /// The replayed appends to a Stream that a marker with `seq` 0 in History checks.
@@ -329,11 +304,6 @@ pub(in crate::worker::workflow) enum StreamEffect {
         stream: StreamKey,
         through: u32,
         flushed: bool,
-    },
-    /// A marker with `seq` 0 in History recorded `refusal` for `stream`.
-    RefusalRestored {
-        stream: StreamKey,
-        refusal: Option<(u32, StreamFailure)>,
     },
 }
 
@@ -530,14 +500,11 @@ impl WorkflowStreamState {
         &self,
         stream: &StreamKey,
         through: u32,
-        outage: Option<&StreamFailure>,
-        behind_flush: bool,
+        failure: Option<&StreamFailure>,
         slot: LocalResultSlot,
     ) -> Appends {
         let none = StreamProgress::default();
         let progress = self.streams.get(stream).unwrap_or(&none);
-        let refusal = progress.refusal.as_ref();
-        let refusal = refusal.filter(|(appended, _)| *appended <= through);
         let (count, seq_hash) = progress.counted(through);
         // The offset from History can be of an append after the flush, if changed Workflow code
         // added the flush. A reader that starts after that offset would miss Records.
@@ -548,14 +515,11 @@ impl WorkflowStreamState {
                 .pending
                 .front()
                 .is_some_and(|(first, _)| *first <= through),
-            refusal: refusal.map(|(_, failure)| failure.clone()),
             last_offset: last_offset.map_or(vec![], |(_, offset)| offset.clone()),
-            outage: outage.cloned(),
+            failure: failure.cloned(),
             count,
             seq_hash,
             slot,
-            appended_in_task: progress.task_appends > 0,
-            behind_flush,
         }
     }
 
@@ -603,11 +567,6 @@ impl WorkflowStreamState {
             } => {
                 let progress = self.streams.entry(stream).or_default();
                 progress.count_through(through);
-                // The flush reported this refusal.
-                let refusal = progress.refusal.as_ref();
-                if refusal.is_some_and(|(appended, _)| *appended <= through) {
-                    progress.refusal = None;
-                }
                 // Only a `flushed` result raises the watermark. A `FlushStream` that failed can
                 // still have pending appends before it, and its marker has no offset. In that
                 // case, the marker with `seq` 0 of the completion records the watermark and the
@@ -615,9 +574,6 @@ impl WorkflowStreamState {
                 if flushed {
                     progress.recorded = progress.recorded.max(through);
                 }
-            }
-            StreamEffect::RefusalRestored { stream, refusal } => {
-                self.streams.entry(stream).or_default().refusal = refusal;
             }
         }
         Ok(())
@@ -638,8 +594,8 @@ impl WorkflowStreamState {
             .streams
             .entry((data.store.clone(), data.stream_id.clone()))
             .or_default();
-        // A `FlushStream` that failed in an outage has pending appends before it, so only a
-        // `flushed` marker has a watermark.
+        // A `FlushStream` that failed has pending appends before it, so only a `flushed` marker
+        // has a watermark.
         if let Some(stream_flush_marker_data::Result::Flushed(flushed)) = &data.result {
             progress.recorded = progress.recorded.max(data.appended_through);
             if !flushed.last_offset.is_empty() {
@@ -734,35 +690,11 @@ impl WorkflowStreamState {
     }
 
     /// Stops the Stream work of Workflow code when a command ends the Workflow.
-    ///
-    /// `waiting` has the `seq`, the Stream and the `appended_through` of each flush that still
-    /// waits, in `seq` order. Core logs each refusal that one of them would have reported.
-    pub(crate) fn end_workflow(&mut self, waiting: Vec<(u32, StreamRef, u32)>) {
+    pub(crate) fn end_workflow(&mut self) {
         if self.work != Work::Running {
             return;
         }
         self.work = Work::Ended;
-        // Only the first pending `FlushStream` of a Stream would report its refusal.
-        let mut reported = BTreeSet::new();
-        for (seq, stream, appended_through) in waiting {
-            let progress = self.streams.get(&key(&stream));
-            let refusal = progress.and_then(|progress| progress.refusal.as_ref());
-            let refusal = refusal.filter(|(appended, _)| {
-                *appended <= appended_through && reported.insert(key(&stream))
-            });
-            if let Some((_, failure)) = refusal {
-                warn!(
-                    run_id = %self.producer.run_id,
-                    store = %stream.store,
-                    stream_id = %stream.id,
-                    flush = seq,
-                    reason = %failure.reason,
-                    failure = %failure.message,
-                    "The Workflow ended before it received the failure of a FlushStream. The \
-                     Records of the appends before that FlushStream may be missing from the Stream."
-                );
-            }
-        }
         self.peeked_flushes.clear();
     }
 
@@ -821,7 +753,7 @@ impl WorkflowStreamState {
     }
 
     /// Returns true if a completion needs a marker with `seq` 0. The completion that ends the
-    /// Workflow records them too, so History shows which of the last appends have a result.
+    /// Workflow records them too, so History shows which of the last appends the Store wrote.
     pub(crate) fn needs_completion_markers(&self) -> bool {
         self.work != Work::Abandoned && self.streams.values().any(StreamProgress::needs_marker)
     }
@@ -840,11 +772,6 @@ impl WorkflowStreamState {
                     last_offset: last_offset.map_or(vec![], |(_, offset)| offset.clone()),
                 };
                 let (count, seq_hash) = progress.count_through(u32::MAX);
-                let refusals = progress.refusal.iter();
-                let refusals = refusals.map(|(seq, failure)| StreamRefusal {
-                    seq: *seq,
-                    failure: Some(failure.clone()),
-                });
                 markers.push(StreamFlushMarkerData {
                     seq: 0,
                     stream_id: id.clone(),
@@ -853,7 +780,6 @@ impl WorkflowStreamState {
                     activation_sub_index: 0,
                     result: Some(stream_flush_marker_data::Result::Flushed(flushed)),
                     appended_through: progress.recorded,
-                    refusals: refusals.collect(),
                     count: Some(count),
                     seq_hash: seq_hash.to_vec(),
                 });

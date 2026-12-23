@@ -570,7 +570,6 @@ fn core_flush_marker(
             },
         )),
         appended_through,
-        refusals: vec![],
         count: Some(u32::try_from(counted.len()).unwrap()),
         seq_hash: hash.to_be_bytes().to_vec(),
     }

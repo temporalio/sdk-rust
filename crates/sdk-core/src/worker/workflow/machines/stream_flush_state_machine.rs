@@ -1,9 +1,8 @@
 //! The state machine of one `FlushStream` command, from the command to the event of its marker.
 //!
-//! A flush resolves once every earlier append to its Stream has a result, or when an outage
-//! fails it. It then pushes its result to Workflow code and issues its marker command, like a
-//! Local Activity. A flush that fails with a refusal first waits for the next Workflow Task, if the
-//! open one issued an append to its Stream.
+//! A flush resolves once the Store wrote every earlier append to its Stream, or when the oldest
+//! pending one fails it. It then pushes its result to Workflow code and issues its marker command,
+//! like a Local Activity.
 //!
 //! In a replay, the flush takes its result from the marker that lookahead found:
 //!
@@ -25,9 +24,7 @@ use crate::worker::workflow::{
     streams::{Appends, StreamEffect, flush_job, peeked_marker, record_marker},
 };
 use temporalio_common::protos::{
-    coresdk::external_data::{
-        StreamFailure, StreamFlushMarkerData, StreamFlushOffset, stream_flush_marker_data,
-    },
+    coresdk::external_data::{StreamFlushMarkerData, StreamFlushOffset, stream_flush_marker_data},
     temporal::api::{command::v1::Command as ProtoCommand, enums::v1::CommandType},
 };
 use temporalio_streams::proto::sdk::StreamRef;
@@ -43,11 +40,7 @@ fsm! {
 
     // Execution path =============================================================================
     WaitingForAppends --(AppendsChanged(Appends), shared on_appends_changed) --> WaitingForAppends;
-    WaitingForAppends --(AppendsChanged(Appends), shared on_appends_changed) --> WaitingForNextWFT;
     WaitingForAppends --(AppendsChanged(Appends), shared on_appends_changed)
-      --> MarkerCommandCreated;
-    WaitingForNextWFT --(AppendsChanged(Appends), shared on_appends_changed) --> WaitingForNextWFT;
-    WaitingForNextWFT --(AppendsChanged(Appends), shared on_appends_changed)
       --> MarkerCommandCreated;
     MarkerCommandCreated --(CommandRecordMarker) --> ResultNotified;
     ResultNotified --(MarkerRecorded(StreamFlushMarkerData), shared on_marker_recorded)
@@ -105,10 +98,6 @@ pub(super) fn new_stream_flush(
 }
 
 impl StreamFlushMachine {
-    pub(super) fn seq(&self) -> u32 {
-        self.shared_state.seq
-    }
-
     pub(super) fn stream(&self) -> &StreamRef {
         &self.shared_state.stream
     }
@@ -117,19 +106,9 @@ impl StreamFlushMachine {
         self.shared_state.appended_through
     }
 
-    /// Returns true while the live flush has no result yet. It waits for its appends, or for the
-    /// next Workflow Task.
+    /// Returns true while the live flush waits for its appends.
     pub(super) fn is_outstanding(&self) -> bool {
-        matches!(
-            self.state(),
-            StreamFlushMachineState::WaitingForAppends(_)
-                | StreamFlushMachineState::WaitingForNextWFT(_)
-        )
-    }
-
-    /// Returns true while the flush has a failure to report in the next Workflow Task.
-    pub(super) fn waits_for_next_task(&self) -> bool {
-        matches!(self.state(), StreamFlushMachineState::WaitingForNextWFT(_))
+        matches!(self.state(), StreamFlushMachineState::WaitingForAppends(_))
     }
 
     /// Returns true if the flush waits for its result from History.
@@ -170,10 +149,8 @@ impl StreamFlushMachine {
         self.handle(StreamFlushMachineEvents::StartedNonReplayWFT)
     }
 
-    /// Hands the flush the current state of its appends. The flush resolves if none of them
-    /// waits for a result, or if `appends` has an outage. With a refusal, it first waits for a
-    /// Workflow Task that issued no append to the Stream. Behind an earlier flush of the Stream
-    /// that still waits, it resolves after that flush.
+    /// Hands the flush the current state of its appends. The flush resolves if none of them is
+    /// pending, or if `appends` has a failure.
     pub(super) fn appends_changed(
         &mut self,
         appends: Appends,
@@ -236,7 +213,6 @@ impl SharedState {
             activation_sub_index: slot.sub_index,
             result: Some(result),
             appended_through: self.appended_through,
-            refusals: vec![],
             count: Some(count),
             seq_hash: seq_hash.to_vec(),
         }
@@ -283,67 +259,23 @@ impl WaitingForAppends {
         self,
         shared: &mut SharedState,
         appends: Appends,
-    ) -> StreamFlushMachineTransition<WaitingForAppendsOrWaitingForNextWFTOrMarkerCommandCreated>
-    {
+    ) -> StreamFlushMachineTransition<WaitingForAppendsOrMarkerCommandCreated> {
         let Appends {
             waits,
-            refusal,
             last_offset,
-            outage,
+            failure,
             count,
             seq_hash,
             slot,
-            appended_in_task,
-            behind_flush,
         } = appends;
-        if (waits || behind_flush) && outage.is_none() {
-            return TransitionResult::ok([], self.into());
-        }
-        // A refusal comes from an append before the oldest pending one, so the flush reports the
-        // refusal and not the outage.
-        let result = match (refusal, outage) {
-            // An earlier flush of the Stream reports first, in the next Workflow Task. The run's
-            // task reports an outage once, so this flush keeps the outage until then.
-            (_, Some(failure)) if behind_flush => {
-                return TransitionResult::ok([], WaitingForNextWFT { failure }.into());
-            }
-            (Some(failure), _) if appended_in_task => {
-                return TransitionResult::ok([], WaitingForNextWFT { failure }.into());
-            }
-            (Some(failure), _) => stream_flush_marker_data::Result::Failure(failure),
-            (None, Some(outage)) if waits => stream_flush_marker_data::Result::Failure(outage),
-            (None, _) => {
+        let result = match (waits, failure) {
+            (true, None) => return TransitionResult::ok([], self.into()),
+            (true, Some(failure)) => stream_flush_marker_data::Result::Failure(failure),
+            (false, _) => {
                 stream_flush_marker_data::Result::Flushed(StreamFlushOffset { last_offset })
             }
         };
         let data = shared.marker_data(result, count, seq_hash, slot);
-        TransitionResult::ok(
-            [StreamFlushCommand::Resolved(data)],
-            MarkerCommandCreated.into(),
-        )
-    }
-}
-
-/// The flush has a refusal to report, and waits for a Workflow Task that issued no append to its
-/// Stream. After a refusal, the Store can refuse the later appends of the same Workflow Task.
-///
-/// A later flush of the Stream waits here with an outage, and reports it after the refusal.
-#[derive(Debug, Clone)]
-pub(super) struct WaitingForNextWFT {
-    failure: StreamFailure,
-}
-
-impl WaitingForNextWFT {
-    fn on_appends_changed(
-        self,
-        shared: &mut SharedState,
-        appends: Appends,
-    ) -> StreamFlushMachineTransition<WaitingForNextWFTOrMarkerCommandCreated> {
-        if appends.appended_in_task {
-            return TransitionResult::ok([], self.into());
-        }
-        let result = stream_flush_marker_data::Result::Failure(self.failure);
-        let data = shared.marker_data(result, appends.count, appends.seq_hash, appends.slot);
         TransitionResult::ok(
             [StreamFlushCommand::Resolved(data)],
             MarkerCommandCreated.into(),

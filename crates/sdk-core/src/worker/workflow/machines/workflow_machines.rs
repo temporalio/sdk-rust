@@ -559,14 +559,6 @@ impl WorkflowMachines {
         self.outstanding_local_activity_count() + pending.count() + self.streams.outstanding()
     }
 
-    /// Returns true while a `FlushStream` waits for the next Workflow Task to report a refusal.
-    /// The run then completes the open Workflow Task and forces a new one.
-    pub(crate) fn stream_flush_waits_for_next_task(&self) -> bool {
-        self.stream_flushes.values().any(|mk| {
-            matches!(self.machine(*mk), Machines::StreamFlushMachine(m) if m.waits_for_next_task())
-        })
-    }
-
     pub(crate) fn streams(&self) -> &WorkflowStreamState {
         &self.streams
     }
@@ -2108,19 +2100,7 @@ impl WorkflowMachines {
         // Wipe out any pending / executing local activity data since we're about to terminate
         // and there's nothing to be done with them.
         self.local_activity_data.indicate_terminating();
-        let waiting = self
-            .stream_flushes
-            .values()
-            .filter_map(|mk| match self.machine(*mk) {
-                Machines::StreamFlushMachine(flush) if flush.is_outstanding() => Some((
-                    flush.seq(),
-                    flush.stream().clone(),
-                    flush.appended_through(),
-                )),
-                _ => None,
-            });
-        let waiting = waiting.collect();
-        self.streams.end_workflow(waiting);
+        self.streams.end_workflow();
         self.stream_flushes.clear();
     }
 
@@ -2333,8 +2313,6 @@ impl WorkflowMachines {
         stream: Option<&StreamKey>,
         failure: Option<(u32, StreamFailure)>,
     ) -> Result<()> {
-        // A later `FlushStream` of a Stream waits for the same appends as an earlier one.
-        let mut blocked = BTreeSet::new();
         for (seq, mkey) in self.stream_flushes.clone() {
             let Machines::StreamFlushMachine(flush) = self.machine(mkey) else {
                 continue;
@@ -2345,19 +2323,14 @@ impl WorkflowMachines {
             }
             let slot = self.next_local_result_slot();
             let through = flush.appended_through();
-            let behind_flush = blocked.contains(&key);
-            let outage = failure.as_ref().filter(|(last, _)| seq <= *last);
-            let outage = outage.map(|(_, failure)| failure);
-            let appends = self
-                .streams
-                .appends(&key, through, outage, behind_flush, slot);
+            let failure = failure.as_ref().filter(|(last, _)| seq <= *last);
+            let failure = failure.map(|(_, failure)| failure);
+            let appends = self.streams.appends(&key, through, failure, slot);
             let Machines::StreamFlushMachine(flush) = self.machine_mut(mkey) else {
                 unreachable!("The machine is a Stream flush machine");
             };
             let responses = flush.appends_changed(appends)?;
-            if flush.is_outstanding() {
-                blocked.insert(key);
-            } else {
+            if !flush.is_outstanding() {
                 self.stream_flushes.remove(&seq);
             }
             self.process_machine_responses(mkey, responses)?;
