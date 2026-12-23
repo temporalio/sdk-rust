@@ -970,10 +970,12 @@ async fn a_new_run_restores_a_refusal_until_a_flush_reports_it() {
 }
 
 // A new run resolves a `FlushStream` that has no marker in History from the append results that
-// History has. The Workflow code of the first run had no flush, and the new run adds two:
+// History has. The Workflow code of the first run had no flush, and the new run adds three:
 //
-// - Flush 1 returns the offset of append 1.
-// - Flush 2 fails with the refusal of append 2.
+// - Flush 1 returns no offset. History has one offset for the Stream, which is the offset of
+//   append 2. A reader that starts after it would miss the Record of append 2.
+// - Flush 2 fails with the refusal of append 3.
+// - Flush 3 returns the offset of append 2.
 #[tokio::test]
 async fn flushes_that_a_new_run_adds_take_their_results_from_history() {
     let (store, run) = start("flushes_added_in_new_run", &["s"]).await;
@@ -981,26 +983,34 @@ async fn flushes_that_a_new_run_adds_take_their_results_from_history() {
     run.poll().await;
     // Lang sends the appends before the completion, so the marker of the completion has their
     // results.
-    run.hand_over([append(1, "s")]);
-    store.wait_for_answers(1).await;
-    store.refuse_next(StreamError::new(AnyReason::Unsupported, message));
-    run.hand_over([append(2, "s")]);
+    run.hand_over([append(1, "s"), append(2, "s")]);
     store.wait_for_answers(2).await;
+    store.refuse_next(StreamError::new(AnyReason::Unsupported, message));
+    run.hand_over([append(3, "s")]);
+    store.wait_for_answers(3).await;
     run.respond(vec![]).await;
     run.evict().await;
     run.signal("go").await;
-    let init = vec![append(1, "s"), flush(1, "s"), append(2, "s"), flush(2, "s")];
-    let results = flush_results(&run.drive(completes_after(2, init)).await);
+    let init = vec![
+        append(1, "s"),
+        flush(1, "s"),
+        append(2, "s"),
+        append(3, "s"),
+        flush(2, "s"),
+        flush(3, "s"),
+    ];
+    let results = flush_results(&run.drive(completes_after(3, init)).await);
 
-    let first = store.offset("s", 0);
+    let second = store.offset("s", 1);
     let marker = StreamFlushMarkerData {
-        refusals: vec![refusal(2, "STREAM_ERROR_REASON_UNSUPPORTED", message)],
-        ..core_flush_marker("s", 2, &first, &[1, 2])
+        refusals: vec![refusal(3, "STREAM_ERROR_REASON_UNSUPPORTED", message)],
+        ..core_flush_marker("s", 3, &second, &[1, 2, 3])
     };
     assert_eq!(markers_by_task(&run.history().await)[0], [marker]);
-    assert_eq!(results[0], flushed(1, first));
+    assert_eq!(results[0], flushed(1, vec![]));
     assert_eq!(failure_of(&results[1]), (Reason::Unsupported, message));
-    assert_eq!(store.bodies("s"), [1]);
+    assert_eq!(results[2], flushed(3, second));
+    assert_eq!(store.bodies("s"), [1, 2]);
 }
 
 // A new run counts append 1, though History has its result and the run doesn't send it. Append 2
