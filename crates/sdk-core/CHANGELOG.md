@@ -43,6 +43,8 @@ relevant information.
 * [lang-internal] The new `FlushStream` command waits for the earlier appends to its Stream. Lang
   receives its result in the new `ResolveStreamFlush` job, with the last offset or the first
   refusal. A pending `FlushStream` keeps the Workflow Task open, like a running Local Activity.
+  Core delivers a failure for a refused append in a new Workflow Task, if the open one already
+  appended to the Stream.
 * [lang-internal] `Worker::submit_stream_commands` sends Core the Stream commands of an activation
   before lang completes it, so the Store receives the appends while Workflow code runs. Lang sends
   each command once, either in that call or in the completion.
