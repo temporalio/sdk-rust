@@ -17,9 +17,10 @@
 //! replay by its `sequence`. **Retention** starts at create and restarts when an append writes a
 //! batch.
 //!
-//! Core calls [`StreamStore::append_records`] for each append of Workflow code immediately,
-//! without waiting for the earlier calls. The Store writes the calls for one Stream in call order,
-//! and it can send several waiting calls in one request.
+//! Core calls [`StreamStore::append_records`] for an append of Workflow code after the Store wrote
+//! each earlier append of the run to the Stream. After one write of a Workflow Task attempt, Core
+//! makes the calls for the rest of that attempt without waiting for the results. The Store writes
+//! the calls for one Stream in call order, and it can send several waiting calls in one request.
 
 pub mod attempt;
 mod error;
