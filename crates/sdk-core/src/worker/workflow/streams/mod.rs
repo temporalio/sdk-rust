@@ -1,12 +1,13 @@
 //! Handles the `AppendToStream` and `FlushStream` commands of Workflow code.
 //!
-//! - An `AppendToStream` makes Core call the Store immediately. Core doesn't wait for the result.
-//!   Core gives each append its `sequence`, which is its position among the appends of its Workflow
-//!   Task to the Stream. The append has no separate History event, but a `core_stream_flush` marker
-//!   counts it (see "Markers" below).
-//! - A `FlushStream` doesn't call the Store. It waits until every earlier append to its Stream has
-//!   a result, and then tells Workflow code whether the Store wrote them. Its state machine,
-//!   `StreamFlushMachine`, works like the one of a Local Activity.
+//! - An `AppendToStream` makes Core queue the append. Core calls the Store for it after the Store
+//!   wrote each earlier append of the run to the Stream (see "Order and refusals" below). Workflow
+//!   code doesn't wait for the result. Core gives each append its `sequence`, which is its position
+//!   among the appends of its Workflow Task to the Stream. The append has no separate History
+//!   event, but a `core_stream_flush` marker counts it (see "Markers" below).
+//! - A `FlushStream` adds no append. It waits until the Store wrote every earlier append to its
+//!   Stream, or until the oldest pending one fails it. Its state machine, `StreamFlushMachine`,
+//!   works like the one of a Local Activity.
 //!
 //! Lang can send both commands before it completes the activation, with
 //! `Worker::submit_stream_commands`.
@@ -53,9 +54,33 @@
 //!
 //! When the run leaves the cache, it drops its pending appends, newest first.
 //!
+//! # Order and refusals
+//!
+//! The appends of a run to a Stream are one sequence, also across Workflow Tasks. The Store writes
+//! an append only after each earlier one:
+//!
+//! 1. Core calls the Store for an append after the Store wrote each earlier append of the run to
+//!    the Stream. An append that the Store recognizes as a repeat counts as written. After the
+//!    Store wrote one append of a Workflow Task attempt, Core makes the calls for the rest of that
+//!    attempt without waiting.
+//! 2. Core keeps an append that the Store refuses, and the later appends to the Stream wait. Core
+//!    sends it again alone, with the same request id. It does that after a backoff, and immediately
+//!    when a new `FlushStream` of the Stream starts to wait. The backoff is 1 second at first, and
+//!    doubles up to 1 minute.
+//! 3. A `FlushStream` that waits for a refused append fails immediately with the refusal. Its
+//!    appends stay pending.
+//! 4. If the Store refuses an append while an earlier append of its attempt is pending, Core sends
+//!    it again after that one. No `FlushStream` reports this refusal.
+//!
+//! If the cause of a refusal stays, the Store writes no later append of the run to the Stream. Core
+//! logs one warning for the refused append.
+//!
+//! A failed Workflow Task drops the run's pending appends, also a refused one. The retry makes the
+//! appends of the Workflow Task again, as a later attempt.
+//!
 //! # Pending append limit
 //!
-//! An append is pending from when the run queues it until it has a result.
+//! An append is pending from when the run queues it until the Store wrote it.
 //! `max_pending_append_bytes` limits the total size of the run's pending appends to one Store.
 //!
 //! Core checks the limit before it sends new appends, at a `Worker::submit_stream_commands` call
@@ -101,25 +126,19 @@
 //!
 //! # `FlushStream` results
 //!
-//! A `FlushStream` reports the results of the earlier appends to its Stream that no previous
-//! `FlushStream` reported:
+//! A `FlushStream` waits for the pending appends before it to its Stream:
 //!
-//! - If the Store refused any of them, the `FlushStream` fails with the first refusal. The run
-//!   keeps only the first refusal of a Stream until a `FlushStream` reports it.
-//! - Otherwise the `FlushStream` returns the last offset that the Store returned for the run's
-//!   appends to the Stream. The offset isn't of an append after the `FlushStream`, so a reader
-//!   that starts after it misses no Record of a later append. It can be empty.
-//!
-//! A refusal doesn't fail the Workflow Task. Core can deliver the failure in a new Workflow Task
-//! (see "Workflow Task" above). Core logs a refusal that the run keeps, if no `FlushStream` of the
-//! Stream waits when it arrives.
+//! - If the Store refuses the oldest one, the `FlushStream` fails with the refusal. The appends
+//!   stay pending, and the next `FlushStream` waits for them again.
+//! - Once the Store wrote them, the `FlushStream` returns the last offset that the Store returned
+//!   for the run's appends to the Stream. The offset isn't of an append after the `FlushStream`, so
+//!   a reader that starts after it misses no Record of a later append. It can be empty.
 //!
 //! # Outages
 //!
-//! A Store retries an append through an outage, and the append stays pending. When an append has
-//! been the oldest pending one of its Stream for `outage_deadline`, each `FlushStream` that waits
-//! for it fails. The `FlushStream` fails with an earlier refusal if there is one, or else with
-//! `StoreUnavailable`.
+//! A Store retries an append through an outage, and the append stays pending. When the oldest
+//! pending append of a Stream has no response for `outage_deadline`, each `FlushStream` that waits
+//! for it fails with `StoreUnavailable`.
 //!
 //! The appends stay pending, and the next `FlushStream` waits for them again.
 //!
@@ -476,20 +495,20 @@ impl WorkflowStreamState {
     }
 
     /// Handles a report from the run's tokio task about the appends to one Stream. Returns that
-    /// Stream, and the outage if the report is one.
-    ///
-    /// `flush_waits` tells whether a `FlushStream` of a Stream waits for its result.
+    /// Stream. If the report is a failure, also returns the failure and the `seq` of the last
+    /// `FlushStream` that it fails.
     pub(crate) fn resolved(
         &mut self,
         resolution: StreamResolution,
-        flush_waits: impl Fn(&StreamKey) -> bool,
-    ) -> Option<(StreamKey, Option<StreamFailure>)> {
+    ) -> Option<(StreamKey, Option<(u32, StreamFailure)>)> {
         let StreamResolution {
             stream, outcome, ..
         } = resolution;
-        let (seq, result) = match outcome {
-            Outcome::Resolved { seq, result } => (seq, result),
-            Outcome::Outage(error) => return Some((stream, Some(recorded(&error)))),
+        let (seq, last_offset) = match outcome {
+            Outcome::Written { seq, last_offset } => (seq, last_offset),
+            Outcome::Failed { flush, error } => {
+                return Some((stream, Some((flush, recorded(&error)))));
+            }
         };
         let progress = self.streams.get_mut(&stream)?;
         if progress.pending.front().map(|(oldest, _)| *oldest) != Some(seq) {
@@ -498,35 +517,9 @@ impl WorkflowStreamState {
         }
         progress.pending.pop_front();
         progress.resolved = seq;
-        match result {
-            Ok(last_offset) => {
-                // A Store may return no offset, and a flush returns the last one that it returned.
-                if !last_offset.is_empty() {
-                    progress.last_offset = Some((seq, last_offset));
-                }
-            }
-            Err(refused) if progress.refusal.is_none() => {
-                let failure = recorded(&refused);
-                // Only a `FlushStream` reports a refusal to Workflow code, so log one that no
-                // `FlushStream` waits for.
-                if !flush_waits(&stream) {
-                    let (store, id) = &stream;
-                    warn!(
-                        run_id = %self.producer.run_id,
-                        store = %store,
-                        stream_id = %id,
-                        seq,
-                        reason = %failure.reason,
-                        failure = %failure.message,
-                        "The Store refused a Stream append that no FlushStream waits for. Its \
-                         Records may be missing from the Stream, and the next FlushStream of the \
-                         Stream reports the refusal."
-                    );
-                }
-                progress.refusal = Some((seq, failure));
-            }
-            // The run keeps only the first refusal of a Stream.
-            Err(_) => {}
+        // A Store may return no offset, and a flush returns the last one that it returned.
+        if !last_offset.is_empty() {
+            progress.last_offset = Some((seq, last_offset));
         }
         Some((stream, None))
     }
@@ -594,7 +587,11 @@ impl WorkflowStreamState {
                 // the same limit check.
                 let unchecked = replayed && self.replayed == self.calls.len();
                 let stream = key(&stream);
-                self.calls.push(StreamCall::FlushWaits { stream, through });
+                self.calls.push(StreamCall::FlushWaits {
+                    stream,
+                    flush: seq,
+                    through,
+                });
                 if unchecked {
                     self.replayed = self.calls.len();
                 }
