@@ -127,6 +127,9 @@ pub trait StreamStore: Send + Sync + 'static {
     /// Keep the offset of the last Record too. If the Store writes nothing for a batch that ends at
     /// the last Record, return that offset. If the batch ends before it, return an empty offset.
     ///
+    /// Write the Records of a batch and update these values in one atomic step. If a Store fails
+    /// between the two, a repeat of the batch writes its Records a second time.
+    ///
     /// Keep the values until the Store's retention of an idle Producer ends. A Store that fences
     /// can keep them for the newest attempt only, because it refuses the older attempts.
     ///
