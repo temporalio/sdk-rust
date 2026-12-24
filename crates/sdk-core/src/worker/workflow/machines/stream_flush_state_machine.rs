@@ -18,9 +18,7 @@ use super::{
     workflow_machines::MachineResponse,
 };
 use crate::worker::workflow::{
-    OutgoingJob, ProtoCommandExt, WFMachinesError,
-    activation_order::LocalResultSlot,
-    fatal, nondeterminism,
+    ProtoCommandExt, WFMachinesError, fatal, nondeterminism,
     streams::{Appends, StreamEffect, flush_job, peeked_marker, record_marker},
 };
 use temporalio_common::protos::{
@@ -196,21 +194,20 @@ pub(super) struct SharedState {
 }
 
 impl SharedState {
-    /// Returns the marker data of a live flush that resolves with `result` at `slot`. `count` and
-    /// `seq_hash` are of the appends that the marker counts.
+    /// Returns the marker data of a live flush that resolves with `result` in the activation with
+    /// index `activation_index`. `count` and `seq_hash` are of the appends that the marker counts.
     fn marker_data(
         &self,
         result: stream_flush_marker_data::Result,
         count: u32,
         seq_hash: [u8; 8],
-        slot: LocalResultSlot,
+        activation_index: u64,
     ) -> StreamFlushMarkerData {
         StreamFlushMarkerData {
             seq: self.seq,
             stream_id: self.stream.id.clone(),
             store: self.stream.store.clone(),
-            activation_index: slot.activation_index,
-            activation_sub_index: slot.sub_index,
+            activation_index,
             result: Some(result),
             appended_through: self.appended_through,
             count: Some(count),
@@ -266,7 +263,7 @@ impl WaitingForAppends {
             failure,
             count,
             seq_hash,
-            slot,
+            activation_index,
         } = appends;
         let result = match (waits, failure) {
             (true, None) => return TransitionResult::ok([], self.into()),
@@ -275,7 +272,7 @@ impl WaitingForAppends {
                 stream_flush_marker_data::Result::Flushed(StreamFlushOffset { last_offset })
             }
         };
-        let data = shared.marker_data(result, count, seq_hash, slot);
+        let data = shared.marker_data(result, count, seq_hash, activation_index);
         TransitionResult::ok(
             [StreamFlushCommand::Resolved(data)],
             MarkerCommandCreated.into(),
@@ -399,8 +396,7 @@ impl WFMachinesAdapter for StreamFlushMachine {
             data.result,
             Some(stream_flush_marker_data::Result::Flushed(_))
         );
-        let job = OutgoingJob::at(Some(data.activation_sub_index), flush_job(&data));
-        let mut responses = vec![MachineResponse::PushWFJob(job)];
+        let mut responses = vec![flush_job(&data).into()];
         responses.extend(marker.map(MachineResponse::IssueNewCommand));
         responses.push(MachineResponse::Stream(StreamEffect::FlushResolved {
             stream: (shared.stream.store.clone(), shared.stream.id.clone()),

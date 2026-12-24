@@ -142,7 +142,8 @@
 //! 2. The run skips each replayed append up to the watermark of its Stream, because History has
 //!    its result.
 //! 3. The run delivers each replayed `FlushStream` result in the activation that its marker
-//!    records (see `activation_order`).
+//!    records (see `activation_order`). Flushes with the same activation get their results in the
+//!    order of their markers.
 //! 4. When replay ends, the run queues a call for each remaining append, in command order, and
 //!    then for each `FlushStream` that still waits.
 //!
@@ -165,7 +166,6 @@ use crate::{
     abstractions::dbg_panic,
     worker::workflow::{
         RunBasics, WFMachinesError,
-        activation_order::LocalResultSlot,
         workflow_stream::{LocalInput, LocalInputs},
     },
 };
@@ -277,8 +277,8 @@ pub(in crate::worker::workflow) struct Appends {
     /// The number and `seq` hash of the appends that the marker of the `FlushStream` counts.
     pub(in crate::worker::workflow) count: u32,
     pub(in crate::worker::workflow) seq_hash: [u8; 8],
-    /// Where Workflow code receives the result, if the `FlushStream` resolves.
-    pub(in crate::worker::workflow) slot: LocalResultSlot,
+    /// The index of the activation that delivers the result, if the `FlushStream` resolves.
+    pub(in crate::worker::workflow) activation_index: u64,
 }
 
 /// The replayed appends to a Stream that a marker with `seq` 0 in History checks.
@@ -349,8 +349,9 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     /// The Store that is over its `max_pending_append_bytes`. Set while the run holds its unsent
     /// calls.
     held_for: Option<String>,
-    /// Maps `seq` to the result in History of a `FlushStream`, until replay hands it to the flush.
-    peeked_flushes: BTreeMap<u32, StreamFlushMarkerData>,
+    /// Maps `seq` to the result in History of a `FlushStream`, with the event id of its marker,
+    /// until replay hands it to the flush.
+    peeked_flushes: BTreeMap<u32, (i64, StreamFlushMarkerData)>,
     /// Maps the event id of each marker with `seq` 0 that lookahead found to its data, until
     /// replay creates its machine.
     peeked_markers: BTreeMap<i64, StreamFlushMarkerData>,
@@ -502,13 +503,13 @@ impl WorkflowStreamState {
     }
 
     /// Returns the state of the appends to `stream` up to `through`, for a `FlushStream` after
-    /// them that would receive its result at `slot`.
+    /// them that would receive its result in the activation with index `activation_index`.
     pub(in crate::worker::workflow) fn appends(
         &self,
         stream: &StreamKey,
         through: u32,
         failure: Option<&StreamFailure>,
-        slot: LocalResultSlot,
+        activation_index: u64,
     ) -> Appends {
         let none = StreamProgress::default();
         let progress = self.streams.get(stream).unwrap_or(&none);
@@ -526,7 +527,7 @@ impl WorkflowStreamState {
             failure: failure.cloned(),
             count,
             seq_hash,
-            slot,
+            activation_index,
         }
     }
 
@@ -615,7 +616,7 @@ impl WorkflowStreamState {
             *seq > recorded || stream.store != data.store || stream.id != data.stream_id
         });
         if data.seq != 0 {
-            self.peeked_flushes.insert(data.seq, data);
+            self.peeked_flushes.insert(data.seq, (event_id, data));
         } else {
             self.peeked_markers.insert(event_id, data);
         }
@@ -657,20 +658,18 @@ impl WorkflowStreamState {
     }
 
     /// Takes the `FlushStream` results from History that Workflow code receives by the activation
-    /// with index `activation`, in `seq` order. It leaves the result of a `FlushStream` that
-    /// Workflow code hasn't issued yet.
+    /// with index `activation`, in the order of their markers. It leaves the result of a
+    /// `FlushStream` that Workflow code hasn't issued yet.
     pub(in crate::worker::workflow) fn take_due_flushes(
         &mut self,
         activation: u64,
     ) -> Vec<StreamFlushMarkerData> {
-        let due: Vec<u32> = self
-            .peeked_flushes
-            .range(..=self.last_flush)
-            .filter(|(_, data)| data.activation_index <= activation)
-            .map(|(seq, _)| *seq)
-            .collect();
-        let due = due.iter();
+        let flushes = self.peeked_flushes.range(..=self.last_flush);
+        let due = flushes.filter(|(_, (_, data))| data.activation_index <= activation);
+        let due: BTreeMap<i64, u32> = due.map(|(seq, (event_id, _))| (*event_id, *seq)).collect();
+        let due = due.values();
         due.filter_map(|seq| self.peeked_flushes.remove(seq))
+            .map(|(_, data)| data)
             .collect()
     }
 
@@ -756,7 +755,7 @@ impl WorkflowStreamState {
     /// Returns the index of the first activation with a result from History to deliver.
     pub(crate) fn next_ready_activation(&self) -> Option<u64> {
         let issued = self.peeked_flushes.range(..=self.last_flush);
-        issued.map(|(_, data)| data.activation_index).min()
+        issued.map(|(_, (_, data))| data.activation_index).min()
     }
 
     /// Returns true if a completion needs a marker with `seq` 0. The completion that ends the
@@ -784,7 +783,6 @@ impl WorkflowStreamState {
                     stream_id: id.clone(),
                     store: store.clone(),
                     activation_index: 0,
-                    activation_sub_index: 0,
                     result: Some(stream_flush_marker_data::Result::Flushed(flushed)),
                     appended_through: progress.recorded,
                     count: Some(count),

@@ -1857,34 +1857,18 @@ struct WorkflowStartedInfo {
 #[display("{variant}")]
 struct OutgoingJob {
     variant: workflow_activation_job::Variant,
-    /// Position of a Local Activity resolution or Stream flush result among those of its
-    /// activation. `None` for other jobs, and for a resolution whose marker has no position.
-    position: Option<u32>,
 }
 impl<WA: Into<workflow_activation_job::Variant>> From<WA> for OutgoingJob {
     fn from(wa: WA) -> Self {
-        Self {
-            variant: wa.into(),
-            position: None,
-        }
+        Self { variant: wa.into() }
     }
 }
 impl OutgoingJob {
-    /// A Local Activity resolution or Stream flush result that goes at `position` in its
-    /// activation. See [`DrivenWorkflow::send_job`].
-    fn at(position: Option<u32>, variant: impl Into<workflow_activation_job::Variant>) -> Self {
-        Self {
-            variant: variant.into(),
-            position,
-        }
-    }
-
     fn is_local_result(&self) -> bool {
-        match &self.variant {
-            workflow_activation_job::Variant::ResolveActivity(result) => result.is_local,
-            workflow_activation_job::Variant::ResolveStreamFlush(_) => true,
-            _ => false,
-        }
+        matches!(
+            &self.variant,
+            workflow_activation_job::Variant::ResolveActivity(result) if result.is_local
+        )
     }
 }
 impl From<OutgoingJob> for WorkflowActivationJob {
@@ -2023,9 +2007,10 @@ impl LocalActivityRequestSink for LAReqSink {
 /// 3. random-seed-updates
 /// 4. signals/updates
 /// 5. all others
-/// 6. local activity and stream results, in their recorded order
-/// 7. queries
-/// 8. evictions
+/// 6. local activity resolutions
+/// 7. stream flush results
+/// 8. queries
+/// 9. evictions
 ///
 /// See the [WorkflowActivation] docstring for more detail
 ///
@@ -2062,14 +2047,14 @@ fn prepare_to_ship_activation(wfa: &mut WorkflowActivation) {
                 workflow_activation_job::Variant::SignalWorkflow(_) => 3,
                 workflow_activation_job::Variant::DoUpdate(_) => 3,
                 workflow_activation_job::Variant::ResolveActivity(ra) if ra.is_local => 5,
-                workflow_activation_job::Variant::ResolveStreamFlush(_) => 5,
+                workflow_activation_job::Variant::ResolveStreamFlush(_) => 6,
                 // In principle we should never actually need to sort these with the others, since
                 // queries always get their own activation, but, maintaining the semantic is
                 // reasonable.
-                workflow_activation_job::Variant::QueryWorkflow(_) => 6,
+                workflow_activation_job::Variant::QueryWorkflow(_) => 7,
                 // Also shouldn't ever end up anywhere but the end by construction, but no harm in
                 // double-checking.
-                workflow_activation_job::Variant::RemoveFromCache(_) => 7,
+                workflow_activation_job::Variant::RemoveFromCache(_) => 8,
                 _ => 4,
             }
         }

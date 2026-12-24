@@ -46,16 +46,9 @@ impl DrivenWorkflow {
         self.started_attrs.as_ref()
     }
 
-    /// Enqueue a new job to be sent to the driven workflow. A job with a position goes before the
-    /// first queued job with a higher one, so an activation's Local Activity resolutions and Stream
-    /// flush results keep their recorded order.
+    /// Enqueue a new job to be sent to the driven workflow
     pub(super) fn send_job(&mut self, job: OutgoingJob) {
-        let jobs = &mut self.outgoing_wf_activation_jobs;
-        let at = job.position.and_then(|position| {
-            jobs.iter()
-                .position(|queued| queued.position.is_some_and(|queued| queued > position))
-        });
-        jobs.insert(at.unwrap_or(jobs.len()), job);
+        self.outgoing_wf_activation_jobs.push(job);
     }
 
     /// Observe pending jobs

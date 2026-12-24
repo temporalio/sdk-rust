@@ -8,10 +8,9 @@
 //! History keeps each marker, so later Core versions must still decode the JSON that this version
 //! writes.
 //!
-//! A marker needs these fields: `seq`, `stream_id`, `store`, `activation_index`,
-//! `activation_sub_index`, `result` and `appended_through`. The fields `count` and `seq_hash` are
-//! optional, and so is any field added later. Replay checks an optional field only in a marker that
-//! has it.
+//! A marker needs these fields: `seq`, `stream_id`, `store`, `activation_index`, `result` and
+//! `appended_through`. The fields `count` and `seq_hash` are optional, and so is any field added
+//! later. Replay checks an optional field only in a marker that has it.
 
 use crate::worker::workflow::WFMachinesError;
 use std::collections::HashMap;
@@ -197,7 +196,6 @@ mod tests {
             stream_id: stream_id.to_string(),
             store: "redis".to_string(),
             activation_index: 1,
-            activation_sub_index: 2,
             result: Some(result),
             appended_through: 7,
             count: Some(2),
@@ -205,7 +203,6 @@ mod tests {
         };
         let made_by_core = StreamFlushMarkerData {
             activation_index: 0,
-            activation_sub_index: 0,
             count: Some(1),
             seq_hash: seq_hash([7]).to_vec(),
             ..flush(0, "orders", flushed.clone())
@@ -215,7 +212,7 @@ mod tests {
                 flush(3, "orders", flushed),
                 concat!(
                     r#"{"seq":3,"stream_id":"orders","store":"redis","activation_index":1,"#,
-                    r#""activation_sub_index":2,"appended_through":7,"count":2,"#,
+                    r#""appended_through":7,"count":2,"#,
                     r#""seq_hash":"bbzJP0zl7xc=","result":{"#,
                     r#""flushed":{"last_offset":"AAAAAAAAACs="}}}"#,
                 ),
@@ -224,7 +221,7 @@ mod tests {
                 flush(4, "audit", failed),
                 concat!(
                     r#"{"seq":4,"stream_id":"audit","store":"redis","activation_index":1,"#,
-                    r#""activation_sub_index":2,"appended_through":7,"count":2,"#,
+                    r#""appended_through":7,"count":2,"#,
                     r#""seq_hash":"bbzJP0zl7xc=","result":{"#,
                     r#""failure":{"reason":"STREAM_ERROR_REASON_FENCED","#,
                     r#""message":"A later attempt wrote"}}}"#,
@@ -234,7 +231,7 @@ mod tests {
                 made_by_core,
                 concat!(
                     r#"{"seq":0,"stream_id":"orders","store":"redis","activation_index":0,"#,
-                    r#""activation_sub_index":0,"appended_through":7,"count":1,"#,
+                    r#""appended_through":7,"count":1,"#,
                     r#""seq_hash":"bTVyZpss3kI=","result":{"flushed":{"#,
                     r#""last_offset":"AAAAAAAAACs="}}}"#,
                 ),
@@ -254,7 +251,7 @@ mod tests {
         let fatal = |result: Value| {
             let data = json!({
                 "seq": 99, "stream_id": "s", "store": "mem", "activation_index": 0,
-                "activation_sub_index": 0, "result": result, "appended_through": 0,
+                "result": result, "appended_through": 0,
             });
             match decoded(data) {
                 Err(WFMachinesError::Fatal(message)) => message,
@@ -274,7 +271,7 @@ mod tests {
         let flushed = json!({"flushed": {"last_offset": ""}});
         let short_hash = json!({
             "seq": 0, "stream_id": "s", "store": "mem", "activation_index": 0,
-            "activation_sub_index": 0, "result": flushed, "appended_through": 0,
+            "result": flushed, "appended_through": 0,
             "seq_hash": "AAEC",
         });
         let Err(WFMachinesError::Fatal(message)) = decoded(short_hash) else {

@@ -9,10 +9,7 @@
 
 use crate::{
     StreamRuntimes, Worker, init_replay_worker,
-    replay::{
-        DEFAULT_ACTIVITY_TYPE, HistoryForReplay, ReplayWorkerInput, TestHistoryBuilder,
-        default_act_sched,
-    },
+    replay::{HistoryForReplay, ReplayWorkerInput, TestHistoryBuilder, default_act_sched},
     test_help::{
         MockPollCfg, PollWFTRespExt, ResponseType, WorkerExt, build_mock_pollers,
         hist_to_poll_resp, mock_worker, schedule_local_activity_cmd, start_timer_cmd,
@@ -51,7 +48,6 @@ use temporalio_common::protos::{
     },
     temporal::api::{
         command::v1::command::Attributes,
-        common::v1::Payload,
         enums::v1::CommandType,
         failure::v1::Failure,
         history::v1::{MarkerRecordedEventAttributes, history_event},
@@ -332,43 +328,6 @@ async fn a_failed_task_stops_its_store_calls_before_core_reports_it() {
         .expect("The run was never evicted");
     assert!(jobs.is_empty(), "{jobs:?}");
     run.worker.drain_pollers_and_shutdown_ref().await;
-}
-
-// A replay of a History with Workflow Task chunking on delivers Local Activity results in the
-// order of their markers. Another order would break the replay of a run that an older Core
-// recorded.
-//
-// Workflow Task 1 has the markers of Local Activities 1 and 2 from activation 2, and of Local
-// Activity 3 from activation 3. An older Core records this after Workflow code rejects an Update
-// in activation 1. The replay delivers the three results together in activation 1, where the
-// positions that they had in activations 2 and 3 clash.
-//
-// This Core turns chunking off, so an integration test can't make it record such a History. The
-// test would have to write the same markers by hand, as this one does.
-#[tokio::test]
-async fn a_replay_with_chunking_keeps_the_order_of_local_activity_markers() {
-    let store = MemoryStore::with_streams(&[]).await;
-    let mut t = history();
-    t.add_workflow_task_completed();
-    for (seq, activation, position) in [(1, 2, 0), (2, 2, 1), (3, 3, 0)] {
-        let id = seq.to_string();
-        t.add_local_activity_marker(seq, &id, Some(Payload::default()), None, |data| {
-            data.activity_type = DEFAULT_ACTIVITY_TYPE.to_string();
-            data.activation_index = Some(activation);
-            data.activation_sub_index = Some(position);
-        });
-    }
-    t.add_workflow_execution_completed();
-    let workflow = |activation: &WorkflowActivation| match &activation.jobs[0].variant {
-        Some(Job::InitializeWorkflow(_)) => (1..=3).map(local_activity).collect(),
-        _ => vec![complete()],
-    };
-    let jobs = replay(&t, &store, workflow).await;
-    let delivered = [
-        vec!["InitializeWorkflow"],
-        vec!["local 1", "local 2", "local 3"],
-    ];
-    assert_eq!(with_events(&jobs), delivered);
 }
 
 /// Generates Workflow code as the commands for each activation that has a job other than a query
