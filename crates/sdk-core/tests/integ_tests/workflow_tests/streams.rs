@@ -761,9 +761,9 @@ async fn a_replay_of_an_open_workflow_writes_nothing() {
 // Appends to a Stream that doesn't exist wait until something creates it, and the Store then writes
 // them in order.
 //
-// The Store refuses appends 1 and 2 with `NotFound`, and Core makes no call for the append of the
-// next Workflow Task. Each flush before the create fails with that refusal, also in the next
-// Workflow Task.
+// The Store refuses the call with appends 1 and 2, and then append 1 alone, with `NotFound`. Core
+// makes no call for the append of the next Workflow Task. Each flush before the create fails with
+// that refusal, also in the next Workflow Task.
 #[tokio::test]
 async fn a_stream_created_after_a_refusal_gets_the_pending_appends_in_order() {
     let (store, run) = start("stream_created_after_refusal", &[]).await;
@@ -782,9 +782,9 @@ async fn a_stream_created_after_a_refusal_gets_the_pending_appends_in_order() {
     run.signal("b").await;
     live.extend(run.drive(&workflow).await);
 
-    // The backoff adds calls with time, and each one repeats the first request.
-    assert_eq!(requests.len(), 1, "{requests:?}");
-    assert_eq!(store.called("s")[0], [1, 2]);
+    // The backoff adds calls with time, and each one repeats the request with append 1 alone.
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(store.called("s")[..2], [vec![1, 2], vec![1]]);
     let results = flush_results(&live);
     let refused = (Reason::NotFound, "Nobody created the Stream");
     assert_eq!(failure_of(&results[0]), refused);
@@ -855,6 +855,28 @@ async fn a_call_ends_at_a_flush_and_at_the_store_limits() {
     assert_eq!(Vec::from_iter(sequences), [1, 3, 4, 6]);
 }
 
+// A Store can take fewer Records in one call than its `StoreLimits` say. Core then makes one call
+// for each append, so the Stream gets every Record in order, and no flush fails.
+#[tokio::test]
+async fn a_store_that_refuses_a_merged_call_gets_one_call_for_each_append() {
+    let (store, run) = start("store_refuses_merged_call", &["s"]).await;
+    store.refuse_over(1);
+    let init = vec![
+        append(1, "s"),
+        append(2, "s"),
+        append(3, "s"),
+        flush(1, "s"),
+    ];
+    let results = flush_results(&run.drive(completes_after(1, init)).await);
+
+    assert_eq!(results, [flushed(1, store.offset("s", 2))]);
+    assert_eq!(
+        store.called("s"),
+        [vec![1, 2, 3], vec![1], vec![2], vec![3]]
+    );
+    assert_eq!(store.bodies("s"), [1, 2, 3]);
+}
+
 // A replay that groups the appends in other calls writes each Record once.
 //
 // The Store writes appends 1 and 2 in one call, and Core doesn't get the response. History then has
@@ -870,10 +892,12 @@ async fn a_replay_with_other_calls_writes_each_record_once() {
     ]);
     let init = run.poll().await;
     let mut commands = workflow(&init);
+    store.hold_stream("s");
     store.lose_next_response();
     run.hand_over(commands.drain(..2));
+    store.wait_until(|store| store.pending_calls() == 1).await;
+    store.release_one("s");
     store.wait_for_answers(1).await;
-    store.hold_stream("s");
     assert_eq!(store.bodies("s"), [1, 2]);
     run.respond(commands).await;
     run.evict().await;
@@ -1068,27 +1092,26 @@ async fn a_flush_returns_the_refusal_of_the_oldest_pending_append_or_the_last_of
     assert_replays(&run.history().await, &workflow, &live).await;
 }
 
-// The Store panics in the call for appends 1 and 2. Flush 1 fails, and flush 2 makes Core send the
-// appends again. The Store returns no offset for append 3, so flush 3 returns the offset of append
-// 2.
+// The Store panics in the call for append 1. Flush 1 fails, and flush 2 makes Core send the append
+// again. The Store returns no offset for append 2, so flush 3 returns the offset of append 1.
 #[tokio::test]
 async fn a_store_panic_loses_no_append_and_an_append_with_no_offset_keeps_the_last_one() {
     let (store, run) = start("store_panic_and_no_offset", &["s"]).await;
     store.panic_once();
     store.omit_offset_from(2);
     let workflow = script([
-        ("init", vec![append(1, "s"), append(2, "s"), flush(1, "s")]),
+        ("init", vec![append(1, "s"), flush(1, "s")]),
         (
             "flush 1",
-            vec![flush(2, "s"), append(3, "s"), flush(3, "s")],
+            vec![flush(2, "s"), append(2, "s"), flush(3, "s")],
         ),
         ("flush 3", vec![complete()]),
     ]);
     let results = flush_results(&run.drive(&workflow).await);
 
-    assert_eq!(store.bodies("s"), [1, 2, 3]);
+    assert_eq!(store.bodies("s"), [1, 2]);
     assert_eq!(failure_of(&results[0]).0, Reason::StoreCorrupt);
-    let last_offset = store.offset("s", 1);
+    let last_offset = store.offset("s", 0);
     assert_eq!(
         results[1..],
         [2, 3].map(|seq| flushed(seq, last_offset.clone()))
@@ -2136,12 +2159,13 @@ async fn completions_while_appends_run_replay_as_the_first_run() {
 // A new run ignores the late result of a call that the previous run stopped, and the stopped run
 // makes no new call.
 //
-// The call for appends 2 and 3 blocks its thread while the run leaves the cache, so Core can't drop
-// it. The tokio task of the run doesn't have append 4 yet. The next run calls the Store again for
-// appends 1 to 3. The blocked call then writes appends 2 and 3 and returns:
+// The Store refuses the call with appends 2 and 3, and then append 2 alone. The next call for
+// append 2 blocks its thread while the run leaves the cache, so Core can't drop it. The tokio task
+// of the run doesn't have append 4 yet. The next run calls the Store again for appends 1 to 3. The
+// blocked call then writes append 2 and returns:
 //
 // - The new run doesn't take it as the result of its own call.
-// - The stopped tokio task ends with no call for append 4.
+// - The stopped tokio task ends with no call for append 3 or 4.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_run_drops_the_late_result_of_a_stopped_call() {
     let (store, run) = start("late_result_of_stopped_call", &["s"]).await;
@@ -2156,10 +2180,10 @@ async fn a_new_run_drops_the_late_result_of_a_stopped_call() {
     ];
     run.poll().await;
     run.hand_over(init[..3].to_vec());
-    store.wait_for_answers(1).await;
+    store.wait_for_answers(2).await;
     store.create("t").await;
     let (in_store, unblock) = store.block_next();
-    // Flush 1 makes Core send appends 2 and 3 again immediately, and that call blocks.
+    // Flush 1 makes Core send append 2 again immediately, and that call blocks.
     run.hand_over([init[3].clone()]);
     bounded(in_store).await.unwrap();
     store.hold_stream("t");
@@ -2170,7 +2194,7 @@ async fn a_new_run_drops_the_late_result_of_a_stopped_call() {
         unblock.send(()).unwrap();
         // The stopped tokio task drops its call of append 1 when it ends.
         store.wait_until(|store| store.dropped_calls() == 1).await;
-        assert_eq!(store.bodies("t"), [2, 3]);
+        assert_eq!(store.bodies("t"), [2]);
         store.release_stream("s");
         store.release_stream("t");
     };
@@ -2182,8 +2206,9 @@ async fn a_new_run_drops_the_late_result_of_a_stopped_call() {
     ];
     assert_eq!(flush_results(&next_run), expected);
     assert_eq!(store.bodies("t"), [2, 3, 4]);
-    // `called` doesn't have the blocked call. Only the new run calls the Store for append 4.
-    assert_eq!(store.called("t"), [vec![2, 3], vec![2, 3], vec![4]]);
+    // `called` doesn't have the blocked call. The last two calls are from the new run.
+    let called = [vec![2, 3], vec![2], vec![2, 3], vec![4]];
+    assert_eq!(store.called("t"), called);
 }
 
 // If another Worker completes a Workflow Task while a cached run has a pending append, the cached

@@ -49,9 +49,8 @@ pub enum AppendReason {
     /// A Record or the batch is larger than the Store allows. The runtime returns it for a batch
     /// over its [`StoreLimits`](crate::record::StoreLimits).
     TooLarge,
-    /// The Store can't write the batch at the position in its `sequence`. The batch leaves a gap
-    /// after the last Record that the Store wrote for the Workflow Task attempt, or it starts
-    /// before the first one.
+    /// The batch doesn't continue the Records that the Store wrote for its Workflow Task attempt.
+    /// It leaves a gap after the last one, or it starts before the first one.
     OutOfSequence,
     /// A reason that any call can return.
     Other(AnyReason),
