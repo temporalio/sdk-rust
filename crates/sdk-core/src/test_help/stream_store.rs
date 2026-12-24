@@ -98,13 +98,13 @@ struct State {
     held_streams: HashSet<String>,
     /// The tickets of the held calls that can still return.
     released: HashSet<u64>,
-    /// Refuses the next call.
+    /// Refuses the next append.
     refusal: Option<AnyError>,
-    /// Refuses each call on a Stream.
+    /// Refuses each append to a Stream.
     refused_streams: HashMap<String, AnyError>,
-    /// The most Records that the Store takes in one call.
+    /// The most Records that the Store takes in one append.
     max_records: Option<usize>,
-    /// Whether the next call that the Store doesn't refuse loses its response.
+    /// Whether the next append loses its response.
     loses_response: bool,
     /// The first write whose response omits the offset, counting from 1.
     omit_offset_from: Option<usize>,
@@ -178,12 +178,12 @@ impl MemoryStore {
         self.changed();
     }
 
-    /// Refuses the next call that the Store performs, with `error`.
+    /// Refuses the next append that the Store performs, with `error`.
     pub fn refuse_next(&self, error: AnyError) {
         self.state.lock().refusal = Some(error);
     }
 
-    /// Refuses each call on Stream `id` with `error`, until [`Self::accept_stream`].
+    /// Refuses each append to Stream `id` with `error`, until [`Self::accept_stream`].
     pub fn refuse_stream(&self, id: &str, error: AnyError) {
         let mut state = self.state.lock();
         state.refused_streams.insert(id.to_string(), error);
@@ -194,19 +194,19 @@ impl MemoryStore {
         self.state.lock().refused_streams.remove(id);
     }
 
-    /// Refuses each call with more than `count` Records as `TOO_LARGE`.
+    /// Refuses each append with more than `count` Records as `TOO_LARGE`.
     pub fn refuse_over(&self, count: usize) {
         self.state.lock().max_records = Some(count);
     }
 
-    /// Performs the next call that it doesn't refuse, and then fails it with `StoreUnavailable`, as
-    /// if the response was lost.
+    /// Writes the next append that the Store performs, and then fails its call with
+    /// `StoreUnavailable`, as if the response was lost.
     pub fn lose_next_response(&self) {
         self.state.lock().loses_response = true;
     }
 
     /// Omits the offset from the response of write number `call` and of each write after it. The
-    /// first write is number 1. The Store contract allows a response with no offset.
+    /// first write is number 1. The Store contract allows an append response with no offset.
     pub fn omit_offset_from(&self, call: usize) {
         self.state.lock().omit_offset_from = Some(call);
     }
