@@ -433,7 +433,7 @@ message PollWorkflowTaskQueueResponse {
     // True if the worker may execute opted-in timers and regular Workflow Activities locally while
     // processing this Workflow Task. The worker reports local execution in RespondWorkflowTaskCompleted.
     // The offer is fixed at task start and applies only to this attempt.
-    bool local_timers_and_activities = 20;
+    bool local_workflow_execution = 20;
 }
 
 message RespondWorkflowTaskCompletedRequest {
@@ -442,7 +442,7 @@ message RespondWorkflowTaskCompletedRequest {
     // A list of commands generated when driving the workflow code in response to the new task.
     // Local execution commands are ordered with ordinary commands and take effect only if this
     // completion commits. The worker may use them only if this task advertised
-    // local_timers_and_activities. Time offsets on these commands are non-negative
+    // local_workflow_execution. Time offsets on these commands are non-negative
     // and relative to the started_time of the Workflow Task, not to when the server processes them.
     repeated temporal.api.command.v1.Command commands = 2;
     // The identity of the worker/client

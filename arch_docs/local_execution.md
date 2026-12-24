@@ -8,7 +8,7 @@ appears as ordinary history events without a Workflow Task between each step. Un
 be handed off: a pending timer keeps its deadline, and a running Activity keeps its attempt,
 timeouts, and heartbeat progress. This is distinct from the existing `execute_local_activity` API.
 
-The server advertises `local_timers_and_activities` on each Workflow Task. The SDK must check each
+The server advertises `local_workflow_execution` on each Workflow Task. The SDK must check each
 task independently and use ordinary execution when the flag is absent or false. An Activity that
 runs before the server records it may run again if the worker dies or the completion is rejected.
 

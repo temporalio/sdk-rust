@@ -358,7 +358,7 @@ message WorkflowTaskStartedEventAttributes {
     // The local execution offer recorded at the start of this Workflow Task attempt.
     // Used by the server to restore the offer when it rebuilds mutable state from history.
     // Workers read the offer from PollWorkflowTaskQueueResponse, not from history.
-    bool local_timers_and_activities = 11;
+    bool local_workflow_execution = 11;
 }
 
 message WorkflowTaskCompletedEventAttributes {

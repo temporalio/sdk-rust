@@ -218,7 +218,7 @@ impl ManagedRun {
             has_legacy_query = %work.legacy_query.is_some(),
             messages = ?work.messages,
             attempt = %work.attempt,
-            local_execution_offered = work.local_timers_and_activities,
+            local_execution_offered = work.local_workflow_execution,
             "Applying new workflow task from server"
         );
         let is_incremental = work.is_incremental();
@@ -227,7 +227,7 @@ impl ManagedRun {
             attempt: work.attempt,
             started_event_id: work.update.wft_started_id,
             started_time: work.started_time,
-            local_execution_offered: work.local_timers_and_activities,
+            local_execution_offered: work.local_workflow_execution,
             previous_started_event_id: work.update.previous_wft_started_id,
             task_token: work.task_token,
             wf_id: work.execution.workflow_id.clone(),

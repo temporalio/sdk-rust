@@ -146,7 +146,7 @@ async fn local_execution_with_activity_completion_with_start(
     assert_eq!(
         starts
             .iter()
-            .filter(|a| !a.local_timers_and_activities)
+            .filter(|a| !a.local_workflow_execution)
             .count(),
         expected_continuations
     );

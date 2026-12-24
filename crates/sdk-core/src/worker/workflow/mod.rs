@@ -1159,7 +1159,7 @@ struct PreparedWFT {
     task_token: TaskToken,
     attempt: u32,
     started_time: Option<SystemTime>,
-    local_timers_and_activities: bool,
+    local_workflow_execution: bool,
     execution: WorkflowExecution,
     workflow_type: String,
     legacy_query: Option<WorkflowQuery>,

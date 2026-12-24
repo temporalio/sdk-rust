@@ -76,6 +76,10 @@ message NamespaceInfo {
         // (-- api-linter: core::0140::prepositions=disabled
         //     aip.dev/not-precedent: Uses the name of the operation. --)
         bool activity_completion_with_start = 21;
+        // True if the namespace has local execution of timers and activities enabled. This is a
+        // precondition only. The server still decides per Workflow Task whether to offer local
+        // execution, through PollWorkflowTaskQueueResponse.local_workflow_execution.
+        bool local_workflow_execution = 22;
     }
 
     // Namespace configured limits
