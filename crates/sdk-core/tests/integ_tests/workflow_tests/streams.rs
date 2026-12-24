@@ -784,7 +784,10 @@ async fn a_stream_created_after_a_refusal_gets_the_pending_appends_in_order() {
 
     // The backoff adds calls with time, and each one repeats the request with append 1 alone.
     assert_eq!(requests.len(), 2, "{requests:?}");
-    assert_eq!(store.called("s")[..2], [vec![1, 2], vec![1]]);
+    let called = store.called("s");
+    assert_eq!(called[..2], [vec![1, 2], vec![1]]);
+    // Appends 2 to 4 are from three Workflow Tasks, so each one has a separate call.
+    assert_eq!(called[called.len() - 3..], [[2], [3], [4]]);
     let results = flush_results(&live);
     let refused = (Reason::NotFound, "Nobody created the Stream");
     assert_eq!(failure_of(&results[0]), refused);
