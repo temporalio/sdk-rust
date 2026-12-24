@@ -57,14 +57,16 @@
 //!    one or more appends of one Workflow Task attempt. Core makes the next call after the Store
 //!    wrote those Records. Records that the Store recognizes as a repeat count as written.
 //! 2. If the Store refuses a call with one append, the append stays pending, and the later appends
-//!    to the Stream wait. Core makes the same call again after a backoff, and immediately when a
-//!    new `FlushStream` of the Stream starts to wait. The backoff is 1 second at first, and doubles
-//!    up to 1 minute.
+//!    to the Stream wait. Each `FlushStream` that waits for the append fails immediately with the
+//!    refusal. Core makes the same call again after a backoff, and immediately when a new
+//!    `FlushStream` of the Stream starts to wait. The backoff is 1 second at first, and doubles up
+//!    to 1 minute.
 //! 3. If the Store refuses a call with several appends, Core immediately makes a call with the
-//!    oldest one alone. No `FlushStream` fails with this refusal. If the Store writes the oldest
-//!    append alone, Core makes one call for each append of the run to the Stream from then on.
-//! 4. A `FlushStream` that waits for a refused append fails immediately with the refusal. The
-//!    append stays pending.
+//!    oldest one alone. No `FlushStream` fails with this refusal. After the Store wrote the oldest
+//!    append, a call can have several appends again.
+//! 4. If the Store refuses a call with several appends as `TooLarge`, its limits are lower than its
+//!    `StoreLimits`. Core logs a warning, and makes one call for each append of the run to the
+//!    Stream while the run stays in the cache.
 //! 5. An append that isn't valid fails its Workflow Task, and Core makes no call for it.
 //!
 //! If the cause of a refusal stays, the Store writes no later append of the run to the Stream. Core

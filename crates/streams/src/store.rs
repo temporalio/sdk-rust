@@ -136,7 +136,9 @@ pub trait StreamStore: Send + Sync + 'static {
     /// call after the Store wrote the Records of the call. A call can have the Records of several
     /// appends of one Workflow Task attempt, up to the [`StoreLimits`](crate::record::StoreLimits)
     /// of the runtime. After a refusal, Core makes the call again with only the Records of the
-    /// oldest append.
+    /// oldest append. If the Store refuses a call with several appends as
+    /// [`AppendReason::TooLarge`](crate::AppendReason::TooLarge), Core then makes one call for
+    /// each append of the run to the Stream.
     ///
     /// Clients, Activities and other runs can append to the same Stream at the same time. A Store
     /// handles these cases:
