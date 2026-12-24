@@ -19,7 +19,7 @@ use futures_util::future::BoxFuture;
 ///
 /// # Record order
 ///
-/// Write the entire batch atomically. Keep its Records consecutive and in request order.
+/// Write the Records of a batch atomically. Keep them consecutive and in request order.
 /// Each Record has a nonempty offset. Offsets sort bytewise and fit in
 /// [`MAX_OFFSET_BYTES`](crate::ids::MAX_OFFSET_BYTES). After a call returns an offset, no append
 /// may insert a Record at or before it, including an append in flight when the call returned.
