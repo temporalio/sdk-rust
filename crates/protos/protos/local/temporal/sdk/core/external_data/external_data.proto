@@ -74,8 +74,8 @@ message StreamFlushMarkerData {
   oneof result {
     // The last offset that the Store returned for the run's appends to the Stream. Empty if the
     // Store returned none.
-    StreamFlushOffset flushed = 6;
-    StreamFailure failure = 7;
+    StreamFlushOffset flushed = 5;
+    StreamFailure failure = 6;
   }
   // In the marker of a `FlushStream`, the `seq` of the last `AppendToStream` to the Stream before
   // the `FlushStream`, or 0 if there is none. Replay fails as nondeterministic if the replayed
@@ -85,19 +85,19 @@ message StreamFlushMarkerData {
   //
   // If the result is `flushed`, the Store wrote every append to the Stream up to this `seq`, so
   // Core doesn't send those appends again after a replay.
-  uint32 appended_through = 8;
+  uint32 appended_through = 7;
   // The number of appends to the Stream that no earlier marker counts. The marker of a
   // `FlushStream` counts them up to `appended_through`, and a marker with `seq` 0 counts them up
   // to the completion.
   //
   // Replay fails as nondeterministic if Workflow code issued a different number of appends.
-  optional uint32 count = 10;
+  optional uint32 count = 8;
   // A 64-bit FNV-1a hash of the `seq` of each append that `count` counts, in issue order. Each
   // `seq` is hashed as 4 little-endian bytes, and the hash is stored as 8 bytes, most significant
   // first.
   //
   // Replay fails as nondeterministic if Workflow code issued different appends to the Stream.
-  bytes seq_hash = 11;
+  bytes seq_hash = 9;
 }
 
 message StreamFlushOffset {
