@@ -54,12 +54,12 @@ message PatchedMarkerData {
 //
 // Core records this marker in two cases:
 //
-// * For the result of a `FlushStream`. The marker has the `seq` and the result of the
-//   `FlushStream`, and replay delivers the result from it.
-// * For a Workflow Task completion. The marker has `seq` 0, and lang receives no job for it. It
-//   records the watermark of one Stream, which is the `seq` up to which the Store wrote every
-//   append to the Stream. Its result is `flushed`. Core records one for each Stream that has an
-//   append or an append result that no earlier marker records.
+// * A `FlushStream` resolves. The marker has the `seq` and the result of the `FlushStream`, and
+//   replay delivers the result from it.
+// * Core completes a Workflow Task. The marker has `seq` 0 and a `flushed` result, and lang
+//   receives no job for it. It records the watermark of one Stream, which is the `seq` up to which
+//   the Store wrote every append to the Stream. Core records one marker for each Stream that has an
+//   append or an append result that no marker before it records.
 message StreamFlushMarkerData {
   // The `seq` of the `FlushStream` command, or 0 for the marker of a Workflow Task completion.
   uint32 seq = 1;
@@ -86,15 +86,15 @@ message StreamFlushMarkerData {
   // If the result is `flushed`, the Store wrote every append to the Stream up to this `seq`, so
   // Core doesn't send those appends again after a replay.
   uint32 appended_through = 7;
-  // The number of appends to the Stream that no earlier marker counts. The marker of a
+  // The number of appends to the Stream that no marker before this one counts. The marker of a
   // `FlushStream` counts them up to `appended_through`, and a marker with `seq` 0 counts them up
   // to the completion.
   //
   // Replay fails as nondeterministic if Workflow code issued a different number of appends.
   optional uint32 count = 8;
-  // A 64-bit FNV-1a hash of the `seq` of each append that `count` counts, in issue order. Each
-  // `seq` is hashed as 4 little-endian bytes, and the hash is stored as 8 bytes, most significant
-  // first.
+  // A 64-bit FNV-1a hash of the `seq` of each append that `count` counts, in issue order. Core
+  // hashes each `seq` as 4 little-endian bytes, and stores the hash as 8 bytes with the most
+  // significant byte first.
   //
   // Replay fails as nondeterministic if Workflow code issued different appends to the Stream.
   bytes seq_hash = 9;

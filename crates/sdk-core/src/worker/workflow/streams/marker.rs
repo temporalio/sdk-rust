@@ -125,8 +125,8 @@ fn decode(
     if hash_size != 0 && hash_size != 8 {
         return Err(bad(format!("has a `seq_hash` of {hash_size} bytes")));
     }
-    // A failure is built from its reason, and a later Core version may record a reason this one
-    // doesn't know.
+    // Core builds a failure from its reason, and a later Core version may record a reason that this
+    // one doesn't know.
     let unknown =
         failed.filter(|failure| StreamErrorReason::from_str_name(&failure.reason).is_none());
     if let Some(failure) = unknown {

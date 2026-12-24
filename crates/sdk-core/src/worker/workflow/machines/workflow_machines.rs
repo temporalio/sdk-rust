@@ -412,7 +412,7 @@ impl WorkflowMachines {
             .and_then(|(st, et)| et.duration_since(st).ok())
     }
 
-    /// Must be called for every poll. If `update` has no history, this does nothing else.
+    /// Must be called every time a new WFT is received
     pub(crate) fn new_work_from_server(
         &mut self,
         update: HistoryUpdate,
@@ -856,8 +856,8 @@ impl WorkflowMachines {
         self.apply_local_activity_peeked_resolutions(false)?;
         self.apply_peeked_stream_flushes()?;
         self.release_held_local_activity_resolutions_if_idle()?;
-        // A flush whose appends all have results resolves after the other commands of the
-        // completion, as if its result arrived from the Store.
+        // If the Store already wrote every append before a flush, the flush resolves after the
+        // other commands of the completion, as if its result arrived from the Store.
         self.resolve_stream_flushes(None, None)?;
         self.prepare_commands()?;
         if self.workflow_is_finished()
@@ -1204,7 +1204,7 @@ impl WorkflowMachines {
                  complete, and the run has Stream work in flight"
             ));
         }
-        // The events just applied include the markers of every earlier completion, and those
+        // The run applied the markers of every completion before this Workflow Task, and those
         // markers count each append that Workflow code issued so far.
         if num_events_to_process > 0 {
             self.streams.appends_are_counted()?;
@@ -1215,8 +1215,9 @@ impl WorkflowMachines {
         if !self.replaying && !pending_jobs.is_empty() {
             self.update_only_task = !Self::has_non_update_jobs(pending_jobs);
         }
-        // Wait for marker lookahead before starting LAs and Stream commands that History doesn't
-        // have. A live task whose started event a legacy query already consumed waits too.
+        // Wait until marker lookahead is applied before starting LAs and Stream commands without
+        // recorded results. This also covers a live task whose started event was already consumed
+        // by a legacy query.
         if self.can_execute_local_work() {
             self.streams.start_unrecorded_operations()?;
             let mut resps = vec![];
@@ -2033,7 +2034,8 @@ impl WorkflowMachines {
                     else {
                         continue;
                     };
-                    // Lookahead found its result, or replay holds it until History has it.
+                    // The flush waits for a result from History if lookahead found one, or if the
+                    // run can't call the Store yet.
                     let replaying =
                         !self.can_execute_local_work() || self.streams.has_peeked_flush(seq);
                     let (machine, responses) =

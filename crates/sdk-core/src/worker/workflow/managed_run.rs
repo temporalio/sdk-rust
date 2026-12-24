@@ -115,9 +115,9 @@ pub(super) struct ManagedRun {
 struct EarlyStreamCommands {
     /// The commands that wait for the completion of the activation.
     held: Vec<WFCommand>,
-    /// The error of a command that Core rejected. Core drops that command and the later commands of
-    /// the activation, and fails the Workflow Task with this error when lang completes the
-    /// activation.
+    /// The error of a command that Core rejected. Core drops that command and the commands of the
+    /// activation after it. When lang completes the activation, Core fails the Workflow Task with
+    /// this error.
     rejected: Option<WFMachinesError>,
 }
 
@@ -839,8 +839,9 @@ impl ManagedRun {
                 if self.wfm.machines.can_execute_local_work() {
                     self.wfm.machines.handle_driven_results(vec![command])
                 } else {
-                    // A Workflow Task with only an Update can't call the Store before it accepts
-                    // the Update. The completion checks these commands along with its own.
+                    // The run can't call the Store during replay, or in a Workflow Task with only
+                    // an Update before Workflow code accepts the Update. The completion applies
+                    // these commands before its own.
                     self.early_stream_commands.held.push(command);
                     Ok(())
                 }
@@ -968,8 +969,9 @@ impl ManagedRun {
                     wola.hb_timeout_handle.abort();
                 }
                 if completing_la_heartbeat || !data.query_responses.is_empty() {
-                    // A query report while a Local Activity or Stream flush runs must request
-                    // another Workflow Task, or the result could arrive with none to deliver it on.
+                    // Reporting a query while an LA or a Stream flush is still running must request
+                    // another WFT; otherwise the LA or the flush could resolve without a task on
+                    // which to deliver its job.
                     let hb_timeout_handle = sink_heartbeat_timeout_start(
                         self.run_id().to_string(),
                         self.local_activity_request_sink.as_deref(),
@@ -1301,8 +1303,8 @@ impl ManagedRun {
             }
             Err(fail) => {
                 self.am_broken = true;
-                // `failed_completion` stops the Stream work too, but an `AutoFail` reaches it only
-                // later.
+                // `failed_completion` stops the Stream work too, but for an `AutoFail`, Core calls
+                // it only after this method returns.
                 self.stop_stream_work();
 
                 if let Some(resp_chan) = fail.complete_resp_chan {

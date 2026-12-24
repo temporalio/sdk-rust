@@ -227,8 +227,8 @@ async fn bounded<T>(run: impl Future<Output = T>) -> T {
         .expect("The test is stuck")
 }
 
-/// Returns the next activation of `worker`. A failed test shows the printed activations, which tell
-/// how far a stuck run got.
+/// Returns the next activation of `worker`, and prints it. If a test gets stuck, its output shows
+/// how far the run got.
 async fn poll(worker: &Worker) -> WorkflowActivation {
     let activation = bounded(worker.poll_workflow_activation()).await.unwrap();
     println!("{activation}");
@@ -554,8 +554,9 @@ fn place(marker: &StreamFlushMarkerData) -> (u32, u64) {
     (marker.seq, marker.activation_index)
 }
 
-/// The marker with `seq` 0 for Stream `id` in [`STORE`], with the watermark of the Stream, the
-/// offset of the last Record written to it and the appends it counts.
+/// Returns the marker with `seq` 0 for Stream `id` in [`STORE`]. `appended_through` is the
+/// watermark of the Stream, `last_offset` is the offset of the last Record written to it, and
+/// `counted` has the `seq` of each append that the marker counts.
 fn core_flush_marker(
     id: &str,
     appended_through: u32,
@@ -628,7 +629,7 @@ async fn assert_replays(
     assert_eq!(results(&replayed), results(live));
 }
 
-/// Asserts that `workflow` isn't the code that wrote `history`.
+/// Asserts that a replay of `history` with `workflow` fails as nondeterministic.
 async fn assert_nondeterministic(
     history: &History,
     workflow: impl FnMut(&WorkflowActivation) -> Vec<Command>,
@@ -658,8 +659,8 @@ async fn appends_keep_their_order_and_replay_with_no_store() {
     assert_eq!(results[0], flushed(1, store.offset("s", 2)));
     assert_eq!(results[1], flushed(2, store.offset("t", 2)));
     assert_eq!(results[2], flushed(3, vec![]));
-    // The appends of the completion to one Stream go in one call, and each Stream has a separate
-    // count.
+    // Core sends the appends of the completion to a Stream in one call, and counts the Records of
+    // each Stream separately.
     assert_eq!(store.called("s"), [[1, 3, 5]]);
     assert_eq!(store.called("t"), [[2, 4, 6]]);
     let requests = store.requests().into_iter();
@@ -758,12 +759,12 @@ async fn a_replay_of_an_open_workflow_writes_nothing() {
     assert_eq!(store.requests().len(), 1);
 }
 
-// Appends to a Stream that doesn't exist wait until something creates it, and the Store then writes
-// them in order.
+// If a Stream doesn't exist, the appends to it stay pending. Once something creates the Stream, the
+// Store writes them in order.
 //
-// The Store refuses the call with appends 1 and 2, and then append 1 alone, with `NotFound`. Core
-// makes no call for the append of the next Workflow Task. Each flush before the create fails with
-// that refusal, also in the next Workflow Task.
+// The Store refuses the call with appends 1 and 2, and then the call with append 1 alone, with
+// `NotFound`. Append 3 of the next Workflow Task waits, so Core makes no call for it. Flushes 1 and
+// 2 fail with the refusal of append 1.
 #[tokio::test]
 async fn a_stream_created_after_a_refusal_gets_the_pending_appends_in_order() {
     let (store, run) = start("stream_created_after_refusal", &[]).await;
@@ -782,7 +783,7 @@ async fn a_stream_created_after_a_refusal_gets_the_pending_appends_in_order() {
     run.signal("b").await;
     live.extend(run.drive(&workflow).await);
 
-    // The backoff adds calls with time, and each one repeats the request with append 1 alone.
+    // Each retry after a backoff has append 1 alone, so `dedup` leaves two requests.
     assert_eq!(requests.len(), 2, "{requests:?}");
     let called = store.called("s");
     assert_eq!(called[..2], [vec![1, 2], vec![1]]);
@@ -827,8 +828,8 @@ async fn a_stream_gets_one_call_at_a_time_with_the_appends_of_one_workflow_task(
     assert_eq!(store.bodies("s"), [1, 2, 3, 4]);
 }
 
-// A call has no append after a flush that waits, and no more Records than the `StoreLimits` allow.
-// Flush 1 then returns the offset of append 3, and not the one of append 4.
+// Core ends a call at an append that a flush waits for, and at the Record limit of the
+// `StoreLimits`. Flush 1 then returns the offset of append 3, and not the one of append 4.
 #[tokio::test]
 async fn a_call_ends_at_a_flush_and_at_the_store_limits() {
     let store = MemoryStore::with_streams(&["s"]).await;
@@ -983,7 +984,7 @@ async fn a_failure_reaches_no_flush_that_started_to_wait_after_it() {
 // - The Store accepts the appends again, and loses the response of the next write.
 // - The run leaves the cache.
 //
-// After each Workflow Task, the Records are the first appends of the run. After the last one, the
+// After each Workflow Task, the Stream has the first appends of the run. After the last one, the
 // Store accepts the appends, and the last flush succeeds.
 #[tokio::test]
 async fn a_stream_has_the_appends_of_a_run_in_order() {
@@ -1096,7 +1097,7 @@ async fn a_flush_returns_the_refusal_of_the_oldest_pending_append_or_the_last_of
     assert_replays(&run.history().await, &workflow, &live).await;
 }
 
-// The Store panics in the call with appends 1 to 3. No flush fails with the error of a call with
+// The Store panics in the call with appends 1 to 3. The flush doesn't fail, because the call has
 // several appends. Core sends append 1 alone, and then appends 2 and 3 in one call. The Store
 // returns no offset for that call, so the flush returns the offset of append 1.
 #[tokio::test]
@@ -1118,7 +1119,7 @@ async fn a_store_panic_loses_no_append_and_an_append_with_no_offset_keeps_the_la
     assert_eq!(results, [flushed(1, store.offset("s", 0))]);
 }
 
-// A new run resolves a `FlushStream` that has no marker in History from the append results that
+// If a `FlushStream` has no marker in History, a new run resolves it from the append results that
 // History has. The Workflow code of the first run had no flush, and the new run adds two:
 //
 // - Flush 1 returns no offset. History has one offset for the Stream, which is the offset of
@@ -1190,8 +1191,7 @@ async fn a_new_run_counts_the_records_that_history_has_results_for() {
     assert_eq!(requests[2].0.sequence, 3);
 }
 
-// The first append that the Store gets from a Producer can have a `sequence` above 1, and the Store
-// writes it.
+// The Store writes the first append of a Producer, even if its `sequence` is above 1.
 //
 // A Workflow reset starts a run with a new run id, so its Producers are new to the Store. The reset
 // point is after Workflow Task 1, whose marker has the result of append 1 and none for append 2.
@@ -1253,14 +1253,14 @@ async fn a_run_after_a_reset_starts_with_a_sequence_above_1() {
 // An activation has its Local Activity results first and its flush results after them. The results
 // of each kind keep the order that Core received them in, and a replay gives the same order.
 //
-// Several results arrive while the activation with flush 1 is outstanding. The results of flush 3,
-// Local Activity 2, flush 2 and Local Activity 1 arrive in this order. The completion of the
-// activation then cancels Local Activity 3 and issues flush 4, whose appends all have a result.
-// Core takes the results of the commands before the ones that arrived, so Local Activity 3 and
-// flush 4 are the first of their kind.
+// While the activation with flush 1 is outstanding, Core receives the results of flush 3, Local
+// Activity 2, flush 2 and Local Activity 1, in this order. The completion of the activation then
+// cancels Local Activity 3 and issues flush 4, whose appends all have a result. Core takes the
+// results of these commands before the results that it received, so Local Activity 3 and flush 4
+// are the first of their kind.
 //
-// The flushes resolve in the opposite order of their `seq`. The replay takes the order from the
-// markers.
+// The flushes resolve in the opposite order of their `seq`, so the replay has to take the order
+// from the markers.
 #[tokio::test]
 async fn flush_results_come_after_local_activity_results_in_the_order_of_their_markers() {
     let (store, run) = start("local_activity_and_flush_order", &["s", "t", "u"]).await;
@@ -1305,8 +1305,8 @@ async fn flush_results_come_after_local_activity_results_in_the_order_of_their_m
     assert_replays(&history, &workflow, &live).await;
 }
 
-// An eviction while a Local Activity runs reports a completion with only the marker of append 1.
-// The next run replays that marker, so it doesn't send append 1 again.
+// If a run leaves the cache while a Local Activity runs, Core reports a completion with only the
+// marker of append 1. The next run replays that marker, so it doesn't send append 1 again.
 #[tokio::test]
 async fn an_eviction_reports_the_marker_of_written_appends() {
     let (store, run) = start("eviction_reports_marker", &["s"]).await;
@@ -1344,7 +1344,7 @@ async fn an_eviction_reports_the_marker_of_written_appends() {
 //
 // - Workflow Task 1 completes at its heartbeat, because the Store holds append 1.
 // - Workflow Task 2 has an Update that Workflow code rejects.
-// - Flush 2 belongs to the handler of a later Update, which Workflow code accepts.
+// - Flush 2 belongs to the handler of a second Update, which Workflow code accepts.
 #[tokio::test]
 async fn flushes_around_updates_replay_as_the_first_run() {
     let settings = StreamSettings::default();
@@ -1384,12 +1384,12 @@ async fn flushes_around_updates_replay_as_the_first_run() {
     assert_replays(&run.history().await, &workflow, &live).await;
 }
 
-// A Stream command that isn't valid fails its Workflow Task, and the Store gets no call. The cases
-// are a repeated `seq`, an invalid Stream id, a Store with no runtime, an append with no Record and
-// an append over the limits of its Store.
+// If a Stream command isn't valid, Core fails its Workflow Task and doesn't call the Store. The
+// cases are a repeated `seq`, an invalid Stream id, a Store with no runtime, an append with no
+// Record and an append over the limits of its Store.
 //
-// The `seq` of an append is part of its request id. A Store would treat an append with a repeated
-// `seq` as a retry of the earlier one, and wouldn't write it.
+// The `seq` of an append is part of its request id. If two appends had the same `seq`, a Store
+// would treat the second one as a retry of the first one, and wouldn't write it.
 #[rstest::rstest]
 #[case::append_seq_twice(
     vec![append(1, "s"), append(1, "s")],
@@ -1428,13 +1428,13 @@ async fn a_stream_command_that_is_not_valid_fails_its_workflow_task(
     assert_eq!(store.requests(), []);
 }
 
-// Core fails a Workflow Task with `StreamFailure` also when it refuses an append outside a
+// Core fails a Workflow Task with `StreamFailure` also when it rejects an append outside a
 // completion. Workflow code changed after the first run, and its replay issues append 1 with no
 // Record:
 //
 // - The replay ends in a Workflow Task that has only an Update, so Core holds the append.
 // - Workflow code rejects the Update, and Core forces a new Workflow Task to send the append.
-// - Core checks the append when that Workflow Task arrives, and fails it.
+// - Core checks the append when that Workflow Task arrives, and fails the Workflow Task.
 #[tokio::test]
 async fn an_append_that_core_refuses_outside_a_completion_fails_with_the_stream_cause() {
     let (store, run) = start("append_refused_outside_completion", &["s"]).await;
@@ -1482,7 +1482,8 @@ async fn a_store_outage_completes_the_task_at_its_heartbeat_with_no_local_activi
     ]);
     run.step(&workflow).await;
     let failed = run.poll().await;
-    // Append 1 is past the deadline, so flush 2 fails too unless Core has its result first.
+    // Append 1 is past the deadline, so flush 2 fails too unless Core gets the result of append 1
+    // first.
     store.release_stream("s");
     store.wait_for_answers(1).await;
     run.respond(workflow(&failed)).await;
@@ -1546,8 +1547,8 @@ async fn a_new_run_sends_the_append_that_was_pending_after_an_outage() {
     assert!(tasks[0].iter().any(|marker| marker.seq == 1), "{tasks:?}");
 }
 
-// A Store panic that ends the run's tokio task leaves flush 1 with no result. Workflow Task 1 then
-// fails at its heartbeat. The retry starts a new tokio task, which writes append 1.
+// If a Store panic ends the run's tokio task, flush 1 gets no result, and Core fails Workflow Task
+// 1 at its heartbeat. The retry starts a new tokio task, which writes append 1.
 #[tokio::test]
 async fn a_task_that_ends_fails_the_workflow_task_at_its_heartbeat() {
     let settings = StreamSettings::default();
@@ -1682,8 +1683,8 @@ async fn a_rejected_early_command_fails_the_workflow_task_at_completion() {
     assert!(message.contains("isn't a Stream command"), "{message}");
 }
 
-// When lang fails an activation as nondeterministic, Core drops a command that lang sent before
-// the completion and that Core rejected. The Workflow fails as it would without the command.
+// If lang sends a command that Core rejects, and then fails the activation as nondeterministic,
+// Core drops the command. The Workflow fails as it would without the command.
 #[tokio::test]
 async fn a_failed_activation_drops_the_commands_handed_over_early() {
     let runtimes = runtimes([(STORE, MemoryStore::with_streams(&[]).await)]);
@@ -1704,8 +1705,8 @@ async fn a_failed_activation_drops_the_commands_handed_over_early() {
     assert_eq!(count_of(&history, EventType::WorkflowTaskFailed), 0);
 }
 
-// An append over `max_pending_append_bytes` fails its Workflow Task at the heartbeat, and the
-// retry writes each Record once.
+// If Core still holds an append over `max_pending_append_bytes` at the heartbeat, it fails the
+// Workflow Task. The retry writes each Record once.
 //
 // - The Store holds append 1. The limit is per Store, so append 2 to Store `other` doesn't wait.
 // - Core holds append 3, which goes to the same Store as append 1. It also holds append 4 to
@@ -1749,7 +1750,7 @@ async fn appends_over_the_limit_fail_the_workflow_task_and_the_retry_writes_them
     run.step(&workflow).await;
     run.evicted().await;
     assert_eq!([store.requests().len(), other.requests().len()], [1, 1]);
-    // The retry replays Workflow Tasks 1 and 2, and holds append 3 behind append 1.
+    // The retry replays Workflow Tasks 1 and 2, and holds append 3 while append 1 is pending.
     run.until("signal b", &workflow).await;
     store.wait_until(|store| store.requests().len() == 2).await;
     store.release_stream("s");
@@ -1800,8 +1801,8 @@ async fn a_flush_fails_with_the_refusal_at_the_pending_append_limit() {
     assert_eq!(count_of(&history, EventType::WorkflowExecutionCompleted), 1);
 }
 
-// An append that lang sends before it rejects an Update fails the Workflow Task, and nothing
-// reaches the Store. The Workflow Task has only the Update, and a rejected Update can't issue
+// If lang sends an append and then rejects an Update, Core fails the Workflow Task and doesn't
+// call the Store. The Workflow Task has only the Update, and a rejected Update can't issue
 // commands.
 #[tokio::test]
 async fn an_append_with_a_rejected_update_fails_the_workflow_task() {
@@ -1825,8 +1826,7 @@ async fn an_append_with_a_rejected_update_fails_the_workflow_task() {
 // A new run sends an append that has no result in History, even if its first Workflow Task has
 // only a rejected Update.
 //
-// History has no result for append 1, so the new run has to send it. The Workflow Task of a
-// rejected Update can't call the Store. Core forces a new Workflow Task and sends append 1 there.
+// That Workflow Task can't call the Store, so Core forces a new one and sends append 1 there.
 #[tokio::test]
 async fn an_append_held_for_a_rejected_update_goes_out_in_a_new_workflow_task() {
     let (store, run) = start("append_held_for_rejected_update", &["s"]).await;
@@ -1901,7 +1901,7 @@ async fn the_workflow_ends_immediately_without_its_pending_appends() {
     let (store, run) = start_with(name, &ids, settings, TASK_TIMEOUT).await;
     store.hold_stream("before");
     store.hold_stream("after");
-    // Core moves the last command to the end, so `more` can come after it.
+    // Core moves `complete()` to the end, so append 4 and `more` can come after it.
     let ends = |third, fourth, more: &[Command]| {
         let last = [append(3, third), flush(2, "before"), complete()];
         script([
@@ -2214,9 +2214,8 @@ async fn a_new_run_drops_the_late_result_of_a_stopped_call() {
 // If another Worker completes a Workflow Task while a cached run has a pending append, the cached
 // run fails its next Workflow Task. The retry replays from History.
 //
-// Another Worker completes Workflow Task 2 while the cached run waits for append 1. From then on,
-// the cached run could deliver results in other activations than History has. It fails Workflow
-// Task 3.
+// Another Worker completes Workflow Task 2 while the cached run waits for append 1. The cached run
+// could then deliver results in other activations than History has, so it fails Workflow Task 3.
 //
 // A query arrives before Workflow Task 3. A query can't fail a Workflow Task, so the cached run
 // answers it.
@@ -2269,7 +2268,8 @@ async fn a_cached_run_that_missed_a_task_replays_from_history() {
     let expected = [["init"], ["signal other"], ["signal go"], ["flush 1"]];
     assert_eq!(summaries(&retry), expected);
     assert_eq!(store.bodies("s"), [1]);
-    // A nondeterminism error could fail the Workflow, and its code didn't change.
+    // The cause isn't nondeterminism, because that could fail the Workflow, and its code didn't
+    // change.
     let (cause, message) = task_failure(&run.history().await);
     assert_eq!(
         cause,

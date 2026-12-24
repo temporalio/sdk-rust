@@ -65,7 +65,7 @@ pub fn flush_cmd(store: &str, seq: u32, id: &str) -> Variant {
 struct Latest {
     key: [u8; ATTEMPT_KEY_LEN],
     /// The first and the last position that the attempt wrote. A Producer that isn't a Workflow has
-    /// no positions, and the Store doesn't read its values.
+    /// no positions, and the Store doesn't read these fields for it.
     first: i64,
     last: i64,
     /// The offset of the Record at the last position, empty when the Store omitted it.
@@ -98,17 +98,17 @@ struct State {
     held_streams: HashSet<String>,
     /// The tickets of the held calls that can still return.
     released: HashSet<u64>,
-    /// Refuses the next append.
+    /// Refuses the next call.
     refusal: Option<AnyError>,
-    /// Refuses each append to a Stream.
+    /// Refuses each call on a Stream.
     refused_streams: HashMap<String, AnyError>,
-    /// The most Records that the Store takes in one append.
+    /// The most Records that the Store takes in one call.
     max_records: Option<usize>,
-    /// Whether the next append loses its response.
+    /// Whether the next call that the Store doesn't refuse loses its response.
     loses_response: bool,
     /// The first write whose response omits the offset, counting from 1.
     omit_offset_from: Option<usize>,
-    /// Writes performed, to drive `omit_offset_from`.
+    /// The number of calls that wrote a Record, for `omit_offset_from`.
     writes: usize,
     /// Calls that returned.
     answered: usize,
@@ -122,7 +122,7 @@ struct State {
     blocks: Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>,
 }
 
-/// In-memory Store that recognizes repeated calls and fences older attempts.
+/// In-memory Store that recognizes repeated Records and fences older attempts.
 ///
 /// - On each Stream, it keeps the first and the last position that the latest attempt of each
 ///   Producer wrote. It writes only the Records of a call after the last position, and it refuses a
@@ -178,12 +178,12 @@ impl MemoryStore {
         self.changed();
     }
 
-    /// Refuses the next append that the Store performs, with `error`.
+    /// Refuses the next call that the Store performs, with `error`.
     pub fn refuse_next(&self, error: AnyError) {
         self.state.lock().refusal = Some(error);
     }
 
-    /// Refuses each append to Stream `id` with `error`, until [`Self::accept_stream`].
+    /// Refuses each call on Stream `id` with `error`, until [`Self::accept_stream`].
     pub fn refuse_stream(&self, id: &str, error: AnyError) {
         let mut state = self.state.lock();
         state.refused_streams.insert(id.to_string(), error);
@@ -194,19 +194,19 @@ impl MemoryStore {
         self.state.lock().refused_streams.remove(id);
     }
 
-    /// Refuses each append with more than `count` Records as `TOO_LARGE`.
+    /// Refuses each call with more than `count` Records as `TOO_LARGE`.
     pub fn refuse_over(&self, count: usize) {
         self.state.lock().max_records = Some(count);
     }
 
-    /// Writes the next append that the Store performs, and then fails its call with
-    /// `StoreUnavailable`, as if the response was lost.
+    /// Performs the next call that it doesn't refuse, and then fails it with `StoreUnavailable`, as
+    /// if the response was lost.
     pub fn lose_next_response(&self) {
         self.state.lock().loses_response = true;
     }
 
-    /// Returns no offset for the `call`-th write and later, counting writes from 1. The Store
-    /// contract allows an append response with no offset.
+    /// Omits the offset from the response of write number `call` and of each write after it. The
+    /// first write is number 1. The Store contract allows a response with no offset.
     pub fn omit_offset_from(&self, call: usize) {
         self.state.lock().omit_offset_from = Some(call);
     }
@@ -233,12 +233,13 @@ impl MemoryStore {
         (in_store, unblock)
     }
 
-    /// The request of each call with its request id, oldest first, also of the calls that wait.
+    /// Returns the request and the request id of each call, oldest first. It includes the calls
+    /// that still wait.
     pub fn requests(&self) -> Vec<(AppendRecordsRequest, String)> {
         self.state.lock().requests.clone()
     }
 
-    /// Returns the seq of the append of each Record in each call on Stream `id`, in the order of
+    /// Returns the `seq` in the body of each Record of each call on Stream `id`, in the order of
     /// the calls. See [`append_cmd`].
     pub fn called(&self, id: &str) -> Vec<Vec<u32>> {
         let requests = self.requests().into_iter();
@@ -299,7 +300,7 @@ impl MemoryStore {
             .unwrap_or_default()
     }
 
-    /// Returns the seq of the append of each Record of Stream `id`. See [`append_cmd`].
+    /// Returns the `seq` in the body of each Record of Stream `id`. See [`append_cmd`].
     pub fn bodies(&self, id: &str) -> Vec<u32> {
         let records = self.records(id);
         records.iter().map(|record| seq_of(&record.body)).collect()

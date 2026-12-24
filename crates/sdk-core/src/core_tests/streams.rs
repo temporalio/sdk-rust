@@ -68,8 +68,8 @@ fn runtimes(store: Arc<dyn StreamStore>) -> StreamRuntimes {
     StreamRuntimes::new([(STORE.to_string(), Arc::new(runtime))]).unwrap()
 }
 
-/// Prints the seed of a generated test if it panics while this guard is alive. Panics on Core's own
-/// threads reach the test without the seed in their message.
+/// Prints the seed of a generated test if it panics while this guard is alive. A panic on one of
+/// Core's threads doesn't have the seed in its message.
 struct SeedOnPanic(u64);
 
 impl Drop for SeedOnPanic {
@@ -329,8 +329,8 @@ async fn a_failed_task_stops_its_store_calls_before_core_reports_it() {
     run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
-/// Generates Workflow code as the commands for each activation that has a job other than a query
-/// or an Update, in order. The last step completes the Workflow.
+/// Generates Workflow code. Each step has the commands for one activation that has a job other than
+/// a query or an Update. The last step completes the Workflow.
 fn script(rng: &mut StdRng) -> Vec<Vec<Command>> {
     let (mut appends, mut flushes, mut locals, mut timers, mut activities) = (0, 0, 0, 0, 0);
     let steps = rng.random_range(3..=10);
@@ -363,8 +363,9 @@ fn script(rng: &mut StdRng) -> Vec<Vec<Command>> {
                 }
             }
             if step == steps {
-                // Next to the last command, a Local Activity could record its marker after it,
-                // and a cancelled Activity would produce one more activation.
+                // The last step has no Local Activity, because its marker could come after the
+                // command that completes the Workflow. It has no cancelled Activity, because that
+                // would produce one more activation.
                 commands.retain(|command| {
                     !matches!(
                         command,
@@ -405,8 +406,8 @@ struct Earlier {
 ///
 /// The last step waits until every Local Activity has its result. See [`script`] for why.
 ///
-/// On a new Worker of the run, an activation that repeats one from the `earlier` Worker
-/// takes the same steps it took.
+/// After a new Worker takes over the run, an activation that repeats one of `earlier` takes the
+/// same steps as on the first Worker.
 fn scripted(
     script: &[Vec<Command>],
     progress: &mut Progress,
