@@ -16,21 +16,29 @@
 //!   runtime.
 //! - No `FlushStream` waits for the append before it. A `FlushStream` then gets the offset of its
 //!   last append.
+//! - The Store hasn't refused the oldest append, or a call with several appends (see "Refused
+//!   calls" below).
 //!
 //! The run sends the commands of one hand-over in one message, so its appends can go in one call.
 //!
 //! # Refused calls
 //!
-//! The appends of a call that the Store refuses stay at the front of the queue. The task makes the
-//! call again after a backoff, which starts at 1 second and doubles up to 1 minute. The next call
-//! starts at the same Record. It can have more Records, from appends that came after the refused
-//! call.
+//! If the Store refuses a call with the Records of one append, that append and the later ones stay
+//! in the queue. The task makes the call again after a backoff, which starts at 1 second and
+//! doubles up to 1 minute. Until the Store writes the refused append, each call has that append
+//! alone.
 //!
-//! The task fails each `FlushStream` that waits for the refused appends. A new `FlushStream` that
-//! waits for them ends the backoff.
+//! The task fails each `FlushStream` that waits for the refused append. A new `FlushStream` that
+//! waits for it ends the backoff.
 //!
 //! A `FlushStream` can also start to wait during the call. The Store may have refused the call
 //! before that, so the task keeps this refusal from the run and makes the call again immediately.
+//!
+//! If the Store refuses a call with several appends, the task doesn't know which one is the cause.
+//! It reports nothing, and immediately makes a call with the oldest append alone. If the Store
+//! writes that append, the size of the call was the likely cause. For example, the Store has lower
+//! limits than its `StoreLimits`. The task then makes one call for each append to the Stream, for
+//! as long as it runs.
 //!
 //! # Outages
 //!
@@ -51,7 +59,7 @@ use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnord
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     future::pending,
-    iter,
+    mem,
     panic::AssertUnwindSafe,
     sync::{
         Arc,
@@ -190,24 +198,30 @@ type Response = Result<AppendRecordsResponse, AppendError>;
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
-/// The Records of one or more appends of a Workflow Task attempt, which go to the Store in one
-/// call.
-struct Batch {
-    /// The `seq` of the first append.
-    first: u32,
-    /// The `seq` of the last append.
-    last: u32,
-    /// The call shares the request while it runs.
-    request: Arc<AppendRecordsRequest>,
+/// Whether a call can have several appends.
+enum Merging {
+    On,
+    /// Each call has one append, until the Store writes the oldest one that it refused. `refusal`
+    /// is the error of a call with several appends, if the Store hasn't refused the oldest append
+    /// alone since then.
+    Paused {
+        refusal: Option<AppendError>,
+    },
+    /// Each call has one append. The Store refused a call with several appends, and then wrote the
+    /// first one alone.
+    Off,
 }
 
 /// The run's appends to one Stream.
 struct Line {
     runtime: Arc<StreamRuntime>,
     outage_deadline: Duration,
-    /// The appends that the Store hasn't written, in append order. The first batch is the head,
-    /// and only the head has a call.
-    queue: VecDeque<Batch>,
+    /// The `seq` and the request of each append that the Store hasn't written, in order. The first
+    /// one is the head.
+    queue: VecDeque<(u32, AppendRecordsRequest)>,
+    merging: Merging,
+    /// The number of appends in the last call, from the head.
+    called: usize,
     /// When the task made the call that waits for a response.
     called_at: Option<Instant>,
     /// A `FlushStream` started to wait for the head during its call.
@@ -226,10 +240,10 @@ struct Line {
 }
 
 impl Line {
-    /// Returns true if a `FlushStream` waits for an append of the head.
+    /// Returns true if a `FlushStream` waits for the head.
     fn flush_waits(&self) -> bool {
         let head = self.queue.front();
-        head.is_some_and(|head| self.flush_points.last() >= Some(&head.first))
+        head.is_some_and(|(head, _)| self.flush_points.last() >= Some(head))
     }
 
     /// Returns when the task reports an outage, if a `FlushStream` waits for the head and its call
@@ -240,28 +254,24 @@ impl Line {
         called_at.checked_add(self.outage_deadline)
     }
 
-    /// Moves the Records of each append that fits in the next call into the head. See "Calls" in
-    /// the module docs.
-    fn merge(&mut self) {
-        let Some(mut head) = self.queue.pop_front() else {
-            return;
+    /// Returns the number of appends in the next call. See "Calls" in the module docs.
+    fn count_for_call(&self) -> usize {
+        let Some((first, head)) = self.queue.front() else {
+            return 0;
         };
-        let mut last = head.last;
-        let same_attempt = self.queue.iter().take_while(|next| {
-            let joins = next.request.producer == head.request.producer
-                && !self.flush_points.contains(&last);
-            last = next.last;
+        if !matches!(self.merging, Merging::On) {
+            return 1;
+        }
+        let mut last = first;
+        let mergeable = self.queue.iter().take_while(|(seq, next)| {
+            let joins = seq == first
+                || (next.producer == head.producer && !self.flush_points.contains(last));
+            last = seq;
             joins
         });
-        let requests = iter::once(&head).chain(same_attempt).map(|b| &*b.request);
-        let merged = self.runtime.limits().count_that_fit(requests) - 1;
-        for mut next in self.queue.drain(..merged) {
-            // No call runs, so neither request has a second owner to copy it for.
-            let records = &mut Arc::make_mut(&mut next.request).records;
-            Arc::make_mut(&mut head.request).records.append(records);
-            head.last = next.last;
-        }
-        self.queue.push_front(head);
+        let requests = mergeable.map(|(_, request)| request);
+        // The run checked that the head alone is within the limits.
+        self.runtime.limits().count_that_fit(requests)
     }
 }
 
@@ -313,11 +323,7 @@ impl Task {
                     stream,
                     seq,
                     request,
-                } => self.line(&stream).queue.push_back(Batch {
-                    first: seq,
-                    last: seq,
-                    request: Arc::new(request),
-                }),
+                } => self.line(&stream).queue.push_back((seq, request)),
                 StreamCall::FlushWaits {
                     stream,
                     flush,
@@ -326,7 +332,7 @@ impl Task {
                     let line = self.line(&stream);
                     line.last_flush = flush;
                     line.flush_points.insert(through);
-                    if line.queue.front().is_some_and(|head| head.first <= through) {
+                    if line.queue.front().is_some_and(|(head, _)| *head <= through) {
                         line.flush_during_call = true;
                         line.retry_at = None;
                     }
@@ -341,21 +347,27 @@ impl Task {
             if line.called_at.is_some() || line.retry_at.is_some() {
                 continue;
             }
-            line.merge();
-            let Some(head) = line.queue.front() else {
+            line.called = line.count_for_call();
+            let mut appends = line.queue.range(..line.called);
+            let Some((first, request)) = appends.next() else {
                 continue;
             };
+            let (mut last, mut request) = (first, request.clone());
+            for (seq, next) in appends {
+                last = seq;
+                request.records.extend_from_slice(&next.records);
+            }
             line.called_at = Some(Instant::now());
             line.flush_during_call = false;
-            let (runtime, request) = (line.runtime.clone(), head.request.clone());
+            let runtime = line.runtime.clone();
             let producer = request.producer.as_ref();
             let attempt = attempt_key(producer.and_then(|producer| producer.kind.as_ref()));
             let attempt: String = attempt.iter().map(|byte| format!("{byte:02x}")).collect();
             // A Store repeats its first response for a request id that it remembers, so a call with
             // more Records needs another id.
-            let mut request_id = format!("{}/{attempt}/{}", self.run_id, head.first);
-            if head.last != head.first {
-                request_id += &format!("-{}", head.last);
+            let mut request_id = format!("{}/{attempt}/{first}", self.run_id);
+            if last != first {
+                request_id += &format!("-{last}");
             }
             let (run_id, stream) = (self.run_id.clone(), stream.clone());
             self.calls.push(Box::pin(async move {
@@ -388,6 +400,8 @@ impl Task {
                     .expect("The run hands over no append to a Store with no runtime"),
                 outage_deadline: runtimes.settings(store).outage_deadline,
                 queue: VecDeque::new(),
+                merging: Merging::On,
+                called: 0,
                 called_at: None,
                 flush_during_call: false,
                 retry_at: None,
@@ -407,18 +421,47 @@ impl Task {
         line.called_at = None;
         let error = match response {
             Ok(AppendRecordsResponse { last_offset }) => {
-                let Some(Batch { last: seq, .. }) = line.queue.pop_front() else {
+                let Some((seq, _)) = line.queue.drain(..line.called).next_back() else {
                     return;
                 };
                 line.flush_points.retain(|through| *through > seq);
                 line.backoff = FIRST_BACKOFF;
                 line.warned = false;
+                line.merging = match mem::replace(&mut line.merging, Merging::Off) {
+                    Merging::Paused {
+                        refusal: Some(error),
+                    } => {
+                        let ((store, id), failure) = (stream, recorded(&error));
+                        warn!(
+                            run_id = %self.run_id,
+                            store = %store,
+                            stream_id = %id,
+                            reason = %failure.reason,
+                            failure = %failure.message,
+                            "The Store refused a call with several Stream appends, and then wrote \
+                             the first append alone. Core now makes one call for each append of \
+                             the run to the Stream."
+                        );
+                        Merging::Off
+                    }
+                    Merging::Off => Merging::Off,
+                    _ => Merging::On,
+                };
                 let outcome = Outcome::Written { seq, last_offset };
                 send(&self.local_tx, &self.run_id, self.id, stream, outcome);
                 return;
             }
             Err(error) => error,
         };
+        if line.called > 1 {
+            line.merging = Merging::Paused {
+                refusal: Some(error),
+            };
+            return;
+        }
+        if !matches!(line.merging, Merging::Off) {
+            line.merging = Merging::Paused { refusal: None };
+        }
         if line.flush_during_call {
             return;
         }
@@ -429,7 +472,7 @@ impl Task {
                 run_id = %self.run_id,
                 store = %store,
                 stream_id = %id,
-                seq = line.queue.front().map(|head| head.first),
+                seq = line.queue.front().map(|(head, _)| *head),
                 reason = %failure.reason,
                 failure = %failure.message,
                 "The Store refused a Stream append. Core keeps the append and sends it again, and \
@@ -526,6 +569,12 @@ mod tests {
         refusals: u32,
         /// The head waits for the end of its backoff or a `FlushWaits`.
         backs_off: bool,
+        /// The Store refused the head, so its next call has no other append.
+        alone: bool,
+        /// The Store refused a call with several appends, and then didn't refuse the head alone.
+        refused_merged: bool,
+        /// The Store wrote the head alone after it refused a call with several appends.
+        merges_nothing: bool,
     }
 
     struct SeenCall {
@@ -553,9 +602,12 @@ mod tests {
     //   backoff doubles from 1 second up to 1 minute.
     // - A call has the oldest pending append and each append after it that fits. A request id
     //   identifies one request.
+    // - If the Store refuses a call with several appends, the task reports nothing and immediately
+    //   makes a call with the first one alone. If the Store writes it, each later call to the
+    //   Stream has one append.
     // - The Records arrive in order, and the Stream has all of them at the end.
-    // - The run receives an error only from a call that the task made after the last `FlushWaits`.
-    //   An outage drops no call. The outage deadline starts at the call.
+    // - The run receives an error only from a call with one append that the task made after the
+    //   last `FlushWaits`. An outage drops no call. The outage deadline starts at the call.
     //
     // The test runs outside tokio because it doesn't yield, and tokio's task budget would then
     // delay the Store responses.
@@ -706,9 +758,15 @@ mod tests {
                                 seen.queue.retain(|(seq, _)| *seq > last);
                                 seen.waits.retain(|through| *through > last);
                                 seen.refusals = 0;
+                                seen.merges_nothing |= seen.refused_merged;
+                                (seen.alone, seen.refused_merged) = (false, false);
                                 outcomes.push(Ok(last));
                             }
+                            Some(_) if last != seen.queue[0].0 => {
+                                (seen.alone, seen.refused_merged) = (true, true);
+                            }
                             Some(reason) if !stale => {
+                                (seen.alone, seen.refused_merged) = (true, false);
                                 seen.backs_off = true;
                                 let backoff = Duration::from_secs(60.min(1 << seen.refusals));
                                 seen.refusals = 6.min(seen.refusals + 1);
@@ -720,7 +778,7 @@ mod tests {
                                     outcomes.push(Err((seen.flush, reason.into())));
                                 }
                             }
-                            Some(_) => {}
+                            Some(_) => (seen.alone, seen.refused_merged) = (true, false),
                         }
                     }
                     _ => continue,
@@ -755,7 +813,9 @@ mod tests {
                     for (seq, next) in seen.queue.iter().skip(1) {
                         let mut longer = expected.clone();
                         longer.records.extend(next.records.clone());
-                        if next.producer != expected.producer
+                        if seen.alone
+                            || seen.merges_nothing
+                            || next.producer != expected.producer
                             || seen.waits.contains(&last)
                             || limits.validate_append(&longer).is_err()
                         {

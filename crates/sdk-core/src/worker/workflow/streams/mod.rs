@@ -56,16 +56,19 @@
 //! 1. Core makes one call at a time for the appends of a run to a Stream. A call has the Records of
 //!    one or more appends of one Workflow Task attempt. Core makes the next call after the Store
 //!    wrote those Records. Records that the Store recognizes as a repeat count as written.
-//! 2. If the Store refuses a call, its appends stay pending, and the later appends to the Stream
-//!    wait. Core makes the call again after a backoff, and immediately when a new `FlushStream` of
-//!    the Stream starts to wait. The new call starts at the same Record, and it can have more
-//!    Records. The backoff is 1 second at first, and doubles up to 1 minute.
-//! 3. A `FlushStream` that waits for an append of a refused call fails immediately with the
-//!    refusal. Its appends stay pending.
-//! 4. An append that isn't valid fails its Workflow Task, and Core makes no call for it.
+//! 2. If the Store refuses a call with one append, the append stays pending, and the later appends
+//!    to the Stream wait. Core makes the same call again after a backoff, and immediately when a
+//!    new `FlushStream` of the Stream starts to wait. The backoff is 1 second at first, and doubles
+//!    up to 1 minute.
+//! 3. If the Store refuses a call with several appends, Core immediately makes a call with the
+//!    oldest one alone. No `FlushStream` fails with this refusal. If the Store writes the oldest
+//!    append alone, Core makes one call for each append of the run to the Stream from then on.
+//! 4. A `FlushStream` that waits for a refused append fails immediately with the refusal. The
+//!    append stays pending.
+//! 5. An append that isn't valid fails its Workflow Task, and Core makes no call for it.
 //!
 //! If the cause of a refusal stays, the Store writes no later append of the run to the Stream. Core
-//! logs one warning for the refused call.
+//! logs one warning for the refused append.
 //!
 //! A failed Workflow Task drops the run's pending appends, also a refused one. The retry makes the
 //! appends of the Workflow Task again, as a later attempt.

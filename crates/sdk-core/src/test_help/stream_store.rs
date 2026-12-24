@@ -102,6 +102,8 @@ struct State {
     refusal: Option<AnyError>,
     /// Refuses each append to a Stream.
     refused_streams: HashMap<String, AnyError>,
+    /// The most Records that the Store takes in one append.
+    max_records: Option<usize>,
     /// Whether the next append loses its response.
     loses_response: bool,
     /// The first write whose response omits the offset, counting from 1.
@@ -190,6 +192,11 @@ impl MemoryStore {
     /// Ends [`Self::refuse_stream`] for Stream `id`.
     pub fn accept_stream(&self, id: &str) {
         self.state.lock().refused_streams.remove(id);
+    }
+
+    /// Refuses each append with more than `count` Records as `TOO_LARGE`.
+    pub fn refuse_over(&self, count: usize) {
+        self.state.lock().max_records = Some(count);
     }
 
     /// Writes the next append that the Store performs, and then fails its call with
@@ -339,6 +346,7 @@ impl Drop for Leave<'_> {
 
 const NOT_CREATED: &str = "Nobody created the Stream";
 const FENCED: &str = "A later attempt of the Producer wrote";
+const TOO_LARGE: &str = "The append has too many Records";
 const OUT_OF_SEQUENCE: &str = "The append leaves a gap or starts too early";
 
 impl State {
@@ -346,6 +354,12 @@ impl State {
         &mut self,
         request: &AppendRecordsRequest,
     ) -> Result<AppendRecordsResponse, AppendError> {
+        if self
+            .max_records
+            .is_some_and(|max| request.records.len() > max)
+        {
+            return Err(AppendError::operation(AppendReason::TooLarge, TOO_LARGE));
+        }
         let stream = self.streams.get_mut(&request.stream_id);
         let stream =
             stream.ok_or_else(|| AppendError::operation(AppendReason::NotFound, NOT_CREATED))?;
