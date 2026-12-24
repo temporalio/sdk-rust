@@ -68,10 +68,11 @@ impl StreamRuntime {
         Ok(created)
     }
 
-    /// Appends one batch of at least one Record from one Producer. Every try of one append passes
-    /// the same `request_id`, and an append of a Workflow Producer also has the same `sequence`, so
-    /// the Store writes the batch once. If this fails with [`AnyReason::StoreCorrupt`], the batch
-    /// may still be in the Stream, because the runtime can only check the response after the write.
+    /// Appends one batch of at least one Record from one Producer. Every try of one batch passes
+    /// the same `request_id`, and each Record of a Workflow Producer has a position from the
+    /// `sequence`, so the Store writes each Record once. If this fails with
+    /// [`AnyReason::StoreCorrupt`], the batch may still be in the Stream, because the runtime can
+    /// only check the response after the write.
     ///
     /// A Store retries an append through an outage. If the Store returns `StoreUnavailable` for an
     /// append instead, the runtime returns `StoreCorrupt`.

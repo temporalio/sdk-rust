@@ -1,10 +1,11 @@
 //! Handles the `AppendToStream` and `FlushStream` commands of Workflow code.
 //!
 //! - An `AppendToStream` makes Core queue the append. Core calls the Store for it after the Store
-//!   wrote each earlier append of the run to the Stream (see "Order and refusals" below). Workflow
-//!   code doesn't wait for the result. Core gives each append its `sequence`, which is its position
-//!   among the appends of its Workflow Task to the Stream. The append has no separate History
-//!   event, but a `core_stream_flush` marker counts it (see "Markers" below).
+//!   wrote each earlier append of the run to the Stream, or together with those appends (see "Order
+//!   and refusals" below). Workflow code doesn't wait for the result. The `sequence` of an append
+//!   is the position of its first Record among the Records that its Workflow Task attempt appends
+//!   to the Stream. The append has no separate History event, but a `core_stream_flush` marker
+//!   counts it (see "Markers" below).
 //! - A `FlushStream` adds no append. It waits until the Store wrote every earlier append to its
 //!   Stream, or until the oldest pending one fails it. Its state machine, `StreamFlushMachine`,
 //!   works like the one of a Local Activity.
@@ -45,28 +46,26 @@
 //! appends. Their Records may be missing from the Stream. Workflow code that needs them waits for
 //! a `FlushStream` first.
 //!
-//! When the run leaves the cache, it drops its pending appends, newest first.
+//! When the run leaves the cache, it drops its pending appends.
 //!
 //! # Order and refusals
 //!
 //! The appends of a run to a Stream are one sequence, also across Workflow Tasks. The Store writes
 //! an append only after each earlier one:
 //!
-//! 1. Core calls the Store for an append after the Store wrote each earlier append of the run to
-//!    the Stream. An append that the Store recognizes as a repeat counts as written. After the
-//!    Store wrote one append of a Workflow Task attempt, Core makes the calls for the rest of that
-//!    attempt without waiting.
-//! 2. Core keeps an append that the Store refuses, and the later appends to the Stream wait. Core
-//!    sends it again alone, with the same request id. It does that after a backoff, and immediately
-//!    when a new `FlushStream` of the Stream starts to wait. The backoff is 1 second at first, and
-//!    doubles up to 1 minute.
-//! 3. A `FlushStream` that waits for a refused append fails immediately with the refusal. Its
-//!    appends stay pending.
-//! 4. If the Store refuses an append while an earlier append of its attempt is pending, Core sends
-//!    it again after that one. No `FlushStream` reports this refusal.
+//! 1. Core makes one call at a time for the appends of a run to a Stream. A call has the Records of
+//!    one or more appends of one Workflow Task attempt. Core makes the next call after the Store
+//!    wrote those Records. Records that the Store recognizes as a repeat count as written.
+//! 2. If the Store refuses a call, its appends stay pending, and the later appends to the Stream
+//!    wait. Core makes the call again after a backoff, and immediately when a new `FlushStream` of
+//!    the Stream starts to wait. The new call starts at the same Record, and it can have more
+//!    Records. The backoff is 1 second at first, and doubles up to 1 minute.
+//! 3. A `FlushStream` that waits for an append of a refused call fails immediately with the
+//!    refusal. Its appends stay pending.
+//! 4. An append that isn't valid fails its Workflow Task, and Core makes no call for it.
 //!
 //! If the cause of a refusal stays, the Store writes no later append of the run to the Stream. Core
-//! logs one warning for the refused append.
+//! logs one warning for the refused call.
 //!
 //! A failed Workflow Task drops the run's pending appends, also a refused one. The retry makes the
 //! appends of the Workflow Task again, as a later attempt.
@@ -149,7 +148,8 @@
 //!
 //! An append that the run sends after replay keeps the Producer attempt of the Workflow Task that
 //! issued it. Its `sequence` is also the same as in the first run, because the run counts the
-//! appends that it doesn't send. The Store then recognizes an append that it already wrote.
+//! Records that it doesn't send. The run can group the appends in other calls than the first run
+//! did. The Store recognizes each Record that it already wrote by its position.
 
 pub(super) mod manager;
 pub(super) mod marker;
@@ -189,7 +189,6 @@ use temporalio_common::protos::{
 };
 use temporalio_streams::{
     StreamError,
-    attempt::attempt_key,
     ids::validate_stream_id,
     proto::{
         AppendRecord, AppendRecordsRequest, Producer, StreamErrorReason, WorkflowProducer,
@@ -208,7 +207,8 @@ struct Waiting {
     bodies: Vec<Payload>,
     /// The Workflow Task that issued the append. It identifies the append's Producer.
     task: WorkflowTask,
-    /// The position of the append among the appends of `task` to the Stream, from 1.
+    /// The position of the first Record of the append among the Records of `task` in the Stream,
+    /// from 1.
     sequence: i64,
 }
 
@@ -231,9 +231,8 @@ struct StreamProgress {
     last_offset: Option<(u32, Vec<u8>)>,
     /// The `seq` of each append that no marker counts yet, in order.
     uncounted: VecDeque<u32>,
-    /// The number of appends that the current Workflow Task issued to the Stream. The last one
-    /// has this number as its `sequence`.
-    task_appends: i64,
+    /// The number of Records that the current Workflow Task appended to the Stream.
+    task_records: i64,
 }
 
 impl StreamProgress {
@@ -389,7 +388,7 @@ impl WorkflowStreamState {
     pub(crate) fn history_task_started(&mut self, task: WorkflowTask) {
         self.history_task = Some(task);
         for progress in self.streams.values_mut() {
-            progress.task_appends = 0;
+            progress.task_records = 0;
         }
     }
 
@@ -423,8 +422,8 @@ impl WorkflowStreamState {
         let progress = self.streams.entry(key(&stream)).or_default();
         progress.issued = seq;
         progress.uncounted.push_back(seq);
-        progress.task_appends += 1;
-        let sequence = progress.task_appends;
+        let sequence = progress.task_records + 1;
+        progress.task_records += bodies.len() as i64;
         if held {
             // History has a result for this append.
             if seq <= progress.recorded {
@@ -488,11 +487,12 @@ impl WorkflowStreamState {
             }
         };
         let progress = self.streams.get_mut(&stream)?;
-        if progress.pending.front().map(|(oldest, _)| *oldest) != Some(seq) {
-            dbg_panic!("The task reported Stream append {seq}, which isn't the oldest pending one");
+        // One call can have several appends, and `seq` is the last one.
+        let Ok(last) = progress.pending.binary_search_by_key(&seq, |(seq, _)| *seq) else {
+            dbg_panic!("The task reported Stream append {seq}, which isn't pending");
             return None;
-        }
-        progress.pending.pop_front();
+        };
+        progress.pending.drain(..=last);
         progress.resolved = seq;
         // A Store may return no offset, and a flush returns the last one that it returned.
         if !last_offset.is_empty() {
@@ -891,11 +891,6 @@ impl WorkflowStreamState {
                 ..self.producer.clone()
             })),
         };
-        let attempt: String = attempt_key(producer.kind.as_ref())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        let request_id = format!("{}/{attempt}/{seq}", self.producer.run_id);
         let request = AppendRecordsRequest {
             stream_id: stream.id.clone(),
             producer: Some(producer),
@@ -920,7 +915,6 @@ impl WorkflowStreamState {
             stream,
             seq,
             request,
-            request_id,
         });
         Ok(())
     }
@@ -983,16 +977,15 @@ impl RunStreams {
         }
     }
 
-    /// Sends `calls` to the task of the run, in order, and starts the task at the first call.
+    /// Sends `calls` to the task of the run in one message, so that one Store call can have several
+    /// of the appends. Starts the task at the first call.
     pub(super) fn push(&mut self, calls: Vec<StreamCall>) {
         if calls.is_empty() {
             return;
         }
         let (manager, run_id) = (&self.manager, &self.run_id);
         let task = self.calls.get_or_insert_with(|| manager.start(run_id));
-        for call in calls {
-            task.send(call);
-        }
+        task.send(calls);
     }
 
     /// Stops the task, which drops the pending calls.

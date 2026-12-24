@@ -591,8 +591,8 @@ struct Reached {
 // - Each Stream has its Records in command order, each one time. A Stream can miss only the last
 //   appends.
 // - If a delivered `FlushStream` succeeded, its Stream has the Records of all appends before it.
-// - The appends of a Workflow Task to a Stream have the `sequence` 1, 2, 3 and so on. An append
-//   that Core sends again keeps its `sequence` and its Producer attempt.
+// - The Records of a Workflow Task in a Stream have the positions 1, 2, 3 and so on. A Record that
+//   Core sends again keeps its position and its Producer attempt.
 //
 // In half of the runs, the Store refuses some appends and loses the response of others. In the
 // other half, no `FlushStream` fails.
@@ -738,18 +738,19 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
                 delivered.insert(flush.seq, failed);
             }
         }
-        // Maps the seq of each append to the Producer attempt and the `sequence` of its request.
+        // Maps the seq of each append to the Producer attempt and the position of its Record.
         let mut sent = HashMap::new();
         for (request, _) in store.requests() {
-            let body = request.records[0].body.clone().unwrap();
-            let seq = u32::from_be_bytes(body.data.try_into().unwrap());
             let attempt = attempt_key(request.producer.unwrap().kind.as_ref());
-            let request = (attempt, request.sequence);
-            assert_eq!(
-                *sent.entry(seq).or_insert(request),
-                request,
-                "seed {seed}: {seq}"
-            );
+            for (position, record) in (request.sequence..).zip(request.records) {
+                let seq = u32::from_be_bytes(record.body.unwrap().data.try_into().unwrap());
+                let record = (attempt, position);
+                assert_eq!(
+                    *sent.entry(seq).or_insert(record),
+                    record,
+                    "seed {seed}: {seq}"
+                );
+            }
         }
         for id in ids {
             // Returns the seq of `command` if it's an append to the Stream.
@@ -778,13 +779,13 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
                 }
             }
             let mut last = None;
-            for (attempt, sequence) in appended.iter().filter_map(|seq| sent.get(seq)) {
-                let position = match last {
+            for (attempt, position) in appended.iter().filter_map(|seq| sent.get(seq)) {
+                let expected = match last {
                     Some((previous, position)) if previous == attempt => position + 1,
                     _ => 1,
                 };
-                assert_eq!(*sequence, position, "seed {seed}: {id}");
-                last = Some((attempt, position));
+                assert_eq!(*position, expected, "seed {seed}: {id}");
+                last = Some((attempt, expected));
             }
             assert!(
                 appended.starts_with(&written),
