@@ -23,12 +23,11 @@ use temporalio_client::{
 use temporalio_common::{
     data_converters::RawValue,
     protos::{
-        constants::{LOCAL_ACTIVITY_MARKER_NAME, STREAM_FLUSH_MARKER_NAME},
+        constants::STREAM_FLUSH_MARKER_NAME,
         coresdk::{
             ActivityTaskCompletion, FromJsonPayloadExt,
             activity_result::ActivityExecutionResult,
             activity_task::activity_task,
-            common::extract_local_activity_marker_data,
             external_data::{StreamFlushMarkerData, StreamFlushOffset, stream_flush_marker_data},
             workflow_activation::{
                 ResolveStreamFlush, StreamFlushed, WorkflowActivation,
@@ -550,13 +549,9 @@ fn flush_markers(history: &History) -> Vec<StreamFlushMarkerData> {
     markers_by_task(history).into_iter().flatten().collect()
 }
 
-/// Returns the `seq` of `marker` and the position where it delivers its result.
-fn place(marker: &StreamFlushMarkerData) -> (u32, u64, u32) {
-    (
-        marker.seq,
-        marker.activation_index,
-        marker.activation_sub_index,
-    )
+/// Returns the `seq` of `marker` and the index of the activation that delivers its result.
+fn place(marker: &StreamFlushMarkerData) -> (u32, u64) {
+    (marker.seq, marker.activation_index)
 }
 
 /// The marker with `seq` 0 for Stream `id` in [`STORE`], with the watermark of the Stream, the
@@ -578,7 +573,6 @@ fn core_flush_marker(
         stream_id: id.to_string(),
         store: STORE.to_string(),
         activation_index: 0,
-        activation_sub_index: 0,
         result: Some(stream_flush_marker_data::Result::Flushed(
             StreamFlushOffset {
                 last_offset: last_offset.to_vec(),
@@ -698,20 +692,16 @@ async fn appends_keep_their_order_and_replay_with_no_store() {
     for record in [store.records("s"), store.records("t")].concat() {
         assert_eq!(record.producer.as_ref(), Some(&producer));
     }
-    // Each flush has a marker with the activation that delivered its result and the result's
-    // position in it. The three flushes resolve in any order, so the test compares the markers by
-    // `seq`.
+    // Each flush has a marker with the activation that delivered its result, and the markers are in
+    // the order of the results.
     //
     // The flushes report on every append, so no completion records a marker with `seq` 0.
-    let mut expected: Vec<(u32, u64, u32)> = vec![];
-    for (index, activation) in live.iter().enumerate() {
-        for (position, result) in flush_results([activation]).iter().enumerate() {
-            expected.push((result.seq, index as u64, position as u32));
-        }
+    let mut expected: Vec<(u32, u64)> = vec![];
+    for (activation, index) in live.iter().zip(0..) {
+        let results = flush_results([activation]);
+        expected.extend(results.iter().map(|result| (result.seq, index)));
     }
-    expected.sort();
-    let mut recorded: Vec<_> = flush_markers(&history).iter().map(place).collect();
-    recorded.sort();
+    let recorded: Vec<_> = flush_markers(&history).iter().map(place).collect();
     assert_eq!(recorded, expected);
     assert_eq!(count_of(&history, EventType::WorkflowExecutionCompleted), 1);
 
@@ -1237,20 +1227,19 @@ async fn a_run_after_a_reset_starts_with_a_sequence_above_1() {
     assert_eq!(results, [flushed(1, store.offset("s", 2))]);
 }
 
-// Local Activity results and flush results keep their order inside one activation, and a replay
-// gives the same order.
+// An activation has its Local Activity results first and its flush results after them. The results
+// of each kind keep the order that Core received them in, and a replay gives the same order.
 //
-// Several results arrive while the activation with flush 1 is outstanding. The activation after it
-// has its results in this order:
+// Several results arrive while the activation with flush 1 is outstanding. The results of flush 3,
+// Local Activity 2, flush 2 and Local Activity 1 arrive in this order. The completion of the
+// activation then cancels Local Activity 3 and issues flush 4, whose appends all have a result.
+// Core takes the results of the commands before the ones that arrived, so Local Activity 3 and
+// flush 4 are the first of their kind.
 //
-// 1. The results that the commands of the completion produce. Here the completion cancels Local
-//    Activity 3 and issues flush 4, whose appends all have a result. Core resolves the Local
-//    Activity when it handles the cancel, and flush 4 after all commands.
-// 2. The results that arrived while the activation was outstanding, in arrival order.
-//
-// Each marker records the position of its result, and the replay puts the result back there.
+// The flushes resolve in the opposite order of their `seq`. The replay takes the order from the
+// markers.
 #[tokio::test]
-async fn local_activity_and_flush_results_keep_their_order() {
+async fn flush_results_come_after_local_activity_results_in_the_order_of_their_markers() {
     let (store, run) = start("local_activity_and_flush_order", &["s", "t", "u"]).await;
     store.hold_stream("t");
     store.hold_stream("u");
@@ -1284,30 +1273,12 @@ async fn local_activity_and_flush_results_keep_their_order() {
     let live = [init, first, run.step(&workflow).await];
 
     let last = [
-        "local 3", "flush 4", "flush 3", "local 2", "flush 2", "local 1",
+        "local 3", "local 2", "local 1", "flush 4", "flush 3", "flush 2",
     ];
     assert_eq!(summaries(&live), [&["init"][..], &["flush 1"], &last]);
     let history = run.history().await;
     let recorded: Vec<_> = flush_markers(&history).iter().map(place).collect();
-    assert_eq!(recorded, [(1, 1, 0), (4, 2, 1), (3, 2, 2), (2, 2, 4)]);
-    let events = history.events.iter();
-    let recorded: Vec<_> = events
-        .filter_map(|event| match &event.attributes {
-            Some(Attributes::MarkerRecordedEventAttributes(marker))
-                if marker.marker_name == LOCAL_ACTIVITY_MARKER_NAME =>
-            {
-                extract_local_activity_marker_data(&marker.details)
-            }
-            _ => None,
-        })
-        .map(|data| (data.seq, data.activation_index, data.activation_sub_index))
-        .collect();
-    let expected = [
-        (3, Some(2), Some(0)),
-        (2, Some(2), Some(3)),
-        (1, Some(2), Some(5)),
-    ];
-    assert_eq!(recorded, expected);
+    assert_eq!(recorded, [(1, 1), (4, 2), (3, 2), (2, 2)]);
     assert_replays(&history, &workflow, &live).await;
 }
 

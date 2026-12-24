@@ -68,12 +68,9 @@ message StreamFlushMarkerData {
   // `stream_id` against the command.
   string store = 3;
   // The index of the activation that delivers the result, counted from 0 within its Workflow
-  // Task. Replay delivers the result in the activation with this index.
+  // Task. Replay delivers the result in the activation with this index. If several flush results
+  // have the same index, replay delivers them in the order of their markers.
   uint64 activation_index = 4;
-  // The position of this result among the Stream flush results and Local Activity resolutions of
-  // its activation, counted from 0. Replay delivers the result at this position, so Workflow code
-  // that races a flush and a Local Activity takes the same branch.
-  uint32 activation_sub_index = 5;
   oneof result {
     // The last offset that the Store returned for the run's appends to the Stream. Empty if the
     // Store returned none.

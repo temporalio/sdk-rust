@@ -6,12 +6,9 @@ use super::{
     cancel_workflow_state_machine::cancel_workflow,
     complete_workflow_state_machine::complete_workflow,
     continue_as_new_workflow_state_machine::continue_as_new,
-    fail_workflow_state_machine::fail_workflow,
-    local_activity_state_machine::{ResolveDat, new_local_activity},
-    patch_state_machine::has_change,
-    signal_external_state_machine::new_external_signal,
-    timer_state_machine::new_timer,
-    upsert_search_attributes_state_machine::upsert_search_attrs,
+    fail_workflow_state_machine::fail_workflow, local_activity_state_machine::new_local_activity,
+    patch_state_machine::has_change, signal_external_state_machine::new_external_signal,
+    timer_state_machine::new_timer, upsert_search_attributes_state_machine::upsert_search_attrs,
     workflow_machines::local_acts::LocalActivityData,
     workflow_task_state_machine::WorkflowTaskMachine,
 };
@@ -499,9 +496,9 @@ impl WorkflowMachines {
         Ok(result_important)
     }
 
-    /// Returns the position of a live result among the Local Activity resolutions and Stream flush
-    /// results of the next activation. Results keep their arrival order, so the position is the
-    /// number already waiting for that activation.
+    /// Returns the position of a live result among the Local Activity resolutions of the next
+    /// activation. Core orders them as it receives them, so the position is the number of
+    /// resolutions that already wait for that activation.
     fn next_result_position(&self) -> u32 {
         let queued = self
             .drive_me
@@ -512,24 +509,12 @@ impl WorkflowMachines {
         u32::try_from(queued).unwrap_or(u32::MAX)
     }
 
-    /// Returns the activation index and position of a live result.
+    /// Returns the activation index and position of a Local Activity resolution.
     fn next_local_result_slot(&self) -> LocalResultSlot {
         LocalResultSlot {
             activation_index: self.activation_order.current_index(),
             sub_index: self.next_result_position(),
         }
-    }
-
-    /// Drops the recorded position of a replayed Local Activity resolution if the Workflow Task has
-    /// no Stream marker.
-    ///
-    /// Without a Stream marker, replay can merge the results of several activations, whose
-    /// positions would clash. Replay then queues the resolutions in marker order.
-    fn replayed_resolution(&self, mut dat: ResolveDat) -> ResolveDat {
-        if !self.activation_order.has_stream_marker() {
-            dat.activation_sub_index = None;
-        }
-        dat
     }
 
     /// Drain all queued local activities that need executing or cancellation
@@ -1143,7 +1128,6 @@ impl WorkflowMachines {
                 }
             } else if let Some(data) = peeked_marker(e) {
                 let data = data?;
-                self.activation_order.observe_stream_marker();
                 delayed_actions.push(DelayedAction::StreamMarker(e.event_id, data));
             } else if let Some(
                 history_event::Attributes::WorkflowExecutionUpdateAcceptedEventAttributes(ref atts),
@@ -1676,7 +1660,6 @@ impl WorkflowMachines {
                     // activations during replay that didn't happen during execution, just like
                     // we sometimes pre-resolve activities when first requested.
                     if let Some(preres) = self.local_activity_data.take_preresolution(seq) {
-                        let preres = self.replayed_resolution(preres);
                         if let Machines::LocalActivityMachine(lam) = self.machine_mut(smk) {
                             let more_responses = lam.try_resolve_with_dat(preres)?;
                             self.process_machine_responses(smk, more_responses)?;
@@ -2262,7 +2245,6 @@ impl WorkflowMachines {
                 .local_activity_data
                 .take_preresolution(seq)
                 .expect("The next local resolution is still queued");
-            let dat = self.replayed_resolution(dat);
             if let Machines::LocalActivityMachine(lam) = self.machine_mut(mk) {
                 let responses = lam.try_resolve_with_dat(dat)?;
                 self.process_machine_responses(mk, responses)?;
@@ -2321,11 +2303,11 @@ impl WorkflowMachines {
             if !flush.is_outstanding() || stream.is_some_and(|stream| *stream != key) {
                 continue;
             }
-            let slot = self.next_local_result_slot();
+            let activation = self.activation_order.current_index();
             let through = flush.appended_through();
             let failure = failure.as_ref().filter(|(last, _)| seq <= *last);
             let failure = failure.map(|(_, failure)| failure);
-            let appends = self.streams.appends(&key, through, failure, slot);
+            let appends = self.streams.appends(&key, through, failure, activation);
             let Machines::StreamFlushMachine(flush) = self.machine_mut(mkey) else {
                 unreachable!("The machine is a Stream flush machine");
             };
