@@ -202,7 +202,7 @@ struct Line {
     outage_deadline: Duration,
     /// The `seq` and the request of each append that the Store hasn't written, in order. The first
     /// one is the head.
-    queue: VecDeque<(u32, AppendRecordsRequest)>,
+    queue: VecDeque<(u32, Arc<AppendRecordsRequest>)>,
     /// The Store refused the last call, so each call has only the head until the Store writes it.
     head_alone: bool,
     /// The Store refused a call with several appends as `TooLarge`, so each call has one append.
@@ -256,7 +256,7 @@ impl Line {
             last = seq;
             joins
         });
-        let requests = mergeable.map(|(_, request)| request);
+        let requests = mergeable.map(|(_, request)| &**request);
         // The run checked that the head alone is within the limits.
         self.runtime.limits().count_that_fit(requests)
     }
@@ -310,7 +310,7 @@ impl Task {
                     stream,
                     seq,
                     request,
-                } => self.line(&stream).queue.push_back((seq, request)),
+                } => self.line(&stream).queue.push_back((seq, Arc::new(request))),
                 StreamCall::FlushWaits {
                     stream,
                     flush,
@@ -339,10 +339,14 @@ impl Task {
             let Some((first, request)) = appends.next() else {
                 continue;
             };
+            // A call with one append shares its request with the queue. Only a call with several
+            // appends copies their Records.
             let (mut last, mut request) = (first, request.clone());
             for (seq, next) in appends {
                 last = seq;
-                request.records.extend_from_slice(&next.records);
+                Arc::make_mut(&mut request)
+                    .records
+                    .extend_from_slice(&next.records);
             }
             line.called_at = Some(Instant::now());
             line.flush_during_call = false;
