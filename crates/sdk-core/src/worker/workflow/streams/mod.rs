@@ -70,7 +70,7 @@
 //! 5. An append that isn't valid fails its Workflow Task, and Core makes no call for it.
 //!
 //! If the cause of a refusal stays, the Store writes no later append of the run to the Stream. Core
-//! logs one warning for the refused append.
+//! logs a warning for the refused append, one time for each load of the run in the Worker.
 //!
 //! A failed Workflow Task drops the run's pending appends, also a refused one. The retry makes the
 //! appends of the Workflow Task again, as a later attempt.
