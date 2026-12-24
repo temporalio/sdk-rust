@@ -855,11 +855,12 @@ async fn a_call_ends_at_a_flush_and_at_the_store_limits() {
     assert_eq!(Vec::from_iter(sequences), [1, 3, 4, 6]);
 }
 
-// A Store can take fewer Records in one call than its `StoreLimits` say. Core then makes one call
-// for each append, so the Stream gets every Record in order, and no flush fails.
+// A Store can take fewer Records in one call than its `StoreLimits` say. It refuses the call with
+// appends 1 to 3 as `TooLarge`. Core then makes one call for each append, so the Stream gets every
+// Record in order, and no flush fails.
 #[tokio::test]
-async fn a_store_that_refuses_a_merged_call_gets_one_call_for_each_append() {
-    let (store, run) = start("store_refuses_merged_call", &["s"]).await;
+async fn a_store_with_lower_limits_gets_one_call_for_each_append() {
+    let (store, run) = start("store_with_lower_limits", &["s"]).await;
     store.refuse_over(1);
     let init = vec![
         append(1, "s"),
@@ -1092,30 +1093,26 @@ async fn a_flush_returns_the_refusal_of_the_oldest_pending_append_or_the_last_of
     assert_replays(&run.history().await, &workflow, &live).await;
 }
 
-// The Store panics in the call for append 1. Flush 1 fails, and flush 2 makes Core send the append
-// again. The Store returns no offset for append 2, so flush 3 returns the offset of append 1.
+// The Store panics in the call with appends 1 to 3. No flush fails with the error of a call with
+// several appends. Core sends append 1 alone, and then appends 2 and 3 in one call. The Store
+// returns no offset for that call, so the flush returns the offset of append 1.
 #[tokio::test]
 async fn a_store_panic_loses_no_append_and_an_append_with_no_offset_keeps_the_last_one() {
     let (store, run) = start("store_panic_and_no_offset", &["s"]).await;
     store.panic_once();
     store.omit_offset_from(2);
-    let workflow = script([
-        ("init", vec![append(1, "s"), flush(1, "s")]),
-        (
-            "flush 1",
-            vec![flush(2, "s"), append(2, "s"), flush(3, "s")],
-        ),
-        ("flush 3", vec![complete()]),
-    ]);
-    let results = flush_results(&run.drive(&workflow).await);
+    let init = vec![
+        append(1, "s"),
+        append(2, "s"),
+        append(3, "s"),
+        flush(1, "s"),
+    ];
+    let results = flush_results(&run.drive(completes_after(1, init)).await);
 
-    assert_eq!(store.bodies("s"), [1, 2]);
-    assert_eq!(failure_of(&results[0]).0, Reason::StoreCorrupt);
-    let last_offset = store.offset("s", 0);
-    assert_eq!(
-        results[1..],
-        [2, 3].map(|seq| flushed(seq, last_offset.clone()))
-    );
+    assert_eq!(store.bodies("s"), [1, 2, 3]);
+    // `called` doesn't have the call that panicked.
+    assert_eq!(store.called("s"), [vec![1], vec![2, 3]]);
+    assert_eq!(results, [flushed(1, store.offset("s", 0))]);
 }
 
 // A new run resolves a `FlushStream` that has no marker in History from the append results that
