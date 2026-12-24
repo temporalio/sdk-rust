@@ -2,7 +2,6 @@
 //! of these:
 //!
 //! - A pause inside the report of a failed Workflow Task.
-//! - A History with Workflow Task chunking on.
 //! - Many generated runs.
 //!
 //! The mock server writes each completion into History, so a replay Worker can replay the same run.

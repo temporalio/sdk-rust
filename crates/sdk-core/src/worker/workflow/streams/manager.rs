@@ -241,7 +241,8 @@ impl Line {
         called_at.checked_add(self.outage_deadline)
     }
 
-    /// Returns the number of appends in the next call. See "Calls" in the module docs.
+    /// Returns the number of appends in the next call. See "Calls" and "Refused calls" in the module
+    /// docs.
     fn count_for_call(&self) -> usize {
         let Some((first, head)) = self.queue.front() else {
             return 0;
