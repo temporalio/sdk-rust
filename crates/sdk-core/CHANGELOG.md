@@ -38,9 +38,9 @@ relevant information.
 
 ### Added
 * [lang-internal] The new `AppendToStream` command appends Records to a Stream and has no result.
-  Core calls the Store for an append after the Store wrote each earlier append of the run to the
-  Stream. If the Store refuses the append, Core keeps it and sends it again. A pending append
-  doesn't keep the Workflow Task open or delay the end of the Workflow.
+  Core sends the appends of a run to a Stream in order, one Store call at a time. A call can have
+  several appends of one Workflow Task. If the Store refuses an append, Core keeps it and sends it
+  again. A pending append doesn't keep the Workflow Task open or delay the end of the Workflow.
 * [lang-internal] The new `FlushStream` command waits for every append that the Workflow run has
   made to the Stream. Lang receives its result in the new `ResolveStreamFlush` job, with the last
   offset or the refusal of the oldest pending append. The appends stay pending after a failure. A

@@ -60,15 +60,15 @@ pub fn flush_cmd(store: &str, seq: u32, id: &str) -> Variant {
     .into()
 }
 
-/// The `sequence` values that the latest attempt of a Producer wrote to a Stream. See the
+/// The positions of the Records that the latest attempt of a Producer wrote to a Stream. See the
 /// `sequence` rule of [`StreamStore::append_records`].
 struct Latest {
     key: [u8; ATTEMPT_KEY_LEN],
-    /// The first and the highest `sequence` that the attempt wrote. Both are 0 for a Producer that
-    /// isn't a Workflow.
+    /// The first and the last position that the attempt wrote. A Producer that isn't a Workflow has
+    /// no positions, and the Store doesn't read its values.
     first: i64,
-    highest: i64,
-    /// The last offset of the batch with the highest `sequence`, empty when the Store omitted it.
+    last: i64,
+    /// The offset of the Record at the last position, empty when the Store omitted it.
     last_offset: Vec<u8>,
 }
 
@@ -122,8 +122,8 @@ struct State {
 
 /// In-memory Store that recognizes repeated calls and fences older attempts.
 ///
-/// - On each Stream, it keeps the first and the highest `sequence` that the latest attempt of each
-///   Producer wrote. A repeated call inside that range writes nothing, and the Store refuses a
+/// - On each Stream, it keeps the first and the last position that the latest attempt of each
+///   Producer wrote. It writes only the Records of a call after the last position, and it refuses a
 ///   call that is out of sequence. It never sends a request again itself, so it remembers no
 ///   request id. It also remembers nothing about a refused call.
 /// - Once a later attempt of the Producer writes, the Store refuses any write from an earlier
@@ -231,13 +231,16 @@ impl MemoryStore {
         self.state.lock().requests.clone()
     }
 
-    /// Returns the seq of the append of each call on Stream `id`, in the order of the calls. See
-    /// [`append_cmd`].
-    pub fn called(&self, id: &str) -> Vec<u32> {
+    /// Returns the seq of the append of each Record in each call on Stream `id`, in the order of
+    /// the calls. See [`append_cmd`].
+    pub fn called(&self, id: &str) -> Vec<Vec<u32>> {
         let requests = self.requests().into_iter();
         let on_stream = requests.filter(|(request, _)| request.stream_id == id);
         on_stream
-            .map(|(request, _)| seq_of(&request.records[0].body))
+            .map(|(request, _)| {
+                let records = request.records.iter();
+                records.map(|record| seq_of(&record.body)).collect()
+            })
             .collect()
     }
 
@@ -336,7 +339,7 @@ impl Drop for Leave<'_> {
 
 const NOT_CREATED: &str = "Nobody created the Stream";
 const FENCED: &str = "A later attempt of the Producer wrote";
-const OUT_OF_SEQUENCE: &str = "The append isn't the next one of its Workflow Task attempt";
+const OUT_OF_SEQUENCE: &str = "The append leaves a gap or starts too early";
 
 impl State {
     fn append(
@@ -353,27 +356,30 @@ impl State {
         let id = producer_key(producer).expect("The runtime checks the kind");
         let key = attempt_key(producer.kind.as_ref());
         let sequence = request.sequence;
+        let end = sequence + request.records.len() as i64 - 1;
         let mut first = sequence;
+        let mut repeated = 0;
         if let Some(latest) = stream.producers.get(&id) {
             if key < latest.key {
                 return Err(AppendError::operation(AppendReason::Fenced, FENCED));
             }
             if sequence != 0 && key == latest.key {
                 first = latest.first;
-                if sequence >= first && sequence <= latest.highest {
+                if sequence < first || sequence > latest.last + 1 {
+                    let refused = AppendReason::OutOfSequence;
+                    return Err(AppendError::operation(refused, OUT_OF_SEQUENCE));
+                }
+                if end <= latest.last {
                     let mut last_offset = vec![];
-                    if sequence == latest.highest {
+                    if end == latest.last {
                         last_offset = latest.last_offset.clone();
                     }
                     return Ok(AppendRecordsResponse { last_offset });
                 }
-                if sequence != latest.highest + 1 {
-                    let refused = AppendReason::OutOfSequence;
-                    return Err(AppendError::operation(refused, OUT_OF_SEQUENCE));
-                }
+                repeated = (latest.last + 1 - sequence) as usize;
             }
         }
-        for record in &request.records {
+        for record in &request.records[repeated..] {
             let offset = stream.offset(stream.records.len());
             stream.records.push(StreamRecord {
                 producer: Some(producer.clone()),
@@ -392,7 +398,7 @@ impl State {
         let latest = Latest {
             key,
             first,
-            highest: sequence,
+            last: end,
             last_offset: last_offset.clone(),
         };
         stream.producers.insert(id, latest);

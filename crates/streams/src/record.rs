@@ -139,6 +139,24 @@ impl StoreLimits {
         }
         Ok(())
     }
+
+    /// Returns how many of the first `appends` fit together in one batch. The appends have the same
+    /// Producer, and each one passes [`Self::validate_append`].
+    pub fn count_that_fit<'a>(
+        &self,
+        appends: impl Iterator<Item = &'a AppendRecordsRequest>,
+    ) -> usize {
+        let (mut records, mut bytes) = (0, 0);
+        let fit = appends.take_while(|append| {
+            let producer_len = append.producer.as_ref().map_or(0, producer_len);
+            let sizes = append.records.iter();
+            let sizes = sizes.map(|record| stored_len(producer_len, record.body.as_ref()));
+            records += append.records.len();
+            bytes += sizes.sum::<usize>();
+            records <= self.max_batch_records && bytes <= self.max_batch_bytes
+        });
+        fit.count()
+    }
 }
 
 fn at_least_one(option: &str, value: usize) -> Result<usize, AnyError> {

@@ -1,58 +1,46 @@
 //! Calls the Store for the Stream appends of a Worker's runs.
 //!
 //! Each run that appends has a tokio task, so a slow Store doesn't block the thread that drives
-//! the runs. The task has a queue for each Stream, with each append that the Store hasn't written
-//! yet. The first append in a queue is its head. The task does two things:
+//! the runs. The task has a queue for each Stream, with the appends that the Store hasn't written
+//! yet. It calls [`StreamRuntime::append_records`] for the front of each queue, and tells the run
+//! which appends the Store wrote.
 //!
-//! - It calls [`StreamRuntime::append_records`] for the appends in the queue, and polls the
-//!   returned futures.
-//! - It tells the run which appends the Store wrote, in append order.
+//! # Calls
 //!
-//! The Store writes the calls for one Stream in call order. It also batches them, and retries them
-//! through an outage.
+//! The task makes one call at a time for each Stream. A call has the Records of the oldest append
+//! in the queue, and of each append after it up to the first one that doesn't fit. An append fits
+//! if all of these are true:
 //!
-//! # Which calls the task makes
+//! - It comes from the same Workflow Task attempt as the oldest one.
+//! - The call stays within the [`StoreLimits`](temporalio_streams::record::StoreLimits) of the
+//!   runtime.
+//! - No `FlushStream` waits for the append before it. A `FlushStream` then gets the offset of its
+//!   last append.
 //!
-//! The task calls the Store for an append in two cases:
+//! The run sends the commands of one hand-over in one message, so its appends can go in one call.
 //!
-//! - The append is the head. The Store wrote each append before it.
-//! - The last response for the Stream was a success, for an append of the same Workflow Task
-//!   attempt.
+//! # Refused calls
 //!
-//! So the first append of an attempt goes alone, and the rest of the attempt follows without
-//! waiting. The Store accepts any `sequence` as the first one of an attempt. If the task sent two
-//! appends of a new attempt together, the Store could refuse the first and write the second. After
-//! one write, the Store refuses each append that isn't the next one of its attempt.
+//! The appends of a call that the Store refuses stay at the front of the queue. The task makes the
+//! call again after a backoff, which starts at 1 second and doubles up to 1 minute. The next call
+//! starts at the same Record. It can have more Records, from appends that came after the refused
+//! call.
 //!
-//! # Refused appends
+//! The task fails each `FlushStream` that waits for the refused appends. A new `FlushStream` that
+//! waits for them ends the backoff.
 //!
-//! An append that the Store refuses stays in the queue. The task sends it again with the same
-//! request id:
-//!
-//! - If the call was stale, the task tells the run nothing. It sends the append again when the
-//!   append is the head, or when the second case above allows it.
-//! - Otherwise the call was for the head, and the task fails each `FlushStream` that waits for the
-//!   append. It sends the append again after a backoff, which starts at 1 second and doubles up to
-//!   1 minute. A new `FlushStream` that waits for the append ends the backoff.
-//!
-//! A call is stale in two cases:
-//!
-//! - The task made it behind another call. The refusal can come from the refusal of that call.
-//! - A new `FlushStream` started to wait for the append during the call. The refusal can be from
-//!   before that `FlushStream`, which then gets a new call.
+//! A `FlushStream` can also start to wait during the call. The Store may have refused the call
+//! before that, so the task keeps this refusal from the run and makes the call again immediately.
 //!
 //! # Outages
 //!
 //! The task keeps each call until the Store responds. It reports an outage of a Stream when both
 //! of these are true:
 //!
-//! - A `FlushStream` waits for the head of the queue.
-//! - The call for the head has had no response for `outage_deadline`.
+//! - A `FlushStream` waits for an append of the call.
+//! - The call has had no response for `outage_deadline`.
 //!
 //! The run then fails each `FlushStream` that waits. An outage drops no call.
-//!
-//! The deadline restarts when the Store writes the head, so a slow Store that makes progress isn't
-//! in an outage.
 
 use super::{StreamKey, StreamRuntimes, recorded};
 use crate::worker::workflow::{
@@ -60,21 +48,21 @@ use crate::worker::workflow::{
     workflow_stream::{LocalInput, LocalInputs},
 };
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
-use parking_lot::Mutex;
 use std::{
-    collections::{HashMap, VecDeque},
-    future::{pending, poll_fn},
+    collections::{BTreeSet, HashMap, VecDeque},
+    future::pending,
+    iter,
     panic::AssertUnwindSafe,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    task::Poll,
     time::Duration,
 };
 use temporalio_streams::{
     AppendError, StreamError, StreamRuntime,
-    proto::{AppendRecordsRequest, AppendRecordsResponse, Producer},
+    attempt::attempt_key,
+    proto::{AppendRecordsRequest, AppendRecordsResponse},
 };
 use tokio::{
     runtime::Handle,
@@ -99,8 +87,8 @@ pub(crate) struct StreamResolution {
 
 #[derive(Debug)]
 pub(crate) enum Outcome {
-    /// The Store wrote append `seq`, which was the oldest pending one. `last_offset` is empty if
-    /// the Store returned none.
+    /// The Store wrote the pending appends up to `seq`. `last_offset` is the offset of the last
+    /// Record of append `seq`, or empty if the Store returned none.
     Written { seq: u32, last_offset: Vec<u8> },
     /// The Store refused the oldest pending append of the Stream, or the Stream has an outage. The
     /// append stays pending, and each `FlushStream` up to `flush` that waits for it fails. A
@@ -114,12 +102,11 @@ pub(crate) enum Outcome {
 // A call is sent once, so its size costs one copy.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum StreamCall {
-    /// Queues an append for its call to the Store.
+    /// Queues an append for a call to the Store.
     Append {
         stream: StreamKey,
         seq: u32,
         request: AppendRecordsRequest,
-        request_id: String,
     },
     /// The `FlushStream` with the `seq` in `flush` waits for the appends to `stream` up to
     /// `through`.
@@ -161,7 +148,7 @@ impl StreamManager {
             local_tx: self.local_tx.clone(),
             received,
             lines: HashMap::new(),
-            polled: FuturesUnordered::new(),
+            calls: FuturesUnordered::new(),
         };
         let task = self.handle.spawn(task.run());
         RunCalls {
@@ -175,7 +162,7 @@ impl StreamManager {
 /// The run's handle to its task. Dropping it stops the task, which drops the pending calls.
 pub(super) struct RunCalls {
     id: u64,
-    calls: UnboundedSender<StreamCall>,
+    calls: UnboundedSender<Vec<StreamCall>>,
     pub(super) task: AbortHandle,
 }
 
@@ -184,10 +171,10 @@ impl RunCalls {
         self.id
     }
 
-    pub(super) fn send(&self, call: StreamCall) {
+    pub(super) fn send(&self, calls: Vec<StreamCall>) {
         // A send fails only after the task ended, and then the run fails the Workflow Task at its
         // heartbeat.
-        let _ = self.calls.send(call);
+        let _ = self.calls.send(calls);
     }
 }
 
@@ -199,99 +186,82 @@ impl Drop for RunCalls {
 
 type Response = Result<AppendRecordsResponse, AppendError>;
 
-/// The future of one call. The [`Line`] of the call shares it with the task, so that a dropped
-/// `Line` can drop its calls newest first.
-type Slot = Arc<Mutex<Option<BoxFuture<'static, Response>>>>;
-
-/// Polls the future of a [`Slot`], and returns the Store's response with the Stream and `seq` of
-/// its append.
-type Driver = BoxFuture<'static, (StreamKey, u32, Response)>;
-
-/// The backoff before the task sends a refused append again for the first time.
+/// The backoff before the task makes a refused call again for the first time.
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
-/// A call that waits for its response.
-struct Call {
-    slot: Slot,
-    /// The task keeps an error of this call from the run. See "Refused appends" in the module
-    /// docs.
-    stale: bool,
-}
-
-/// An append in the queue of its Stream.
-struct Entry {
-    seq: u32,
+/// The Records of one or more appends of a Workflow Task attempt, which go to the Store in one
+/// call.
+struct Batch {
+    /// The `seq` of the first append.
+    first: u32,
+    /// The `seq` of the last append.
+    last: u32,
+    /// The call shares the request while it runs.
     request: Arc<AppendRecordsRequest>,
-    request_id: Arc<str>,
-    call: Option<Call>,
-    /// The offset that the Store returned when it wrote the append.
-    written: Option<Vec<u8>>,
 }
 
 /// The run's appends to one Stream.
 struct Line {
     runtime: Arc<StreamRuntime>,
     outage_deadline: Duration,
-    /// The appends that the task hasn't reported as written, in append order.
-    queue: VecDeque<Entry>,
-    /// The index in `queue` of the first append that has no call and that the Store hasn't
-    /// written, or the length of `queue` if there is none. The task keeps it so that a call
-    /// doesn't scan a long queue.
-    uncalled: usize,
-    /// The Producer of the append in the last response, which has the Workflow Task attempt.
-    /// `None` if the response was an error, or if the task has none yet.
-    wrote: Option<Producer>,
-    /// When the task sends the refused head again.
+    /// The appends that the Store hasn't written, in append order. The first batch is the head,
+    /// and only the head has a call.
+    queue: VecDeque<Batch>,
+    /// When the task made the call that waits for a response.
+    called_at: Option<Instant>,
+    /// A `FlushStream` started to wait for the head during its call.
+    flush_during_call: bool,
+    /// When the task makes the refused call again.
     retry_at: Option<Instant>,
     /// The wait after the next refusal of the head.
     backoff: Duration,
     /// The task logged a refusal of the head.
     warned: bool,
-    /// A `FlushStream` waits for the appends up to this `seq`. The task sets it to 0 when it
+    /// The `seq` of the last append that each waiting `FlushStream` waits for. Empty after the task
     /// reports a refusal or an outage, so the next report needs a new `FlushStream`.
-    flush_waits: u32,
+    flush_points: BTreeSet<u32>,
     /// The `seq` of the last `FlushStream` that started to wait.
     last_flush: u32,
-    /// The start of the outage deadline: when the current head became the head, or when the task
-    /// last sent it as the head.
-    since: Instant,
-}
-
-impl Drop for Line {
-    fn drop(&mut self) {
-        // Drop the newest call first, so the Store doesn't write an append without the earlier
-        // ones.
-        while let Some(entry) = self.queue.pop_back() {
-            if let Some(call) = entry.call {
-                drop(call.slot.lock().take());
-            }
-        }
-    }
 }
 
 impl Line {
-    /// Returns when the task reports an outage, if a `FlushStream` waits for the head and the call
-    /// for the head has no response.
-    fn outage_at(&self) -> Option<Instant> {
-        let head = self.queue.front().filter(|head| head.call.is_some())?;
-        if head.seq > self.flush_waits {
-            return None;
-        }
-        // A deadline that `Instant` can't represent means no outage.
-        self.since.checked_add(self.outage_deadline)
+    /// Returns true if a `FlushStream` waits for an append of the head.
+    fn flush_waits(&self) -> bool {
+        let head = self.queue.front();
+        head.is_some_and(|head| self.flush_points.last() >= Some(&head.first))
     }
 
-    /// Returns the index of the next append that the task can call the Store for. See "Which calls
-    /// the task makes" in the module docs.
-    fn next_call(&self) -> Option<usize> {
-        let next = self.queue.get(self.uncalled)?;
-        let can_call = if self.uncalled == 0 {
-            self.retry_at.is_none()
-        } else {
-            self.wrote.is_some() && self.wrote == next.request.producer
+    /// Returns when the task reports an outage, if a `FlushStream` waits for the head and its call
+    /// has no response.
+    fn outage_at(&self) -> Option<Instant> {
+        let called_at = self.called_at.filter(|_| self.flush_waits())?;
+        // A deadline that `Instant` can't represent means no outage.
+        called_at.checked_add(self.outage_deadline)
+    }
+
+    /// Moves the Records of each append that fits in the next call into the head. See "Calls" in
+    /// the module docs.
+    fn merge(&mut self) {
+        let Some(mut head) = self.queue.pop_front() else {
+            return;
         };
-        can_call.then_some(self.uncalled)
+        let mut last = head.last;
+        let same_attempt = self.queue.iter().take_while(|next| {
+            let joins = next.request.producer == head.request.producer
+                && !self.flush_points.contains(&last);
+            last = next.last;
+            joins
+        });
+        let requests = iter::once(&head).chain(same_attempt).map(|b| &*b.request);
+        let merged = self.runtime.limits().count_that_fit(requests) - 1;
+        for mut next in self.queue.drain(..merged) {
+            // No call runs, so neither request has a second owner to copy it for.
+            let records = &mut Arc::make_mut(&mut next.request).records;
+            Arc::make_mut(&mut head.request).records.append(records);
+            head.last = next.last;
+        }
+        self.queue.push_front(head);
     }
 }
 
@@ -300,34 +270,30 @@ struct Task {
     run_id: String,
     runtimes: StreamRuntimes,
     local_tx: UnboundedSender<LocalInput>,
-    /// The calls from the run. The channel is closed once the run stopped its Stream work.
-    received: UnboundedReceiver<StreamCall>,
-    /// The Streams that the run appended to. A line stays until the task ends, because the next
-    /// append needs to know which attempt wrote last.
+    /// The calls of each hand-over from the run. The channel is closed once the run stopped its
+    /// Stream work.
+    received: UnboundedReceiver<Vec<StreamCall>>,
+    /// The Streams that the run appended to.
     lines: HashMap<StreamKey, Line>,
-    polled: FuturesUnordered<Driver>,
+    /// The calls that wait for a response, at most one for each Stream.
+    calls: FuturesUnordered<BoxFuture<'static, (StreamKey, Response)>>,
 }
 
 impl Task {
     async fn run(mut self) {
-        loop {
+        // The task of a stopped run makes no call, because the next run can send the same appends
+        // at the same time.
+        while !self.received.is_closed() {
+            self.make_calls();
             let retry = due(self.first(|line| line.retry_at));
             let outage = due(self.first(Line::outage_at));
             tokio::select! {
-                // Take calls first, so the Store receives each call before the task polls the
-                // pending ones again.
+                // Take the hand-overs first, so the task knows each `FlushStream` that waits when
+                // it handles a response.
                 biased;
-                call = self.received.recv() => {
-                    // The run stopped its Stream work. `recv` still returns the calls that wait in
-                    // the closed channel, and the task makes none of them.
-                    let Some(call) = call.filter(|_| !self.received.is_closed()) else { return };
-                    self.take(call).await;
-                }
-                Some((stream, seq, response)) = self.polled.next(), if !self.polled.is_empty() => {
-                    self.responded(&stream, seq, response);
-                    self.make_calls(&stream).await;
-                }
-                stream = retry => self.retry(&stream).await,
+                calls = self.received.recv() => self.take(calls.unwrap_or_default()),
+                Some((stream, response)) = self.calls.next() => self.responded(&stream, response),
+                stream = retry => self.line(&stream).retry_at = None,
                 stream = outage => self.outage(&stream),
             }
         }
@@ -340,111 +306,74 @@ impl Task {
         times.min()
     }
 
-    async fn take(&mut self, call: StreamCall) {
-        let stream = match call {
-            StreamCall::Append {
-                stream,
-                seq,
-                request,
-                request_id,
-            } => {
-                self.line(&stream).queue.push_back(Entry {
+    fn take(&mut self, calls: Vec<StreamCall>) {
+        for call in calls {
+            match call {
+                StreamCall::Append {
+                    stream,
                     seq,
+                    request,
+                } => self.line(&stream).queue.push_back(Batch {
+                    first: seq,
+                    last: seq,
                     request: Arc::new(request),
-                    request_id: request_id.into(),
-                    call: None,
-                    written: None,
-                });
-                stream
-            }
-            StreamCall::FlushWaits {
-                stream,
-                flush,
-                through,
-            } => {
-                let line = self.line(&stream);
-                line.last_flush = flush;
-                // The run sends the `FlushWaits` of a Stream in command order, so `through`
-                // doesn't go down.
-                line.flush_waits = through;
-                if let Some(head) = line.queue.front_mut().filter(|head| head.seq <= through) {
-                    match &mut head.call {
-                        Some(call) => call.stale = true,
-                        None => line.retry_at = None,
+                }),
+                StreamCall::FlushWaits {
+                    stream,
+                    flush,
+                    through,
+                } => {
+                    let line = self.line(&stream);
+                    line.last_flush = flush;
+                    line.flush_points.insert(through);
+                    if line.queue.front().is_some_and(|head| head.first <= through) {
+                        line.flush_during_call = true;
+                        line.retry_at = None;
                     }
                 }
-                stream
             }
-        };
-        self.make_calls(&stream).await;
+        }
     }
 
-    /// Sends the refused head of `stream` again.
-    async fn retry(&mut self, stream: &StreamKey) {
-        self.line(stream).retry_at = None;
-        self.make_calls(stream).await;
-    }
-
-    /// Makes every call for `stream` that [`Line::next_call`] allows. Makes none for a stopped run,
-    /// whose appends the next run can send at the same time.
-    async fn make_calls(&mut self, stream: &StreamKey) {
-        while !self.received.is_closed()
-            && let Some(line) = self.lines.get_mut(stream)
-            && let Some(next) = line.next_call()
-        {
-            if next == 0 {
-                line.since = Instant::now();
+    /// Makes the next call for each Stream that has an append, no call and no backoff.
+    fn make_calls(&mut self) {
+        for (stream, line) in &mut self.lines {
+            if line.called_at.is_some() || line.retry_at.is_some() {
+                continue;
             }
-            let runtime = line.runtime.clone();
-            let entry = &mut line.queue[next];
-            let seq = entry.seq;
-            let (request, request_id) = (entry.request.clone(), entry.request_id.clone());
-            let (run_id, (store, stream_id)) = (self.run_id.clone(), stream.clone());
-            let append = async move { runtime.append_records(&request, &request_id).await };
-            let future: BoxFuture<'static, Response> = Box::pin(async move {
+            line.merge();
+            let Some(head) = line.queue.front() else {
+                continue;
+            };
+            line.called_at = Some(Instant::now());
+            line.flush_during_call = false;
+            let (runtime, request) = (line.runtime.clone(), head.request.clone());
+            let producer = request.producer.as_ref();
+            let attempt = attempt_key(producer.and_then(|producer| producer.kind.as_ref()));
+            let attempt: String = attempt.iter().map(|byte| format!("{byte:02x}")).collect();
+            // A Store repeats its first response for a request id that it remembers, so a call with
+            // more Records needs another id.
+            let mut request_id = format!("{}/{attempt}/{}", self.run_id, head.first);
+            if head.last != head.first {
+                request_id += &format!("-{}", head.last);
+            }
+            let (run_id, stream) = (self.run_id.clone(), stream.clone());
+            self.calls.push(Box::pin(async move {
+                let append = async { runtime.append_records(&request, &request_id).await };
                 let Ok(response) = AssertUnwindSafe(append).catch_unwind().await else {
                     // The Store may have written the Records before it panicked.
                     warn!(
                         run_id = %run_id,
-                        store = %store,
-                        stream_id = %stream_id,
-                        seq,
+                        store = %stream.0,
+                        stream_id = %stream.1,
+                        request_id = %request_id,
                         "The Store panicked in a Stream append"
                     );
-                    return Err(StreamError::store_corrupt(
-                        "The Store panicked in this append",
-                    ));
+                    let message = "The Store panicked in this append";
+                    return (stream, Err(StreamError::store_corrupt(message)));
                 };
-                response
-            });
-            let slot: Slot = Arc::new(Mutex::new(Some(future)));
-            entry.call = Some(Call {
-                slot: slot.clone(),
-                stale: next > 0,
-            });
-            // A call that the Store refused leaves the calls for the appends after it in flight,
-            // so the next uncalled append comes after those.
-            let called = line.queue.range(next..);
-            let called = called.take_while(|entry| entry.call.is_some() || entry.written.is_some());
-            line.uncalled = next + called.count();
-            let key = stream.clone();
-            let mut driver: Driver = Box::pin(poll_fn(move |cx| {
-                let mut slot = slot.lock();
-                // A dropped line took the future, and the task doesn't poll this driver again.
-                let Some(future) = slot.as_mut() else {
-                    return Poll::Pending;
-                };
-                let Poll::Ready(response) = future.as_mut().poll(cx) else {
-                    return Poll::Pending;
-                };
-                *slot = None;
-                Poll::Ready((key.clone(), seq, response))
+                (stream, response)
             }));
-            // The first poll calls the Store, so the Store receives the calls in append order.
-            match poll_fn(|cx| Poll::Ready(driver.as_mut().poll(cx))).await {
-                Poll::Ready((_, _, response)) => self.responded(stream, seq, response),
-                Poll::Pending => self.polled.push(driver),
-            }
         }
     }
 
@@ -459,60 +388,40 @@ impl Task {
                     .expect("The run hands over no append to a Store with no runtime"),
                 outage_deadline: runtimes.settings(store).outage_deadline,
                 queue: VecDeque::new(),
-                uncalled: 0,
-                wrote: None,
+                called_at: None,
+                flush_during_call: false,
                 retry_at: None,
                 backoff: FIRST_BACKOFF,
                 warned: false,
-                flush_waits: 0,
+                flush_points: BTreeSet::new(),
                 last_flush: 0,
-                since: Instant::now(),
             }
         })
     }
 
-    /// Handles the Store's response to the call for append `seq`.
-    fn responded(&mut self, stream: &StreamKey, seq: u32, response: Response) {
+    /// Handles the Store's response to the call for the head of `stream`.
+    fn responded(&mut self, stream: &StreamKey, response: Response) {
         let Some(line) = self.lines.get_mut(stream) else {
             return;
         };
-        // The queue is in append order, so its `seq` values increase.
-        let Ok(at) = line.queue.binary_search_by_key(&seq, |entry| entry.seq) else {
-            return;
-        };
-        let entry = &mut line.queue[at];
-        let stale = entry.call.take().is_some_and(|call| call.stale);
+        line.called_at = None;
         let error = match response {
-            Ok(appended) => {
-                entry.written = Some(appended.last_offset);
-                line.wrote.clone_from(&entry.request.producer);
-                // The run takes the results in append order, so a written append waits here for
-                // the appends before it.
-                while let Some(head) = line.queue.front_mut()
-                    && let Some(last_offset) = head.written.take()
-                {
-                    let written = head.seq;
-                    line.queue.pop_front();
-                    line.uncalled -= 1;
-                    line.backoff = FIRST_BACKOFF;
-                    line.warned = false;
-                    line.since = Instant::now();
-                    let outcome = Outcome::Written {
-                        seq: written,
-                        last_offset,
-                    };
-                    send(&self.local_tx, &self.run_id, self.id, stream, outcome);
-                }
+            Ok(AppendRecordsResponse { last_offset }) => {
+                let Some(Batch { last: seq, .. }) = line.queue.pop_front() else {
+                    return;
+                };
+                line.flush_points.retain(|through| *through > seq);
+                line.backoff = FIRST_BACKOFF;
+                line.warned = false;
+                let outcome = Outcome::Written { seq, last_offset };
+                send(&self.local_tx, &self.run_id, self.id, stream, outcome);
                 return;
             }
             Err(error) => error,
         };
-        line.wrote = None;
-        line.uncalled = line.uncalled.min(at);
-        if stale {
+        if line.flush_during_call {
             return;
         }
-        // Only a call for the head isn't stale.
         if !line.warned {
             line.warned = true;
             let ((store, id), failure) = (stream, recorded(&error));
@@ -520,7 +429,7 @@ impl Task {
                 run_id = %self.run_id,
                 store = %store,
                 stream_id = %id,
-                seq,
+                seq = line.queue.front().map(|head| head.first),
                 reason = %failure.reason,
                 failure = %failure.message,
                 "The Store refused a Stream append. Core keeps the append and sends it again, and \
@@ -530,24 +439,25 @@ impl Task {
         }
         line.retry_at = Some(Instant::now() + line.backoff);
         line.backoff = MAX_BACKOFF.min(line.backoff * 2);
-        if seq <= line.flush_waits {
-            line.flush_waits = 0;
-            let flush = line.last_flush;
-            let outcome = Outcome::Failed { flush, error };
-            send(&self.local_tx, &self.run_id, self.id, stream, outcome);
+        if line.flush_waits() {
+            self.fail_flushes(stream, error);
         }
     }
 
     /// Reports an outage of `stream` to the run, which fails the `FlushStream` commands that wait.
     fn outage(&mut self, stream: &StreamKey) {
-        let Some(line) = self.lines.get_mut(stream) else {
-            return;
-        };
-        line.flush_waits = 0;
+        let deadline = self.line(stream).outage_deadline;
         let error = StreamError::store_unavailable(format!(
-            "The oldest pending append to this Stream has been the oldest for {:?} with no result",
-            line.outage_deadline
+            "The Store hasn't responded for {deadline:?} to the call for the oldest pending append \
+             to this Stream"
         ));
+        self.fail_flushes(stream, error);
+    }
+
+    /// Reports `error` to each `FlushStream` of `stream` that waits.
+    fn fail_flushes(&mut self, stream: &StreamKey, error: AppendError) {
+        let line = self.line(stream);
+        line.flush_points.clear();
         let flush = line.last_flush;
         let outcome = Outcome::Failed { flush, error };
         send(&self.local_tx, &self.run_id, self.id, stream, outcome);
@@ -586,161 +496,102 @@ fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::worker::workflow::streams::WorkflowTask;
-    use futures_util::FutureExt;
+    use crate::{test_help::stream_store::MemoryStore, worker::workflow::streams::WorkflowTask};
+    use prost::Message;
     use rand::{RngExt, SeedableRng, rngs::StdRng};
-    use std::{
-        collections::{BTreeMap, HashSet},
-        time::SystemTime,
-    };
+    use std::time::SystemTime;
     use temporalio_common::protos::temporal::api::common::v1::Payload;
     use temporalio_streams::{
-        AnyReason, AppendReason, CreateError, DescribeError, ReadError, StreamStore,
-        proto::{
-            AppendRecord, CreateStreamRequest, CreateStreamResponse, DescribeStreamRequest,
-            DescribeStreamResponse, Producer, ReadRecordsRequest, ReadRecordsResponse,
-            WorkflowProducer, producer::Kind,
-        },
+        AnyReason,
+        proto::{AppendRecord, Producer, StreamRecord, WorkflowProducer, producer::Kind},
         record::StoreLimits,
     };
-    use tokio::sync::oneshot;
-
-    /// A Store whose calls wait until the test sends their response. `None` makes the call panic.
-    #[derive(Default)]
-    struct ManualStore {
-        /// The sender of each call that the test hasn't seen yet, with the `seq` of its append.
-        calls: Mutex<Vec<(u32, oneshot::Sender<Option<Response>>)>>,
-        /// The `seq` of each call whose future ended or was dropped, in that order.
-        ended: Mutex<Vec<u32>>,
-    }
-
-    /// Adds its `seq` to [`ManualStore::ended`] when the future of its call ends or is dropped.
-    struct Ended<'a>(u32, &'a Mutex<Vec<u32>>);
-
-    impl Drop for Ended<'_> {
-        fn drop(&mut self) {
-            self.1.lock().push(self.0);
-        }
-    }
-
-    impl StreamStore for ManualStore {
-        fn create_stream<'a>(
-            &'a self,
-            _: &'a CreateStreamRequest,
-            _: &'a str,
-        ) -> BoxFuture<'a, Result<CreateStreamResponse, CreateError>> {
-            unimplemented!("No test creates a Stream of this Store")
-        }
-
-        fn append_records<'a>(
-            &'a self,
-            _: &'a AppendRecordsRequest,
-            request_id: &'a str,
-        ) -> BoxFuture<'a, Response> {
-            let (sender, response) = oneshot::channel();
-            let seq = request_id.parse().expect("The request id is the seq");
-            self.calls.lock().push((seq, sender));
-            Box::pin(async move {
-                let _ended = Ended(seq, &self.ended);
-                let response = response.await.expect("The test responds to each call");
-                response.expect("The Store broke")
-            })
-        }
-
-        fn read_records<'a>(
-            &'a self,
-            _: &'a ReadRecordsRequest,
-        ) -> BoxFuture<'a, Result<ReadRecordsResponse, ReadError>> {
-            unimplemented!("No test reads this Store")
-        }
-
-        fn describe_stream<'a>(
-            &'a self,
-            _: &'a DescribeStreamRequest,
-        ) -> BoxFuture<'a, Result<DescribeStreamResponse, DescribeError>> {
-            unimplemented!("No test describes a Stream of this Store")
-        }
-    }
-
-    /// The call for append `seq` to Stream `id` of the Store with the empty name, from Workflow
-    /// Task attempt `attempt`.
-    fn append(id: &str, seq: u32, attempt: i32) -> StreamCall {
-        let task = WorkflowTask::from_history(0, 3, attempt, SystemTime::UNIX_EPOCH);
-        let producer = WorkflowProducer {
-            namespace: "n".to_string(),
-            workflow_id: "w".to_string(),
-            run_id: "r".to_string(),
-            workflow_task_id: task.workflow_task_id,
-            attempt: Some(task.attempt),
-        };
-        StreamCall::Append {
-            stream: (String::new(), id.to_string()),
-            seq,
-            request: AppendRecordsRequest {
-                stream_id: id.to_string(),
-                producer: Some(Producer {
-                    kind: Some(Kind::Workflow(producer)),
-                }),
-                records: vec![AppendRecord {
-                    body: Some(Payload::default()),
-                }],
-                sequence: i64::from(seq),
-            },
-            request_id: seq.to_string(),
-        }
-    }
-
-    /// Runs a step of the task, which doesn't wait for the Store.
-    fn immediately(step: impl Future<Output = ()>) {
-        step.now_or_never().expect("A step doesn't wait");
-    }
 
     /// What the test knows about the appends to one Stream.
     #[derive(Default)]
     struct Seen {
-        /// The `seq` and the attempt of each append that the run doesn't know as written, in order.
-        queue: VecDeque<(u32, i32)>,
-        /// The pending calls by `seq`, each with whether the task keeps its error from the run.
-        calls: BTreeMap<u32, (oneshot::Sender<Option<Response>>, bool)>,
-        /// The appends in `queue` that the Store wrote.
-        written: HashSet<u32>,
-        /// The attempt of the append in the last response. `None` if the response was an error.
-        wrote: Option<i32>,
-        /// The `through` of the last `FlushWaits`, or 0 after a failure.
-        waits: u32,
+        /// The `seq` and the request of each append that the run doesn't know as written, in order.
+        queue: VecDeque<(u32, AppendRecordsRequest)>,
+        /// The body of each Record that the run appended.
+        bodies: Vec<u32>,
+        /// The last attempt that appended, with its number of Records.
+        records: (i32, i64),
+        /// The call that waits for a response.
+        call: Option<SeenCall>,
+        /// The `through` of each `FlushWaits` since the last failure.
+        waits: BTreeSet<u32>,
         /// The `flush` of the last `FlushWaits`.
         flush: u32,
         /// How often in a row the Store refused the head.
         refusals: u32,
-        /// The head waits for `Task::retry` or a `FlushWaits`.
+        /// The head waits for the end of its backoff or a `FlushWaits`.
         backs_off: bool,
     }
 
-    // Runs generated steps on Streams "s" and "t" of one Store. A step is an append, a
-    // `FlushStream` that waits, the end of a backoff, an outage, or a Store response. A response is
-    // a success, a refusal or a panic. The test checks these rules after each step:
+    struct SeenCall {
+        /// The `seq` of the last append in the call.
+        last: u32,
+        called_at: Option<Instant>,
+        /// A `FlushWaits` for the head came after the call.
+        stale: bool,
+    }
+
+    impl Seen {
+        fn flush_waits(&self) -> bool {
+            let head = self.queue.front();
+            head.is_some_and(|(head, _)| self.waits.iter().any(|through| through >= head))
+        }
+    }
+
+    // Runs generated steps on Streams "s" and "t" of one Store. A step is a hand-over of appends
+    // and `FlushWaits`, the end of a backoff, an outage, or a Store response. A response is a
+    // success, a refusal, or an error after the Store wrote the Records. The test checks these
+    // rules after each step:
     //
-    // - The task calls the Store for the head, or for an append of the attempt that the last
-    //   response wrote. Each append before it is written or has a call. The task makes each such
-    //   call immediately.
-    // - The head has a call, unless the Store refused it and nothing ended the backoff. A call that
-    //   comes again has the same request id. The backoff doubles from 1 second up to 1 minute.
-    // - The run receives one `Written` for each append, in the append order of the Stream.
-    // - The run receives an error only from a call that the task made for the head, after the last
-    //   `FlushWaits` that waits for the head. An outage drops no call.
-    // - The outage deadline restarts when the head changes and when the task calls the Store for
-    //   the head, and at no other time.
-    // - If the run stops, the task drops the pending calls of each Stream newest first. A Store
-    //   then doesn't write an append without the earlier ones.
+    // - The Store gets one call at a time for each Stream, and gets it immediately. If the Store
+    //   refused the last one, nothing calls it until the backoff ends or a `FlushWaits` comes. The
+    //   backoff doubles from 1 second up to 1 minute.
+    // - A call has the oldest pending append and each append after it that fits. A request id
+    //   identifies one request.
+    // - The Records arrive in order, and the Stream has all of them at the end.
+    // - The run receives an error only from a call that the task made after the last `FlushWaits`.
+    //   An outage drops no call. The outage deadline starts at the call.
     //
     // The test runs outside tokio because it doesn't yield, and tokio's task budget would then
     // delay the Store responses.
     #[test]
-    fn the_store_gets_each_append_after_the_earlier_ones() {
+    fn the_store_gets_one_call_at_a_time_with_the_records_in_order() {
+        let mut partial_writes = 0;
         for seed in 0..500 {
             let mut rng = StdRng::seed_from_u64(seed);
-            let store = Arc::new(ManualStore::default());
-            let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
+            let ids = ["s", "t"];
+            let store = MemoryStore::with_streams(&ids).now_or_never().unwrap();
+            ids.iter().for_each(|id| store.hold_stream(id));
+            let producer = |attempt| {
+                let task = WorkflowTask::from_history(0, 3, attempt, SystemTime::UNIX_EPOCH);
+                Some(Producer {
+                    kind: Some(Kind::Workflow(WorkflowProducer {
+                        namespace: "n".to_string(),
+                        workflow_id: "w".to_string(),
+                        run_id: "r".to_string(),
+                        workflow_task_id: task.workflow_task_id,
+                        attempt: Some(task.attempt),
+                    })),
+                })
+            };
+            let body = |body: u32| Some(Payload::from(body.to_be_bytes().to_vec()));
+            let stored = StreamRecord {
+                producer: producer(1),
+                body: body(1),
+                offset: vec![],
+            };
+            let limits = StoreLimits::default()
+                .with_max_batch_records(rng.random_range(2..=6))
+                .and_then(|limits| {
+                    limits.with_max_batch_bytes(rng.random_range(2..=6) * stored.encoded_len())
+                })
+                .unwrap();
+            let runtime = StreamRuntime::new(store.clone(), limits);
             let runtimes = StreamRuntimes::new([(String::new(), Arc::new(runtime))]).unwrap();
             let (local_tx, mut local_rx) = mpsc::unbounded_channel();
             let (_calls, received) = mpsc::unbounded_channel();
@@ -751,10 +602,12 @@ mod tests {
                 local_tx,
                 received,
                 lines: HashMap::new(),
-                polled: FuturesUnordered::new(),
+                calls: FuturesUnordered::new(),
             };
-            let mut streams = HashMap::from(["s", "t"].map(|id| (id, Seen::default())));
-            let (mut seq, mut attempt, steps) = (0, 1, rng.random_range(1..80));
+            let mut streams = HashMap::from(ids.map(|id| (id, Seen::default())));
+            let mut requests = HashMap::new();
+            let (mut seq, mut attempt, mut bodies, mut calls) = (0, 1, 0, 0);
+            let steps = rng.random_range(1..60);
             for step in 0.. {
                 let draining = step >= steps;
                 if draining && streams.values().all(|seen| seen.queue.is_empty()) {
@@ -764,83 +617,96 @@ mod tests {
                     step < steps + 10_000,
                     "seed {seed}: an append isn't written"
                 );
-                let id = ["s", "t"][rng.random_range(0..2)];
-                let stream = (String::new(), id.to_string());
+                let id = ids[rng.random_range(0..2)];
+                let key = |id: &str| (String::new(), id.to_string());
+                let stream = key(id);
                 let seen = streams.get_mut(id).unwrap();
-                let head = seen.queue.front().map(|(seq, _)| *seq);
-                // Move the start of the deadline back, so a restart changes it even if no time
-                // passed.
-                if let Some(line) = task.lines.get_mut(&stream) {
-                    line.since -= Duration::from_millis(1);
-                }
-                let since = task.lines.get(&stream).map(|line| line.since);
                 let before = Instant::now();
                 let mut outcomes = vec![];
                 match rng.random_range(0..10) {
                     0..=3 if !draining => {
-                        seq += 1;
-                        attempt += i32::from(rng.random_bool(0.2));
-                        seen.queue.push_back((seq, attempt));
-                        immediately(task.take(append(id, seq, attempt)));
-                    }
-                    4 if !draining => {
-                        // Like the run, the test doesn't lower `through`.
-                        seen.waits = rng.random_range(seen.waits..=seq);
-                        if let Some(head) = head.filter(|head| *head <= seen.waits) {
-                            seen.backs_off = false;
-                            if let Some((_, stale)) = seen.calls.get_mut(&head) {
-                                *stale = true;
+                        attempt += i32::from(rng.random_bool(0.3));
+                        let mut hand_over = vec![];
+                        for _ in 0..rng.random_range(1..=5) {
+                            let id = ids[rng.random_range(0..2)];
+                            let seen = streams.get_mut(id).unwrap();
+                            if rng.random_bool(0.3) {
+                                seen.flush += 1;
+                                // The Store may have written the append by the time that the task
+                                // gets the `FlushWaits`.
+                                let through = seen.queue.back().map_or(seq, |(last, _)| *last);
+                                seen.waits.insert(through);
+                                if seen.queue.front().is_some_and(|(head, _)| *head <= through) {
+                                    seen.backs_off = false;
+                                    if let Some(call) = &mut seen.call {
+                                        call.stale = true;
+                                    }
+                                }
+                                hand_over.push(StreamCall::FlushWaits {
+                                    stream: key(id),
+                                    flush: seen.flush,
+                                    through,
+                                });
+                                continue;
                             }
+                            seq += 1;
+                            let count = rng.random_range(1..=2);
+                            let added = bodies + 1..=bodies + count;
+                            bodies += count;
+                            seen.bodies.extend(added.clone());
+                            if seen.records.0 != attempt {
+                                seen.records = (attempt, 0);
+                            }
+                            let request = AppendRecordsRequest {
+                                stream_id: id.to_string(),
+                                producer: producer(attempt),
+                                records: added.map(|n| AppendRecord { body: body(n) }).collect(),
+                                sequence: seen.records.1 + 1,
+                            };
+                            seen.records.1 += i64::from(count);
+                            seen.queue.push_back((seq, request.clone()));
+                            hand_over.push(StreamCall::Append {
+                                stream: key(id),
+                                seq,
+                                request,
+                            });
                         }
-                        seen.flush += 1;
-                        let (flush, through) = (seen.flush, seen.waits);
-                        immediately(task.take(StreamCall::FlushWaits {
-                            stream: stream.clone(),
-                            flush,
-                            through,
-                        }));
+                        task.take(hand_over);
                     }
-                    5 if seen.backs_off => {
+                    4 if seen.backs_off => {
                         seen.backs_off = false;
-                        immediately(task.retry(&stream));
+                        task.line(&stream).retry_at = None;
                     }
-                    6 if task.lines.get(&stream).and_then(Line::outage_at).is_some() => {
-                        seen.waits = 0;
+                    5 if seen.call.is_some() && seen.flush_waits() => {
+                        seen.waits.clear();
                         outcomes.push(Err((seen.flush, AnyReason::StoreUnavailable.into())));
                         task.outage(&stream);
                     }
-                    7.. if !seen.calls.is_empty() => {
-                        let at = rng.random_range(0..seen.calls.len());
-                        let called = *seen.calls.keys().nth(at).unwrap();
-                        let (call, stale) = seen.calls.remove(&called).unwrap();
-                        let (response, error) = match rng.random_range(0..10) {
-                            0 => (None, Some(AnyReason::StoreCorrupt.into())),
-                            1..=3 => {
-                                let refused = AppendReason::NotFound;
-                                let error = AppendError::operation(refused, "Gone");
-                                (Some(Err(error)), Some(refused))
+                    6.. if seen.call.is_some() => {
+                        let SeenCall { last, stale, .. } = seen.call.take().unwrap();
+                        let error = match rng.random_range(0..10) {
+                            0..=2 => {
+                                let refused = AnyReason::Unsupported;
+                                store.refuse_next(StreamError::new(refused, "refused"));
+                                Some(refused)
                             }
-                            _ => (Some(Ok(AppendRecordsResponse::default())), None),
+                            3..=4 => {
+                                store.lose_next_response();
+                                Some(AnyReason::StoreCorrupt)
+                            }
+                            _ => None,
                         };
-                        let _ = call.send(response);
-                        let next = task.polled.next().now_or_never();
-                        let (stream, responded, response) = next.flatten().unwrap();
-                        assert_eq!(responded, called);
-                        task.responded(&stream, called, response);
-                        immediately(task.make_calls(&stream));
-                        let mut queue = seen.queue.iter();
-                        let of_call = queue.find(|(seq, _)| *seq == called).unwrap().1;
-                        seen.wrote = error.is_none().then_some(of_call);
+                        store.release_one(id);
+                        let next = task.calls.next().now_or_never();
+                        let (responded, response) = next.flatten().unwrap();
+                        assert_eq!(responded, stream);
+                        task.responded(&stream, response);
                         match error {
                             None => {
-                                seen.written.insert(called);
-                                while let Some((head, _)) = seen.queue.front().copied()
-                                    && seen.written.contains(&head)
-                                {
-                                    seen.queue.pop_front();
-                                    seen.refusals = 0;
-                                    outcomes.push(Ok(head));
-                                }
+                                seen.queue.retain(|(seq, _)| *seq > last);
+                                seen.waits.retain(|through| *through > last);
+                                seen.refusals = 0;
+                                outcomes.push(Ok(last));
                             }
                             Some(reason) if !stale => {
                                 seen.backs_off = true;
@@ -849,9 +715,9 @@ mod tests {
                                 let at = task.lines[&stream].retry_at.unwrap();
                                 let ends = before + backoff..=Instant::now() + backoff;
                                 assert!(ends.contains(&at), "seed {seed}: {backoff:?}");
-                                if seen.waits >= called {
-                                    seen.waits = 0;
-                                    outcomes.push(Err((seen.flush, reason)));
+                                if seen.flush_waits() {
+                                    seen.waits.clear();
+                                    outcomes.push(Err((seen.flush, reason.into())));
                                 }
                             }
                             Some(_) => {}
@@ -877,60 +743,59 @@ mod tests {
                     .collect();
                 assert_eq!(reported, outcomes, "seed {seed}: {id}");
 
-                // The head changed, or the task calls the Store for it.
-                let mut restarts = outcomes.iter().any(Result::is_ok);
-                for (called, sender) in store.calls.lock().drain(..) {
-                    let at = seen
-                        .queue
-                        .iter()
-                        .position(|(seq, _)| *seq == called)
-                        .unwrap();
-                    let mut before = seen.queue.range(..at).map(|(seq, _)| seq);
-                    assert!(
-                        before
-                            .all(|seq| seen.written.contains(seq) || seen.calls.contains_key(seq)),
-                        "seed {seed}: the Store got append {called} before an earlier one"
-                    );
-                    let same_attempt = seen.wrote == Some(seen.queue[at].1);
-                    assert!(at == 0 || same_attempt, "seed {seed}: append {called}");
-                    restarts |= at == 0;
-                    let earlier = seen.calls.insert(called, (sender, at > 0));
-                    assert!(
-                        earlier.is_none(),
-                        "seed {seed}: two calls of append {called}"
-                    );
-                }
-                if let Some((head, _)) = seen.queue.front() {
-                    let has_call = seen.calls.contains_key(head);
-                    assert_eq!(has_call, !seen.backs_off, "seed {seed}: append {head}");
-                    let line = &task.lines[&stream];
-                    let mut idle = seen.queue.iter().filter(|(seq, _)| {
-                        !seen.written.contains(seq) && !seen.calls.contains_key(seq)
-                    });
-                    let next = idle.next().map(|(_, attempt)| *attempt);
-                    let held = !has_call || next.is_none() || next != seen.wrote;
-                    assert!(held, "seed {seed}: {id} waits with no reason");
-                    let waits = has_call && *head <= seen.waits;
-                    assert_eq!(line.outage_at().is_some(), waits, "seed {seed}: {id}");
-                    let restarted = since.is_none_or(|since| line.since > since);
-                    assert_eq!(restarted, restarts, "seed {seed}: {id}");
-                }
-                if step + 1 == steps && rng.random_bool(0.5) {
-                    let before = store.ended.lock().len();
-                    drop(task);
-                    let dropped = store.ended.lock()[before..].to_vec();
-                    for seen in streams.values() {
-                        let of_stream = dropped.iter().filter(|seq| seen.calls.contains_key(seq));
-                        assert!(
-                            of_stream.eq(seen.calls.keys().rev()),
-                            "seed {seed}: {dropped:?}"
-                        );
+                task.make_calls();
+                // The first poll of a call reaches the Store, which holds it.
+                assert!(task.calls.next().now_or_never().flatten().is_none());
+                for (request, request_id) in store.requests().split_off(calls) {
+                    calls += 1;
+                    let id = &request.stream_id[..];
+                    let seen = streams.get_mut(id).unwrap();
+                    assert!(seen.call.is_none(), "seed {seed}: two calls for {id}");
+                    let (mut last, mut expected) = seen.queue[0].clone();
+                    for (seq, next) in seen.queue.iter().skip(1) {
+                        let mut longer = expected.clone();
+                        longer.records.extend(next.records.clone());
+                        if next.producer != expected.producer
+                            || seen.waits.contains(&last)
+                            || limits.validate_append(&longer).is_err()
+                        {
+                            break;
+                        }
+                        (last, expected) = (*seq, longer);
                     }
-                    let calls: usize = streams.values().map(|seen| seen.calls.len()).sum();
-                    assert_eq!(dropped.len(), calls, "seed {seed}");
-                    break;
+                    assert_eq!(request, expected, "seed {seed}: {id}");
+                    let pending = seen.queue.iter().map(|(_, append)| append.records.len());
+                    let known = seen.bodies.len() - pending.sum::<usize>();
+                    let repeated = store.bodies(id).len() - known;
+                    partial_writes += i32::from((1..request.records.len()).contains(&repeated));
+                    let first = requests.entry(request_id).or_insert(request.clone());
+                    assert_eq!(*first, request, "seed {seed}: two requests with one id");
+                    let called_at = task.lines[&key(id)].called_at;
+                    assert!(called_at >= Some(before), "seed {seed}: {id}");
+                    seen.call = Some(SeenCall {
+                        last,
+                        called_at,
+                        stale: false,
+                    });
+                }
+                for (id, seen) in &streams {
+                    let written = store.bodies(id);
+                    assert!(seen.bodies.starts_with(&written), "seed {seed}: {id}");
+                    let Some(line) = task.lines.get(&key(id)) else {
+                        continue;
+                    };
+                    let called_at = seen.call.as_ref().and_then(|call| call.called_at);
+                    assert_eq!(line.called_at, called_at, "seed {seed}: {id}");
+                    let idle = seen.queue.is_empty() || seen.backs_off;
+                    assert_eq!(seen.call.is_none(), idle, "seed {seed}: {id}");
+                    let waits = seen.call.is_some() && seen.flush_waits();
+                    assert_eq!(line.outage_at().is_some(), waits, "seed {seed}: {id}");
                 }
             }
+            for (id, seen) in &streams {
+                assert_eq!(store.bodies(id), seen.bodies, "seed {seed}: {id}");
+            }
         }
+        assert!(partial_writes > 0);
     }
 }
