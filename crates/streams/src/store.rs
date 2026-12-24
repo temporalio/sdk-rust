@@ -97,8 +97,8 @@ pub trait StreamStore: Send + Sync + 'static {
     ///   send again, with their responses.
     /// - Core replays a Workflow, for example on a new Worker, and sends the Records again that
     ///   History has no result for. They have the same Producer, attempt and positions as in the
-    ///   first run, but a replay can group them in other calls. This can be long after the first
-    ///   try, so the positions identify the Records, not the request id.
+    ///   first run. The replay can come long after the first try, and it can group the Records in
+    ///   other calls, so the positions identify the Records, not the request id.
     /// - Core sends the Records of the oldest append again after the Store returned an error for
     ///   their call. If the refused call had more appends, the new call has another request id.
     ///
@@ -110,9 +110,9 @@ pub trait StreamStore: Send + Sync + 'static {
     /// and so on. `sequence` is the position of the first Record of the batch.
     ///
     /// For each attempt on a Stream, keep the positions of the first and the last Record that the
-    /// Store wrote. So the Store writes each Record one time, also when it gets the Record again in
-    /// another batch. For example, a Store wrote Records 1 to 3 of an attempt. Then it gets one of
-    /// these batches.
+    /// Store wrote. With them, the Store writes each Record one time, also when it gets the Record
+    /// again in another batch. For example, a Store wrote Records 1 to 3 of an attempt. Then it
+    /// gets one of these batches.
     ///
     /// - For Records 4 to 5, it writes both.
     /// - For Records 2 to 5, it writes only 4 and 5.
@@ -122,7 +122,7 @@ pub trait StreamStore: Send + Sync + 'static {
     ///   missing.
     ///
     /// The first Record that a Store writes for an attempt can have a position above 1, for example
-    /// after a Workflow reset. A batch that starts before that Record gets `OutOfSequence`.
+    /// after a Workflow reset. If a batch starts before that Record, return `OutOfSequence`.
     ///
     /// Keep the offset of the last Record too. If the Store writes nothing for a batch that ends at
     /// the last Record, return that offset. If the batch ends before it, return an empty offset.
@@ -138,8 +138,10 @@ pub trait StreamStore: Send + Sync + 'static {
     /// Core makes one call at a time for the appends of a run to a Stream, and it makes the next
     /// call after the Store wrote the Records of the call. A call can have the Records of several
     /// appends of one Workflow Task attempt, up to the [`StoreLimits`](crate::record::StoreLimits)
-    /// of the runtime. After a refusal, Core makes the call again with only the Records of the
-    /// oldest append. If the Store refuses a call with several appends as
+    /// of the runtime.
+    ///
+    /// After a refusal, Core makes the call again with only the Records of the oldest append. If
+    /// the Store refuses a call with several appends as
     /// [`AppendReason::TooLarge`](crate::AppendReason::TooLarge), Core then makes one call for
     /// each append of the run to the Stream.
     ///
@@ -149,14 +151,14 @@ pub trait StreamStore: Send + Sync + 'static {
     /// - Order: Write the calls for one Stream in the order of the calls. The order is fixed when
     ///   the caller calls this method, not when it first polls the future.
     /// - Batching: A Store can send several waiting calls in one request. It still recognizes a
-    ///   repeat of each call by itself, by its request id or its positions.
+    ///   repeat of each call separately, by its request id or its positions.
     /// - Refusal: Return the refusal for one call, and continue with the calls after it. Write none
     ///   of its Records. Keep nothing about the refused call, not its request id and not its
     ///   positions, because Core sends the same Records again.
     /// - Outage: Keep the waiting calls and retry them. Their futures stay pending until the Store
-    ///   writes or refuses them. If the Store returned `StoreUnavailable` instead, a later call
-    ///   could reach the Stream before an earlier one, so `StreamRuntime::append_records` turns
-    ///   that error into `StoreCorrupt`.
+    ///   writes or refuses them. If the Store returned `StoreUnavailable` for a call instead, the
+    ///   calls after it could reach the Stream first, so `StreamRuntime::append_records` turns that
+    ///   error into `StoreCorrupt`.
     /// - Drop: If the caller drops the future of a call, don't write that call, unless the Store
     ///   already sent the request for it.
     ///

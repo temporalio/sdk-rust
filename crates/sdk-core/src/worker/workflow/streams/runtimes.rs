@@ -7,7 +7,7 @@ use temporalio_streams::{StreamRuntime, proto::sdk::StreamRef};
 /// Maximum length of a Store name in bytes. Markers in History include the Store name, so this
 /// limit keeps them small.
 ///
-/// [`StreamRuntimes::new`] refuses a longer name, so a command with a longer Store name finds no
+/// [`StreamRuntimes::new`] rejects a longer name, so a command with a longer Store name finds no
 /// runtime and fails its Workflow Task.
 const MAX_STORE_NAME_BYTES: usize = 4096;
 
@@ -24,7 +24,7 @@ pub enum StreamRuntimesError {
         bytes: usize,
     },
     /// One Store is registered under two Store names. Core orders and counts the appends to a
-    /// Stream per Store name. The Store could then receive two appends to one Stream out of order,
+    /// Stream per Store name, so the Store could receive two appends to one Stream out of order,
     /// or take one of them for a repeat of the other and not write it.
     #[error(
         "The Store of the Stream runtime `{name}` is also registered under {first}. Register each \
@@ -99,7 +99,7 @@ impl StreamRuntimes {
         })
     }
 
-    /// Sets the settings of every Store that has no settings of its own.
+    /// Sets the settings of every Store that has no separate settings.
     pub fn with_settings(mut self, settings: StreamSettings) -> Self {
         self.settings = settings;
         self
@@ -136,8 +136,8 @@ impl StreamRuntimes {
         self.runtimes.get(store)
     }
 
-    /// Returns the settings for Core's calls to `store`, or the Worker's settings if `store` has
-    /// none of its own.
+    /// Returns the settings for Core's calls to `store`, or the Worker's settings if `store` has no
+    /// separate ones.
     pub fn settings(&self, store: &str) -> StreamSettings {
         self.store_settings
             .get(store)
@@ -167,13 +167,13 @@ impl StreamRuntimes {
 }
 
 /// Settings for Core's calls to a Store for the appends of Workflow code.
-/// [`StreamRuntimes::with_settings`] sets them for every Store that has no settings of its own,
-/// and [`StreamRuntimes::with_store_settings`] sets them for one Store.
+/// [`StreamRuntimes::with_settings`] sets them for every Store that has no separate settings, and
+/// [`StreamRuntimes::with_store_settings`] sets them for one Store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, bon::Builder)]
 #[non_exhaustive]
 pub struct StreamSettings {
-    /// How long the oldest pending append to a Stream can have no response before Core fails the
-    /// `FlushStream` commands that wait for it. Defaults to 1 minute.
+    /// How long Core waits for a response to the oldest pending append of a Stream before it fails
+    /// the `FlushStream` commands that wait for the append. Defaults to 1 minute.
     ///
     /// The `FlushStream` commands fail with `StoreUnavailable`. The appends stay pending.
     ///

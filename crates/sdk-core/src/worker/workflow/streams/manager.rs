@@ -14,10 +14,11 @@
 //! - It comes from the same Workflow Task attempt as the oldest one.
 //! - The call stays within the [`StoreLimits`](temporalio_streams::record::StoreLimits) of the
 //!   runtime.
-//! - No `FlushStream` waits for the append before it. A `FlushStream` then gets the offset of its
-//!   last append.
+//! - No `FlushStream` waits for the append before it. This way, a `FlushStream` gets the offset of
+//!   the last append before it.
 //!
-//! The run sends the commands of one hand-over in one message, so its appends can go in one call.
+//! The run sends the commands of one `Worker::submit_stream_commands` call or one completion in one
+//! message, so one call to the Store can have several of their appends.
 //!
 //! # Refused calls
 //!
@@ -28,8 +29,8 @@
 //! The task fails each `FlushStream` that waits for the refused append. A new `FlushStream` that
 //! waits for it ends the backoff.
 //!
-//! A `FlushStream` can also start to wait during the call. The Store may have refused the call
-//! before that, so the task keeps this refusal from the run and makes the call again immediately.
+//! If a `FlushStream` starts to wait during the call, the Store may have refused the call before
+//! that. The task then doesn't report the refusal to the run, and immediately makes the call again.
 //!
 //! If the Store refuses a call with several appends, the task doesn't know which append is the
 //! cause. It reports nothing, and immediately makes a call with the oldest append alone. Each call
@@ -233,8 +234,8 @@ impl Line {
         head.is_some_and(|(head, _)| self.flush_points.last() >= Some(head))
     }
 
-    /// Returns when the task reports an outage, if a `FlushStream` waits for the head and its call
-    /// has no response.
+    /// Returns the time at which the task reports an outage. Returns `None` unless a `FlushStream`
+    /// waits for the head and its call has no response.
     fn outage_at(&self) -> Option<Instant> {
         let called_at = self.called_at.filter(|_| self.flush_waits())?;
         // A deadline that `Instant` can't represent means no outage.
@@ -268,8 +269,7 @@ struct Task {
     run_id: String,
     runtimes: StreamRuntimes,
     local_tx: UnboundedSender<LocalInput>,
-    /// The calls of each hand-over from the run. The channel is closed once the run stopped its
-    /// Stream work.
+    /// The calls that the run sends. The run closes the channel when it stops its Stream work.
     received: UnboundedReceiver<Vec<StreamCall>>,
     /// The Streams that the run appended to.
     lines: HashMap<StreamKey, Line>,
@@ -279,15 +279,15 @@ struct Task {
 
 impl Task {
     async fn run(mut self) {
-        // The task of a stopped run makes no call, because the next run can send the same appends
-        // at the same time.
+        // The task of a stopped run makes no call, because Core can load the run again, and the new
+        // task can send the same appends at the same time.
         while !self.received.is_closed() {
             self.make_calls();
             let retry = due(self.first(|line| line.retry_at));
             let outage = due(self.first(Line::outage_at));
             tokio::select! {
-                // Take the hand-overs first, so the task knows each `FlushStream` that waits when
-                // it handles a response.
+                // Take the calls of the run first, so the task knows each `FlushStream` that waits
+                // when it handles a response.
                 biased;
                 calls = self.received.recv() => self.take(calls.unwrap_or_default()),
                 Some((stream, response)) = self.calls.next() => self.responded(&stream, response),

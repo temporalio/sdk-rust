@@ -1886,8 +1886,8 @@ pub(crate) enum WFMachinesError {
     Nondeterminism(String),
     #[error("Fatal error in workflow machines: {0}")]
     Fatal(String),
-    /// A Stream command that Core refuses. The Workflow Task fails with `StreamFailure` and this
-    /// message as is.
+    /// The error of a Stream command that Core rejects. Core fails the Workflow Task with
+    /// `StreamFailure` and this message as is.
     #[error("{0}")]
     Stream(String),
 }

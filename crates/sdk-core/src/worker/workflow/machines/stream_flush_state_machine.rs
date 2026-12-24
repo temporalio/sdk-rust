@@ -1,6 +1,6 @@
 //! The state machine of one `FlushStream` command, from the command to the event of its marker.
 //!
-//! A flush resolves once the Store wrote every earlier append to its Stream, or when the oldest
+//! A flush resolves once the Store wrote the appends before it to its Stream, or when the oldest
 //! pending one fails it. It then pushes its result to Workflow code and issues its marker command,
 //! like a Local Activity.
 //!

@@ -48,13 +48,14 @@ relevant information.
 * [lang-internal] `Worker::submit_stream_commands` sends Core the Stream commands of an activation
   before lang completes it, so the Store receives the appends while Workflow code runs. Lang sends
   each command once, either in that call or in the completion.
-* [lang-internal] `StreamSettings` has two new fields. After `outage_deadline`, a pending
-  `FlushStream` fails with `StoreUnavailable`. Over `max_pending_append_bytes`, Core holds new
-  appends, and fails the Workflow Task with `StreamFailure` if they still don't fit at its
-  heartbeat. Set them with `StreamRuntimes::with_settings` or `StreamRuntimes::with_store_settings`.
+* [lang-internal] `StreamSettings` has two new fields. If the Store doesn't respond to an append for
+  `outage_deadline`, each `FlushStream` that waits for the append fails with `StoreUnavailable`. If
+  new appends would exceed `max_pending_append_bytes`, Core holds them. If they still don't fit at
+  the Workflow Task heartbeat, Core fails the Workflow Task with `StreamFailure`. Set the fields
+  with `StreamRuntimes::with_settings` or `StreamRuntimes::with_store_settings`.
 * [lang-internal] Stream commands need a Workflow run with Workflow Task chunking off. That needs a
   Core built with the `disable_workflow_task_chunking` feature and a server that supports SDK
-  metadata. A Stream command in a run with chunking on fails the Workflow Task.
+  metadata. If a run with chunking on issues a Stream command, Core fails the Workflow Task.
 * [lang-internal] The `evict_cached_workflows_on_shutdown` worker option makes Core evict each cached workflow run after shutdown starts, when that run has no pending work. These evictions have the new `WORKER_SHUTDOWN` reason, and shutdown waits until lang completes them.
 * When a Child Workflow completes as cancelled with details, the parent's cancellation error now
   carries them.
