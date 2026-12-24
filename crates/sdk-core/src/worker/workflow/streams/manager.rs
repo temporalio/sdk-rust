@@ -17,8 +17,8 @@
 //! - No `FlushStream` waits for the append before it. This way, a `FlushStream` gets the offset of
 //!   the last append before it.
 //!
-//! The run sends the commands of one `Worker::submit_stream_commands` call or one completion in one
-//! message, so one call to the Store can have several of their appends.
+//! The run sends the commands of one completion or one `Worker::submit_stream_commands` in one
+//! message, so their appends can go in one call.
 //!
 //! # Refused calls
 //!
@@ -286,8 +286,8 @@ impl Task {
             let retry = due(self.first(|line| line.retry_at));
             let outage = due(self.first(Line::outage_at));
             tokio::select! {
-                // Take the calls of the run first, so the task knows each `FlushStream` that waits
-                // when it handles a response.
+                // Take the messages of the run first, so the task knows each `FlushStream` that
+                // waits when it handles a response.
                 biased;
                 calls = self.received.recv() => self.take(calls.unwrap_or_default()),
                 Some((stream, response)) = self.calls.next() => self.responded(&stream, response),
