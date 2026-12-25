@@ -97,12 +97,12 @@ pub(super) fn check_seq(sent: u32, recorded: u32) -> Result<(), WFMachinesError>
 /// Fails as nondeterministic if a marker in History counts other appends than the replayed
 /// Workflow code issued.
 ///
-/// `count` and `seq_hash` describe the replayed appends. The error message uses `marker` to say
+/// `count` and `append_hash` describe the replayed appends. The error message uses `marker` to say
 /// which marker doesn't match.
 pub(super) fn check_counted(
     data: &StreamFlushMarkerData,
     count: u32,
-    seq_hash: [u8; 8],
+    append_hash: [u8; 8],
     marker: impl Display,
 ) -> Result<(), WFMachinesError> {
     if let Some(recorded) = data.count
@@ -114,10 +114,10 @@ pub(super) fn check_counted(
             data.stream_id
         ));
     }
-    if !data.seq_hash.is_empty() && data.seq_hash != seq_hash {
+    if !data.append_hash.is_empty() && data.append_hash != append_hash {
         return Err(nondeterminism!(
             "Workflow code sent other appends to Stream `{}` than History has in the marker of \
-             {marker}",
+             {marker}, or an append with another number of Records",
             data.stream_id
         ));
     }
@@ -149,7 +149,7 @@ impl CommandIssuedReplaying {
         let ReplayedAppends {
             issued,
             count,
-            seq_hash,
+            append_hash,
         } = self.0;
         // Changed Workflow code moved or removed an append that has a result in History.
         if issued < data.appended_through {
@@ -160,7 +160,7 @@ impl CommandIssuedReplaying {
                 data.appended_through
             ));
         }
-        match check_counted(&data, count, seq_hash, "the Workflow Task completion") {
+        match check_counted(&data, count, append_hash, "the Workflow Task completion") {
             Ok(()) => TransitionResult::default(),
             Err(e) => TransitionResult::Err(e),
         }

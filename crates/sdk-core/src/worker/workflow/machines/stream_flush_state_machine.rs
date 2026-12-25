@@ -55,12 +55,12 @@ fsm! {
       --> WaitingForAppends;
 }
 
-/// The result of a flush in History, with the number and the `seq` hash of the replayed appends
+/// The result of a flush in History, with the number and the hash of the replayed appends
 /// that its marker counts. The machine checks the two values against the marker.
 pub(super) struct KnownFlush {
     pub(super) data: StreamFlushMarkerData,
     pub(super) count: u32,
-    pub(super) seq_hash: [u8; 8],
+    pub(super) append_hash: [u8; 8],
 }
 
 /// Creates the machine of a `FlushStream` and schedules it. A `replaying` flush waits for its
@@ -195,12 +195,13 @@ pub(super) struct SharedState {
 
 impl SharedState {
     /// Returns the marker data of a live flush that resolves with `result` in the activation with
-    /// index `activation_index`. `count` and `seq_hash` are of the appends that the marker counts.
+    /// index `activation_index`. `count` and `append_hash` are of the appends that the marker
+    /// counts.
     fn marker_data(
         &self,
         result: stream_flush_marker_data::Result,
         count: u32,
-        seq_hash: [u8; 8],
+        append_hash: [u8; 8],
         activation_index: u64,
     ) -> StreamFlushMarkerData {
         StreamFlushMarkerData {
@@ -211,7 +212,7 @@ impl SharedState {
             result: Some(result),
             appended_through: self.appended_through,
             count: Some(count),
-            seq_hash: seq_hash.to_vec(),
+            append_hash: append_hash.to_vec(),
         }
     }
 }
@@ -262,7 +263,7 @@ impl WaitingForAppends {
             last_offset,
             failure,
             count,
-            seq_hash,
+            append_hash,
             activation_index,
         } = appends;
         let result = match (waits, failure) {
@@ -272,7 +273,7 @@ impl WaitingForAppends {
                 stream_flush_marker_data::Result::Flushed(StreamFlushOffset { last_offset })
             }
         };
-        let data = shared.marker_data(result, count, seq_hash, activation_index);
+        let data = shared.marker_data(result, count, append_hash, activation_index);
         TransitionResult::ok(
             [StreamFlushCommand::Resolved(data)],
             MarkerCommandCreated.into(),
@@ -317,7 +318,7 @@ impl WaitingResolveFromMarkerLookAhead {
         let KnownFlush {
             data,
             count,
-            seq_hash,
+            append_hash,
         } = known;
         let (seq, stream) = (shared.seq, &shared.stream);
         if stream.id != data.stream_id || stream.store != data.store {
@@ -340,7 +341,12 @@ impl WaitingResolveFromMarkerLookAhead {
                 data.appended_through
             ));
         }
-        if let Err(e) = check_counted(&data, count, seq_hash, format_args!("Stream flush {seq}")) {
+        if let Err(e) = check_counted(
+            &data,
+            count,
+            append_hash,
+            format_args!("Stream flush {seq}"),
+        ) {
             return TransitionResult::Err(e);
         }
         TransitionResult::ok(
