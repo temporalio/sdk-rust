@@ -1,0 +1,1 @@
+**Experimental**: Opt-in payload caching is now available. External Storage is the only feature currently using it. To enable it, set `ClientOptions::payload_cache` to a cache (e.g. `InMemoryPayloadCache`) or `None` to disable caching.
