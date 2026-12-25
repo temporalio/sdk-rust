@@ -182,7 +182,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "#[serde(default, skip_serializing_if = \"Option::is_none\")]",
         )
         .field_attribute(
-            "coresdk.external_data.StreamFlushMarkerData.seq_hash",
+            "coresdk.external_data.StreamFlushMarkerData.append_hash",
             "#[serde(default, skip_serializing_if = \"Vec::is_empty\", \
              with = \"sdk_helpers::base64_bytes\")]",
         )

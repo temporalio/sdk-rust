@@ -556,16 +556,17 @@ fn place(marker: &StreamFlushMarkerData) -> (u32, u64) {
 
 /// Returns the marker with `seq` 0 for Stream `id` in [`STORE`]. `appended_through` is the
 /// watermark of the Stream, `last_offset` is the offset of the last Record written to it, and
-/// `counted` has the `seq` of each append that the marker counts.
+/// `counted` has the `seq` of each append that the marker counts. Each append has one Record.
 fn core_flush_marker(
     id: &str,
     appended_through: u32,
     last_offset: &[u8],
     counted: &[u32],
 ) -> StreamFlushMarkerData {
-    // Core hashes the little-endian bytes of each `seq` with 64-bit FNV-1a, and records the hash
-    // most significant byte first.
-    let bytes = counted.iter().flat_map(|seq| seq.to_le_bytes());
+    // Core hashes the `seq` and the number of Records of each append with 64-bit FNV-1a, each as
+    // little-endian bytes. It records the hash most significant byte first.
+    let numbers = counted.iter().flat_map(|seq| [*seq, 1]);
+    let bytes = numbers.flat_map(u32::to_le_bytes);
     let hash = bytes.fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
     });
@@ -581,7 +582,7 @@ fn core_flush_marker(
         )),
         appended_through,
         count: Some(u32::try_from(counted.len()).unwrap()),
-        seq_hash: hash.to_be_bytes().to_vec(),
+        append_hash: hash.to_be_bytes().to_vec(),
     }
 }
 
@@ -717,7 +718,7 @@ async fn appends_keep_their_order_and_replay_with_no_store() {
         with(6, flush_cmd(STORE, 1, "s")),
         [&init[..6], &[append_cmd("", 7, "s")], &init[6..]].concat(),
         [&init[..4], &init[5..]].concat(),
-        // Each Stream keeps its number of appends and its last one, so only the `seq` hash differs.
+        // Each Stream keeps its number of appends and its last one, so only the hash differs.
         [
             &init[..1],
             &[append_cmd("", 2, "s"), append_cmd("", 3, "t")],
@@ -1161,16 +1162,24 @@ async fn flushes_that_a_new_run_adds_take_their_results_from_history() {
 // send it. Append 2 then has the same `sequence` as in the first run.
 //
 // If the run didn't count them, append 2 would have the `sequence` of append 1. The Store would
-// take it for a repeat, and the Stream would miss its Record.
+// take it for a repeat, and the Stream would miss its Record. For the same reason, a replay fails
+// if append 1 has another number of Records than in the first run.
 #[tokio::test]
 async fn a_new_run_counts_the_records_that_history_has_results_for() {
     let (store, run) = start("sequence_on_new_run", &["s"]).await;
-    let bodies = [10_u32, 11].map(|body| Payload::from(body.to_be_bytes().to_vec()));
-    let workflow = script([
-        ("init", vec![append_bodies(bodies.into()), append(2, "s")]),
-        ("signal go", vec![flush(1, "s")]),
-        ("flush 1", vec![complete()]),
-    ]);
+    let appends = |bodies: &[u32]| {
+        let bodies = bodies.iter();
+        let bodies = bodies.map(|body| Payload::from(body.to_be_bytes().to_vec()));
+        script([
+            (
+                "init",
+                vec![append_bodies(bodies.collect()), append(2, "s")],
+            ),
+            ("signal go", vec![flush(1, "s")]),
+            ("flush 1", vec![complete()]),
+        ])
+    };
+    let workflow = appends(&[10, 11]);
     let init = run.poll().await;
     let mut commands = workflow(&init);
     // The marker of the completion has the result of append 1, and none for append 2.
@@ -1189,6 +1198,10 @@ async fn a_new_run_counts_the_records_that_history_has_results_for() {
     assert_eq!(requests.len(), 3, "{requests:?}");
     assert_eq!(requests[1], requests[2]);
     assert_eq!(requests[2].0.sequence, 3);
+    let history = run.history().await;
+    for changed in [&[10][..], &[10, 11, 12]] {
+        assert_nondeterministic(&history, appends(changed)).await;
+    }
 }
 
 // The Store writes the first append of a Producer, even if its `sequence` is above 1.
@@ -1429,8 +1442,8 @@ async fn a_stream_command_that_is_not_valid_fails_its_workflow_task(
 }
 
 // Core fails a Workflow Task with `StreamFailure` also when it rejects an append outside a
-// completion. Workflow code changed after the first run, and its replay issues append 1 with no
-// Record:
+// completion. Workflow code changed after the first run, and its replay issues append 1 with a
+// Record over the limit:
 //
 // - The replay ends in a Workflow Task that has only an Update, so Core holds the append.
 // - Workflow code rejects the Update, and Core forces a new Workflow Task to send the append.
@@ -1442,7 +1455,10 @@ async fn an_append_that_core_refuses_outside_a_completion_fails_with_the_stream_
     run.step(|_| vec![append(1, "s")]).await;
     run.evict().await;
     let changed = script([
-        ("init", vec![append_bodies(vec![])]),
+        (
+            "init",
+            vec![append_bodies(vec![Payload::from(vec![0; 2 << 20])])],
+        ),
         ("update rejected", vec![reject("rejected")]),
     ]);
     let rejected = async { assert!(run.update("rejected").await.is_err()) };
@@ -1451,7 +1467,7 @@ async fn an_append_that_core_refuses_outside_a_completion_fails_with_the_stream_
 
     let (cause, message) = task_failure(&run.history().await);
     assert_eq!(cause, WorkflowTaskFailedCause::StreamFailure);
-    assert!(message.contains("The batch has no Record"), "{message}");
+    assert!(message.contains("Record 0 of the batch has"), "{message}");
     assert_eq!(store.requests().len(), 1);
 }
 
@@ -1924,7 +1940,7 @@ async fn the_workflow_ends_immediately_without_its_pending_appends() {
     assert_eq!(summaries(&live), [["init"], ["flush 1"]]);
     let history = run.history().await;
     assert_replays(&history, &workflow, &live).await;
-    // Appends 3 and 4 swap Streams. Each Stream keeps its count, so only the `seq` hash catches the
+    // Appends 3 and 4 swap Streams. Each Stream keeps its count, so only the hash catches the
     // change.
     assert_nondeterministic(&history, ends("after", "before", &[])).await;
     // No marker counts an append to Stream `other`.

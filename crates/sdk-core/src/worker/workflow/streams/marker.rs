@@ -9,7 +9,7 @@
 //! writes.
 //!
 //! A marker needs these fields: `seq`, `stream_id`, `store`, `activation_index`, `result` and
-//! `appended_through`. The fields `count` and `seq_hash` are optional, and so is any field added
+//! `appended_through`. The fields `count` and `append_hash` are optional, and so is any field added
 //! later. Replay checks an optional field only in a marker that has it.
 
 use crate::worker::workflow::WFMachinesError;
@@ -90,12 +90,15 @@ pub(crate) fn peeked_marker(
     }
 }
 
-/// Hashes the `seq` of each append that a marker counts, in issue order.
+/// Hashes the `seq` and the number of Records of each append that a marker counts, in issue order.
 ///
-/// It uses 64-bit FNV-1a over the little-endian bytes of each `seq`, and returns the hash with the
-/// most significant byte first. History keeps the hash, so the algorithm can't change.
-pub(crate) fn seq_hash(seqs: impl IntoIterator<Item = u32>) -> [u8; 8] {
-    let bytes = seqs.into_iter().flat_map(u32::to_le_bytes);
+/// It uses 64-bit FNV-1a over the little-endian bytes of both numbers, and returns the hash with
+/// the most significant byte first. History keeps the hash, so the algorithm can't change.
+pub(crate) fn append_hash(appends: impl IntoIterator<Item = (u32, u32)>) -> [u8; 8] {
+    let numbers = appends
+        .into_iter()
+        .flat_map(|(seq, records)| [seq, records]);
+    let bytes = numbers.flat_map(u32::to_le_bytes);
     let hash = bytes.fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
     });
@@ -121,9 +124,9 @@ fn decode(
         Some(stream_flush_marker_data::Result::Failure(failure)) => Some(failure),
         Some(stream_flush_marker_data::Result::Flushed(_)) => None,
     };
-    let hash_size = data.seq_hash.len();
+    let hash_size = data.append_hash.len();
     if hash_size != 0 && hash_size != 8 {
-        return Err(bad(format!("has a `seq_hash` of {hash_size} bytes")));
+        return Err(bad(format!("has an `append_hash` of {hash_size} bytes")));
     }
     // Core builds a failure from its reason, and a later Core version may record a reason that this
     // one doesn't know.
@@ -179,7 +182,7 @@ mod tests {
         String::from_utf8(data.data.clone()).unwrap()
     }
 
-    // Checks the exact JSON of a marker, its detail key and the `seq` hash. History holds markers
+    // Checks the exact JSON of a marker, its detail key and the append hash. History holds markers
     // from earlier releases, so none of the three can change.
     //
     // An integration test can't catch such a change. It encodes and decodes a marker with the same
@@ -199,12 +202,12 @@ mod tests {
             result: Some(result),
             appended_through: 7,
             count: Some(2),
-            seq_hash: seq_hash([5, 7]).to_vec(),
+            append_hash: append_hash([(5, 1), (7, 2)]).to_vec(),
         };
         let made_by_core = StreamFlushMarkerData {
             activation_index: 0,
             count: Some(1),
-            seq_hash: seq_hash([7]).to_vec(),
+            append_hash: append_hash([(7, 2)]).to_vec(),
             ..flush(0, "orders", flushed.clone())
         };
         let cases = [
@@ -213,7 +216,7 @@ mod tests {
                 concat!(
                     r#"{"seq":3,"stream_id":"orders","store":"redis","activation_index":1,"#,
                     r#""appended_through":7,"count":2,"#,
-                    r#""seq_hash":"bbzJP0zl7xc=","result":{"#,
+                    r#""append_hash":"TV3BjealHVQ=","result":{"#,
                     r#""flushed":{"last_offset":"AAAAAAAAACs="}}}"#,
                 ),
             ),
@@ -222,7 +225,7 @@ mod tests {
                 concat!(
                     r#"{"seq":4,"stream_id":"audit","store":"redis","activation_index":1,"#,
                     r#""appended_through":7,"count":2,"#,
-                    r#""seq_hash":"bbzJP0zl7xc=","result":{"#,
+                    r#""append_hash":"TV3BjealHVQ=","result":{"#,
                     r#""failure":{"reason":"STREAM_ERROR_REASON_FENCED","#,
                     r#""message":"A later attempt wrote"}}}"#,
                 ),
@@ -232,7 +235,7 @@ mod tests {
                 concat!(
                     r#"{"seq":0,"stream_id":"orders","store":"redis","activation_index":0,"#,
                     r#""appended_through":7,"count":1,"#,
-                    r#""seq_hash":"bTVyZpss3kI=","result":{"flushed":{"#,
+                    r#""append_hash":"C+JLBlrg4kA=","result":{"flushed":{"#,
                     r#""last_offset":"AAAAAAAAACs="}}}"#,
                 ),
             ),
@@ -272,11 +275,11 @@ mod tests {
         let short_hash = json!({
             "seq": 0, "stream_id": "s", "store": "mem", "activation_index": 0,
             "result": flushed, "appended_through": 0,
-            "seq_hash": "AAEC",
+            "append_hash": "AAEC",
         });
         let Err(WFMachinesError::Fatal(message)) = decoded(short_hash) else {
-            panic!("A `seq_hash` of 3 bytes decoded");
+            panic!("An `append_hash` of 3 bytes decoded");
         };
-        assert_eq!(message, "The Stream marker has a `seq_hash` of 3 bytes");
+        assert_eq!(message, "The Stream marker has an `append_hash` of 3 bytes");
     }
 }

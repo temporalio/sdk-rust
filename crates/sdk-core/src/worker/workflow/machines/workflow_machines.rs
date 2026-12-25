@@ -2272,7 +2272,7 @@ impl WorkflowMachines {
                     "Peeked Stream flush marker but the associated machine was of the wrong type"
                 ));
             };
-            let (count, seq_hash) = self
+            let (count, append_hash) = self
                 .streams
                 .counted(&stream_key(flush.stream()), flush.appended_through());
             let Machines::StreamFlushMachine(flush) = self.machine_mut(mkey) else {
@@ -2281,7 +2281,7 @@ impl WorkflowMachines {
             let responses = flush.resolve_with_known(KnownFlush {
                 data,
                 count,
-                seq_hash,
+                append_hash,
             })?;
             self.stream_flushes.remove(&seq);
             self.process_machine_responses(mkey, responses)?;

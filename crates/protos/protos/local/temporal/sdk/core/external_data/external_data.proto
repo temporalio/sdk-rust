@@ -92,12 +92,13 @@ message StreamFlushMarkerData {
   //
   // Replay fails as nondeterministic if Workflow code issued a different number of appends.
   optional uint32 count = 8;
-  // A 64-bit FNV-1a hash of the `seq` of each append that `count` counts, in issue order. Core
-  // hashes each `seq` as 4 little-endian bytes, and stores the hash as 8 bytes with the most
-  // significant byte first.
+  // A 64-bit FNV-1a hash of the appends that `count` counts, in issue order. Core hashes the `seq`
+  // and the number of Records of each append, each as 4 little-endian bytes. It stores the hash as
+  // 8 bytes with the most significant byte first.
   //
-  // Replay fails as nondeterministic if Workflow code issued different appends to the Stream.
-  bytes seq_hash = 9;
+  // Replay fails as nondeterministic if Workflow code issued different appends to the Stream, or
+  // an append with another number of Records.
+  bytes append_hash = 9;
 }
 
 message StreamFlushOffset {

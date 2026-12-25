@@ -761,7 +761,7 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
         strip_markers(&mut history, |marker| {
             marker.count = marker.count.filter(|_| counted);
             if !hashed {
-                marker.seq_hash = vec![];
+                marker.append_hash = vec![];
             }
         });
         let requests = store.requests().len();
