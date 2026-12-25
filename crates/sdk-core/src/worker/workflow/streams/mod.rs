@@ -227,6 +227,8 @@ struct StreamProgress {
     /// The pending appends, in order. Each entry has the `seq` of the append and the encoded size
     /// of its Records.
     pending: VecDeque<(u32, usize)>,
+    /// The total size of `pending`.
+    pending_bytes: usize,
     /// The `seq` of the last append that the Store wrote.
     resolved: u32,
     /// The highest watermark in the run's markers, including those that the server hasn't recorded
@@ -500,7 +502,8 @@ impl WorkflowStreamState {
             dbg_panic!("The task reported Stream append {seq}, which isn't pending");
             return None;
         };
-        progress.pending.drain(..=last);
+        let written = progress.pending.drain(..=last);
+        progress.pending_bytes -= written.map(|(_, bytes)| bytes).sum::<usize>();
         progress.resolved = seq;
         // A Store may return no offset, and a flush returns the last one that it returned.
         if !last_offset.is_empty() {
@@ -870,13 +873,15 @@ impl WorkflowStreamState {
             }
         }
         unsent.into_iter().find_map(|(store, unsent)| {
-            let streams = self.streams.iter().filter(|((name, _), _)| name == store);
-            let pending: Vec<_> = streams
-                .flat_map(|(_, progress)| &progress.pending)
-                .collect();
-            let bytes: usize = pending.iter().map(|(_, bytes)| bytes).sum();
+            let (mut pending, mut bytes) = (0, 0);
+            for ((name, _), progress) in &self.streams {
+                if name == store {
+                    pending += progress.pending.len();
+                    bytes += progress.pending_bytes;
+                }
+            }
             let limit = self.runtimes.settings(store).max_pending_append_bytes;
-            (pending.len() > unsent && bytes > limit).then(|| store.to_string())
+            (pending > unsent && bytes > limit).then(|| store.to_string())
         })
     }
 
@@ -912,11 +917,9 @@ impl WorkflowStreamState {
         })?;
         let stream = key(&stream);
         let bytes = request.records.iter().map(Message::encoded_len).sum();
-        self.streams
-            .entry(stream.clone())
-            .or_default()
-            .pending
-            .push_back((seq, bytes));
+        let progress = self.streams.entry(stream.clone()).or_default();
+        progress.pending.push_back((seq, bytes));
+        progress.pending_bytes += bytes;
         self.calls.push(StreamCall::Append {
             stream,
             seq,
