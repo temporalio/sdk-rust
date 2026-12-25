@@ -102,7 +102,8 @@ pub trait StreamStore: Send + Sync + 'static {
     /// - Core sends the Records of the oldest append again after the Store returned an error for
     ///   their call. If the refused call had more appends, the new call has another request id.
     ///
-    /// No other caller sends an append again. An empty request id matches no batch.
+    /// No other caller sends an append again. An empty request id matches no batch. A nonempty one
+    /// identifies one batch, so a Store can match it without the Producer or the attempt.
     ///
     /// # The `sequence` rule
     ///
