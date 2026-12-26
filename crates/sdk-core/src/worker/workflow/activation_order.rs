@@ -1,16 +1,23 @@
-//! The activation index of the Local Activity results inside one Workflow Task.
+//! The activation index of the Local Activity results and Stream flush results inside one Workflow
+//! Task.
 //!
 //! Core counts the activations of each Workflow Task from 0. Every activation counts except
 //! query-only ones. That includes one that leaves no History event, such as one for a rejected
 //! update. The count restarts at each Workflow Task, so such an activation doesn't shift the
-//! indexes in later tasks. When an activation delivers a Local Activity result, the marker of that
-//! result records the index. A replay holds each result until the activation with that index.
+//! indexes in later tasks. When an activation delivers a Local Activity result or a Stream flush
+//! result, the marker of that result records the index. A replay holds each result until the
+//! activation with that index.
 //!
 //! When no job needs an activation, a replay looks at the results that it still holds. If the
 //! History has chunking off, the replay raises the index to the next held result, so Workflow code
 //! receives the same results together as in the first run. It doesn't send any empty activation.
-//! Otherwise the replay delivers every held result in the current activation. Markers from older
-//! Core versions have no index, so their results are delivered as soon as possible.
+//! Otherwise the replay delivers every held Local Activity result in the current activation.
+//! Markers from older Core versions have no index, so their results are delivered as soon as
+//! possible.
+//!
+//! Within an activation, the Stream flush results come right after the Local Activity results. The
+//! results of each kind keep the order that Core received them in. Core records their markers in
+//! that order, and a replay delivers the results in the order of the markers.
 
 /// Counts the activations of the current Workflow Task. See the module docs.
 #[derive(Default)]
@@ -35,10 +42,10 @@ impl ActivationOrder {
         }
     }
 
-    /// Raises the index to the activation of the next recorded result. Then, Core doesn't send any
-    /// empty activation before that one.
-    pub(super) fn advance_to_next_result(&mut self, local: Option<u64>) {
-        if let Some(next) = local {
+    /// Raises the index to the activation of the next recorded Local Activity or Stream result, so
+    /// replay sends no empty activation before it.
+    pub(super) fn advance_to_next_result(&mut self, local: Option<u64>, stream: Option<u64>) {
+        if let Some(next) = local.into_iter().chain(stream).min() {
             self.index = self.index.max(next);
         }
     }

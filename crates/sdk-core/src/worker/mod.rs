@@ -95,6 +95,7 @@ use temporalio_common::{
             activity_task::ActivityTask,
             nexus::{NexusTask, NexusTaskCompletion},
             workflow_activation::{WorkflowActivation, remove_from_cache::EvictionReason},
+            workflow_commands::WorkflowCommand,
             workflow_completion::WorkflowActivationCompletion,
         },
         temporal::api::{
@@ -283,20 +284,22 @@ pub struct WorkerConfig {
     #[builder(default)]
     pub storage_drivers: HashSet<StorageDriverInfo>,
 
-    /// Stream runtimes keyed by Store name, plus retry settings for Stream calls. A live call with
-    /// no Store name uses the runtime registered under `""`. If no runtime matches, the Workflow
-    /// Task fails.
+    /// Stream runtimes keyed by Store name, plus the settings for Core's calls to each Store. A
+    /// live command with no Store name uses the runtime registered under `""`. If no runtime
+    /// matches, the Workflow Task fails.
     ///
-    /// Register each Store under a single name. Appends to a Stream are ordered per Store name, so
-    /// a Store registered twice could receive appends to one Stream out of order.
+    /// Register each Store under a single name. Core orders and counts the appends to a Stream per
+    /// Store name, so a Store under two names could receive two appends to one Stream out of order,
+    /// or take one of them for a repeat of the other and not write it. Core rejects two names for
+    /// one Store object, but it can't tell if two Store objects write to the same place.
     ///
     /// Experimental.
     #[builder(default)]
     pub stream_runtimes: StreamRuntimes,
 
-    /// True for a replay Worker, which doesn't start any Local Activity. The History that it
-    /// replays can end in a Workflow Task that never completes, and a replay must not run the local
-    /// work of that task.
+    /// True for a replay Worker, which starts no Local Activity and makes no Store call. The
+    /// History that it replays can end in a Workflow Task that doesn't complete, and a replay must
+    /// not run the local work of that Workflow Task.
     #[builder(skip)]
     pub(crate) replay_only: bool,
 
@@ -1615,6 +1618,28 @@ impl Worker {
             "Eviction explicitly requested by lang",
             EvictionReason::LangRequested,
         );
+    }
+
+    /// Sends Stream commands to Core before lang completes the activation that issued them, so the
+    /// Store receives their appends while Workflow code is still running.
+    ///
+    /// Lang sends each `AppendToStream` and `FlushStream` command once, either in this call or in
+    /// the completion, in the order that Workflow code issued them.
+    ///
+    /// The call has these special cases:
+    ///
+    /// - If Core rejects a command, it drops that command and the commands of the activation after
+    ///   it. When lang completes the activation, Core fails the Workflow Task.
+    /// - During replay, and in a Workflow Task with only an Update, Core holds the commands until
+    ///   the completion.
+    /// - If the run has no outstanding activation that can issue Stream commands, Core ignores the
+    ///   call.
+    pub fn submit_stream_commands(&self, run_id: &str, commands: Vec<WorkflowCommand>) {
+        if let Some(workflows) = self.task_subsystems.workflows.as_ref() {
+            workflows.submit_stream_commands(run_id, commands);
+        } else {
+            dbg_panic!("Lang handed over Stream commands to a Worker with Workflows off");
+        }
     }
 
     /// Request a workflow eviction

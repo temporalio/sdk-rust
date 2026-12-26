@@ -1,50 +1,84 @@
-//! An in-memory Stream Store for Core tests. Tests can make calls hang, fail, panic or lose their
-//! responses to exercise Core against a slow or broken Store.
+//! An in-memory Stream Store for Core tests. Tests can make calls hang, fail or panic to exercise
+//! Core against a slow or broken Store.
 
-use futures_util::future::BoxFuture;
+use futures_util::future::{BoxFuture, poll_fn};
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    mem,
+    panic::Location,
+    sync::{Arc, mpsc},
+    task::Poll,
+    time::Duration,
+};
+use temporalio_common::protos::{
+    coresdk::workflow_commands::{AppendToStream, FlushStream, workflow_command::Variant},
+    temporal::api::common::v1::Payload,
+};
 use temporalio_streams::{
-    AnyError, AnyReason, AppendError, AppendReason, CreateError, DescribeError, ReadError,
-    StreamError, StreamStore,
+    AnyError, AppendError, AppendReason, CreateError, DescribeError, ReadError, StreamError,
+    StreamStore,
     attempt::{ATTEMPT_KEY_LEN, attempt_key, producer_key},
     proto::{
         AppendRecordsRequest, AppendRecordsResponse, CreateStreamRequest, CreateStreamResponse,
         DescribeStreamRequest, DescribeStreamResponse, ReadRecordsRequest, ReadRecordsResponse,
-        StreamRecord,
+        StreamRecord, sdk::StreamRef,
     },
 };
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
-/// A Store operation, used to pick which calls `hold`, `fail`, `panic_once` and `lose_answers`
-/// affect.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Op {
-    Append,
+fn stream_ref(store: &str, id: &str) -> Option<StreamRef> {
+    Some(StreamRef {
+        id: id.to_string(),
+        store: store.to_string(),
+    })
 }
 
-/// A call received by the Store, so tests can check what Core sent.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Request {
-    /// An append and its request id.
-    Append(AppendRecordsRequest, String),
+/// Returns the command for append `seq` to Stream `id` in Store `store`, with a single Record whose
+/// body is the seq. [`MemoryStore::bodies`] reads it back.
+pub fn append_cmd(store: &str, seq: u32, id: &str) -> Variant {
+    AppendToStream {
+        seq,
+        stream: stream_ref(store, id),
+        bodies: vec![Payload::from(seq.to_be_bytes().to_vec())],
+    }
+    .into()
 }
 
-/// A written batch. A resend with the same attempt key and request id gets this offset back
-/// instead of writing the batch again.
-struct Written {
+/// Returns the seq in the body of a Record of [`append_cmd`].
+fn seq_of(body: &Option<Payload>) -> u32 {
+    let body = body.clone().expect("The Record has a body");
+    u32::from_be_bytes(body.data.try_into().unwrap())
+}
+
+/// Returns the command for flush `seq` of Stream `id` in Store `store`.
+pub fn flush_cmd(store: &str, seq: u32, id: &str) -> Variant {
+    FlushStream {
+        seq,
+        stream: stream_ref(store, id),
+    }
+    .into()
+}
+
+/// The positions of the Records that the latest attempt of a Producer wrote to a Stream. See the
+/// `sequence` rule of [`StreamStore::append_records`].
+struct Latest {
     key: [u8; ATTEMPT_KEY_LEN],
-    request_id: String,
+    /// The first and the last position that the attempt wrote. A Producer that isn't a Workflow has
+    /// no positions, and the Store doesn't read these fields for it.
+    first: i64,
+    last: i64,
+    /// The offset of the Record at the last position, empty when the Store omitted it.
     last_offset: Vec<u8>,
 }
 
 struct Stream {
-    /// The Record at index `i` gets offset `base + 16 * (i + 1)`. Each Stream has its own base, so
-    /// an offset from the wrong Stream gets caught.
+    /// The Record at index `i` has offset `base + 16 * (i + 1)`. Each Stream has its own base, so
+    /// a test catches an offset from the wrong Stream.
     base: u64,
     records: Vec<StreamRecord>,
-    /// The last `WINDOW` batches of each Producer, keyed by Producer key, oldest first.
-    producers: HashMap<Vec<u8>, VecDeque<Written>>,
+    /// The latest attempt of each Producer, keyed by Producer key.
+    producers: HashMap<Vec<u8>, Latest>,
 }
 
 impl Stream {
@@ -56,37 +90,72 @@ impl Stream {
 #[derive(Default)]
 struct State {
     streams: HashMap<String, Stream>,
-    requests: Vec<Request>,
-    held: HashSet<Op>,
-    panic_once: HashSet<Op>,
+    /// The ticket of each call that hasn't returned, by Stream, in the order of the calls.
+    lines: HashMap<String, VecDeque<u64>>,
+    next_ticket: u64,
+    /// The request of each call with its request id, in the order of the calls.
+    requests: Vec<(AppendRecordsRequest, String)>,
     held_streams: HashSet<String>,
-    failures: HashMap<Op, (AnyError, usize)>,
-    lost_answers: HashMap<Op, usize>,
+    /// The tickets of the held calls that can still return.
+    released: HashSet<u64>,
+    /// Refuses the next append.
+    refusal: Option<AnyError>,
+    /// Refuses each append to a Stream.
+    refused_streams: HashMap<String, AnyError>,
+    /// The most Records that the Store takes in one append.
+    max_records: Option<usize>,
+    /// Whether the next append loses its response.
+    loses_response: bool,
+    /// The first write whose response omits the offset, counting from 1.
+    omit_offset_from: Option<usize>,
+    /// The number of calls that wrote a Record, for `omit_offset_from`.
+    writes: usize,
+    /// Calls that returned.
+    answered: usize,
+    /// Calls that Core dropped before they returned.
+    dropped: usize,
+    /// Whether the next call panics.
+    panics: bool,
+    /// Whether the next call panics with [`PanicsOnDrop`].
+    panics_past_the_call: bool,
+    /// The channels of [`MemoryStore::block_next`].
+    blocks: Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>,
 }
 
-/// How many recent batches per Producer and Stream are kept for resend detection. A resend of an
-/// older batch is written again.
-const WINDOW: usize = 4;
-
-/// In-memory Store that detects resends and fences. On each Stream, a resend of one of a
-/// Producer's last `WINDOW` batches gets that batch's offset back, even from an earlier attempt.
-/// Any other write from an earlier attempt, after a later attempt has written, is FENCED.
+/// In-memory Store that recognizes repeated Records and fences older attempts.
+///
+/// - On each Stream, it keeps the first and the last position that the latest attempt of each
+///   Producer wrote. It writes only the Records of a call after the last position, and it refuses a
+///   call that is out of sequence. It never sends a request again itself, so it remembers no
+///   request id. It also remembers nothing about a refused call.
+/// - Once a later attempt of the Producer writes, the Store refuses any write from an earlier
+///   attempt as `FENCED`.
+/// - It performs the calls of each Stream one at a time, in the order of the calls.
 #[derive(Default)]
 pub struct MemoryStore {
     state: Mutex<State>,
-    released: watch::Sender<u64>,
+    /// Bumped on every call, release and return, so a waiting call and [`Self::wait_until`] know
+    /// when to recheck.
+    changes: watch::Sender<u64>,
 }
 
 impl MemoryStore {
-    /// Blocks calls of `op` until [`Self::release`].
-    pub fn hold(&self, op: Op) {
-        self.state.lock().held.insert(op);
+    /// Returns a Store that holds the empty Streams `ids`.
+    pub async fn with_streams(ids: &[&str]) -> Arc<Self> {
+        let store = Arc::new(Self::default());
+        for id in ids {
+            store.create(id).await;
+        }
+        store
     }
 
-    /// Releases all held calls and stops holding new ones.
-    pub fn release(&self) {
-        self.state.lock().held.clear();
-        self.released.send_modify(|count| *count += 1);
+    /// Creates the empty Stream `id`.
+    pub async fn create(&self, id: &str) {
+        let create = CreateStreamRequest {
+            stream_id: id.to_string(),
+            ..Default::default()
+        };
+        self.create_stream(&create, id).await.unwrap();
     }
 
     /// Blocks calls on Stream `id` until [`Self::release_stream`].
@@ -97,37 +166,128 @@ impl MemoryStore {
     /// Releases held calls on Stream `id`.
     pub fn release_stream(&self, id: &str) {
         self.state.lock().held_streams.remove(id);
-        self.released.send_modify(|count| *count += 1);
+        self.changed();
     }
 
-    /// Panics on the next call of `op`.
-    pub fn panic_once(&self, op: Op) {
-        self.state.lock().panic_once.insert(op);
+    /// Lets the oldest held call on Stream `id` return, and holds the others.
+    pub fn release_one(&self, id: &str) {
+        let mut state = self.state.lock();
+        let oldest = *state.lines[id].front().expect("The Store holds a call");
+        state.released.insert(oldest);
+        drop(state);
+        self.changed();
     }
 
-    /// Fails the next `times` calls of `op` with `error`, without performing them.
-    pub fn fail(&self, op: Op, error: AnyError, times: usize) {
-        self.state.lock().failures.insert(op, (error, times));
+    /// Refuses the next append that the Store performs, with `error`.
+    pub fn refuse_next(&self, error: AnyError) {
+        self.state.lock().refusal = Some(error);
     }
 
-    /// Failures of `op` still left from [`Self::fail`].
-    pub fn failures_left(&self, op: Op) -> usize {
-        self.state
-            .lock()
-            .failures
-            .get(&op)
-            .map_or(0, |(_, times)| *times)
+    /// Refuses each append to Stream `id` with `error`, until [`Self::accept_stream`].
+    pub fn refuse_stream(&self, id: &str, error: AnyError) {
+        let mut state = self.state.lock();
+        state.refused_streams.insert(id.to_string(), error);
     }
 
-    /// Performs the next `times` calls of `op` but returns `StoreUnavailable`, as if the response
-    /// were lost. Core then resends, so tests can check that the resend gets the original offset.
-    pub fn lose_answers(&self, op: Op, times: usize) {
-        self.state.lock().lost_answers.insert(op, times);
+    /// Ends [`Self::refuse_stream`] for Stream `id`.
+    pub fn accept_stream(&self, id: &str) {
+        self.state.lock().refused_streams.remove(id);
     }
 
-    /// All calls received, oldest first.
-    pub fn requests(&self) -> Vec<Request> {
+    /// Refuses each append with more than `count` Records as `TOO_LARGE`.
+    pub fn refuse_over(&self, count: usize) {
+        self.state.lock().max_records = Some(count);
+    }
+
+    /// Writes the next append that the Store performs, and then fails its call with
+    /// `StoreUnavailable`, as if the response was lost.
+    pub fn lose_next_response(&self) {
+        self.state.lock().loses_response = true;
+    }
+
+    /// Omits the offset from the response of write number `call` and of each write after it. The
+    /// first write is number 1. The Store contract allows an append response with no offset.
+    pub fn omit_offset_from(&self, call: usize) {
+        self.state.lock().omit_offset_from = Some(call);
+    }
+
+    /// Makes the next call panic, as a broken Store would.
+    pub fn panic_once(&self) {
+        self.state.lock().panics = true;
+    }
+
+    /// Makes the next call panic with a payload that panics again when Core drops it. The second
+    /// panic is outside the Store call, so it ends the run's tokio task like a bug in Core would.
+    pub fn panic_past_the_call(&self) {
+        self.state.lock().panics_past_the_call = true;
+    }
+
+    /// Makes the next call block the thread that polls it, so Core can't drop the call.
+    ///
+    /// Returns a receiver that tells when Core made the call, and a sender that makes the call
+    /// append and return. The other methods of the Store don't count this call.
+    pub fn block_next(&self) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
+        let (entered, in_store) = oneshot::channel();
+        let (unblock, unblocked) = mpsc::channel();
+        self.state.lock().blocks = Some((entered, unblocked));
+        (in_store, unblock)
+    }
+
+    /// Returns the request and the request id of each call, oldest first. It includes the calls
+    /// that still wait.
+    pub fn requests(&self) -> Vec<(AppendRecordsRequest, String)> {
         self.state.lock().requests.clone()
+    }
+
+    /// Returns the `seq` in the body of each Record of each call on Stream `id`, in the order of
+    /// the calls. See [`append_cmd`].
+    pub fn called(&self, id: &str) -> Vec<Vec<u32>> {
+        let requests = self.requests().into_iter();
+        let on_stream = requests.filter(|(request, _)| request.stream_id == id);
+        on_stream
+            .map(|(request, _)| {
+                let records = request.records.iter();
+                records.map(|record| seq_of(&record.body)).collect()
+            })
+            .collect()
+    }
+
+    /// Waits until `done` holds for the Store, rechecking after every call, release and return.
+    /// Panics with the line of the caller after 30 seconds, so a stuck test fails instead of
+    /// hanging.
+    #[track_caller]
+    pub fn wait_until(&self, mut done: impl FnMut(&Self) -> bool) -> impl Future<Output = ()> {
+        let caller = Location::caller();
+        let mut changes = self.changes.subscribe();
+        async move {
+            let wait = async {
+                while !done(self) {
+                    // The sender lives as long as the Store, so this can't fail.
+                    let _ = changes.changed().await;
+                }
+            };
+            let Ok(()) = tokio::time::timeout(Duration::from_secs(30), wait).await else {
+                panic!("The wait at {caller} timed out");
+            };
+        }
+    }
+
+    /// Waits until `count` calls have returned. Core takes each result in the same tokio task as
+    /// the call, so on a test's single-threaded runtime the results are on their way to the run
+    /// when this returns.
+    #[track_caller]
+    pub fn wait_for_answers(&self, count: usize) -> impl Future<Output = ()> {
+        self.wait_until(move |store| store.state.lock().answered >= count)
+    }
+
+    /// The number of calls that haven't returned. A call that Core dropped doesn't count.
+    pub fn pending_calls(&self) -> usize {
+        self.state.lock().lines.values().map(VecDeque::len).sum()
+    }
+
+    /// The number of calls that Core dropped before they returned.
+    pub fn dropped_calls(&self) -> usize {
+        self.state.lock().dropped
     }
 
     /// Records of Stream `id`, in order.
@@ -140,57 +300,67 @@ impl MemoryStore {
             .unwrap_or_default()
     }
 
-    /// Records the call, then applies any fault set by `panic_once`, `hold`, `hold_stream` or
-    /// `fail`.
-    async fn arrive(&self, op: Op, request: Request) -> Result<(), AnyError> {
-        let Request::Append(append, _) = &request;
-        let id = append.stream_id.clone();
-        let mut released = self.released.subscribe();
-        let held = {
-            let mut state = self.state.lock();
-            state.requests.push(request);
-            assert!(!state.panic_once.remove(&op), "test Store panic");
-            state.held.contains(&op)
-        };
-        if held {
-            let _ = released.changed().await;
-        }
-        while self.state.lock().held_streams.contains(&id) {
-            let _ = released.changed().await;
-        }
-        let mut state = self.state.lock();
-        match state.failures.get_mut(&op) {
-            Some((error, times)) if *times > 0 => {
-                *times -= 1;
-                Err(error.clone())
-            }
-            _ => Ok(()),
-        }
+    /// Returns the `seq` in the body of each Record of Stream `id`. See [`append_cmd`].
+    pub fn bodies(&self, id: &str) -> Vec<u32> {
+        let records = self.records(id);
+        records.iter().map(|record| seq_of(&record.body)).collect()
     }
 
-    fn answer<T, R>(&self, op: Op, answer: Result<T, StreamError<R>>) -> Result<T, StreamError<R>>
-    where
-        R: From<AnyReason>,
-    {
-        let mut state = self.state.lock();
-        let lost = state.lost_answers.entry(op).or_default();
-        if answer.is_ok() && *lost > 0 {
-            *lost -= 1;
-            return Err(StreamError::store_unavailable("The test lost the answer"));
+    /// Returns the offset of the Record at `index` in Stream `id`.
+    pub fn offset(&self, id: &str, index: usize) -> Vec<u8> {
+        self.records(id)[index].offset.clone()
+    }
+
+    fn changed(&self) {
+        self.changes.send_modify(|count| *count += 1);
+    }
+}
+
+/// A panic payload that panics again when it's dropped.
+struct PanicsOnDrop;
+
+impl Drop for PanicsOnDrop {
+    fn drop(&mut self) {
+        panic!("The payload of the Store's panic broke");
+    }
+}
+
+/// Takes a call out of the line of its Stream when the caller drops it.
+struct Leave<'a> {
+    store: &'a MemoryStore,
+    stream_id: String,
+    ticket: u64,
+}
+
+impl Drop for Leave<'_> {
+    fn drop(&mut self) {
+        let mut state = self.store.state.lock();
+        if let Some(line) = state.lines.get_mut(&self.stream_id) {
+            let calls = line.len();
+            line.retain(|ticket| *ticket != self.ticket);
+            state.dropped += calls - line.len();
         }
-        answer
+        drop(state);
+        self.store.changed();
     }
 }
 
 const NOT_CREATED: &str = "Nobody created the Stream";
 const FENCED: &str = "A later attempt of the Producer wrote";
+const TOO_LARGE: &str = "The append has too many Records";
+const OUT_OF_SEQUENCE: &str = "The append leaves a gap or starts too early";
 
 impl State {
     fn append(
         &mut self,
         request: &AppendRecordsRequest,
-        request_id: &str,
     ) -> Result<AppendRecordsResponse, AppendError> {
+        if self
+            .max_records
+            .is_some_and(|max| request.records.len() > max)
+        {
+            return Err(AppendError::operation(AppendReason::TooLarge, TOO_LARGE));
+        }
         let stream = self.streams.get_mut(&request.stream_id);
         let stream =
             stream.ok_or_else(|| AppendError::operation(AppendReason::NotFound, NOT_CREATED))?;
@@ -200,20 +370,31 @@ impl State {
             .expect("The runtime checks the Producer");
         let id = producer_key(producer).expect("The runtime checks the kind");
         let key = attempt_key(producer.kind.as_ref());
-        if let Some(batches) = stream.producers.get(&id) {
-            let resent = batches.iter().find(|batch| {
-                key == batch.key && !request_id.is_empty() && request_id == batch.request_id
-            });
-            if let Some(batch) = resent {
-                return Ok(AppendRecordsResponse {
-                    last_offset: batch.last_offset.clone(),
-                });
-            }
-            if batches.back().is_some_and(|last| key < last.key) {
+        let sequence = request.sequence;
+        let end = sequence + request.records.len() as i64 - 1;
+        let mut first = sequence;
+        let mut repeated = 0;
+        if let Some(latest) = stream.producers.get(&id) {
+            if key < latest.key {
                 return Err(AppendError::operation(AppendReason::Fenced, FENCED));
             }
+            if sequence != 0 && key == latest.key {
+                first = latest.first;
+                if sequence < first || sequence > latest.last + 1 {
+                    let refused = AppendReason::OutOfSequence;
+                    return Err(AppendError::operation(refused, OUT_OF_SEQUENCE));
+                }
+                if end <= latest.last {
+                    let mut last_offset = vec![];
+                    if end == latest.last {
+                        last_offset = latest.last_offset.clone();
+                    }
+                    return Ok(AppendRecordsResponse { last_offset });
+                }
+                repeated = (latest.last + 1 - sequence) as usize;
+            }
         }
-        for record in &request.records {
+        for record in &request.records[repeated..] {
             let offset = stream.offset(stream.records.len());
             stream.records.push(StreamRecord {
                 producer: Some(producer.clone()),
@@ -221,17 +402,21 @@ impl State {
                 offset,
             });
         }
-        let last_offset = stream.offset(stream.records.len() - 1);
-        let written = Written {
+        let mut last_offset = stream.offset(stream.records.len() - 1);
+        self.writes += 1;
+        if self
+            .omit_offset_from
+            .is_some_and(|first| self.writes >= first)
+        {
+            last_offset = Vec::new();
+        }
+        let latest = Latest {
             key,
-            request_id: request_id.to_string(),
+            first,
+            last: end,
             last_offset: last_offset.clone(),
         };
-        let batches = stream.producers.entry(id).or_default();
-        batches.push_back(written);
-        if batches.len() > WINDOW {
-            batches.pop_front();
-        }
+        stream.producers.insert(id, latest);
         Ok(AppendRecordsResponse { last_offset })
     }
 }
@@ -263,11 +448,66 @@ impl StreamStore for MemoryStore {
         request: &'a AppendRecordsRequest,
         request_id: &'a str,
     ) -> BoxFuture<'a, Result<AppendRecordsResponse, AppendError>> {
+        // Queue the call now, so the Store writes the calls of a Stream in the order of the calls.
+        let ticket = {
+            let mut state = self.state.lock();
+            assert!(!mem::take(&mut state.panics), "The Store broke");
+            if mem::take(&mut state.panics_past_the_call) {
+                std::panic::panic_any(PanicsOnDrop);
+            }
+            if let Some((entered, unblocked)) = state.blocks.take() {
+                let _ = entered.send(());
+                return Box::pin(poll_fn(move |_| {
+                    // The other tasks of this thread move to another one. If the task of the gRPC
+                    // connection stayed here, it couldn't run, and the test would hang.
+                    tokio::task::block_in_place(|| unblocked.recv())
+                        .expect("The test unblocks the call");
+                    Poll::Ready(self.state.lock().append(request))
+                }));
+            }
+            state
+                .requests
+                .push((request.clone(), request_id.to_string()));
+            let ticket = state.next_ticket;
+            state.next_ticket += 1;
+            let line = state.lines.entry(request.stream_id.clone()).or_default();
+            line.push_back(ticket);
+            ticket
+        };
+        self.changed();
+        let leave = Leave {
+            store: self,
+            stream_id: request.stream_id.clone(),
+            ticket,
+        };
         Box::pin(async move {
-            let arrived = Request::Append(request.clone(), request_id.to_string());
-            self.arrive(Op::Append, arrived).await?;
-            let appended = self.state.lock().append(request, request_id);
-            self.answer(Op::Append, appended)
+            let _leave = leave;
+            let mut changes = self.changes.subscribe();
+            loop {
+                {
+                    let mut state = self.state.lock();
+                    let id = &request.stream_id;
+                    let next = state.lines[id].front() == Some(&ticket);
+                    if next && (!state.held_streams.contains(id) || state.released.remove(&ticket))
+                    {
+                        state.answered += 1;
+                        // The call returned, so `Leave` doesn't count it as dropped.
+                        state.lines.get_mut(id).unwrap().pop_front();
+                        let refusal = state.refusal.take();
+                        let refusal = refusal.or_else(|| state.refused_streams.get(id).cloned());
+                        if let Some(error) = refusal {
+                            return Err(error.into());
+                        }
+                        let response = state.append(request);
+                        if response.is_ok() && mem::take(&mut state.loses_response) {
+                            return Err(StreamError::store_unavailable("The response was lost"));
+                        }
+                        return response;
+                    }
+                }
+                // The sender lives as long as the Store, so this can't fail.
+                let _ = changes.changed().await;
+            }
         })
     }
 

@@ -19,7 +19,7 @@ use futures_util::future::BoxFuture;
 ///
 /// # Record order
 ///
-/// Write the entire batch atomically. Keep its Records consecutive and in request order.
+/// Write the Records of a batch atomically. Keep them consecutive and in request order.
 /// Each Record has a nonempty offset. Offsets sort bytewise and fit in
 /// [`MAX_OFFSET_BYTES`](crate::ids::MAX_OFFSET_BYTES). After a call returns an offset, no append
 /// may insert a Record at or before it, including an append in flight when the call returned.
@@ -37,10 +37,10 @@ use futures_util::future::BoxFuture;
 /// may still take effect. Handle a resend even when the first try is still running. Reuse a
 /// connection only after consuming its pending response.
 ///
-/// Return [`AnyReason::StoreUnavailable`](crate::AnyReason::StoreUnavailable) for an outage that
-/// a later try may resolve. Core retries Workflow appends and fails the Workflow Task if the
-/// Store is still unavailable at its heartbeat. A read outage at the read limit or final check
-/// also fails the task.
+/// Return [`AnyReason::StoreUnavailable`](crate::AnyReason::StoreUnavailable) from a create, a
+/// describe or a read for an outage that a retry may resolve. A Store retries an append through an
+/// outage instead (see [`Self::append_records`]). A read outage at the read limit or final check
+/// fails the Workflow Task.
 ///
 /// # Runtime checks
 ///
@@ -81,15 +81,90 @@ pub trait StreamStore: Send + Sync + 'static {
     ///
     /// 1. Return [`AppendReason::NotFound`](crate::AppendReason::NotFound) or
     ///    [`AppendReason::Expired`](crate::AppendReason::Expired) for a missing or expired Stream.
-    /// 2. If the Producer, attempt and nonempty `request_id` match a batch that the Store
-    ///    remembers, return its original response. Do not compare the Records or extend Retention.
+    /// 2. If the nonempty `request_id` matches a batch that the Store remembers, return its
+    ///    original response. Do not compare the Records or extend Retention.
     /// 3. A Store that fences must reject an older attempt after a newer one wrote. Return
     ///    [`AppendReason::Fenced`](crate::AppendReason::Fenced).
-    /// 4. Otherwise write the batch and restart Retention.
+    /// 4. For a Workflow Producer, follow the `sequence` rule below.
+    /// 5. Otherwise write the batch and restart Retention.
     ///
-    /// Keep a configurable window of recent batches per Stream and Producer. It should hold more
-    /// than one batch. A retry outside that window can write again. An empty request id always
-    /// bypasses resend detection.
+    /// # Repeated appends
+    ///
+    /// A Store gets the same Records a second time in three cases:
+    ///
+    /// - The Store sends its own request again, for example through an outage. The request id
+    ///   identifies the batch. Remember the request ids of the batches that the Store can still
+    ///   send again, with their responses.
+    /// - Core replays a Workflow, for example on a new Worker, and sends the Records again that
+    ///   History has no result for. They have the same Producer, attempt and positions as in the
+    ///   first run. The replay can come long after the first try, and it can group the Records in
+    ///   other calls, so the positions identify the Records, not the request id.
+    /// - Core sends the Records of the oldest append again after the Store returned an error for
+    ///   their call. If the refused call had more appends, the new call has another request id.
+    ///
+    /// No other caller sends an append again. An empty request id matches no batch. A nonempty one
+    /// identifies one batch, so a Store can match it without the Producer or the attempt.
+    ///
+    /// # The `sequence` rule
+    ///
+    /// The Records that one Workflow Task attempt appends to a Stream have the positions 1, 2, 3
+    /// and so on. `sequence` is the position of the first Record of the batch.
+    ///
+    /// For each attempt on a Stream, keep the positions of the first and the last Record that the
+    /// Store wrote. With them, the Store writes each Record one time, also when it gets the Record
+    /// again in another batch. For example, a Store wrote Records 1 to 3 of an attempt. Then it
+    /// gets one of these batches.
+    ///
+    /// - For Records 4 to 5, it writes both.
+    /// - For Records 2 to 5, it writes only 4 and 5.
+    /// - For Records 1 to 3, it writes nothing and returns success.
+    /// - For Records 5 to 6, it returns
+    ///   [`AppendReason::OutOfSequence`](crate::AppendReason::OutOfSequence), because Record 4 is
+    ///   missing.
+    ///
+    /// The first Record that a Store writes for an attempt can have a position above 1, for example
+    /// after a Workflow reset. If a batch starts before that Record, return `OutOfSequence`.
+    ///
+    /// Keep the offset of the last Record too. If the Store writes nothing for a batch that ends at
+    /// the last Record, return that offset. If the batch ends before it, return an empty offset.
+    ///
+    /// Write the Records of a batch and update these values in one atomic step. If a Store fails
+    /// between the two, a repeat of the batch writes its Records a second time.
+    ///
+    /// Keep the values until the Store's retention of an idle Producer ends. A Store that fences
+    /// can keep them for the newest attempt only, because it refuses the older attempts.
+    ///
+    /// # Concurrent calls
+    ///
+    /// Core makes one call at a time for the appends of a run to a Stream, and it makes the next
+    /// call after the Store wrote the Records of the call. A call can have the Records of several
+    /// appends of one Workflow Task attempt, up to the [`StoreLimits`](crate::record::StoreLimits)
+    /// of the runtime.
+    ///
+    /// After a refusal, Core makes the call again with only the Records of the oldest append. If
+    /// the Store refuses a call with several appends as
+    /// [`AppendReason::TooLarge`](crate::AppendReason::TooLarge), Core then makes one call for
+    /// each append of the run to the Stream.
+    ///
+    /// Clients, Activities and other runs can append to the same Stream at the same time. A Store
+    /// handles these cases:
+    ///
+    /// - Order: Write the calls for one Stream in the order of the calls. The order is fixed when
+    ///   the caller calls this method, not when it first polls the future.
+    /// - Batching: A Store can send several waiting calls in one request. It still recognizes a
+    ///   repeat of each call separately, by its request id or its positions.
+    /// - Refusal: Return the refusal for one call, and continue with the calls after it. Write none
+    ///   of its Records. Keep nothing about the refused call, not its request id and not its
+    ///   positions, because Core sends the same Records again.
+    /// - Outage: Keep the waiting calls and retry them. Their futures stay pending until the Store
+    ///   writes or refuses them. If the Store returned `StoreUnavailable` for a call instead, the
+    ///   calls after it could reach the Stream first, so `StreamRuntime::append_records` turns that
+    ///   error into `StoreCorrupt`.
+    /// - Drop: If the caller drops the future of a call, don't write that call, unless the Store
+    ///   already sent the request for it.
+    ///
+    /// A Store that doesn't batch can queue each call for its Stream when the caller makes the
+    /// call, and keep the call in that queue while it retries.
     fn append_records<'a>(
         &'a self,
         request: &'a AppendRecordsRequest,

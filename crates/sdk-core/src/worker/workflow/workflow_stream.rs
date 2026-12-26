@@ -5,6 +5,7 @@ use crate::{
     worker::workflow::{
         managed_run::RunUpdateAct,
         run_cache::RunCache,
+        streams::StreamManager,
         wft_extraction::{HistfetchRC, HistoryFetchReq, WFTExtractorOutput},
         *,
     },
@@ -67,6 +68,7 @@ impl WFStream {
         wft_stream: impl Stream<Item = Result<WFTExtractorOutput, tonic::Status>> + Send + 'static,
         local_rx: impl Stream<Item = LocalInput> + Send + 'static,
         local_activity_request_sink: Option<impl LocalActivityRequestSink>,
+        streams: Arc<StreamManager>,
     ) -> impl Stream<Item = Result<WFStreamOutput, PollError>> {
         let all_inputs = stream::select_with_strategy(
             local_rx.map(Into::into),
@@ -78,13 +80,14 @@ impl WFStream {
             // Priority always goes to the local stream
             |_: &mut ()| PollNext::Left,
         );
-        Self::build_internal(all_inputs, basics, local_activity_request_sink)
+        Self::build_internal(all_inputs, basics, local_activity_request_sink, streams)
     }
 
     fn build_internal(
         all_inputs: impl Stream<Item = WFStreamInput>,
         basics: WorkflowBasics,
         local_activity_request_sink: Option<impl LocalActivityRequestSink>,
+        streams: Arc<StreamManager>,
     ) -> impl Stream<Item = Result<WFStreamOutput, PollError>> {
         let mut state = WFStream {
             evict_cached_workflows_on_shutdown: basics
@@ -96,6 +99,7 @@ impl WFStream {
                 (basics.sdk_name.clone(), basics.sdk_version.clone()),
                 basics.server_capabilities,
                 local_activity_request_sink,
+                streams,
                 basics.metrics.clone(),
             ),
             shutdown_token: basics.shutdown_token,
@@ -152,6 +156,7 @@ impl WFStream {
                                 state.process_post_activation(*report)
                             }
                             LocalInputs::LocalResolution(res) => state.local_resolution(res),
+                            LocalInputs::StreamCommands(msg) => state.stream_commands(msg),
                             LocalInputs::HeartbeatTimeout(hbt) => {
                                 state.process_heartbeat_timeout(hbt)
                             }
@@ -511,6 +516,16 @@ impl WFStream {
         }
     }
 
+    fn stream_commands(&mut self, msg: StreamCommandsMsg) -> RunUpdateAct {
+        if let Some(rh) = self.runs.get_mut(&msg.run_id) {
+            rh.stream_commands(msg.commands)
+        } else {
+            warn!(run_id = %msg.run_id, "Lang handed over Stream commands for a run that Core \
+                   doesn't have");
+            None
+        }
+    }
+
     fn process_heartbeat_timeout(&mut self, run_id: String) -> RunUpdateAct {
         if let Some(rh) = self.runs.get_mut(&run_id) {
             rh.heartbeat_timeout()
@@ -761,6 +776,7 @@ pub(super) enum LocalInputs {
     LocalActivityCancelProcessed(String),
     GetStateInfo(GetStateInfoMsg),
     BumpStream,
+    StreamCommands(StreamCommandsMsg),
 }
 impl LocalInputs {
     fn run_id(&self) -> Option<&str> {
@@ -770,6 +786,7 @@ impl LocalInputs {
             LocalInputs::LocalResolution(lr) => &lr.run_id,
             LocalInputs::PostActivation(pa) => &pa.run_id,
             LocalInputs::RequestEviction(re) => &re.run_id,
+            LocalInputs::StreamCommands(sc) => &sc.run_id,
             LocalInputs::HeartbeatTimeout(run_id)
             | LocalInputs::LocalActivityCancelProcessed(run_id) => run_id,
             LocalInputs::GetStateInfo(_) | LocalInputs::BumpStream => return None,

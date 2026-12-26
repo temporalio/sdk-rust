@@ -48,3 +48,68 @@ message PatchedMarkerData {
   // Whether or not the patch is marked deprecated.
   bool deprecated = 2;
 }
+
+// The data of a `core_stream_flush` marker. Core stores it as a JSON payload in the marker's
+// `data` detail, like `LocalActivityMarkerData`, so the Temporal UI can show it.
+//
+// Core records this marker in two cases:
+//
+// * A `FlushStream` resolves. The marker has the `seq` and the result of the `FlushStream`, and
+//   replay delivers the result from it.
+// * Core completes a Workflow Task. The marker has `seq` 0 and a `flushed` result, and lang
+//   receives no job for it. It records the watermark of one Stream, which is the `seq` up to which
+//   the Store wrote every append to the Stream. Core records one marker for each Stream that has an
+//   append or an append result that no marker before it records.
+message StreamFlushMarkerData {
+  // The `seq` of the `FlushStream` command, or 0 for the marker of a Workflow Task completion.
+  uint32 seq = 1;
+  string stream_id = 2;
+  // The Store name in the command's `stream`, empty if it has none. Replay checks it and
+  // `stream_id` against the command.
+  string store = 3;
+  // The index of the activation that delivers the result, counted from 0 within its Workflow
+  // Task. Replay delivers the result in the activation with this index. If several flush results
+  // have the same index, replay delivers them in the order of their markers.
+  uint64 activation_index = 4;
+  oneof result {
+    // The last offset that the Store returned for the run's appends to the Stream. Empty if the
+    // Store returned none.
+    StreamFlushOffset flushed = 5;
+    StreamFailure failure = 6;
+  }
+  // In the marker of a `FlushStream`, the `seq` of the last `AppendToStream` to the Stream before
+  // the `FlushStream`, or 0 if there is none. Replay fails as nondeterministic if the replayed
+  // `FlushStream` comes after a different append.
+  //
+  // In a marker with `seq` 0, the watermark of the Stream.
+  //
+  // If the result is `flushed`, the Store wrote every append to the Stream up to this `seq`, so
+  // Core doesn't send those appends again after a replay.
+  uint32 appended_through = 7;
+  // The number of appends to the Stream that no marker before this one counts. The marker of a
+  // `FlushStream` counts them up to `appended_through`, and a marker with `seq` 0 counts them up
+  // to the completion.
+  //
+  // Replay fails as nondeterministic if Workflow code issued a different number of appends.
+  optional uint32 count = 8;
+  // A 64-bit FNV-1a hash of the appends that `count` counts, in issue order. Core hashes the `seq`
+  // and the number of Records of each append, each as 4 little-endian bytes. It stores the hash as
+  // 8 bytes with the most significant byte first.
+  //
+  // Replay fails as nondeterministic if Workflow code issued different appends to the Stream, or
+  // an append with another number of Records.
+  bytes append_hash = 9;
+}
+
+message StreamFlushOffset {
+  bytes last_offset = 1;
+}
+
+// The reason and message of a failed Stream call. Lang receives both in a `StreamFlushFailure`.
+message StreamFailure {
+  // The name of a `temporal.api.enums.v1.StreamErrorReason` value, such as
+  // `STREAM_ERROR_REASON_FENCED`. History keeps the name, so the enum can't rename a value.
+  string reason = 1;
+  // The error message, truncated to 4096 bytes.
+  string message = 2;
+}

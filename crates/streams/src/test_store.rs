@@ -18,6 +18,8 @@ use std::sync::Arc;
 pub(crate) struct Answers {
     pub(crate) created: CreateStreamResponse,
     pub(crate) appended: AppendRecordsResponse,
+    /// The refusal of each append, if any.
+    pub(crate) refusal: Option<AppendError>,
     pub(crate) page: ReadRecordsResponse,
     pub(crate) described: DescribeStreamResponse,
 }
@@ -52,7 +54,13 @@ impl StreamStore for Scripted {
         _request_id: &'a str,
     ) -> BoxFuture<'a, Result<AppendRecordsResponse, AppendError>> {
         self.received.lock().push(Received::Append);
-        Box::pin(async move { Ok(self.answers.lock().appended.clone()) })
+        Box::pin(async move {
+            let answers = self.answers.lock();
+            answers
+                .refusal
+                .clone()
+                .map_or(Ok(answers.appended.clone()), Err)
+        })
     }
 
     fn read_records<'a>(

@@ -16,6 +16,7 @@ import "temporal/api/enums/v1/workflow.proto";
 import "temporal/api/failure/v1/message.proto";
 import "temporal/api/sdk/v1/user_metadata.proto";
 import "temporal/api/sdk/v1/event_group_marker.proto";
+import "temporal/api/sdk/v1/stream.proto";
 import "temporal/api/workflow/v1/message.proto";
 import "temporal/sdk/core/child_workflow/child_workflow.proto";
 import "temporal/sdk/core/nexus/nexus.proto";
@@ -55,6 +56,8 @@ message WorkflowCommand {
         UpdateResponse update_response = 20;
         ScheduleNexusOperation schedule_nexus_operation = 21;
         RequestCancelNexusOperation request_cancel_nexus_operation = 22;
+        AppendToStream append_to_stream = 23;
+        FlushStream flush_stream = 24;
     }
 }
 
@@ -422,4 +425,45 @@ message ScheduleNexusOperation {
 message RequestCancelNexusOperation {
     // Lang's incremental sequence number as passed to `ScheduleNexusOperation`
     uint32 seq = 1;
+}
+
+// Appends Records to a Stream.
+//
+// Core sends the appends of the run to the Stream in order, one Store call at a time. If the Store
+// refuses the append, Core keeps it and sends it again. The append has no separate History event,
+// and lang receives no job for it. A `FlushStream` after the append tells Workflow code whether the
+// Store wrote the Records.
+//
+// Core completes the Workflow Task without waiting for the append. When a command ends the
+// Workflow, Core doesn't wait for a pending append either.
+//
+// Lang can also send this command before it completes the activation, with the Worker's
+// `submit_stream_commands` call. If the run has Workflow Task chunking on, Core fails the Workflow
+// Task for this command.
+message AppendToStream {
+    // Lang's incremental sequence number for appends, starting at 1. The Workflow Task fails if a
+    // `seq` isn't greater than the previous one. The `seq` is part of the request id, so two
+    // appends with the same `seq` would look like one append sent twice.
+    uint32 seq = 1;
+    temporal.api.sdk.v1.StreamRef stream = 2;
+    // The body of each Record to append.
+    repeated temporal.api.common.v1.Payload bodies = 3;
+}
+
+// Waits for every append that this Workflow run has made to the Stream.
+//
+// Lang receives the result in a `ResolveStreamFlush` job of a later activation, and Core records
+// it in a `core_stream_flush` marker. A pending `FlushStream` keeps the Workflow Task open, like a
+// running Local Activity.
+//
+// The `FlushStream` fails if the Store refuses the oldest pending append of the Stream, or if that
+// append has no response for the `outage_deadline` of the Store. The appends stay pending in both
+// cases, and Core sends a refused append again.
+//
+// If the run has Workflow Task chunking on, Core fails the Workflow Task for this command.
+message FlushStream {
+    // Lang's incremental sequence number for flushes, starting at 1. The Workflow Task fails if a
+    // `seq` isn't greater than the previous one.
+    uint32 seq = 1;
+    temporal.api.sdk.v1.StreamRef stream = 2;
 }

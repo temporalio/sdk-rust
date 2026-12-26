@@ -15,6 +15,7 @@ import "temporal/api/nexus/v1/message.proto";
 import "temporal/api/update/v1/message.proto";
 import "temporal/api/common/v1/message.proto";
 import "temporal/api/enums/v1/failed_cause.proto";
+import "temporal/api/enums/v1/stream.proto";
 import "temporal/api/enums/v1/workflow.proto";
 import "temporal/sdk/core/activity_result/activity_result.proto";
 import "temporal/sdk/core/child_workflow/child_workflow.proto";
@@ -33,8 +34,9 @@ import "temporal/sdk/core/nexus/nexus.proto";
 // 4. signals/updates
 // 5. all others
 // 6. local activity resolutions
-// 7. queries
-// 8. evictions
+// 7. Stream flush results
+// 8. queries
+// 9. evictions
 //
 // This is because:
 // * Patches are expected to apply to the entire activation
@@ -48,6 +50,10 @@ import "temporal/sdk/core/nexus/nexus.proto";
 //  in that same activation (prime example: cancelling not-wait-for-cancel activities). So, we do
 //  this to ensure the LA resolution happens after that cancel (or whatever else it may be) as it
 //  normally would have when executing.
+// * Stream flush results go right after the local activity resolutions, for the same reason. Within
+//  one activation, they are in the order Core receives them. Each result's marker records the index
+//  of its activation (counted from 0 within its workflow task). Replay delivers the result in the
+//  activation with that index, in the order of the markers.
 // * Queries always go last (and, in fact, always come in their own activation)
 // * Evictions also always come in their own activation
 //
@@ -147,6 +153,8 @@ message WorkflowActivationJob {
         ResolveNexusOperationStart resolve_nexus_operation_start = 15;
         // A nexus operation resolved.
         ResolveNexusOperation resolve_nexus_operation = 16;
+        // A Stream flush resolved.
+        ResolveStreamFlush resolve_stream_flush = 17;
         // Remove the workflow identified by the [WorkflowActivation] containing this job from the
         // cache after performing the activation. It is guaranteed that this will be the only job
         // in the activation if present.
@@ -434,4 +442,39 @@ message RemoveFromCache {
         WORKER_SHUTDOWN = 11;
     }
     EvictionReason reason = 2;
+}
+
+// The result of a `FlushStream` command.
+message ResolveStreamFlush {
+    // The `seq` of the `FlushStream` command.
+    uint32 seq = 1;
+    oneof status {
+        StreamFlushed flushed = 2;
+        // The `FlushStream` failed, for one of these reasons:
+        //
+        // * The Store refused the oldest pending append of the Stream. The failure is that refusal.
+        // * The oldest pending append of the Stream had no response for the `outage_deadline` of
+        //   the Store. The reason is `STORE_UNAVAILABLE`.
+        //
+        // The appends stay pending in both cases, and the next `FlushStream` waits for them again.
+        StreamFlushFailure failed = 3;
+    }
+}
+
+message StreamFlushed {
+    // The last offset that the Store returned for the run's appends to the Stream before the flush.
+    // Empty if the Store returned none.
+    //
+    // If new Workflow code adds a flush before an append that History has a result for, the offset
+    // is also empty after a replay. Core then knows only the offset of an append after the flush,
+    // and a reader that starts after that offset would miss Records.
+    bytes last_offset = 1;
+}
+
+// The reason and message of a failed `FlushStream`. Lang builds its Stream error from these two
+// fields.
+message StreamFlushFailure {
+    temporal.api.enums.v1.StreamErrorReason reason = 1;
+    // The error message, truncated to 4096 bytes.
+    string message = 2;
 }
