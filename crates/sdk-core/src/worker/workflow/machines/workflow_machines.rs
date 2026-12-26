@@ -27,7 +27,7 @@ use crate::{
             CommandAnnotations, CommandID, DrivenWorkflow, HistoryUpdate, InternalFlagsRef,
             LocalResolution, OutgoingJob, ProtoCommandExt, RunBasics, WFCommand, WFCommandVariant,
             WFMachinesError, WorkflowStartedInfo,
-            activation_order::{ActivationOrder, LocalResultSlot},
+            activation_order::ActivationOrder,
             fatal,
             history_update::NextWFT,
             machines::{
@@ -464,7 +464,7 @@ impl WorkflowMachines {
             }) => {
                 let act_id = CommandID::LocalActivity(seq);
                 let mk = self.get_machine_key(act_id)?;
-                let slot = self.next_local_result_slot();
+                let activation_index = self.activation_order.current_index();
                 let mach = self.machine_mut(mk);
                 if let Machines::LocalActivityMachine(ref mut lam) = *mach {
                     let resps = lam.try_resolve(
@@ -473,7 +473,7 @@ impl WorkflowMachines {
                         attempt,
                         backoff,
                         original_schedule_time,
-                        slot,
+                        activation_index,
                     )?;
                     if resps.is_empty() {
                         result_important = false;
@@ -494,27 +494,6 @@ impl WorkflowMachines {
             }
         }
         Ok(result_important)
-    }
-
-    /// Returns the position of a live result among the Local Activity resolutions of the next
-    /// activation. Core orders them as it receives them, so the position is the number of
-    /// resolutions that already wait for that activation.
-    fn next_result_position(&self) -> u32 {
-        let queued = self
-            .drive_me
-            .peek_pending_jobs()
-            .iter()
-            .filter(|job| job.is_local_result())
-            .count();
-        u32::try_from(queued).unwrap_or(u32::MAX)
-    }
-
-    /// Returns the activation index and position of a Local Activity resolution.
-    fn next_local_result_slot(&self) -> LocalResultSlot {
-        LocalResultSlot {
-            activation_index: self.activation_order.current_index(),
-            sub_index: self.next_result_position(),
-        }
     }
 
     /// Drain all queued local activities that need executing or cancellation
@@ -1675,7 +1654,7 @@ impl WorkflowMachines {
                         self.local_activity_data.remove_from_queue(seq)
                     {
                         // We removed it. Notify the machine that the activity cancelled.
-                        let slot = self.next_local_result_slot();
+                        let activation_index = self.activation_order.current_index();
                         if let Machines::LocalActivityMachine(lam) = self.machine_mut(smk) {
                             let more_responses = lam.try_resolve(
                                 LocalActivityExecutionResult::empty_cancel(),
@@ -1683,7 +1662,7 @@ impl WorkflowMachines {
                                 removed_act.attempt,
                                 None,
                                 removed_act.original_schedule_time,
-                                slot,
+                                activation_index,
                             )?;
                             self.process_machine_responses(smk, more_responses)?;
                         } else {
@@ -1853,13 +1832,13 @@ impl WorkflowMachines {
                     );
                 }
                 WFCommandVariant::RequestCancelLocalActivity(attrs) => {
-                    let slot = self.next_local_result_slot();
+                    let activation_index = self.activation_order.current_index();
                     cancel_machine!(
                         self,
                         CommandID::LocalActivity(attrs.seq),
                         LocalActivityMachine,
                         cancel,
-                        slot
+                        activation_index
                     );
                 }
                 WFCommandVariant::CompleteWorkflow(attrs) => {
