@@ -101,7 +101,7 @@
 //! The limit has three exceptions:
 //!
 //! - A Store with no other pending append isn't over its limit, so a run can make progress even if
-//!   one append is larger than the limit.
+//!   its new appends are larger than the limit.
 //! - Core doesn't hold the appends of replayed Workflow Tasks. Those Workflow Tasks already
 //!   completed, so Core can't keep them open or fail them. When replay ends, Core sends each of
 //!   their appends that has no result in History.
@@ -892,7 +892,8 @@ impl WorkflowStreamState {
     /// `max_pending_append_bytes`.
     ///
     /// A Store with no other pending append isn't over its limit, so a run can make progress with
-    /// any limit.
+    /// any limit. The run doesn't send only the unsent appends that fit, because the retry of a
+    /// Workflow Task that fails at its heartbeat would write them a second time.
     fn over_limit(&self) -> Option<String> {
         let mut unsent: BTreeMap<&str, usize> = BTreeMap::new();
         for call in &self.calls {
