@@ -799,6 +799,11 @@ async fn add_tls_to_channel(
         // Standard tonic TLS path
         let mut tls = tonic::transport::ClientTlsConfig::new();
 
+        // Tonic's connect timeout only covers the TCP connection.
+        if let Some(timeout) = channel.get_connect_timeout() {
+            tls = tls.timeout(timeout);
+        }
+
         if tls_cfg.server_cert_verifier.is_none() {
             if let Some(root_cert) = &tls_cfg.server_root_ca_cert {
                 let server_root_ca_cert = Certificate::from_pem(root_cert);
@@ -3275,6 +3280,21 @@ mod tests {
         let result = Connection::connect(opts).await;
         assert!(result.is_err(), "connection should fail");
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn connect_timeout_bounds_tls_handshake() {
+        // The kernel completes the TCP handshake, but nothing ever answers the TLS ClientHello.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("https://{}", listener.local_addr().unwrap())).unwrap();
+        let opts = ConnectionOptions::new(url)
+            .tls_options(TlsOptions::default())
+            .connect_timeout(Duration::from_millis(500))
+            .build();
+        let result = tokio::time::timeout(Duration::from_secs(5), Connection::connect(opts))
+            .await
+            .expect("connect_timeout should bound the TLS handshake");
+        assert!(result.is_err(), "connection should fail");
     }
 
     mod tls_custom_verifier_tests {
