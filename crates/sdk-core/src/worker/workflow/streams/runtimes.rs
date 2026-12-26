@@ -181,8 +181,8 @@ pub struct StreamSettings {
     /// a refused one again. A new `FlushStream` doesn't restart it.
     #[builder(default = Duration::from_secs(60))]
     pub outage_deadline: Duration,
-    /// The maximum size in bytes of the Records in a run's pending appends to the Store. Defaults
-    /// to 64 MiB.
+    /// The maximum encoded size in bytes of a run's pending appends to the Store, with their
+    /// Records, Stream ids and Producers. Defaults to 64 MiB.
     ///
     /// If other appends to the Store are pending and new ones would exceed the limit, Core holds
     /// the new ones and keeps the Workflow Task open until they fit. If they still don't fit at

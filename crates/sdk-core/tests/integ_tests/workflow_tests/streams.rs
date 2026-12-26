@@ -1736,8 +1736,9 @@ async fn appends_over_the_limit_fail_the_workflow_task_and_the_retry_writes_them
         MemoryStore::with_streams(&["t"]).await,
     );
     store.hold_stream("s");
+    // The Records of appends 1 and 3 fit together. With their Producers they don't.
     let settings = StreamSettings::builder()
-        .max_pending_append_bytes(1)
+        .max_pending_append_bytes(100)
         .build();
     let runtimes = runtimes([(STORE, store.clone()), ("other", other.clone())]);
     let mut starter = starter("pending_append_limit", runtimes.with_settings(settings));
