@@ -72,6 +72,8 @@ pub struct ConnectionOptions {
     /// server. If the connection cannot be established within this duration, `connect` will
     /// return an error. When `None` (the default), no explicit timeout is applied and the
     /// connection attempt may block indefinitely (subject to OS-level TCP timeouts).
+    ///
+    /// The TCP connection and the TLS handshake may each take up to this duration.
     pub connect_timeout: Option<Duration>,
     /// Retry configuration for the server client. Default is [RetryOptions::default]
     #[builder(default)]

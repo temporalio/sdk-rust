@@ -48,6 +48,8 @@ relevant information.
   returns the Store's response.
 
 ### Fixed
+* The client connect timeout now also bounds the TLS handshake, so connecting or reconnecting to a
+  server that accepts TCP but never completes the handshake fails instead of hanging.
 * Fixed a local activity dispatch race after workflow cache eviction. A queued start or retry from the old workflow instance could supply the result recorded for the rebuilt instance.
 * The internal worker-command worker hides worker, poller, and Nexus task metrics by default.
   Set `TEMPORAL_ENABLE_WORKER_COMMAND_METRICS=true` at startup to export them with the full
