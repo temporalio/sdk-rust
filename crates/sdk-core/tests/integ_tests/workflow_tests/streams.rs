@@ -1818,6 +1818,37 @@ async fn a_flush_fails_with_the_refusal_at_the_pending_append_limit() {
     assert_eq!(count_of(&history, EventType::WorkflowExecutionCompleted), 1);
 }
 
+// The pending append 1 fills the limit, so Core holds append 2. The Store writes append 1 while
+// lang has the activation that ends the Workflow. Core drops append 2 and doesn't send it after
+// the end.
+#[tokio::test]
+async fn core_drops_a_held_append_when_the_workflow_ends() {
+    let settings = StreamSettings::builder()
+        .max_pending_append_bytes(1)
+        .build();
+    let (store, run) = start_with("held_append_at_the_end", &["s"], settings, TASK_TIMEOUT).await;
+    store.hold_stream("s");
+    let workflow = script([
+        ("init", vec![append(1, "s")]),
+        ("signal go", vec![append(2, "s"), local_activity(1)]),
+        ("local 1", vec![complete()]),
+    ]);
+    run.step(&workflow).await;
+    store.wait_until(|store| store.requests().len() == 1).await;
+    run.signal("go").await;
+    run.step(&workflow).await;
+    let (_, task_token) = run.next_local_activity().await;
+    run.end_local_activity(task_token, ActivityExecutionResult::ok(vec![1].into()))
+        .await;
+    let last = run.poll().await;
+    store.release_stream("s");
+    store.wait_for_answers(1).await;
+    run.respond(workflow(&last)).await;
+    run.evicted().await;
+
+    assert_eq!(store.called("s"), [[1]]);
+}
+
 // If lang sends an append and then rejects an Update, Core fails the Workflow Task and doesn't
 // call the Store. The Workflow Task has only the Update, and a rejected Update can't issue
 // commands.

@@ -720,13 +720,30 @@ impl WorkflowStreamState {
         Ok(())
     }
 
-    /// Stops the Stream work of Workflow code when a command ends the Workflow.
+    /// Stops the Stream work of Workflow code when a command ends the Workflow, and drops the calls
+    /// that the run holds for `max_pending_append_bytes`.
     pub(crate) fn end_workflow(&mut self) {
         if self.work != Work::Running {
             return;
         }
         self.work = Work::Ended;
         self.peeked_flushes.clear();
+        // Without the drop, a Store result in the last activation would let the run send them
+        // after the end.
+        if self.held_for.take().is_none() {
+            return;
+        }
+        for call in self.calls.drain(self.replayed..) {
+            if let StreamCall::Append { stream, seq, .. } = call
+                && let Some(progress) = self.streams.get_mut(&stream)
+            {
+                progress.pending.retain(|&(pending, bytes)| {
+                    let held = pending == seq;
+                    progress.pending_bytes -= if held { bytes } else { 0 };
+                    !held
+                });
+            }
+        }
     }
 
     /// Stops the Stream work of a run that is broken or whose Workflow Task failed.
