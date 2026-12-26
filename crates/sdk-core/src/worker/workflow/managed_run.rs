@@ -706,7 +706,8 @@ impl ManagedRun {
         let rur = if is_no_report_query_fail && !self.am_broken {
             None
         } else {
-            // Stop the Store calls now, because the eviction waits for the failure report.
+            // Stop the Store calls now, because the eviction waits for the failure report. The
+            // Records that the Store already wrote stay, and the retry appends as a newer attempt.
             self.stop_stream_work();
             // Blow up any cached data associated with the workflow
             self.request_eviction(RequestEvictMsg {
