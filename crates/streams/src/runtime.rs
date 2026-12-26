@@ -69,19 +69,14 @@ impl StreamRuntime {
     ) -> Result<AppendRecordsResponse, AppendError> {
         self.limits.validate_append(request)?;
         let appended = self.store.append_records(request, request_id).await?;
-        for offset in [&appended.first_offset, &appended.last_offset] {
-            if offset.is_empty() {
-                return Err(StreamError::store_corrupt(
-                    "The Store answered an append with no offset",
-                ));
-            }
-            validate_offset(offset, "An offset from the Store", AnyReason::StoreCorrupt)?;
-        }
-        if appended.first_offset > appended.last_offset {
-            return Err(StreamError::store_corrupt(
-                "The Store answered an append with a first offset that is higher than its last \
-                 offset",
-            ));
+        // The offset is optional. A flush returns the last one the Store set, so only check it
+        // when the Store set one.
+        if !appended.last_offset.is_empty() {
+            validate_offset(
+                &appended.last_offset,
+                "An offset from the Store",
+                AnyReason::StoreCorrupt,
+            )?;
         }
         Ok(appended)
     }
@@ -304,6 +299,7 @@ mod tests {
             stream_id: "s".to_string(),
             producer: Some(workflow(0, Some(task(3, 1, 0)))),
             records: vec![record(); 2],
+            sequence: 1,
         }
     }
 
@@ -403,6 +399,17 @@ mod tests {
             (
                 append(|r| r.producer = Some(workflow(0, None))).await,
                 invalid("The Producer has no Workflow Task attempt"),
+            ),
+            (
+                append(|r| r.sequence = 0).await,
+                invalid(
+                    "The append of a Workflow Producer has the sequence 0, and it must be 1 or \
+                     more",
+                ),
+            ),
+            (
+                append(|r| r.producer = Some(client())).await,
+                invalid("The append has the sequence 1, and only a Workflow Producer sets one"),
             ),
             (
                 append(|r| r.records.clear()).await,
@@ -662,21 +669,15 @@ mod tests {
         let larger = StoreLimits::default().with_max_record_bytes(size).unwrap();
         let larger = StreamRuntime::new(store.clone(), larger);
         assert_eq!(larger.read_records(&valid_read()).await, Ok(large));
-        let no_offset = "The Store answered an append with no offset";
-        let reversed =
-            "The Store answered an append with a first offset that is higher than its last offset";
         let appends = [
-            ("a", "b", None),
-            (longest.as_str(), longest.as_str(), None),
-            ("", "b", Some(no_offset)),
-            ("a", "", Some(no_offset)),
-            (long.as_str(), "b", Some(long_offset)),
-            ("a", long.as_str(), Some(long_offset)),
-            ("b", "a", Some(reversed)),
+            ("b", None),
+            (longest.as_str(), None),
+            // The Store may set no offset, and the runtime passes it through.
+            ("", None),
+            (long.as_str(), Some(long_offset)),
         ];
-        for (first_offset, last_offset, corrupt) in appends {
+        for (last_offset, corrupt) in appends {
             let answer = AppendRecordsResponse {
-                first_offset: first_offset.as_bytes().to_vec(),
                 last_offset: last_offset.as_bytes().to_vec(),
             };
             store.answers.lock().appended = answer.clone();
