@@ -338,6 +338,9 @@ message Principal {
     string type = 1;
     // Identifier within that category (e.g., sub JWT claim, email address).
     string name = 2;
+    // Opaque authorization attributes, set by the server's authorizer (e.g., a Temporal Cloud identity's stable ID).
+    // Must not hold any sensitive data as Principal may be persisted in history.
+    bytes auth_context = 3;
 }
 
 // ResolvedPrincipal is a principal returned to an API caller.

@@ -1367,6 +1367,11 @@ message DescribeTaskQueueResponse {
 
     EffectiveRateLimit effective_rate_limit = 7;
 
+    // Whether fairness is in effect for dispatching tasks on this task queue, as reported by
+    // the root partition. When false, fairness keys and weights set on tasks do not affect
+    // dispatch order.
+    bool fairness_enabled = 9;
+
     // Deprecated.
     // Status of the task queue. Only populated when `include_task_queue_status` is set to true in the request.
     temporal.api.taskqueue.v1.TaskQueueStatus task_queue_status = 2 [deprecated = true];
@@ -1375,6 +1380,12 @@ message DescribeTaskQueueResponse {
     // Only returned in ENHANCED mode.
     // This map contains Task Queue information for each Build ID. Empty string as key value means unversioned.
     map<string, temporal.api.taskqueue.v1.TaskQueueVersionInfo> versions_info = 3 [deprecated = true];
+
+    // EXPERIMENTAL. This field is subject to change or removal in the future.
+    // The approximate count of loaded single-session queues in matching service for the whole namespace.
+    // Meant for use of scaling controllers to limit concurrency of single-session workers.
+    // Only set if `report_stats` is set on the request.
+    int64 loaded_single_session_queues = 10;
 }
 
 message GetClusterInfoRequest {
@@ -2586,6 +2597,12 @@ message DescribeWorkerDeploymentVersionResponse {
         //     aip.dev/not-precedent: "by" is used to clarify the key. --)
         map<int32, temporal.api.taskqueue.v1.TaskQueueStats> stats_by_priority_key = 4;
     }
+
+    // EXPERIMENTAL. This field is subject to change or removal in the future.
+    // The approximate count of loaded single-session queues in matching service for the whole namespace.
+    // Meant for use of scaling controllers to limit concurrency of single-session workers.
+    // Only set if `report_stats` is set on the request.
+    int64 loaded_single_session_queues = 10;
 }
 
 message DescribeWorkerDeploymentRequest {
@@ -3068,6 +3085,8 @@ message TriggerWorkflowRuleResponse {
     bool applied = 1;
 }
 
+// Reports heartbeats and task binding changes for a worker group.
+// See the RecordWorkerHeartbeat rpc for the full protocol (ordering, retries, acknowledgment).
 message RecordWorkerHeartbeatRequest {
     // Namespace this worker belongs to.
     string namespace = 1;
@@ -3079,10 +3098,21 @@ message RecordWorkerHeartbeatRequest {
 
     // Resource ID for routing. Contains the worker grouping key.
     string resource_id = 4;
+
+    temporal.api.worker.v1.HeartbeatVersion version = 5;
+
+    // Requested heartbeat timeout shared by all workers in the group.
+    // Unset or zero inherits the namespace default. Positive values request an override.
+    // Negative values disable lease tracking for this group.
+    google.protobuf.Duration heartbeat_timeout = 6;
 }
 
 message RecordWorkerHeartbeatResponse {
+    temporal.api.enums.v1.WorkerHeartbeatStatus status = 1;
 
+    // On ACCEPTED, the token acknowledges the originating request's version.
+    // The SDK sends it back as HeartbeatVersion.last_ack_token on its next request.
+    bytes ack_token = 2;
 }
 
 message ListWorkersRequest {
