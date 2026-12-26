@@ -231,7 +231,7 @@ struct StreamProgress {
     /// The `seq` of the last append that Workflow code issued.
     issued: u32,
     /// The pending appends, in order. Each entry has the `seq` of the append and the encoded size
-    /// of its Records.
+    /// of its request.
     pending: VecDeque<(u32, usize)>,
     /// The total size of `pending`.
     pending_bytes: usize,
@@ -930,7 +930,9 @@ impl WorkflowStreamState {
             WFMachinesError::Stream(format!("Stream append {seq} is invalid: {}", error.message))
         })?;
         let stream = key(&stream);
-        let bytes = request.records.iter().map(Message::encoded_len).sum();
+        // Each pending append keeps its whole request in memory, and in a small one the Producer is
+        // larger than the Records.
+        let bytes = request.encoded_len();
         let progress = self.streams.entry(stream.clone()).or_default();
         progress.pending.push_back((seq, bytes));
         progress.pending_bytes += bytes;
