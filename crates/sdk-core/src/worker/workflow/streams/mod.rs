@@ -281,19 +281,20 @@ impl StreamProgress {
 }
 
 /// The state of the appends to a Stream up to the last one before a `FlushStream`.
-pub(in crate::worker::workflow) struct Appends {
-    /// Set if one of the appends is pending.
-    pub(in crate::worker::workflow) waits: bool,
-    /// The last offset that the Store returned for the appends. Empty if the run knows none.
-    pub(in crate::worker::workflow) last_offset: Vec<u8>,
-    /// The failure of the oldest pending append, which the `FlushStream` reports if it waits for
-    /// that append.
-    pub(in crate::worker::workflow) failure: Option<StreamFailure>,
-    /// The number and the hash of the appends that the marker of the `FlushStream` counts.
-    pub(in crate::worker::workflow) count: u32,
-    pub(in crate::worker::workflow) append_hash: [u8; 8],
-    /// The index of the activation that delivers the result, if the `FlushStream` resolves.
-    pub(in crate::worker::workflow) activation_index: u64,
+pub(in crate::worker::workflow) enum Appends {
+    /// One of the appends is pending, and the `FlushStream` waits for it.
+    Pending,
+    /// The `FlushStream` resolves.
+    Resolved {
+        /// The last offset that the Store returned for the appends, which is empty if the run
+        /// knows none, or the failure of the oldest pending append.
+        result: stream_flush_marker_data::Result,
+        /// The number and the hash of the appends that the marker of the `FlushStream` counts.
+        count: u32,
+        append_hash: [u8; 8],
+        /// The index of the activation that delivers the result.
+        activation_index: u64,
+    },
 }
 
 /// The replayed appends to a Stream that a marker with `seq` 0 in History checks.
@@ -530,18 +531,25 @@ impl WorkflowStreamState {
     ) -> Appends {
         let none = StreamProgress::default();
         let progress = self.streams.get(stream).unwrap_or(&none);
+        let oldest = progress.pending.front();
+        let waits = oldest.is_some_and(|(oldest, _)| *oldest <= through);
+        let result = match (waits, failure) {
+            // Every waiting flush gets here after each Store result, and the hash reads all the
+            // appends before the flush. So Core hashes them only for a flush that resolves.
+            (true, None) => return Appends::Pending,
+            (true, Some(failure)) => stream_flush_marker_data::Result::Failure(failure.clone()),
+            (false, _) => {
+                // The offset from History can be of an append after the flush, if changed Workflow
+                // code added the flush. A reader that starts after that offset would miss Records.
+                let last_offset = progress.last_offset.as_ref();
+                let last_offset = last_offset.filter(|(appended, _)| *appended <= through);
+                let last_offset = last_offset.map_or(vec![], |(_, offset)| offset.clone());
+                stream_flush_marker_data::Result::Flushed(StreamFlushOffset { last_offset })
+            }
+        };
         let (count, append_hash) = progress.counted(through);
-        // The offset from History can be of an append after the flush, if changed Workflow code
-        // added the flush. A reader that starts after that offset would miss Records.
-        let last_offset = progress.last_offset.as_ref();
-        let last_offset = last_offset.filter(|(appended, _)| *appended <= through);
-        Appends {
-            waits: progress
-                .pending
-                .front()
-                .is_some_and(|(first, _)| *first <= through),
-            last_offset: last_offset.map_or(vec![], |(_, offset)| offset.clone()),
-            failure: failure.cloned(),
+        Appends::Resolved {
+            result,
             count,
             append_hash,
             activation_index,

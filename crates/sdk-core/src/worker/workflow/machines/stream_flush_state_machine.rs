@@ -22,7 +22,7 @@ use crate::worker::workflow::{
     streams::{Appends, StreamEffect, flush_job, peeked_marker, record_marker},
 };
 use temporalio_common::protos::{
-    coresdk::external_data::{StreamFlushMarkerData, StreamFlushOffset, stream_flush_marker_data},
+    coresdk::external_data::{StreamFlushMarkerData, stream_flush_marker_data},
     temporal::api::{command::v1::Command as ProtoCommand, enums::v1::CommandType},
 };
 use temporalio_streams::proto::sdk::StreamRef;
@@ -147,8 +147,7 @@ impl StreamFlushMachine {
         self.handle(StreamFlushMachineEvents::StartedNonReplayWFT)
     }
 
-    /// Hands the flush the current state of its appends. The flush resolves if none of them is
-    /// pending, or if `appends` has a failure.
+    /// Hands the flush the current state of its appends.
     pub(super) fn appends_changed(
         &mut self,
         appends: Appends,
@@ -258,20 +257,14 @@ impl WaitingForAppends {
         shared: &mut SharedState,
         appends: Appends,
     ) -> StreamFlushMachineTransition<WaitingForAppendsOrMarkerCommandCreated> {
-        let Appends {
-            waits,
-            last_offset,
-            failure,
+        let Appends::Resolved {
+            result,
             count,
             append_hash,
             activation_index,
-        } = appends;
-        let result = match (waits, failure) {
-            (true, None) => return TransitionResult::ok([], self.into()),
-            (true, Some(failure)) => stream_flush_marker_data::Result::Failure(failure),
-            (false, _) => {
-                stream_flush_marker_data::Result::Flushed(StreamFlushOffset { last_offset })
-            }
+        } = appends
+        else {
+            return TransitionResult::ok([], self.into());
         };
         let data = shared.marker_data(result, count, append_hash, activation_index);
         TransitionResult::ok(
