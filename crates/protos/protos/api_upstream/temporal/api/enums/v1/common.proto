@@ -107,6 +107,17 @@ enum WorkerStatus {
     WORKER_STATUS_SHUTDOWN = 3;
 }
 
+// Ack status of a heartbeat request.
+// SDKs treat UNSPECIFIED or an unrecognized value as not acknowledged: retain changes and
+// continue reporting them.
+// (-- api-linter: core::0216::synonyms=disabled
+//     aip.dev/not-precedent: This is a request outcome, not a resource lifecycle state. --)
+enum WorkerHeartbeatStatus {
+    WORKER_HEARTBEAT_STATUS_UNSPECIFIED = 0;
+    // Server accepted and durably recorded the changes up to the request's version.
+    WORKER_HEARTBEAT_STATUS_ACCEPTED = 1;
+}
+
 enum ExecutionType {
     EXECUTION_TYPE_UNSPECIFIED = 0;
     // A workflow execution archetype. 

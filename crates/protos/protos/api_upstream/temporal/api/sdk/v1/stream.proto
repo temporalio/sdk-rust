@@ -9,8 +9,9 @@ option java_outer_classname = "StreamProto";
 option ruby_package = "Temporalio::Api::Sdk::V1";
 option csharp_namespace = "Temporalio.Api.Sdk.V1";
 
-// The SDK selects a Store from `StreamRef`. Store requests in `temporal.api.streamservice.v1`
-// contain only the Stream id.
+// SDKs generate their Stream API from these messages. They stay in the SDK and don't go to the
+// server. The SDK selects a Store from `StreamRef`. Store requests in
+// `temporal.api.streamservice.v1` contain only the Stream id.
 
 import "google/protobuf/duration.proto";
 
@@ -49,7 +50,8 @@ message CreateStreamResponse {
 }
 
 // Experimental. Might change in the future.
-// Uses the Store request contract, with a `StreamRef` for SDK routing.
+// A batch of Records to append to a Stream. Uses the Store request contract, with a `StreamRef`
+// for SDK routing.
 message AppendRecordsRequest {
   // Required.
   StreamRef stream_ref = 1;
@@ -58,7 +60,31 @@ message AppendRecordsRequest {
 }
 
 // Experimental. Might change in the future.
-// Uses the Store request contract, with a `StreamRef` for SDK routing.
+// A flush waits for every append that this client or Workflow run has made to the Stream.
+//
+// - In Workflow code, the SDK sends a refused append again, before any append that the run made
+//   to the Stream after it. A flush fails with the refusal if the Store still refuses that append.
+// - In client or Activity code, the SDK doesn't send a refused append again. If the Store refused
+//   any append since the previous flush, the flush fails with the first refusal.
+//
+// The SDK handles a flush itself and doesn't send it to a Store or the server.
+message FlushStreamRequest {
+  // Required.
+  StreamRef stream_ref = 1;
+  // Required. Each Workflow Task is its own Producer, but a flush covers every append from the run.
+  temporal.api.stream.v1.Producer producer = 2;
+}
+
+// Experimental. Might change in the future.
+message FlushStreamResponse {
+  // Optional. The last offset that the Store returned for the appends before the flush, or empty
+  // if none. A reader can start after this offset.
+  bytes last_offset = 1;
+}
+
+// Experimental. Might change in the future.
+// A request for the Records after an offset. Uses the Store request contract, with a `StreamRef`
+// for SDK routing.
 message ReadRecordsRequest {
   // Required.
   StreamRef stream_ref = 1;

@@ -425,7 +425,7 @@ mod tests {
                 if let Some(tx) = recorded_tx.lock().unwrap().take() {
                     let _ = tx.send(());
                 }
-                Ok(RecordWorkerHeartbeatResponse {})
+                Ok(RecordWorkerHeartbeatResponse::default())
             });
         mock.expect_describe_namespace().returning(|| {
             Ok(DescribeNamespaceResponse {
@@ -511,7 +511,7 @@ mod tests {
                 if heartbeat_index == 0 {
                     Err(tonic::Status::unavailable("heartbeat retry"))
                 } else {
-                    Ok(RecordWorkerHeartbeatResponse {})
+                    Ok(RecordWorkerHeartbeatResponse::default())
                 }
             },
         );
@@ -579,7 +579,7 @@ mod tests {
                         .is_autoscaling;
                     let _ = tx.send(is_autoscaling);
                 }
-                Ok(RecordWorkerHeartbeatResponse {})
+                Ok(RecordWorkerHeartbeatResponse::default())
             });
         mock.expect_describe_namespace().times(1).returning(|| {
             Ok(DescribeNamespaceResponse {
@@ -638,7 +638,7 @@ mod tests {
         mock.expect_record_worker_heartbeat()
             .returning(move |_, _| {
                 heartbeat_count_clone.fetch_add(1, Ordering::Relaxed);
-                Ok(RecordWorkerHeartbeatResponse {})
+                Ok(RecordWorkerHeartbeatResponse::default())
             });
         mock.expect_describe_namespace().returning(|| {
             Ok(DescribeNamespaceResponse {
@@ -774,7 +774,9 @@ mod tests {
             });
 
         mock.expect_record_worker_heartbeat()
-            .returning(move |_namespace, _worker_heartbeat| Ok(RecordWorkerHeartbeatResponse {}));
+            .returning(move |_namespace, _worker_heartbeat| {
+                Ok(RecordWorkerHeartbeatResponse::default())
+            });
         mock.expect_describe_namespace().returning(move || {
             Ok(DescribeNamespaceResponse {
                 namespace_info: Some(NamespaceInfo {

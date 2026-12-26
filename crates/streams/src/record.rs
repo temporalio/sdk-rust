@@ -4,7 +4,7 @@
 use crate::{
     AnyError, AppendError, AppendReason, StreamError,
     ids::{validate_producer, validate_stream_id},
-    proto::{AppendRecordsRequest, Producer},
+    proto::{AppendRecordsRequest, Producer, producer::Kind},
 };
 use prost::{Message, length_delimiter_len};
 use temporalio_common::protos::temporal::api::common::v1::Payload;
@@ -79,12 +79,25 @@ impl StoreLimits {
         })
     }
 
-    /// Validate the Stream id, Producer, Records and batch limits without a Store call.
+    /// Validate the Stream id, Producer, `sequence`, Records and batch limits without a Store call.
     /// SDKs use this for client appends that bypass [`StreamRuntime`](crate::StreamRuntime).
     /// The size calculation does not allocate an encoded copy of the batch.
     pub fn validate_append(&self, request: &AppendRecordsRequest) -> Result<(), AppendError> {
         validate_stream_id(&request.stream_id)?;
         let producer = validate_producer(request.producer.as_ref())?;
+        let sequence = request.sequence;
+        let of_workflow = matches!(producer.kind, Some(Kind::Workflow(_)));
+        if of_workflow && sequence < 1 {
+            return Err(StreamError::invalid_argument(format!(
+                "The append of a Workflow Producer has the sequence {sequence}, and it must be 1 \
+                 or more"
+            )));
+        }
+        if !of_workflow && sequence != 0 {
+            return Err(StreamError::invalid_argument(format!(
+                "The append has the sequence {sequence}, and only a Workflow Producer sets one"
+            )));
+        }
         let records = &request.records;
         if records.is_empty() {
             return Err(StreamError::invalid_argument("The batch has no Record"));
@@ -231,6 +244,7 @@ mod tests {
                 stream_id: "s".to_string(),
                 producer: Some(producer.clone()),
                 records: records.to_vec(),
+                sequence: 0,
             })
         };
         let over_default = vec![record(0); DEFAULT_MAX_BATCH_RECORDS + 1];

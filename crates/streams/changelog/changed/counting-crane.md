@@ -1,0 +1,1 @@
+`AppendRecordsRequest` has a `sequence` for the appends of a Workflow Producer, and `AppendReason` has `OutOfSequence`. `StoreLimits::validate_append` refuses an append of a Workflow Producer without a `sequence`, and an append of any other Producer with one.
