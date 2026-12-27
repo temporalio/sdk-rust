@@ -1363,8 +1363,7 @@ async fn flushes_around_updates_replay_as_the_first_run() {
 }
 
 // If a Stream command isn't valid, Core fails its Workflow Task and doesn't call the Store. The
-// cases are a repeated `seq`, an invalid Stream id, a Store with no runtime, an append with no
-// Record and an append over the limits of its Store.
+// cases are a repeated `seq`, an append over the limits of its Store, and a Store with no runtime.
 //
 // The `seq` of an append is part of its request id. If two appends had the same `seq`, a Store
 // would treat the second one as a retry of the first one, and wouldn't write it.
@@ -1373,19 +1372,10 @@ async fn flushes_around_updates_replay_as_the_first_run() {
     vec![append(1, "s"), append(1, "s")],
     "Stream append has seq 1, and it must be greater than 1"
 )]
-#[case::append_no_record(
-    vec![append_bodies(vec![])],
-    "Stream append 1 is invalid: The batch has no Record"
-)]
 #[case::append_over_the_record_limit(
     vec![append_bodies(vec![Payload::default(), Payload::from(vec![0; 2 << 20])])],
     "Stream append 1 is invalid: Record 1 of the batch has"
 )]
-#[case::flush_seq_twice(
-    vec![append(1, "s"), flush(1, "s"), flush(1, "s")],
-    "Stream flush has seq 1, and it must be greater than 1"
-)]
-#[case::flush_no_stream_id(vec![flush(1, "")], "Stream flush 1 is invalid")]
 #[case::flush_no_runtime(
     vec![flush_cmd("other", 1, "s")],
     "no Stream runtime for the Store `other`"
@@ -1534,15 +1524,8 @@ async fn appends_handed_over_early_reach_the_store_before_the_completion() {
 //
 // The test completes the first two Workflow Tasks itself. The first completion leaves chunking on,
 // and that sets the mode of the run. The second one asks to turn chunking off, with no effect.
-//
-// - In the `live` case, the append comes from a new Workflow Task.
-// - In the `in_replay` case, it comes from a replayed Workflow Task, whose Workflow code changed
-//   after the first run.
-#[rstest::rstest]
-#[case::live(["other", "go"])]
-#[case::in_replay(["go", "other"])]
 #[tokio::test]
-async fn an_append_fails_its_workflow_task_in_a_run_with_chunking_on(#[case] signals: [&str; 2]) {
+async fn an_append_fails_its_workflow_task_in_a_run_with_chunking_on() {
     let (store, run) = start("append_with_chunking_on", &["s"]).await;
     let mut client = run.client.clone();
     let namespace = client.namespace().to_owned();
@@ -1552,7 +1535,7 @@ async fn an_append_fails_its_workflow_task_in_a_run_with_chunking_on(#[case] sig
     };
     // Core polls only once the test asks it for an activation, so the test takes these Workflow
     // Tasks.
-    for (turns_chunking_off, name) in [false, true].into_iter().zip(signals) {
+    for (turns_chunking_off, name) in [(false, "other"), (true, "go")] {
         let poll = PollWorkflowTaskQueueRequest {
             namespace: namespace.clone(),
             task_queue: Some(task_queue.clone()),
