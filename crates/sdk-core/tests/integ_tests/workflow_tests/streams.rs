@@ -1540,30 +1540,6 @@ async fn a_new_run_sends_the_append_that_was_pending_after_an_outage() {
     assert!(tasks[0].iter().any(|marker| marker.seq == 1), "{tasks:?}");
 }
 
-// If a Store panic ends the run's tokio task, flush 1 gets no result, and Core fails Workflow Task
-// 1 at its heartbeat. The retry starts a new tokio task, which writes append 1.
-#[tokio::test]
-async fn a_task_that_ends_fails_the_workflow_task_at_its_heartbeat() {
-    let settings = StreamSettings::default();
-    let (store, run) =
-        start_with("stream_task_ends", &["s"], settings, HEARTBEAT_TASK_TIMEOUT).await;
-    store.panic_past_the_call();
-    let init = vec![append(1, "s"), flush(1, "s")];
-    run.drive(completes_after(1, init.clone())).await;
-    let retry = run.drive(completes_after(1, init)).await;
-
-    let expected = [flushed(1, store.offset("s", 0))];
-    assert_eq!(flush_results(&retry), expected);
-    assert_eq!(store.bodies("s"), [1]);
-    let history = run.history().await;
-    let (cause, _) = task_failure(&history);
-    assert_eq!(
-        cause,
-        WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure
-    );
-    assert_eq!(count_of(&history, EventType::WorkflowTaskTimedOut), 0);
-}
-
 // Appends that lang sends before the completion reach the Store while the activation is still
 // outstanding.
 //

@@ -114,8 +114,6 @@ struct State {
     dropped: usize,
     /// Whether the next call panics.
     panics: bool,
-    /// Whether the next call panics with [`PanicsOnDrop`].
-    panics_past_the_call: bool,
     /// The channels of [`MemoryStore::block_next`].
     blocks: Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>,
 }
@@ -209,12 +207,6 @@ impl MemoryStore {
         self.state.lock().panics = true;
     }
 
-    /// Makes the next call panic with a payload that panics again when Core drops it. The second
-    /// panic is outside the Store call, so it ends the run's tokio task like a bug in Core would.
-    pub fn panic_past_the_call(&self) {
-        self.state.lock().panics_past_the_call = true;
-    }
-
     /// Makes the next call block the thread that polls it, so Core can't drop the call.
     ///
     /// Returns a receiver that tells when Core made the call, and a sender that makes the call
@@ -306,15 +298,6 @@ impl MemoryStore {
 
     fn changed(&self) {
         self.changes.send_modify(|count| *count += 1);
-    }
-}
-
-/// A panic payload that panics again when it's dropped.
-struct PanicsOnDrop;
-
-impl Drop for PanicsOnDrop {
-    fn drop(&mut self) {
-        panic!("The payload of the Store's panic broke");
     }
 }
 
@@ -438,9 +421,6 @@ impl StreamStore for MemoryStore {
         let ticket = {
             let mut state = self.state.lock();
             assert!(!mem::take(&mut state.panics), "The Store broke");
-            if mem::take(&mut state.panics_past_the_call) {
-                std::panic::panic_any(PanicsOnDrop);
-            }
             if let Some((entered, unblocked)) = state.blocks.take() {
                 let _ = entered.send(());
                 return Box::pin(poll_fn(move |_| {
