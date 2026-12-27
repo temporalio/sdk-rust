@@ -109,14 +109,6 @@ impl StreamFlushMachine {
         matches!(self.state(), StreamFlushMachineState::WaitingForAppends(_))
     }
 
-    /// Returns true if the flush waits for its result from History.
-    pub(super) fn will_accept_resolve_marker(&self) -> bool {
-        matches!(
-            self.state(),
-            StreamFlushMachineState::WaitingResolveFromMarkerLookAhead(_)
-        )
-    }
-
     /// Returns true if the marker event goes to this machine directly, because replay issued no
     /// marker command. Returns false if the event matches the run's own marker command.
     pub(super) fn marker_should_get_special_handling(&self) -> Result<bool, WFMachinesError> {
@@ -141,7 +133,10 @@ impl StreamFlushMachine {
     pub(super) fn encountered_non_replay_wft(
         &mut self,
     ) -> Result<Vec<MachineResponse>, WFMachinesError> {
-        if !self.will_accept_resolve_marker() {
+        if !matches!(
+            self.state(),
+            StreamFlushMachineState::WaitingResolveFromMarkerLookAhead(_)
+        ) {
             return Ok(vec![]);
         }
         self.handle(StreamFlushMachineEvents::StartedNonReplayWFT)

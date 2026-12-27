@@ -1163,18 +1163,6 @@ impl WorkflowMachines {
                     self.handle_protocol_message(pm)?;
                 }
                 DelayedAction::StreamMarker(event_id, data) => {
-                    let flush = self.get_machine_key(CommandID::StreamFlush(data.seq));
-                    if let Ok(mk) = flush
-                        && !self.stream_flush(mk).will_accept_resolve_marker()
-                    {
-                        // Only a cached run can reach this, after another attempt or another
-                        // Worker completed the Workflow Task. Core fails the current Workflow
-                        // Task, and the run then replays from History.
-                        return Err(fatal!(
-                            "History has a result of Stream flush {}, which isn't waiting for one",
-                            data.seq
-                        ));
-                    }
                     self.streams.peeked(event_id, data);
                 }
             }
