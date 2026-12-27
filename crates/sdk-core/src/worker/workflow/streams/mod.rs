@@ -260,8 +260,9 @@ impl StreamProgress {
     /// Removes the uncounted appends up to `through`, and returns their number and the hash for
     /// the marker that counts them.
     fn count_through(&mut self, through: u32) -> (u32, [u8; 8]) {
-        let counted = self.uncounted.partition_point(|(seq, _)| *seq <= through);
-        (counted as u32, append_hash(self.uncounted.drain(..counted)))
+        let (count, hash) = self.counted(through);
+        self.uncounted.drain(..count as usize);
+        (count, hash)
     }
 
     /// Returns the number and the hash of the uncounted appends up to `through`, without

@@ -36,7 +36,7 @@ use crate::{
                 child_workflow_state_machine::ChildWorkflowMachine,
                 modify_workflow_properties_state_machine::modify_workflow_properties,
                 nexus_operation_state_machine::NexusOperationMachine,
-                stream_flush_state_machine::{KnownFlush, new_stream_flush},
+                stream_flush_state_machine::{KnownFlush, StreamFlushMachine, new_stream_flush},
                 stream_marker_state_machine::stream_marker,
                 update_state_machine::{REJECTION_TYPE_URL, UpdateMachine},
                 upsert_search_attributes_state_machine::upsert_search_attrs_internal,
@@ -533,9 +533,7 @@ impl WorkflowMachines {
     /// Task open.
     pub(crate) fn outstanding_local_work(&self) -> usize {
         let flushes = self.stream_flushes.values();
-        let pending = flushes.filter(|mk| {
-            matches!(self.machine(**mk), Machines::StreamFlushMachine(m) if m.is_outstanding())
-        });
+        let pending = flushes.filter(|mkey| self.stream_flush(**mkey).is_outstanding());
         self.outstanding_local_activity_count() + pending.count() + self.streams.outstanding()
     }
 
@@ -1167,8 +1165,7 @@ impl WorkflowMachines {
                 DelayedAction::StreamMarker(event_id, data) => {
                     let flush = self.get_machine_key(CommandID::StreamFlush(data.seq));
                     if let Ok(mk) = flush
-                        && let Machines::StreamFlushMachine(machine) = self.machine(mk)
-                        && !machine.will_accept_resolve_marker()
+                        && !self.stream_flush(mk).will_accept_resolve_marker()
                     {
                         // Only a cached run can reach this, after another attempt or another
                         // Worker completed the Workflow Task. Core fails the current Workflow
@@ -1341,13 +1338,10 @@ impl WorkflowMachines {
             let data = data?;
             if data.seq != 0 {
                 let mkey = self.get_machine_key(CommandID::StreamFlush(data.seq))?;
-                let Machines::StreamFlushMachine(flush) = self.machine(mkey) else {
-                    return Err(fatal!(
-                        "Encountered a Stream flush marker but the associated machine was of the \
-                         wrong type! {event:?}"
-                    ));
-                };
-                if flush.marker_should_get_special_handling()? {
+                if self
+                    .stream_flush(mkey)
+                    .marker_should_get_special_handling()?
+                {
                     self.submachine_handle_event(mkey, event_dat)?;
                     return Ok(EventHandlingOutcome::Normal);
                 }
@@ -2246,18 +2240,11 @@ impl WorkflowMachines {
         for data in self.streams.take_due_flushes(activation) {
             let seq = data.seq;
             let mkey = self.get_machine_key(CommandID::StreamFlush(seq))?;
-            let Machines::StreamFlushMachine(flush) = self.machine(mkey) else {
-                return Err(fatal!(
-                    "Peeked Stream flush marker but the associated machine was of the wrong type"
-                ));
-            };
+            let flush = self.stream_flush(mkey);
             let (count, append_hash) = self
                 .streams
                 .counted(&stream_key(flush.stream()), flush.appended_through());
-            let Machines::StreamFlushMachine(flush) = self.machine_mut(mkey) else {
-                unreachable!("The machine is a Stream flush machine");
-            };
-            let responses = flush.resolve_with_known(KnownFlush {
+            let responses = self.stream_flush_mut(mkey).resolve_with_known(KnownFlush {
                 data,
                 count,
                 append_hash,
@@ -2277,9 +2264,7 @@ impl WorkflowMachines {
         failure: Option<(u32, StreamFailure)>,
     ) -> Result<()> {
         for (seq, mkey) in self.stream_flushes.clone() {
-            let Machines::StreamFlushMachine(flush) = self.machine(mkey) else {
-                continue;
-            };
+            let flush = self.stream_flush(mkey);
             let key = stream_key(flush.stream());
             if !flush.is_outstanding() || stream.is_some_and(|stream| *stream != key) {
                 continue;
@@ -2289,9 +2274,7 @@ impl WorkflowMachines {
             let failure = failure.as_ref().filter(|(last, _)| seq <= *last);
             let failure = failure.map(|(_, failure)| failure);
             let appends = self.streams.appends(&key, through, failure, activation);
-            let Machines::StreamFlushMachine(flush) = self.machine_mut(mkey) else {
-                unreachable!("The machine is a Stream flush machine");
-            };
+            let flush = self.stream_flush_mut(mkey);
             let responses = flush.appends_changed(appends)?;
             if !flush.is_outstanding() {
                 self.stream_flushes.remove(&seq);
@@ -2305,12 +2288,24 @@ impl WorkflowMachines {
     /// that isn't replayed.
     fn stream_flushes_go_live(&mut self) -> Result<()> {
         for mkey in self.stream_flushes.values().copied().collect::<Vec<_>>() {
-            if let Machines::StreamFlushMachine(flush) = self.machine_mut(mkey) {
-                let responses = flush.encountered_non_replay_wft()?;
-                self.process_machine_responses(mkey, responses)?;
-            }
+            let responses = self.stream_flush_mut(mkey).encountered_non_replay_wft()?;
+            self.process_machine_responses(mkey, responses)?;
         }
         Ok(())
+    }
+
+    fn stream_flush(&self, mkey: MachineKey) -> &StreamFlushMachine {
+        let Machines::StreamFlushMachine(machine) = self.machine(mkey) else {
+            unreachable!("The machine is a Stream flush machine");
+        };
+        machine
+    }
+
+    fn stream_flush_mut(&mut self, mkey: MachineKey) -> &mut StreamFlushMachine {
+        let Machines::StreamFlushMachine(machine) = self.machine_mut(mkey) else {
+            unreachable!("The machine is a Stream flush machine");
+        };
+        machine
     }
 
     /// Returns the number of Stream flush results queued for the next activation.
