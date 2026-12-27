@@ -89,9 +89,9 @@ const TASK_TIMEOUT: Duration = Duration::from_secs(30);
 /// The Workflow Task timeout of the tests that wait for a Workflow Task heartbeat.
 ///
 /// Core completes or fails the Workflow Task at 80% of the timeout, and the server times it out at
-/// 100%. The 4 seconds between the two keep a slow runner from a timeout, which would give the
-/// append another attempt.
-const HEARTBEAT_TASK_TIMEOUT: Duration = Duration::from_secs(20);
+/// 100%. The second between the two keeps a slow runner from a timeout, which would give the append
+/// another attempt.
+const HEARTBEAT_TASK_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn append(seq: u32, id: &str) -> Command {
     append_cmd(STORE, seq, id)
@@ -1406,10 +1406,10 @@ async fn a_stream_command_that_is_not_valid_fails_its_workflow_task(
 async fn a_store_outage_completes_the_task_at_its_heartbeat_with_no_local_activity_manager() {
     let store = MemoryStore::with_streams(&["s"]).await;
     store.hold_stream("s");
-    // `outage_deadline` passes after the heartbeat of Workflow Task 1, at 16 s, and before the
-    // heartbeat of Workflow Task 2, at 32 s.
+    // `outage_deadline` passes after the heartbeat of Workflow Task 1, at 4 s, and before the
+    // heartbeat of Workflow Task 2, at 8 s.
     let settings = StreamSettings::builder()
-        .outage_deadline(Duration::from_secs(24))
+        .outage_deadline(Duration::from_secs(6))
         .build();
     let runtimes = runtimes([(STORE, store.clone())]).with_settings(settings);
     let mut starter = starter("store_outage_at_heartbeat", runtimes);
