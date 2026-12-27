@@ -176,8 +176,8 @@ impl RunCalls {
     }
 
     pub(super) fn send(&self, calls: Vec<StreamCall>) {
-        // A send fails only after the task ended. The run checks for that at its Workflow Task
-        // heartbeat.
+        // A send fails only after the task ended. The run checks for that at a Workflow Task
+        // heartbeat. A run with no heartbeat doesn't notice, and it loses its pending appends.
         let _ = self.calls.send(calls);
     }
 }
