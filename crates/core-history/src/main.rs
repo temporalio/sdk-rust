@@ -1,7 +1,8 @@
 mod structure;
 
-use serde_json::json;
+use serde_json::{Value, json, value::RawValue};
 use std::{
+    collections::BTreeMap,
     env,
     error::Error,
     fs,
@@ -14,8 +15,40 @@ const USAGE: &str = "Usage: core-history fingerprint HISTORY.json [HISTORY.json 
                      Emits one JSON line per input with its path and fingerprint or error.";
 
 fn fingerprint(path: &Path) -> Result<String, Box<dyn Error>> {
-    let history = serde_json::from_slice(&fs::read(path)?)?;
+    fingerprint_json(&fs::read(path)?)
+}
+
+fn fingerprint_json(bytes: &[u8]) -> Result<String, Box<dyn Error>> {
+    let history = serde_json::from_slice(bytes)?;
+    // `arbitrary_precision` changes how Serde presents numbers to other SDK
+    // crates in a workspace build. Keep lossy numbers out of deduplication
+    // without enabling that feature.
+    check_numbers(serde_json::from_slice(bytes)?, &history)?;
     structure::fingerprint(history)
+}
+
+fn check_numbers(raw: &RawValue, parsed: &Value) -> Result<(), Box<dyn Error>> {
+    match parsed {
+        Value::Object(fields) => {
+            for (key, raw_field) in serde_json::from_str::<BTreeMap<String, &RawValue>>(raw.get())?
+            {
+                check_numbers(raw_field, &fields[&key])?;
+            }
+        }
+        Value::Array(items) => {
+            for (raw_item, parsed_item) in serde_json::from_str::<Vec<&RawValue>>(raw.get())?
+                .into_iter()
+                .zip(items)
+            {
+                check_numbers(raw_item, parsed_item)?;
+            }
+        }
+        Value::Number(number) if number.to_string() != raw.get() => {
+            return Err("numeric literal would change when parsed as JSON".into());
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn main() -> io::Result<ExitCode> {
@@ -53,4 +86,22 @@ fn main() -> io::Result<ExitCode> {
     } else {
         ExitCode::FAILURE
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_numbers_that_would_collapse_into_another_history() {
+        let history =
+            |number| format!(r#"{{"events":[{{"futureField":{{"values":[{number}]}}}}]}}"#);
+        for number in ["1.25", "18446744073709551615"] {
+            assert!(fingerprint_json(history(number).as_bytes()).is_ok());
+        }
+        for number in ["1.25000000000000001", "18446744073709551617"] {
+            let err = fingerprint_json(history(number).as_bytes()).unwrap_err();
+            assert!(err.to_string().contains("numeric literal"), "{err}");
+        }
+    }
 }

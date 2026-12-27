@@ -13,6 +13,8 @@ target/debug/core-history fingerprint path/to/first/history.json path/to/second/
 
 Each input yields one JSON line with `path` and either `fingerprint` or `error`.
 The command exits nonzero if any input fails. It never writes to a history.
+If parsing would change a numeric literal, the tool reports an error rather
+than risking a match between distinct recorded values.
 Fingerprint keys are namespaced by policy version (for example, `core-v1:…`);
 regenerate all keys with the same tool revision when comparing a corpus.
 
