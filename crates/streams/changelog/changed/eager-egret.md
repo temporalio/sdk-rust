@@ -1,0 +1,1 @@
+`StreamRuntime::append_records` calls the Store before it returns. It was an `async fn` that called the Store at the first poll of its future. A Store writes concurrent appends to one Stream in the order of its calls, so the call fixes the order.
