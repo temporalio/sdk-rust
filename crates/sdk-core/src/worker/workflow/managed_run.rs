@@ -842,6 +842,10 @@ impl ManagedRun {
 
     /// Applies the Stream commands that lang sends before it completes the activation that issued
     /// them, so the Store receives their appends while Workflow code runs.
+    ///
+    /// The run takes the commands also while it holds appends for `max_pending_append_bytes`,
+    /// because Workflow code can't wait for room in a sync `append`. Core fails a Workflow Task
+    /// that still holds appends at its heartbeat, and that ends the hold.
     pub(super) fn stream_commands(&mut self, commands: Vec<WorkflowCommand>) -> RunUpdateAct {
         if !matches!(self.activation, Some(OutstandingActivation::Normal)) {
             warn!(
