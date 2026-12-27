@@ -901,15 +901,21 @@ impl WorkflowStreamState {
             }
         }
         unsent.into_iter().find_map(|(store, unsent)| {
-            let (mut pending, mut bytes) = (0, 0);
-            for ((name, _), progress) in &self.streams {
-                if name == store {
-                    pending += progress.pending.len();
-                    bytes += progress.pending_bytes;
-                }
-            }
+            let (pending, bytes) = self.pending_in(store);
             let limit = self.runtimes.settings(store).max_pending_append_bytes;
             (pending > unsent && bytes > limit).then(|| store.to_string())
+        })
+    }
+
+    /// Returns the number and the total size of the pending appends to Store `store`.
+    fn pending_in(&self, store: &str) -> (usize, usize) {
+        let streams = self.streams.iter();
+        let of_store = streams.filter(|((name, _), _)| name == store);
+        of_store.fold((0, 0), |(count, bytes), (_, progress)| {
+            (
+                count + progress.pending.len(),
+                bytes + progress.pending_bytes,
+            )
         })
     }
 
