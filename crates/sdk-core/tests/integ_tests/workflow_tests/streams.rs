@@ -581,7 +581,7 @@ fn core_flush_marker(
             },
         )),
         appended_through,
-        count: Some(u32::try_from(counted.len()).unwrap()),
+        count: u32::try_from(counted.len()).unwrap(),
         append_hash: hash.to_be_bytes().to_vec(),
     }
 }
@@ -1993,7 +1993,7 @@ async fn the_workflow_ends_immediately_without_its_pending_appends() {
     ];
     assert_eq!(types, completion);
     let markers = flush_markers(&history);
-    assert_eq!((markers[0].seq, markers[0].count), (1, Some(1)));
+    assert_eq!((markers[0].seq, markers[0].count), (1, 1));
     let dropped = [
         core_flush_marker("after", 0, &[], &[4]),
         core_flush_marker("before", 0, &[], &[1, 3]),

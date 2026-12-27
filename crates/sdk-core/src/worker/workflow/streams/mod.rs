@@ -170,8 +170,6 @@ pub(super) mod marker;
 mod runtimes;
 
 pub(crate) use manager::{StreamManager, StreamResolution};
-#[cfg(test)]
-pub(crate) use marker::marker_details;
 pub(crate) use marker::{append_hash, flush_job, peeked_marker, record_marker};
 pub use runtimes::{StreamRuntimes, StreamRuntimesError, StreamSettings};
 
@@ -827,7 +825,7 @@ impl WorkflowStreamState {
                     activation_index: 0,
                     result: Some(stream_flush_marker_data::Result::Flushed(flushed)),
                     appended_through: progress.recorded,
-                    count: Some(count),
+                    count,
                     append_hash: append_hash.to_vec(),
                 });
             }

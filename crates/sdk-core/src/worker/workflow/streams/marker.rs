@@ -8,9 +8,8 @@
 //! History keeps each marker, so later Core versions must still decode the JSON that this version
 //! writes.
 //!
-//! A marker needs these fields: `seq`, `stream_id`, `store`, `activation_index`, `result` and
-//! `appended_through`. The fields `count` and `append_hash` are optional, and so is any field added
-//! later. Replay checks an optional field only in a marker that has it.
+//! A marker needs all the fields of this version. A field that a later version adds must be
+//! optional, because the markers of this version don't have it.
 
 use crate::worker::workflow::WFMachinesError;
 use std::collections::HashMap;
@@ -67,7 +66,7 @@ pub(crate) fn record_marker(data: &StreamFlushMarkerData) -> RecordMarkerCommand
     }
 }
 
-pub(crate) fn marker_details(data: &StreamFlushMarkerData) -> HashMap<String, Payloads> {
+fn marker_details(data: &StreamFlushMarkerData) -> HashMap<String, Payloads> {
     // Marker data contains no maps, so serializing can't fail.
     let data = data
         .as_json_payload()
@@ -125,7 +124,7 @@ fn decode(
         Some(stream_flush_marker_data::Result::Flushed(_)) => None,
     };
     let hash_size = data.append_hash.len();
-    if hash_size != 0 && hash_size != 8 {
+    if hash_size != 8 {
         return Err(bad(format!("has an `append_hash` of {hash_size} bytes")));
     }
     // Core builds a failure from its reason, and a later Core version may record a reason that this
@@ -201,12 +200,12 @@ mod tests {
             activation_index: 1,
             result: Some(result),
             appended_through: 7,
-            count: Some(2),
+            count: 2,
             append_hash: append_hash([(5, 1), (7, 2)]).to_vec(),
         };
         let made_by_core = StreamFlushMarkerData {
             activation_index: 0,
-            count: Some(1),
+            count: 1,
             append_hash: append_hash([(7, 2)]).to_vec(),
             ..flush(0, "orders", flushed.clone())
         };
@@ -254,7 +253,7 @@ mod tests {
         let fatal = |result: Value| {
             let data = json!({
                 "seq": 99, "stream_id": "s", "store": "mem", "activation_index": 0,
-                "result": result, "appended_through": 0,
+                "result": result, "appended_through": 0, "count": 0, "append_hash": "AAAAAAAAAAA=",
             });
             match decoded(data) {
                 Err(WFMachinesError::Fatal(message)) => message,
@@ -274,7 +273,7 @@ mod tests {
         let flushed = json!({"flushed": {"last_offset": ""}});
         let short_hash = json!({
             "seq": 0, "stream_id": "s", "store": "mem", "activation_index": 0,
-            "result": flushed, "appended_through": 0,
+            "result": flushed, "appended_through": 0, "count": 0,
             "append_hash": "AAEC",
         });
         let Err(WFMachinesError::Fatal(message)) = decoded(short_hash) else {

@@ -15,10 +15,7 @@ use crate::{
         stream_store::{MemoryStore, append_cmd, flush_cmd},
         test_worker_cfg,
     },
-    worker::{
-        client::WorkflowTaskCompletion,
-        streams::{marker_details, peeked_marker},
-    },
+    worker::client::WorkflowTaskCompletion,
 };
 use futures_util::stream;
 use parking_lot::Mutex;
@@ -33,7 +30,6 @@ use temporalio_common::protos::{
         ActivityTaskCompletion,
         activity_result::ActivityExecutionResult,
         activity_task::activity_task,
-        external_data::StreamFlushMarkerData,
         workflow_activation::{
             WorkflowActivation, remove_from_cache::EvictionReason, resolve_stream_flush,
             workflow_activation_job::Variant as Job,
@@ -148,23 +144,6 @@ fn next_task(t: &mut TestHistoryBuilder) -> PollWorkflowTaskQueueResponse {
     let mut task = hist_to_poll_resp(t, "fake_wf_id", ResponseType::AllHistory).resp;
     task.attempt = 1;
     task
-}
-
-/// Rewrites each Stream marker in `t` with `strip`, as a Core that writes fewer fields would.
-fn strip_markers(t: &mut TestHistoryBuilder, strip: impl Fn(&mut StreamFlushMarkerData)) {
-    for id in 1..=t.current_event_id() {
-        t.modify_event(id, |event| {
-            let Some(Ok(mut data)) = peeked_marker(event) else {
-                return;
-            };
-            strip(&mut data);
-            if let Some(history_event::Attributes::MarkerRecordedEventAttributes(marker)) =
-                event.attributes.as_mut()
-            {
-                marker.details = marker_details(&data);
-            }
-        });
-    }
 }
 
 /// Adds the events the server writes for `completion` to `history`.
@@ -754,16 +733,7 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
         let failed = delivered.values().filter(|failed| **failed).count();
         assert!(refuses || failed == 0);
         reached.failed_flushes += failed;
-        // A marker may come without a count or a hash, and replay then has nothing to check it
-        // against.
-        let (counted, hashed) = (rng.random_bool(0.5), rng.random_bool(0.5));
-        let mut history = run.history.lock().clone();
-        strip_markers(&mut history, |marker| {
-            marker.count = marker.count.filter(|_| counted);
-            if !hashed {
-                marker.append_hash = vec![];
-            }
-        });
+        let history = run.history.lock().clone();
         let requests = store.requests().len();
         let mut at = 0;
         let workflow = |_: &WorkflowActivation| replayed(&script, &progress.taken, &mut at);

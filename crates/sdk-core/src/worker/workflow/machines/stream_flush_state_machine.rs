@@ -210,7 +210,7 @@ impl SharedState {
             activation_index,
             result: Some(result),
             appended_through: self.appended_through,
-            count: Some(count),
+            count,
             append_hash: append_hash.to_vec(),
         }
     }

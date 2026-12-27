@@ -105,16 +105,15 @@ pub(super) fn check_counted(
     append_hash: [u8; 8],
     marker: impl Display,
 ) -> Result<(), WFMachinesError> {
-    if let Some(recorded) = data.count
-        && recorded != count
-    {
+    if data.count != count {
         return Err(nondeterminism!(
             "Workflow code issued {count} appends to Stream `{}` before the marker of {marker}, \
-             and History has {recorded}",
-            data.stream_id
+             and History has {}",
+            data.stream_id,
+            data.count
         ));
     }
-    if !data.append_hash.is_empty() && data.append_hash != append_hash {
+    if data.append_hash != append_hash {
         return Err(nondeterminism!(
             "Workflow code sent other appends to Stream `{}` than History has in the marker of \
              {marker}, or an append with another number of Records",
