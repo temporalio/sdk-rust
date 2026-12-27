@@ -2054,15 +2054,16 @@ async fn a_new_run_drops_the_late_result_of_a_stopped_call() {
 }
 
 // If another Worker completes a Workflow Task while a cached run has a pending append, the cached
-// run fails its next Workflow Task. The retry replays from History.
+// run could deliver results in other activations than History has. Core evicts it and replays it
+// for the same Workflow Task, and no Workflow Task fails.
 //
 // Another Worker completes Workflow Task 2 while the cached run waits for append 1. The cached run
-// could then deliver results in other activations than History has, so it fails Workflow Task 3.
-//
-// A query arrives before Workflow Task 3. A query can't fail a Workflow Task, so the cached run
-// answers it.
+// finds out from Workflow Task 3, or from a query that comes before it.
+#[rstest::rstest]
+#[case::workflow_task(false)]
+#[case::query(true)]
 #[tokio::test]
-async fn a_cached_run_that_missed_a_task_replays_from_history() {
+async fn a_cached_run_that_missed_a_task_replays_from_history(#[case] query_first: bool) {
     let store = MemoryStore::with_streams(&["s"]).await;
     store.hold_stream("s");
     let runtimes = runtimes([(STORE, store.clone())]);
@@ -2099,26 +2100,26 @@ async fn a_cached_run_that_missed_a_task_replays_from_history() {
     assert_eq!(summary(&step(&other, &workflow).await), ["signal other"]);
     other.drain_pollers_and_shutdown_ref().await;
     slots.grant_all();
-    let cached = async { [run.step(&workflow).await, run.step(&workflow).await] };
-    let ((), cached) = tokio::join!(run.query(), cached);
-    assert_eq!(summaries(&cached), [["signal other"], ["query"]]);
+    let mut replayed = vec![];
+    if query_first {
+        let answer = async {
+            run.evicted().await;
+            run.until("query", &workflow).await
+        };
+        let ((), answered) = tokio::join!(run.query(), answer);
+        replayed = answered;
+    }
     run.signal("go").await;
-    run.evicted().await;
+    if !query_first {
+        run.evicted().await;
+    }
     store.release_stream("s");
-    let retry = run.drive(&workflow).await;
+    replayed.extend(run.drive(&workflow).await);
 
+    replayed.retain(|activation| summary(activation) != ["query"]);
     let expected = [["init"], ["signal other"], ["signal go"], ["flush 1"]];
-    assert_eq!(summaries(&retry), expected);
+    assert_eq!(summaries(&replayed), expected);
     assert_eq!(store.bodies("s"), [1]);
-    // The cause isn't nondeterminism, because that could fail the Workflow, and its code didn't
-    // change.
-    let (cause, message) = task_failure(&run.history().await);
-    assert_eq!(
-        cause,
-        WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure
-    );
-    assert!(
-        message.contains("which this run didn't complete"),
-        "{message}"
-    );
+    let history = run.history().await;
+    assert_eq!(count_of(&history, EventType::WorkflowTaskFailed), 0);
 }

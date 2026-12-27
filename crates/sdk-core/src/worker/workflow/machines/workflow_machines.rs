@@ -135,10 +135,6 @@ pub(crate) struct WorkflowMachines {
     /// Legacy queries cannot produce commands, so catching up on their history must not cause any
     /// side effects, like dispatching LA requests.
     preparing_legacy_query: bool,
-    /// The started event id of a Workflow Task in History that this cached run didn't complete,
-    /// found while the run had Stream work in flight. A legacy query can't fail a Workflow Task, so
-    /// Core keeps the id and fails the next Workflow Task.
-    missed_task_with_stream_work: Option<i64>,
     /// Rejection-only tasks can be discarded, so they must not release LAs waiting on replay.
     update_only_task: bool,
     /// Workflow identifier
@@ -363,7 +359,6 @@ impl WorkflowMachines {
             drive_me: DrivenWorkflow::default(),
             replaying,
             preparing_legacy_query: false,
-            missed_task_with_stream_work: None,
             update_only_task: false,
             metrics: basics.metrics,
             // In an ideal world one could say ..Default::default() here and it'd still work.
@@ -546,6 +541,11 @@ impl WorkflowMachines {
 
     pub(crate) fn streams(&self) -> &WorkflowStreamState {
         &self.streams
+    }
+
+    /// Returns true if the run has a pending append or a flush result to deliver.
+    pub(crate) fn has_stream_work(&self) -> bool {
+        self.streams.pending_appends() > 0 || self.queued_flush_results() > 0
     }
 
     /// Returns true if the run can start a Local Activity or call a Store now.
@@ -1092,7 +1092,6 @@ impl WorkflowMachines {
             StreamMarker(i64, StreamFlushMarkerData),
         }
         let mut delayed_actions = vec![];
-        let flush_results = self.queued_flush_results();
         // Scan through to the next WFT, searching for any patch / la markers, so that we can
         // pre-resolve them. This lookahead is necessary because we need these things to be already
         // resolved in the same activations they would have been resolved in during initial
@@ -1184,26 +1183,6 @@ impl WorkflowMachines {
             }
         }
         self.apply_peeked_stream_flushes()?;
-        // History can have a Workflow Task that this cached run didn't complete. If the run also
-        // has a pending append or a flush result to deliver, it could deliver results in other
-        // activations than History has. Core then fails the Workflow Task, and the run replays
-        // from History.
-        //
-        // A legacy query can't fail a Workflow Task, so Core fails the next one instead.
-        let last_completed = self.last_history_from_server.previous_wft_started_id;
-        if last_completed > last_handled_wft_started_id
-            && (self.streams.pending_appends() > 0 || flush_results > 0)
-        {
-            self.missed_task_with_stream_work = Some(last_completed);
-        }
-        if let Some(missed) = self.missed_task_with_stream_work
-            && !self.preparing_legacy_query
-        {
-            return Err(fatal!(
-                "History has the Workflow Task started at event {missed}, which this run didn't \
-                 complete, and the run has Stream work in flight"
-            ));
-        }
         // The run applied the markers of every completion before this Workflow Task, and those
         // markers count each append that Workflow code issued so far.
         if num_events_to_process > 0 {
