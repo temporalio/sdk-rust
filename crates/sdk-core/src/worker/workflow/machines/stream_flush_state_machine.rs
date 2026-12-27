@@ -1,15 +1,15 @@
 //! The state machine of one `FlushStream` command, from the command to the event of its marker.
 //!
-//! A flush resolves once the Store wrote the appends before it to its Stream, or when the oldest
-//! pending one fails it. It then pushes its result to Workflow code and issues its marker command,
-//! like a Local Activity.
+//! A flush succeeds once the Store wrote the appends before it to its Stream. It fails if the Store
+//! refuses the oldest pending one, or doesn't respond to it in time. The machine then sends the
+//! result to Workflow code and issues the marker command, like the machine of a Local Activity.
 //!
 //! In a replay, the flush takes its result from the marker that lookahead found:
 //!
 //! - The machine issues no marker command.
 //! - It checks the marker against the replayed Workflow code before Workflow code receives the
 //!   result.
-//! - The marker event finds the machine by the `seq` of the flush.
+//! - Core finds the machine for the marker event by the `seq` of the flush.
 
 use super::{
     EventInfo, HistEventData, MachineError, OnEventWrapper, StateMachine, TransitionResult,
@@ -128,8 +128,8 @@ impl StreamFlushMachine {
         }
     }
 
-    /// Moves a flush that waits for History to the live path, once the run reaches a Workflow Task
-    /// that isn't replayed.
+    /// Switches a flush that waits for History to the live path, once the run reaches a Workflow
+    /// Task that isn't replayed.
     pub(super) fn encountered_non_replay_wft(
         &mut self,
     ) -> Result<Vec<MachineResponse>, WFMachinesError> {

@@ -454,7 +454,7 @@ struct Reached {
     updates: usize,
     /// Activations caused by cancelling an Activity whose command Core doesn't send.
     cancels: usize,
-    /// Runs that move to a new Worker.
+    /// Runs that a new Worker takes over.
     taken_over: usize,
 }
 

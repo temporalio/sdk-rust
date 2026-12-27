@@ -424,8 +424,8 @@ impl StreamStore for MemoryStore {
             if let Some((entered, unblocked)) = state.blocks.take() {
                 let _ = entered.send(());
                 return Box::pin(poll_fn(move |_| {
-                    // The other tasks of this thread move to another one. If the task of the gRPC
-                    // connection stayed here, it couldn't run, and the test would hang.
+                    // `block_in_place` lets another thread run the other tasks of this one. Without
+                    // it, the task of the gRPC connection couldn't run, and the test would hang.
                     tokio::task::block_in_place(|| unblocked.recv())
                         .expect("The test unblocks the call");
                     Poll::Ready(self.state.lock().append(request))

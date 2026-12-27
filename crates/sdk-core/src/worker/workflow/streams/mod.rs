@@ -1,20 +1,18 @@
 //! Handles the `AppendToStream` and `FlushStream` commands of Workflow code.
 //!
 //! - For an `AppendToStream`, Core queues the append, and Workflow code doesn't wait for the
-//!   result. Core calls the Store for it after the Store wrote the appends before it to the same
-//!   Stream, or in the same call as those appends (see "Order and refusals" below). The `sequence`
-//!   of an append is the position of its first Record among the Records that its Workflow Task
-//!   attempt appends to the Stream. The append has no separate History event, but a
-//!   `core_stream_flush` marker counts it (see "Markers" below).
-//! - A `FlushStream` adds no append. It waits until the Store wrote the appends before it to its
-//!   Stream, or until the oldest pending one fails it. Its state machine, `StreamFlushMachine`,
-//!   works like the one of a Local Activity.
+//!   result. The Store writes the appends of a run to a Stream in order (see "Order and refusals"
+//!   below). The append has no separate History event, but a `core_stream_flush` marker counts it
+//!   (see "Markers" below).
+//! - A `FlushStream` waits until the Store wrote the appends before it to its Stream. It fails if
+//!   the Store refuses the oldest pending one, or doesn't respond to it in time. Its state machine,
+//!   `StreamFlushMachine`, works like the one of a Local Activity.
 //!
 //! Lang can send both commands before it completes the activation, with
 //! `Worker::submit_stream_commands`.
 //!
-//! If the run has Workflow Task chunking on, Core fails the Workflow Task for both commands (see
-//! `arch_docs/workflow_task_chunking.md`).
+//! Both commands need a run with Workflow Task chunking off. If it's on, Core fails the Workflow
+//! Task (see `arch_docs/workflow_task_chunking.md`).
 //!
 //! The module has these parts:
 //!
@@ -42,16 +40,21 @@
 //! Store in that Workflow Task. If the run still has an append to send after a replay, Core forces
 //! a new Workflow Task and sends the append there.
 //!
-//! When Workflow code ends the Workflow, Core sends that command without waiting for pending
-//! appends, so their Records may be missing from the Stream. If Workflow code needs the Records in
-//! the Stream, it waits for a `FlushStream` first.
+//! When a command ends the Workflow, Core sends the command without waiting for pending appends, so
+//! their Records may be missing from the Stream. If Workflow code needs the Records in the Stream,
+//! it waits for a `FlushStream` first.
 //!
-//! When the run leaves the cache, it drops its pending appends.
+//! When the run leaves the cache, it drops its pending appends. If Core loads the run again, it
+//! sends them after the replay (see "Replay" below).
 //!
 //! # Order and refusals
 //!
-//! The appends of a run to a Stream are one sequence, also across Workflow Tasks. The Store writes
-//! an append only after the ones before it:
+//! The `sequence` of an append is the position of its first Record among the Records that its
+//! Workflow Task attempt appends to the Stream. For example, a Workflow Task appends 2 Records, and
+//! then 1 Record. The two appends have the `sequence` 1 and 3.
+//!
+//! The appends of a run to a Stream have one order, also across Workflow Tasks. The Store writes an
+//! append only after the ones before it:
 //!
 //! 1. Core makes one call at a time for the appends of a run to a Stream. A call has the Records of
 //!    one or more appends of one Workflow Task attempt. Core makes the next call after the Store
@@ -61,11 +64,11 @@
 //!    it to the Stream wait. Each `FlushStream` that waits for the append fails immediately with
 //!    the refusal. Core makes the same call again after a backoff, and immediately when a new
 //!    `FlushStream` of the Stream starts to wait. The backoff is 1 second at first, and doubles up
-//!    to 1 minute.
+//!    to 1 minute. If a `FlushStream` starts to wait during the call, Core makes the call again
+//!    immediately, and no `FlushStream` fails with the first refusal.
 //! 3. If the Store refuses a call with several appends, Core immediately makes a call with the
 //!    oldest one alone. No `FlushStream` fails with this refusal. After the Store wrote the oldest
 //!    append, a call can have several appends again.
-//! 4. If an append isn't valid, Core fails its Workflow Task and makes no call for it.
 //!
 //! If the cause of a refusal stays, the Store writes no append of the run to the Stream after the
 //! refused one. Core logs a warning for the refused append, one time for each load of the run in
@@ -120,8 +123,8 @@
 //! nondeterministic in these cases:
 //!
 //! - Workflow code added, removed or moved an append.
-//! - An append has another number of Records. That would change the `sequence` of the appends after
-//!   it, so the Store could skip a new Record or write a Record twice.
+//! - Workflow code changed the number of Records of an append. That would change the `sequence` of
+//!   the appends after it, so the Store could skip a new Record or write a Record twice.
 //!
 //! Replay doesn't compare the bodies of the Records.
 //!
@@ -139,9 +142,7 @@
 //!
 //! A Store retries an append through an outage, and the append stays pending. When the oldest
 //! pending append of a Stream has no response for `outage_deadline`, each `FlushStream` that waits
-//! for it fails with `StoreUnavailable`.
-//!
-//! The appends stay pending, and the next `FlushStream` waits for them again.
+//! for it fails with `StoreUnavailable`. The next `FlushStream` waits for it again.
 //!
 //! # Replay
 //!
@@ -530,13 +531,13 @@ impl WorkflowStreamState {
         let oldest = progress.pending.front();
         let waits = oldest.is_some_and(|(oldest, _)| *oldest <= through);
         let result = match (waits, failure) {
-            // Every waiting flush gets here after each Store result, and the hash reads all the
-            // appends before the flush. So Core hashes them only for a flush that resolves.
+            // Return before the hash, which reads every append before the flush. Each Store result
+            // runs this for every waiting flush.
             (true, None) => return Appends::Pending,
             (true, Some(failure)) => stream_flush_marker_data::Result::Failure(failure.clone()),
             (false, _) => {
-                // The offset from History can be of an append after the flush, if changed Workflow
-                // code added the flush. A reader that starts after that offset would miss Records.
+                // If changed Workflow code adds a flush, History can have the offset of an append
+                // after it. A reader that starts after that offset would miss Records.
                 let last_offset = progress.last_offset.as_ref();
                 let last_offset = last_offset.filter(|(appended, _)| *appended <= through);
                 let last_offset = last_offset.map_or(vec![], |(_, offset)| offset.clone());
@@ -596,10 +597,8 @@ impl WorkflowStreamState {
             } => {
                 let progress = self.streams.entry(stream).or_default();
                 progress.count_through(through);
-                // Only a `flushed` result raises the watermark. A `FlushStream` that failed can
-                // still have pending appends before it, and its marker has no offset. In that
-                // case, the marker with `seq` 0 of the completion records the watermark and the
-                // offset.
+                // A `FlushStream` that failed can still have pending appends before it. The marker
+                // with `seq` 0 of the completion then records the watermark and the offset.
                 if flushed {
                     progress.recorded = progress.recorded.max(through);
                 }
@@ -724,8 +723,8 @@ impl WorkflowStreamState {
         }
         self.work = Work::Ended;
         self.peeked_flushes.clear();
-        // Without the drop, a Store result in the last activation would let the run send them
-        // after the end.
+        // Drop the held calls. A Store result in the last activation could make room for them, and
+        // the run would send them after the end.
         if self.held_for.take().is_none() {
             return;
         }
@@ -851,8 +850,8 @@ impl WorkflowStreamState {
     /// Takes the calls to send to the run's tokio task now, in command order.
     ///
     /// While a Store is over its `max_pending_append_bytes`, the run holds every call that replay
-    /// didn't queue. The run receives Store results only between activations, so the other calls
-    /// of the activation wait too.
+    /// didn't queue, also an append that fits or goes to another Store. If the run sent it and the
+    /// Workflow Task failed at its heartbeat, the retry would write its Records a second time.
     ///
     /// If the task already has the oldest pending append of a Stream, the run doesn't hold a
     /// `FlushWaits` of the Stream. If the Store refuses that append, the Store can stay over its
@@ -888,8 +887,7 @@ impl WorkflowStreamState {
     /// `max_pending_append_bytes`.
     ///
     /// A Store with no other pending append isn't over its limit, so a run can make progress with
-    /// any limit. The run doesn't send only the unsent appends that fit, because the retry of a
-    /// Workflow Task that fails at its heartbeat would write them a second time.
+    /// any limit.
     fn over_limit(&self) -> Option<String> {
         let mut unsent: BTreeMap<&str, usize> = BTreeMap::new();
         for call in &self.calls {
@@ -950,8 +948,8 @@ impl WorkflowStreamState {
             WFMachinesError::Stream(format!("Stream append {seq} is invalid: {}", error.message))
         })?;
         let stream = key(&stream);
-        // Each pending append keeps its whole request in memory, and in a small one the Producer is
-        // larger than the Records.
+        // Count the whole request, because a pending append keeps all of it in memory. In a small
+        // append, the Producer is larger than the Records.
         let bytes = request.encoded_len();
         let progress = self.streams.entry(stream.clone()).or_default();
         progress.pending.push_back((seq, bytes));

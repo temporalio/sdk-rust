@@ -49,8 +49,6 @@ pub enum StreamRuntimesError {
 ///
 /// A Stream command with no Store name uses the runtime registered under the empty name. Each
 /// Store uses its own settings if it has them, and the Worker's settings if not.
-///
-/// Each method that sets a value checks it.
 #[derive(Clone, Debug, Default)]
 pub struct StreamRuntimes {
     runtimes: Arc<HashMap<String, Arc<StreamRuntime>>>,

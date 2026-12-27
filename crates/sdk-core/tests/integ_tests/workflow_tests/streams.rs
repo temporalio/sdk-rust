@@ -1322,7 +1322,7 @@ async fn an_eviction_reports_the_marker_of_written_appends() {
 //
 // - Workflow Task 1 completes at its heartbeat, because the Store holds append 1.
 // - Workflow Task 2 has an Update that Workflow code rejects.
-// - Flush 2 belongs to the handler of a second Update, which Workflow code accepts.
+// - Workflow code accepts a second Update, and issues flush 2 when it does.
 #[tokio::test]
 async fn flushes_around_updates_replay_as_the_first_run() {
     let settings = StreamSettings::default();
@@ -1768,7 +1768,7 @@ async fn the_workflow_ends_immediately_without_its_pending_appends() {
     let (store, run) = start_with(name, &ids, settings, TASK_TIMEOUT).await;
     store.hold_stream("before");
     store.hold_stream("after");
-    // Core moves `complete()` to the end, so append 4 and `more` can come after it.
+    // Core puts `complete()` last, so append 4 and `more` can come after it.
     let ends = |third, fourth, more: &[Command]| {
         let last = [append(3, third), flush(2, "before"), complete()];
         script([

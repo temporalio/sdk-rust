@@ -29,8 +29,9 @@
 //! The task fails each `FlushStream` that waits for the refused append. A new `FlushStream` that
 //! waits for it ends the backoff.
 //!
-//! If a `FlushStream` starts to wait during the call, the Store may have refused the call before
-//! that. The task then doesn't report the refusal to the run, and immediately makes the call again.
+//! If a `FlushStream` starts to wait during the call, the refusal can be older than the
+//! `FlushStream`, and its cause can be gone. The task then doesn't report the refusal to the run,
+//! and immediately makes the call again.
 //!
 //! If the Store refuses a call with several appends, the task doesn't know which append is the
 //! cause. It reports nothing, and immediately makes a call with the oldest append alone. Each call
@@ -175,8 +176,8 @@ impl RunCalls {
     }
 
     pub(super) fn send(&self, calls: Vec<StreamCall>) {
-        // A send fails only after the task ended. The run checks that at its heartbeat, so only a
-        // waiting `FlushStream` or held appends fail the Workflow Task.
+        // A send fails only after the task ended. The run checks for that at its Workflow Task
+        // heartbeat.
         let _ = self.calls.send(calls);
     }
 }
@@ -421,8 +422,8 @@ impl Task {
             Err(error) => error,
         };
         line.head_alone = true;
-        // No `FlushStream` fails with the refusal of several appends, because the cause can be any
-        // of them.
+        // The task reports neither of these refusals, and immediately makes a call again. See
+        // "Refused calls" in the module docs.
         if line.called > 1 || line.flush_during_call {
             return;
         }

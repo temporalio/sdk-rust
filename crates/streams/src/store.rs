@@ -137,9 +137,9 @@ pub trait StreamStore: Send + Sync + 'static {
     /// # Concurrent calls
     ///
     /// Core makes one call at a time for the appends of a run to a Stream, and it makes the next
-    /// call after the Store wrote the Records of the call. A call can have the Records of several
-    /// appends of one Workflow Task attempt, up to the [`StoreLimits`](crate::record::StoreLimits)
-    /// of the runtime.
+    /// call after the Store wrote the Records of the call before it. A call can have the Records of
+    /// several appends of one Workflow Task attempt, up to the
+    /// [`StoreLimits`](crate::record::StoreLimits) of the runtime.
     ///
     /// After a refusal, Core makes the call again with only the Records of the oldest append.
     ///
@@ -150,9 +150,9 @@ pub trait StreamStore: Send + Sync + 'static {
     ///   the caller calls this method, not when it first polls the future.
     /// - Batching: A Store can send several waiting calls in one request. It still recognizes a
     ///   repeat of each call separately, by its request id or its positions.
-    /// - Refusal: Return the refusal for one call, and continue with the calls after it. Write none
-    ///   of its Records. Keep nothing about the refused call, not its request id and not its
-    ///   positions, because Core sends the same Records again.
+    /// - Refusal: Return the refusal, write none of the call's Records, and continue with the calls
+    ///   after it. Keep neither the request id nor the positions of the refused call, because Core
+    ///   sends the same Records again.
     /// - Outage: Keep the waiting calls and retry them. Their futures stay pending until the Store
     ///   writes or refuses them. If the Store returned `StoreUnavailable` for a call instead, the
     ///   calls after it could reach the Stream first, so `StreamRuntime::append_records` turns that
