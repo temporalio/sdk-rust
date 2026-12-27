@@ -36,10 +36,6 @@
 //! cause. It reports nothing, and immediately makes a call with the oldest append alone. Each call
 //! has one append until the Store writes that append.
 //!
-//! If the Store refuses a call with several appends as `TooLarge`, its limits are lower than its
-//! `StoreLimits`, because the call is within them. The task then logs a warning, and makes one call
-//! for each append to the Stream for as long as it runs.
-//!
 //! # Outages
 //!
 //! The task keeps each call until the Store responds. It reports an outage of a Stream when both
@@ -67,7 +63,7 @@ use std::{
     time::Duration,
 };
 use temporalio_streams::{
-    AppendError, AppendReason, StreamError, StreamRuntime,
+    AppendError, StreamError, StreamRuntime,
     attempt::attempt_key,
     proto::{AppendRecordsRequest, AppendRecordsResponse},
 };
@@ -206,8 +202,6 @@ struct Line {
     queue: VecDeque<(u32, Arc<AppendRecordsRequest>)>,
     /// The Store refused the last call, so each call has only the head until the Store writes it.
     head_alone: bool,
-    /// The Store refused a call with several appends as `TooLarge`, so each call has one append.
-    one_by_one: bool,
     /// The number of appends in the last call, from the head.
     called: usize,
     /// When the task made the call that waits for a response.
@@ -248,7 +242,7 @@ impl Line {
         let Some((first, head)) = self.queue.front() else {
             return 0;
         };
-        if self.head_alone || self.one_by_one {
+        if self.head_alone {
             return 1;
         }
         let mut last = first;
@@ -393,7 +387,6 @@ impl Task {
                 outage_deadline: runtimes.settings(store).outage_deadline,
                 queue: VecDeque::new(),
                 head_alone: false,
-                one_by_one: false,
                 called: 0,
                 called_at: None,
                 flush_during_call: false,
@@ -430,24 +423,7 @@ impl Task {
         line.head_alone = true;
         // No `FlushStream` fails with the refusal of several appends, because the cause can be any
         // of them.
-        if line.called > 1 {
-            if error.reason == AppendReason::TooLarge {
-                line.one_by_one = true;
-                let (store, id) = stream;
-                warn!(
-                    run_id = %self.run_id,
-                    store = %store,
-                    stream_id = %id,
-                    failure = %recorded(&error).message,
-                    "The Store refused a call with several Stream appends as too large. The call \
-                     is within the StoreLimits of the Store, so the limits of the Store are lower \
-                     than its StoreLimits. Core now makes one call for each append of the run to \
-                     the Stream."
-                );
-            }
-            return;
-        }
-        if line.flush_during_call {
+        if line.called > 1 || line.flush_during_call {
             return;
         }
         if !line.warned {
@@ -556,8 +532,6 @@ mod tests {
         backs_off: bool,
         /// The Store refused the last call, so the next call has only the head.
         alone: bool,
-        /// The Store refused a call with several appends as `TooLarge`.
-        one_by_one: bool,
     }
 
     struct SeenCall {
@@ -577,9 +551,8 @@ mod tests {
 
     // Runs generated steps on Streams "s" and "t" of one Store. A step is a hand-over of appends
     // and `FlushWaits`, the end of a backoff, an outage, or a Store response. A response is a
-    // success, a refusal, or an error after the Store wrote the Records. In some runs, the Store
-    // takes fewer Records in a call than its `StoreLimits` allow. The test checks these rules after
-    // each step:
+    // success, a refusal, or an error after the Store wrote the Records. The test checks these
+    // rules after each step:
     //
     // - The Store gets one call at a time for each Stream, and gets it immediately. If the Store
     //   refused the last one, nothing calls it until the backoff ends or a `FlushWaits` comes. The
@@ -589,8 +562,6 @@ mod tests {
     // - If the Store refuses a call with several appends, the task reports nothing and immediately
     //   makes a call with the oldest one alone. After the Store wrote that append, a call can have
     //   several appends again.
-    // - After the Store refused a call with several appends as `TooLarge`, each call to the Stream
-    //   has one append.
     // - The Records arrive in order, and the Stream has all of them at the end.
     // - The run receives an error only from a call with one append that the task made after the
     //   last `FlushWaits`. An outage drops no call. The outage deadline starts at the call.
@@ -599,16 +570,12 @@ mod tests {
     // delay the Store responses.
     #[test]
     fn the_store_gets_one_call_at_a_time_with_the_records_in_order() {
-        let (mut partial_writes, mut too_large) = (0, 0);
+        let mut partial_writes = 0;
         for seed in 0..500 {
             let mut rng = StdRng::seed_from_u64(seed);
             let ids = ["s", "t"];
             let store = MemoryStore::with_streams(&ids).now_or_never().unwrap();
             ids.iter().for_each(|id| store.hold_stream(id));
-            // An append has at most 2 Records, so the Store takes each append alone.
-            if rng.random_bool(0.3) {
-                store.refuse_over(rng.random_range(2..=3));
-            }
             let producer = |attempt| {
                 let task = WorkflowTask::from_history(0, 3, attempt, SystemTime::UNIX_EPOCH);
                 Some(Producer {
@@ -748,13 +715,7 @@ mod tests {
                                 seen.refusals = 0;
                                 outcomes.push(Ok(last));
                             }
-                            Some(reason) if last != seen.queue[0].0 => {
-                                if reason == AppendReason::TooLarge {
-                                    seen.one_by_one = true;
-                                    too_large += 1;
-                                }
-                            }
-                            Some(reason) if !stale => {
+                            Some(reason) if last == seen.queue[0].0 && !stale => {
                                 seen.backs_off = true;
                                 let backoff = Duration::from_secs(60.min(1 << seen.refusals));
                                 seen.refusals = 6.min(seen.refusals + 1);
@@ -802,7 +763,6 @@ mod tests {
                         let mut longer = expected.clone();
                         longer.records.extend(next.records.clone());
                         if seen.alone
-                            || seen.one_by_one
                             || next.producer != expected.producer
                             || seen.waits.contains(&last)
                             || limits.validate_append(&longer).is_err()
@@ -844,6 +804,6 @@ mod tests {
                 assert_eq!(store.bodies(id), seen.bodies, "seed {seed}: {id}");
             }
         }
-        assert!(partial_writes > 0 && too_large > 0);
+        assert!(partial_writes > 0);
     }
 }

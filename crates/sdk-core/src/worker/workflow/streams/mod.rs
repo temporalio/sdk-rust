@@ -65,10 +65,7 @@
 //! 3. If the Store refuses a call with several appends, Core immediately makes a call with the
 //!    oldest one alone. No `FlushStream` fails with this refusal. After the Store wrote the oldest
 //!    append, a call can have several appends again.
-//! 4. If the Store refuses a call with several appends as `TooLarge`, its limits are lower than its
-//!    `StoreLimits`. Core logs a warning, and makes one call for each append of the run to the
-//!    Stream while the run stays in the cache.
-//! 5. If an append isn't valid, Core fails its Workflow Task and makes no call for it.
+//! 4. If an append isn't valid, Core fails its Workflow Task and makes no call for it.
 //!
 //! If the cause of a refusal stays, the Store writes no append of the run to the Stream after the
 //! refused one. Core logs a warning for the refused append, one time for each load of the run in

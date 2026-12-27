@@ -860,29 +860,6 @@ async fn a_call_ends_at_a_flush_and_at_the_store_limits() {
     assert_eq!(Vec::from_iter(sequences), [1, 3, 4, 6]);
 }
 
-// A Store can take fewer Records in one call than its `StoreLimits` say. It refuses the call with
-// appends 1 to 3 as `TooLarge`. Core then makes one call for each append, so the Stream gets every
-// Record in order, and no flush fails.
-#[tokio::test]
-async fn a_store_with_lower_limits_gets_one_call_for_each_append() {
-    let (store, run) = start("store_with_lower_limits", &["s"]).await;
-    store.refuse_over(1);
-    let init = vec![
-        append(1, "s"),
-        append(2, "s"),
-        append(3, "s"),
-        flush(1, "s"),
-    ];
-    let results = flush_results(&run.drive(completes_after(1, init)).await);
-
-    assert_eq!(results, [flushed(1, store.offset("s", 2))]);
-    assert_eq!(
-        store.called("s"),
-        [vec![1, 2, 3], vec![1], vec![2], vec![3]]
-    );
-    assert_eq!(store.bodies("s"), [1, 2, 3]);
-}
-
 // A replay that groups the appends in other calls writes each Record once.
 //
 // The Store writes appends 1 and 2 in one call, and Core doesn't get the response. History then has
