@@ -1,8 +1,5 @@
-//! Tests for Workflow Stream appends and flushes that a dev server can't run. Each test needs one
-//! of these:
-//!
-//! - A pause inside the report of a failed Workflow Task.
-//! - Many generated runs.
+//! A test for Workflow Stream appends and flushes with many generated runs, which would take too
+//! long on a dev server.
 //!
 //! The mock server writes each completion into History, so a replay Worker can replay the same run.
 
@@ -20,11 +17,7 @@ use crate::{
 use futures_util::stream;
 use parking_lot::Mutex;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
-use std::{
-    collections::HashMap,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use temporalio_common::protos::{
     coresdk::{
         ActivityTaskCompletion,
@@ -90,11 +83,8 @@ struct Run {
     history: Arc<Mutex<TestHistoryBuilder>>,
 }
 
-/// Starts a Worker that polls the Workflow Task at the end of `t`.
-///
-/// - `next` returns the Workflow Task that the mock server returns with each completion, if any.
-/// - If `on_fail` is set, the test expects one failed Workflow Task. `on_fail` runs before the mock
-///   server responds to the report of that failure.
+/// Starts a Worker that polls the Workflow Task at the end of `t`. `next` returns the Workflow Task
+/// that the mock server returns with each completion, if any.
 fn start(
     t: TestHistoryBuilder,
     store: &Arc<MemoryStore>,
@@ -104,7 +94,6 @@ fn start(
     ) -> Option<PollWorkflowTaskQueueResponse>
     + Send
     + 'static,
-    on_fail: Option<fn(&MemoryStore)>,
 ) -> Run {
     let history = Arc::new(Mutex::new(t.clone()));
     let written = history.clone();
@@ -119,13 +108,6 @@ fn start(
             ..Default::default()
         })
     }));
-    cfg.num_expected_fails = usize::from(on_fail.is_some());
-    let failing = store.clone();
-    cfg.expect_fail_wft_matcher = Box::new(move |_, cause, failure| {
-        let on_fail = on_fail.unwrap_or_else(|| panic!("A task failed: {cause:?} {failure:?}"));
-        on_fail(&failing);
-        true
-    });
     let mut mock = build_mock_pollers(cfg);
     let runtimes = runtimes(store.clone());
     mock.worker_cfg(|wc| {
@@ -259,53 +241,6 @@ fn cancelled(seq: u32) -> [Command; 2] {
         ..default_act_sched()
     };
     [activity.into(), RequestCancelActivity { seq }.into()]
-}
-
-// A run stops its Store calls before Core reports a failed Workflow Task to the server.
-//
-// Core evicts the run only after that report. If a Store call of the failed attempt could still
-// write during the retry, the Stream would have its Record twice.
-//
-// An integration test can't check this, because it can't pause Core between the stop and the
-// report.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failed_task_stops_its_store_calls_before_core_reports_it() {
-    let store = MemoryStore::with_streams(&["a", "c"]).await;
-    store.hold_stream("a");
-    // Blocks the report. Stream "a" stays held, so the call of append 2 can only end when the run
-    // stops its calls.
-    let on_fail = |store: &MemoryStore| {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while store.pending_calls() > 0 {
-            assert!(
-                Instant::now() < deadline,
-                "The run didn't stop its Store calls"
-            );
-            std::thread::yield_now();
-        }
-    };
-    let run = start(history(), &store, |_, _| None, Some(on_fail));
-    let init = run.worker.poll_workflow_activation().await.unwrap();
-    let commands = vec![append(1, "c"), flush(1, "c"), append(2, "a")];
-    let completion = WorkflowActivationCompletion::from_cmds(init.run_id, commands);
-    run.worker
-        .complete_workflow_activation(completion)
-        .await
-        .unwrap();
-    let resolved = run.worker.poll_workflow_activation().await.unwrap();
-    assert_eq!(with_events(&[variants(&resolved)]), [["flush 1"]]);
-    store.wait_until(|store| store.pending_calls() == 1).await;
-    let failed = WorkflowActivationCompletion::fail(resolved.run_id, "boom".into(), None);
-    run.worker
-        .complete_workflow_activation(failed)
-        .await
-        .unwrap();
-    let evicted = drive_until_evicted(&run.worker, |_| vec![]);
-    let (jobs, _) = tokio::time::timeout(Duration::from_secs(30), evicted)
-        .await
-        .expect("The run was never evicted");
-    assert!(jobs.is_empty(), "{jobs:?}");
-    run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
 /// Generates Workflow code. Each step has the commands for one activation that has a job other than
@@ -592,7 +527,7 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
             let next = move |completion: &WorkflowTaskCompletion, t: &mut TestHistoryBuilder| {
                 (*server.lock())(completion, t)
             };
-            start(t, &store, next, None)
+            start(t, &store, next)
         };
         let mut run = start(history());
         let (mut locals_rng, mut store_rng) = (

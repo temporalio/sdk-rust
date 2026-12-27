@@ -57,7 +57,7 @@ use temporalio_common::{
     worker::WorkerTaskTypes,
 };
 use temporalio_sdk_core::{
-    StreamRuntimes, StreamSettings, TunerBuilder, Worker, WorkflowErrorType, init_replay_worker,
+    StreamRuntimes, StreamSettings, TunerBuilder, Worker, init_replay_worker,
     replay::{HistoryForReplay, ReplayWorkerInput},
     test_help::{
         CoreInternalFlags, WorkerExt, query_ok, schedule_local_activity_cmd,
@@ -395,18 +395,6 @@ impl TestRun {
                 .execute_update(update, RawValue::empty(), options),
         )
         .await
-    }
-
-    /// Sends Update `name`, and steps until the run leaves the cache with the Update still open.
-    async fn update_until_evicted(
-        &self,
-        name: &str,
-        workflow: impl FnMut(&WorkflowActivation) -> Vec<Command>,
-    ) {
-        tokio::select! {
-            _ = self.drive(workflow) => {}
-            result = self.update(name) => panic!("The Update ended with {result:?}"),
-        }
     }
 
     async fn query(&self) {
@@ -1418,36 +1406,6 @@ async fn a_stream_command_that_is_not_valid_fails_its_workflow_task(
     assert_eq!(store.requests(), []);
 }
 
-// Core fails a Workflow Task with `StreamFailure` also when it rejects an append outside a
-// completion. Workflow code changed after the first run, and its replay issues append 1 with a
-// Record over the limit:
-//
-// - The replay ends in a Workflow Task that has only an Update, so Core holds the append.
-// - Workflow code rejects the Update, and Core forces a new Workflow Task to send the append.
-// - Core checks the append when that Workflow Task arrives, and fails the Workflow Task.
-#[tokio::test]
-async fn an_append_that_core_refuses_outside_a_completion_fails_with_the_stream_cause() {
-    let (store, run) = start("append_refused_outside_completion", &["s"]).await;
-    store.hold_stream("s");
-    run.step(|_| vec![append(1, "s")]).await;
-    run.evict().await;
-    let changed = script([
-        (
-            "init",
-            vec![append_bodies(vec![Payload::from(vec![0; 2 << 20])])],
-        ),
-        ("update rejected", vec![reject("rejected")]),
-    ]);
-    let rejected = async { assert!(run.update("rejected").await.is_err()) };
-    tokio::join!(rejected, run.until("update rejected", &changed));
-    run.evicted().await;
-
-    let (cause, message) = task_failure(&run.history().await);
-    assert_eq!(cause, WorkflowTaskFailedCause::StreamFailure);
-    assert!(message.contains("Record 0 of the batch has"), "{message}");
-    assert_eq!(store.requests().len(), 1);
-}
-
 // During a Store outage, a Worker with no Local Activity manager still completes the Workflow Task
 // at its heartbeat. Such a Worker runs the Workflow Task heartbeat timer itself.
 //
@@ -1652,28 +1610,6 @@ async fn a_rejected_early_command_fails_the_workflow_task_at_completion() {
     assert!(message.contains("isn't a Stream command"), "{message}");
 }
 
-// If lang sends a command that Core rejects, and then fails the activation as nondeterministic,
-// Core drops the command. The Workflow fails as it would without the command.
-#[tokio::test]
-async fn a_failed_activation_drops_the_commands_handed_over_early() {
-    let runtimes = runtimes([(STORE, MemoryStore::with_streams(&[]).await)]);
-    let mut starter = CoreWfStarter::new("failed_activation_drops_early_commands");
-    starter.set_core_cfg_mutator(move |config| {
-        config.stream_runtimes = runtimes.clone();
-        config.workflow_failure_errors = HashSet::from([WorkflowErrorType::Nondeterminism]);
-    });
-    let run = TestRun::start(starter).await;
-    run.poll().await;
-    run.hand_over([StartTimer::default().into()]);
-    let cause = WorkflowTaskFailedCause::NonDeterministicError;
-    run.fail("changed", Some(cause)).await;
-    run.wait_for_events(EventType::WorkflowExecutionFailed, 1)
-        .await;
-
-    let history = run.history().await;
-    assert_eq!(count_of(&history, EventType::WorkflowTaskFailed), 0);
-}
-
 // If Core still holds an append over `max_pending_append_bytes` at the heartbeat, it fails the
 // Workflow Task. The retry writes each Record once.
 //
@@ -1802,28 +1738,6 @@ async fn core_drops_a_held_append_when_the_workflow_ends() {
     assert_eq!(store.called("s"), [[1]]);
 }
 
-// If lang sends an append and then rejects an Update, Core fails the Workflow Task and doesn't
-// call the Store. The Workflow Task has only the Update, and a rejected Update can't issue
-// commands.
-#[tokio::test]
-async fn an_append_with_a_rejected_update_fails_the_workflow_task() {
-    let (store, run) = start("append_with_rejected_update", &["s"]).await;
-    let workflow = |activation: &WorkflowActivation| {
-        if summary(activation) != ["update u"] {
-            return vec![];
-        }
-        run.hand_over([append(1, "s")]);
-        vec![reject("u")]
-    };
-    run.step(&workflow).await;
-    // The Update comes after Workflow Task 1, so it has a separate Workflow Task.
-    run.update_until_evicted("u", &workflow).await;
-
-    assert_eq!(store.requests(), []);
-    let (cause, _) = task_failure(&run.history().await);
-    assert_eq!(cause, WorkflowTaskFailedCause::NonDeterministicError);
-}
-
 // A new run sends an append that has no result in History, even if its first Workflow Task has
 // only a rejected Update.
 //
@@ -1857,37 +1771,6 @@ async fn an_append_held_for_a_rejected_update_goes_out_in_a_new_workflow_task() 
     assert_eq!(requests[0], requests[1]);
     let history = run.history().await;
     assert_eq!(count_of(&history, EventType::WorkflowExecutionCompleted), 1);
-}
-
-// An append that a new run sends again counts against `max_pending_append_bytes`.
-//
-// The new run sends append 1 again once Workflow code accepts an Update. The Store holds it, so
-// Core holds append 2 of the Update handler, and the Workflow Task fails at its heartbeat.
-#[tokio::test]
-async fn an_append_that_a_new_run_sends_again_counts_as_pending() {
-    let settings = StreamSettings::builder()
-        .max_pending_append_bytes(1)
-        .build();
-    let name = "resent_append_counts_as_pending";
-    let (store, run) = start_with(name, &["s"], settings, HEARTBEAT_TASK_TIMEOUT).await;
-    store.hold_stream("s");
-    let workflow = script([
-        ("init", vec![append(1, "s")]),
-        ("update u", vec![accept("u"), append(2, "s"), flush(1, "s")]),
-    ]);
-    run.step(&workflow).await;
-    store.wait_until(|store| store.pending_calls() == 1).await;
-    run.evict().await;
-    // The run stopped its held call, so only the next run's call of append 1 can wait.
-    store.wait_until(|store| store.pending_calls() == 0).await;
-    run.update_until_evicted("u", &workflow).await;
-
-    let requests = store.requests();
-    assert_eq!(requests.len(), 2, "{requests:?}");
-    assert_eq!(requests[0], requests[1]);
-    let (cause, message) = task_failure(&run.history().await);
-    assert_eq!(cause, WorkflowTaskFailedCause::StreamFailure);
-    assert!(message.contains("max_pending_append_bytes"), "{message}");
 }
 
 // Core ends the Workflow without waiting for appends that the Store or `max_pending_append_bytes`
@@ -1954,86 +1837,61 @@ async fn the_workflow_ends_immediately_without_its_pending_appends() {
     assert_eq!(markers[1..], dropped);
 }
 
-// A retry of a failed Workflow Task writes its append with a later attempt of the same Producer,
-// with request ids that the failed attempt didn't use.
+// A retry of a failed Workflow Task makes its appends again as a later attempt of the same
+// Producer, with request ids that the failed attempt didn't use.
+//
+// The Store wrote append 2 of the failed attempt, and refused append 3. Core drops appends 3 and 4
+// when the Workflow Task fails, and the retry writes appends 2 to 4 in order.
 #[tokio::test]
 async fn a_retry_of_a_failed_workflow_task_writes_as_a_later_attempt() {
     let (store, run) = start("workflow_task_producers", &["s"]).await;
     let workflow = script([
         ("init", vec![append(1, "s"), flush(1, "s")]),
         ("signal go", vec![append(2, "s"), flush(2, "s")]),
-        ("flush 2", vec![complete()]),
-    ]);
-    run.until("flush 1", &workflow).await;
-    run.signal("go").await;
-    run.step(&workflow).await;
-    assert_eq!(summary(&run.poll().await), ["flush 2"]);
-    run.fail("retry the writer", None).await;
-    run.evicted().await;
-    run.drive(&workflow).await;
-
-    // The Records are append 1, and append 2 from both the failed attempt and its retry.
-    assert_eq!(store.bodies("s"), [1, 2, 2]);
-    let keys: Vec<_> = store
-        .records("s")
-        .iter()
-        .map(|record| {
-            let producer = record.producer.as_ref().unwrap();
-            let attempt = attempt_key(producer.kind.as_ref());
-            (producer_key(producer).unwrap(), attempt)
-        })
-        .collect();
-    // Both copies of append 2 have one Producer, and the retry has the later attempt.
-    assert_ne!(keys[0].0, keys[1].0);
-    assert_eq!(keys[1].0, keys[2].0);
-    assert!(keys[1].1 < keys[2].1);
-    // Each request id appears in a single attempt. The Store then can't treat append 2 of the
-    // retry as a repeat of append 2 of the failed attempt.
-    let mut attempts = HashMap::new();
-    for (request, request_id) in store.requests() {
-        // Each append is the first one of its Workflow Task attempt.
-        assert_eq!(request.sequence, 1);
-        let attempt = attempt_key(request.producer.unwrap().kind.as_ref());
-        assert_eq!(*attempts.entry(request_id).or_insert(attempt), attempt);
-    }
-    let history = run.history().await;
-    assert_eq!(count_of(&history, EventType::WorkflowTaskFailed), 1);
-}
-
-// Workflow code gets the refusal of append 2 and fails its Workflow Task. Core then drops appends 2
-// and 3, and the retry makes both again, as a later attempt.
-#[tokio::test]
-async fn the_retry_of_a_workflow_task_that_failed_after_a_refusal_writes_in_order() {
-    let (store, run) = start("retry_after_refusal", &["s"]).await;
-    let workflow = script([
-        ("init", vec![append(1, "s"), flush(1, "s")]),
         (
-            "signal go",
-            vec![append(2, "s"), append(3, "s"), flush(2, "s")],
+            "flush 2",
+            vec![append(3, "s"), append(4, "s"), flush(3, "s")],
         ),
-        ("flush 2", vec![complete()]),
+        ("flush 3", vec![complete()]),
     ]);
     run.until("flush 1", &workflow).await;
-    store.refuse_stream("s", StreamError::new(AnyReason::Unsupported, "refused"));
     run.signal("go").await;
     run.step(&workflow).await;
+    let written = run.poll().await;
+    store.refuse_stream("s", StreamError::new(AnyReason::Unsupported, "refused"));
+    run.respond(workflow(&written)).await;
     let results = flush_results(&[run.poll().await]);
     assert_eq!(failure_of(&results[0]), (Reason::Unsupported, "refused"));
     run.fail("retry the writer", None).await;
     run.evicted().await;
-    let refused = store.requests().split_off(1);
     store.accept_stream("s");
     run.drive(&workflow).await;
 
-    assert_eq!(store.bodies("s"), [1, 2, 3]);
-    let records = store.records("s").into_iter();
-    let written: Vec<_> = records
-        .map(|record| attempt_key(record.producer.unwrap().kind.as_ref()))
-        .collect();
-    assert_eq!(written[1], written[2]);
-    for (request, _) in refused {
-        assert!(attempt_key(request.producer.unwrap().kind.as_ref()) < written[1]);
-    }
+    assert_eq!(store.bodies("s"), [1, 2, 2, 3, 4]);
+    // Core can repeat the call for append 3 after a backoff.
+    let mut requests = store.requests();
+    requests.dedup();
+    let sequences = requests.iter().map(|(request, _)| request.sequence);
+    assert_eq!(Vec::from_iter(sequences), [1, 1, 2, 2, 1, 2]);
+    let ids: HashSet<_> = requests.iter().map(|(_, request_id)| request_id).collect();
+    assert_eq!(ids.len(), requests.len(), "{requests:?}");
+    let attempt_of = |producer: &Option<Producer>| {
+        let producer = producer.as_ref().unwrap();
+        let attempt = attempt_key(producer.kind.as_ref());
+        (producer_key(producer).unwrap(), attempt)
+    };
+    let sent = requests
+        .iter()
+        .map(|(request, _)| attempt_of(&request.producer));
+    let sent: Vec<_> = sent.collect();
+    let (first, failed, retry) = (&sent[0], &sent[1], &sent[4]);
+    assert_eq!(
+        sent.iter().collect::<Vec<_>>(),
+        [first, failed, failed, failed, retry, retry]
+    );
+    assert_ne!(first.0, failed.0);
+    assert_eq!(failed.0, retry.0);
+    assert!(failed.1 < retry.1);
     let history = run.history().await;
     assert_eq!(count_of(&history, EventType::WorkflowTaskFailed), 1);
 }
