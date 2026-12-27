@@ -183,8 +183,9 @@ pub struct StreamSettings {
     /// Records, Stream ids and Producers. Defaults to 64 MiB.
     ///
     /// If other appends to the Store are pending and new ones would exceed the limit, Core holds
-    /// the new ones and keeps the Workflow Task open until they fit. If they still don't fit at
-    /// the Workflow Task heartbeat, Core fails the Workflow Task with `StreamFailure`.
+    /// the new ones and keeps the Workflow Task open until they fit. The other unsent appends of
+    /// the activation wait with them, also the ones to another Store. If Core still holds appends
+    /// at the Workflow Task heartbeat, it fails the Workflow Task with `StreamFailure`.
     ///
     /// A `FlushStream` can still fail while Core holds appends. That happens if Core already sent
     /// the oldest pending append of the Stream, and the Store refuses it or has no response for
