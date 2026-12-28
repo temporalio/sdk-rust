@@ -330,7 +330,11 @@ impl Corpus {
                 if entry.file_type()?.is_dir() {
                     refresh_inputs(&entry.path(), now)?;
                 } else if entry.file_type()?.is_file() {
-                    fs::File::open(entry.path())?.set_modified(now)?;
+                    // Windows requires a writable handle for timestamp updates; do not truncate.
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(entry.path())?
+                        .set_modified(now)?;
                 }
             }
             Ok(())
@@ -1298,6 +1302,10 @@ mod tests {
         assert_eq!(
             configuration["build"]["build-dir"].as_str().unwrap(),
             cache.path().join("isolated-build").to_str().unwrap()
+        );
+        assert_eq!(
+            fs::read(archive.join("crates/sdk/src/lib.rs")).unwrap(),
+            app.blob("v1.4.0", "crates/sdk/src/lib.rs").unwrap()
         );
         assert!(app.archive("HEAD", "rejected-cache-check-").is_err());
     }
