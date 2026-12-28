@@ -435,7 +435,9 @@ impl WorkflowMachines {
     fn next_held_timer(&self) -> Option<Instant> {
         let commands = self.commands.iter();
         let timers = commands.filter_map(|command| self.held_timers.get(&command.machine));
-        timers.map(|timer| timer.issued_at + timer.time).min()
+        // A due time that `Instant` can't represent is too far away to end a Workflow Task.
+        let due = timers.filter_map(|timer| timer.issued_at.checked_add(timer.time));
+        due.min()
     }
 
     /// Subtracts from each Timer that waited beside a read the time that its command waited. The

@@ -638,6 +638,7 @@ async fn a_record_that_the_last_read_finds_keeps_the_workflow_task_open() {
     1
 )]
 #[case::timer(start_timer(1, Duration::from_secs(3600)), SHORT_WINDOW, 2)]
+#[case::far_timer(start_timer(1, Duration::from_secs(i64::MAX.unsigned_abs())), SHORT_WINDOW, 2)]
 #[tokio::test]
 async fn a_command_ends_the_wait_for_records_except_a_timer(
     #[case] command: Command,
