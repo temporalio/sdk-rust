@@ -1188,8 +1188,14 @@ impl Worker {
         if self.shutdown_token.is_cancelled() {
             return;
         }
-        if let Some(heartbeat_manager) = self.client_worker_registrator.heartbeat_manager.as_ref() {
-            heartbeat_manager.mark_started();
+        if let Some(heartbeat_manager) = self.client_worker_registrator.heartbeat_manager.as_ref()
+            && heartbeat_manager.mark_started()
+        {
+            // `replace_client` takes this lock between switching connections and registering on the
+            // new one. So either this sees the new connection, or registering there happens after
+            // the worker was marked as started. `self.client` alone guarantees neither.
+            let workers = self.client_worker_registrator.client.read().workers();
+            workers.notify_worker_started(&self.config.namespace);
         }
     }
 
@@ -2547,8 +2553,9 @@ impl WorkerHeartbeatManager {
         }
     }
 
-    fn mark_started(&self) {
-        let _ = self.start_time.set(SystemTime::now().into());
+    /// Returns true only for the call which started the worker.
+    fn mark_started(&self) -> bool {
+        self.start_time.set(SystemTime::now().into()).is_ok()
     }
 }
 
