@@ -379,6 +379,9 @@ impl WorkflowStreamState {
                         store: entry.store.clone(),
                     })?;
                     let received_at = self.reads.received_at;
+                    // The server gives more time than `timeout` to a Workflow Task that failed
+                    // several times. Core doesn't know how much when the wait for a turn starts,
+                    // and the replay itself needs that time.
                     self.read_calls.push(StreamCall::ReadAgain {
                         entry: entry.clone(),
                         turn_by: received_at.zip(timeout).map(|(at, timeout)| at + timeout),
