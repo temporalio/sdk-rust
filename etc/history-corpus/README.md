@@ -5,18 +5,14 @@ tests against a real local Temporal CLI server, then compiles the original
 workflow implementations against a selected Rust SDK/Core runtime for replay.
 Normal `cargo integ-test` runs do not export histories.
 
-## Approved corpus CI
+## Replay a reviewed published corpus
 
-`.github/workflows/history-replay.yml` replays every case in the `rust` directory
-of `temporalio/sdk-history-corpus` against the committed SDK under test. It reads
-the full corpus commit from `.github/history-corpus-revision`, fetches recorded
-workflow and factory source commits, and uses the existing strict replay command.
-It never collects histories or starts a live server, and has no expected-failure
-policy or broad skips.
+Use an explicitly reviewed immutable corpus revision. This tooling does not
+enable a CI workflow or install a production corpus pin.
 
 ```sh
 SDK_REVISION=$(git rev-parse HEAD)
-CORPUS_REVISION=$(cargo history-corpus approved-ref --trusted-revision "$SDK_REVISION")
+CORPUS_REVISION='REPLACE_WITH_REVIEWED_FULL_CORPUS_COMMIT'
 git clone https://github.com/temporalio/sdk-history-corpus.git history-corpus
 git -C history-corpus checkout --detach "$CORPUS_REVISION"
 cargo history-corpus fetch-sources history-corpus/rust
@@ -24,12 +20,11 @@ cargo history-corpus replay history-corpus/rust --runtime "$SDK_REVISION" \
   --report build/history-corpus/ci-replay.json
 ```
 
-Only pin an approved corpus commit after it is available from that repository.
+Only select an approved corpus commit after it is available from that repository.
 Recorded workflow and factory commits must first be reachable from durable SDK
-refs. Update the corpus pin separately from collection; do not substitute
+refs. Integrate any CI corpus pin separately from collection; do not substitute
 working-tree sources when a recorded source commit is unavailable. A local
-stand-in can exercise checkout/source resolution, but its commit must be replaced
-with the actual landed corpus SHA before enabling remote CI.
+stand-in is not a published corpus and must not be used by remote CI.
 
 ## Requirements and scope
 
@@ -53,7 +48,7 @@ shared target is cleaned or changed.
 
 ## Release accounting
 
-`releases/v1.4.0.json` accounts for every definition in the pinned release
+Generate a release ledger to account for every definition in a pinned release
 inventory. Inventory classifications are audit priorities, not exclusions.
 Rows remain `unreviewed` until a source-anchored review records `no-producer`,
 `scope-excluded` or a specific `blocked` disposition, or every compiled
@@ -64,7 +59,7 @@ cargo history-corpus release-ledger \
   --inventory build/history-corpus/breadth/inventory-v1.4.0-source.json \
   --harness-list build/history-corpus/checks/ledger-v1.4.0-harness-list.log \
   --validation-sets build/history-corpus/release-ledger/validation-sets.json \
-  --output etc/history-corpus/releases/v1.4.0.json
+  --output build/history-corpus/release-ledger/v1.4.0.json
 ```
 
 Validation sets are an array of objects with `corpus`, `producing` and `current`
@@ -78,7 +73,7 @@ Keep supplemental prebuilt-binary listings distinguished from fresh builds.
 Record a reviewed disposition using exact ledger keys and original source ranges:
 
 ```sh
-cargo history-corpus review-release --ledger etc/history-corpus/releases/v1.4.0.json \
+cargo history-corpus review-release --ledger build/history-corpus/release-ledger/v1.4.0.json \
   --test 'SOURCE_PATH:ORIGINAL_TEST_ID' --status blocked \
   --reason 'Specific unresolved fixture or replay requirement' \
   --evidence 'SOURCE_PATH:START_LINE:END_LINE'
