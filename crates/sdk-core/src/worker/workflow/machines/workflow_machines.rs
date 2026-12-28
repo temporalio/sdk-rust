@@ -563,6 +563,16 @@ impl WorkflowMachines {
         self.current_started_event_id
     }
 
+    /// Returns true if the last History came with a legacy query and ends in an open Workflow Task.
+    ///
+    /// Workflow code then handled the activations of that Workflow Task without the Stream markers
+    /// that its completion will record.
+    pub(crate) fn query_applied_open_task(&self) -> bool {
+        let history = &self.last_history_from_server;
+        history.wft_started_id == 0
+            && history.previous_wft_started_id < self.current_started_event_id
+    }
+
     pub(crate) fn failed_wft_started_ids(&self) -> Vec<i64> {
         self.failed_wft_started_ids.iter().copied().collect()
     }

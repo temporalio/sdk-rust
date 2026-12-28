@@ -582,7 +582,21 @@ impl ManagedRun {
                 }),
                 resp_chan,
             );
-            Ok(None)
+            let machines = &self.wfm.machines;
+            // `has_stream_work` misses the commands that a replay holds.
+            if !machines.streams().has_commands() || !machines.query_applied_open_task() {
+                return Ok(None);
+            }
+            // The run leaves the cache after Core sent the answer.
+            let evicted = self.request_eviction(RequestEvictMsg {
+                run_id: self.run_id().to_string(),
+                message: "A query applied a Workflow Task that is still open, and Workflow code \
+                          of the run used a Stream"
+                    .to_string(),
+                reason: EvictionReason::Unspecified,
+                auto_reply_fail: None,
+            });
+            Ok(evicted.into_run_update_resp())
         } else {
             let (commands, query_responses) = self.preprocess_command_sequence(commands);
 

@@ -1,18 +1,24 @@
-//! A test for Workflow Stream appends and flushes with many generated runs, which would take too
-//! long on a dev server.
+//! Tests of Workflow Streams that need a mock server.
 //!
-//! The mock server writes each completion into History, so a replay Worker can replay the same run.
+//! One test has appends and flushes with many generated runs, which would take too long on a dev
+//! server. Its mock server writes each completion into History, so a replay Worker can replay the
+//! same run.
 
 use crate::{
     StreamRuntimes, Worker, init_replay_worker,
+    internal_flags::CoreInternalFlags,
     replay::{HistoryForReplay, ReplayWorkerInput, TestHistoryBuilder, default_act_sched},
     test_help::{
         MockPollCfg, PollWFTRespExt, ResponseType, WorkerExt, build_mock_pollers,
-        hist_to_poll_resp, mock_worker, schedule_local_activity_cmd, start_timer_cmd,
+        hist_to_poll_resp, mock_worker, query_ok, schedule_local_activity_cmd, start_timer_cmd,
         stream_store::{MemoryStore, append_cmd, flush_cmd},
         test_worker_cfg,
     },
-    worker::client::WorkflowTaskCompletion,
+    worker::{
+        LEGACY_QUERY_ID,
+        client::{WorkflowTaskCompletion, mocks::mock_worker_client},
+        streams::{append_hash, record_marker},
+    },
 };
 use futures_util::stream;
 use parking_lot::Mutex;
@@ -23,6 +29,7 @@ use temporalio_common::protos::{
         ActivityTaskCompletion,
         activity_result::ActivityExecutionResult,
         activity_task::activity_task,
+        external_data::{StreamFlushMarkerData, StreamFlushOffset, stream_flush_marker_data},
         workflow_activation::{
             WorkflowActivation, remove_from_cache::EvictionReason, resolve_stream_flush,
             workflow_activation_job::Variant as Job,
@@ -35,7 +42,8 @@ use temporalio_common::protos::{
         workflow_completion::WorkflowActivationCompletion,
     },
     temporal::api::{
-        command::v1::command::Attributes,
+        command::v1::{RecordMarkerCommandAttributes, command::Attributes},
+        common::v1::Payload,
         enums::v1::CommandType,
         failure::v1::Failure,
         history::v1::{MarkerRecordedEventAttributes, history_event},
@@ -701,4 +709,111 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
         taken_over,
     ];
     assert!(counts.iter().all(|count| *count > 0), "{counts:?}");
+}
+
+/// Returns the marker of a Workflow Task that had append 1 to Stream `s`, with one Record. If `seq`
+/// isn't 0, it's the marker of flush `seq`, which got its result in the activation with this index.
+fn append_marker(seq: u32, activation_index: u64) -> RecordMarkerCommandAttributes {
+    record_marker(&StreamFlushMarkerData {
+        seq,
+        activation_index,
+        stream_id: "s".to_string(),
+        store: STORE.to_string(),
+        result: Some(stream_flush_marker_data::Result::Flushed(
+            StreamFlushOffset::default(),
+        )),
+        appended_through: 1,
+        count: 1,
+        append_hash: append_hash([(1, 1)]).to_vec(),
+    })
+}
+
+// Core evicts a run that used a Stream after a legacy query whose History ends in an open Workflow
+// Task. If the run stayed, it couldn't go on with the next task, because it already handled the
+// activations of that Workflow Task, without the Stream marker of another Worker.
+//
+// 1. Workflow Task 2 is open. Workflow code handles its Signal `go` for the query.
+// 2. Another Worker completes Workflow Task 2 with a Stream marker.
+// 3. Workflow Task 3 comes to the first Worker, which has to replay Workflow Task 2.
+//
+// In the cases, Workflow code does this for the Signal `go`:
+//
+// - `append`: It appends.
+// - `flush`: It appends and flushes. On the other Worker, it then got the result of the flush.
+//
+// The server sends such a History if the Workflow Task starts after the dispatch of the query and
+// before the poll that takes it. A dev server test can't see when a query is between the two.
+#[rstest::rstest]
+#[case::append(vec![append(1, "s")], append_marker(0, 0), &["go"])]
+#[case::flush(vec![append(1, "s"), flush(1, "s")], append_marker(1, 1), &["go", "flush"])]
+#[tokio::test]
+async fn a_run_replays_after_a_query_during_a_workflow_task(
+    #[case] go: Vec<Command>,
+    #[case] marker: RecordMarkerCommandAttributes,
+    #[case] replayed: &[&str],
+) {
+    let mut t = history();
+    t.add_workflow_task_completed();
+    t.set_flags_first_wft(&[CoreInternalFlags::DisableWorkflowTaskChunking], &[]);
+    t.add_we_signaled("go", vec![]);
+    t.add_workflow_task_scheduled_and_started();
+    let mut query = hist_to_poll_resp(&t, "fake_wf_id", ResponseType::AllHistory).resp;
+    query.previous_started_event_id = 3;
+    query.started_event_id = 0;
+    query.query = Some(WorkflowQuery::default());
+    t.add_workflow_task_completed();
+    let completed = t.current_event_id();
+    t.add(MarkerRecordedEventAttributes {
+        marker_name: marker.marker_name,
+        details: marker.details,
+        workflow_task_completed_event_id: completed,
+        ..Default::default()
+    });
+    t.add_we_signaled("end", vec![]);
+    t.add_workflow_task_scheduled_and_started();
+    let next = hist_to_poll_resp(&t, "fake_wf_id", ResponseType::AllHistory).resp;
+
+    let tasks = [query, next];
+    let mut cfg = MockPollCfg::from_resp_batches("fake_wf_id", t, tasks, mock_worker_client());
+    cfg.num_expected_legacy_query_resps = 1;
+    let mut mock = build_mock_pollers(cfg);
+    let runtimes = runtimes(MemoryStore::with_streams(&["s"]).await);
+    mock.worker_cfg(|wc| {
+        wc.max_cached_workflows = 1;
+        wc.stream_runtimes = runtimes;
+    });
+    let worker = mock_worker(mock);
+    let mut seen = vec![];
+    while seen.last().is_none_or(|last| last != "end") {
+        let activation = worker.poll_workflow_activation().await.unwrap();
+        let jobs = variants(&activation);
+        let names = jobs.iter().map(|job| match job {
+            Job::InitializeWorkflow(_) => "init",
+            Job::SignalWorkflow(signal) => &signal.signal_name,
+            Job::QueryWorkflow(_) => "query",
+            Job::ResolveStreamFlush(_) => "flush",
+            Job::RemoveFromCache(_) => "evict",
+            other => panic!("unexpected job {other:?}"),
+        });
+        let names = Vec::from_iter(names);
+        let commands = match names[0] {
+            "go" => go.clone(),
+            "query" => vec![query_ok(LEGACY_QUERY_ID, Payload::default())],
+            "end" => vec![complete()],
+            _ => vec![],
+        };
+        let run_id = activation.run_id.clone();
+        let completion = WorkflowActivationCompletion::from_cmds(run_id, commands);
+        let completed = worker.complete_workflow_activation(completion);
+        completed.await.unwrap();
+        seen.push(names.join(", "));
+    }
+    let expected = [
+        &["init", "go", "query", "evict", "init"],
+        replayed,
+        &["end"],
+    ]
+    .concat();
+    assert_eq!(seen, expected);
+    worker.drain_pollers_and_shutdown().await;
 }
