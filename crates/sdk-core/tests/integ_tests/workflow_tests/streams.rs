@@ -13,6 +13,7 @@ use std::{
     collections::{HashMap, HashSet},
     pin::pin,
     sync::Arc,
+    task::Poll,
     time::Duration,
 };
 use temporalio_client::{
@@ -1766,6 +1767,44 @@ async fn a_flush_fails_with_the_refusal_at_the_pending_append_limit() {
     let history = run.history().await;
     assert_eq!(count_of(&history, EventType::WorkflowTaskFailed), 0);
     assert_eq!(count_of(&history, EventType::WorkflowExecutionCompleted), 1);
+}
+
+// Core sends a held append as soon as the Store has room, also if the Store responds while Core
+// still finishes the completion that issued the append. Otherwise the append waits for the
+// heartbeat.
+//
+// 1. The pending append 1 fills the limit, so Core holds append 2 of the completion.
+// 2. The first poll of the completion hands it to the run. Before the second poll, which tells the
+//    run that the completion ended, the Store writes append 1.
+// 3. The Store gets append 2 long before the heartbeat, which comes after 24 seconds.
+#[tokio::test]
+async fn a_held_append_does_not_wait_for_the_heartbeat() {
+    let settings = StreamSettings::builder()
+        .max_pending_append_bytes(1)
+        .build();
+    let (store, run) = start_with("held_append_is_sent", &["s"], settings, TASK_TIMEOUT).await;
+    store.hold_stream("s");
+    run.step(|_| vec![append(1, "s")]).await;
+    store.wait_until(|store| store.requests().len() == 1).await;
+    run.signal("go").await;
+    run.poll().await;
+    let completion = WorkflowActivationCompletion::from_cmds(&run.run_id, vec![append(2, "s")]);
+    let mut completed = pin!(run.core.complete_workflow_activation(completion));
+    // The completion can already end in its first poll, if this thread loses the CPU in it. The
+    // test then checks nothing, but it doesn't fail.
+    let first_poll = futures_util::poll!(&mut completed);
+    store.release_stream("s");
+    store.wait_for_answers(1).await;
+    match first_poll {
+        Poll::Ready(ended) => ended.unwrap(),
+        Poll::Pending => completed.await.unwrap(),
+    }
+    let written = tokio::time::timeout(Duration::from_secs(10), store.wait_for_answers(2)).await;
+    assert!(written.is_ok(), "Core still holds append 2");
+
+    run.signal("done").await;
+    run.step(|_| vec![complete()]).await;
+    assert_eq!(store.bodies("s"), [1, 2]);
 }
 
 // The pending append 1 fills the limit, so Core holds append 2. The Store writes append 1 while

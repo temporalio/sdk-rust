@@ -421,6 +421,11 @@ impl ManagedRun {
             return Ok(None);
         }
 
+        // The Store can have made room for held appends while the last activation was outstanding.
+        if !self.am_broken {
+            self.dispatch_store_requests();
+        }
+
         if self.wfm.machines.activation_needed() && !self.am_broken {
             Ok(Some(ActivationOrAuto::LangActivation(
                 self.wfm.get_next_activation()?,
