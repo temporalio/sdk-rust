@@ -11,7 +11,7 @@ use futures_util::{FutureExt, future::LocalBoxFuture};
 use prost::Message;
 use std::{
     future::pending,
-    pin::pin,
+    pin::{Pin, pin},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -20,7 +20,7 @@ use std::{
 };
 use temporalio_client::{
     ClientOptions, Connection, ConnectionOptions,
-    callback_based::{CallbackBasedGrpcService, GrpcSuccessResponse},
+    callback_based::{CallbackBasedGrpcService, GrpcRequest, GrpcSuccessResponse},
 };
 use temporalio_common::{
     protos::{
@@ -30,14 +30,15 @@ use temporalio_common::{
         },
         temporal::api::{
             common::v1::ActivityType,
+            enums::v1::CommandType,
             namespace::v1::{NamespaceInfo, namespace_info::Capabilities},
             nexus,
             workflowservice::v1::{
                 DescribeNamespaceResponse, PollActivityTaskQueueResponse,
                 PollNexusTaskQueueResponse, PollWorkflowTaskQueueResponse,
                 RespondActivityTaskCompletedResponse, RespondNexusTaskCompletedResponse,
-                RespondWorkflowTaskCompletedResponse, RespondWorkflowTaskFailedResponse,
-                ShutdownWorkerResponse,
+                RespondWorkflowTaskCompletedRequest, RespondWorkflowTaskCompletedResponse,
+                RespondWorkflowTaskFailedResponse, ShutdownWorkerResponse,
             },
         },
     },
@@ -71,45 +72,6 @@ use url::Url;
 const HANG_GUARD: Duration = Duration::from_secs(60);
 const GRACE_PERIOD: Duration = Duration::from_secs(1);
 
-/// What was observed when the polling loops returned an error, which happens before `Worker::run`
-/// waits for activities and before `Worker::run_until` finalizes Core.
-#[derive(Debug)]
-struct LoopFailure {
-    error: String,
-    /// Whether the worker went through its regular shutdown, which it only gets to once all of its
-    /// polling loops ended without an error of their own
-    shut_down_regularly: bool,
-}
-
-struct FailureRecorder {
-    shut_down_regularly: AtomicBool,
-    failure: Arc<Mutex<Option<LoopFailure>>>,
-}
-
-#[async_trait::async_trait(?Send)]
-impl WorkerInterceptor for FailureRecorder {
-    fn run_worker<'a>(
-        &'a self,
-        input: RunWorkerInput<'a>,
-        next: Next<'a, RunWorkerInput<'a>, LocalBoxFuture<'a, Result<(), WorkerRunError>>>,
-    ) -> LocalBoxFuture<'a, Result<(), WorkerRunError>> {
-        Box::pin(async move {
-            let result = next.run(input).await;
-            if let Err(e) = &result {
-                *self.failure.lock().unwrap() = Some(LoopFailure {
-                    error: e.to_string(),
-                    shut_down_regularly: self.shut_down_regularly.load(Ordering::SeqCst),
-                });
-            }
-            result
-        })
-    }
-
-    fn on_shutdown(&self, _: &Worker) {
-        self.shut_down_regularly.store(true, Ordering::SeqCst);
-    }
-}
-
 /// Reports how it stopped waiting, so that a test can tell a delivered cancellation from its own
 /// cleanup.
 #[derive(Clone, Default)]
@@ -139,7 +101,31 @@ impl CancellationProbe {
 struct TestSetup {
     worker: Worker,
     core: Arc<CoreWorker>,
-    failure: Arc<Mutex<Option<LoopFailure>>>,
+    probe: CancellationProbe,
+    interceptor: RecordingInterceptor,
+}
+
+impl TestSetup {
+    fn new(
+        core: CoreWorker,
+        probe: CancellationProbe,
+        interceptor: RecordingInterceptor,
+        register: impl FnOnce(&mut WorkerOptions),
+    ) -> Self {
+        let client_options = ClientOptions::new(core.get_config().namespace.clone()).build();
+        let mut worker_options = WorkerOptions::new(core.get_config().task_queue.clone()).build();
+        worker_options.worker_interceptor(interceptor.clone());
+        register(&mut worker_options);
+        let core = Arc::new(core);
+        let worker = Worker::new_from_core_options(core.clone(), client_options, worker_options)
+            .expect("worker options are valid");
+        Self {
+            worker,
+            core,
+            probe,
+            interceptor,
+        }
+    }
 }
 
 fn activity_worker(
@@ -160,24 +146,113 @@ fn activity_worker(
         cfg.task_types = WorkerTaskTypes::activity_only();
         cfg.graceful_shutdown_period = Some(GRACE_PERIOD);
     });
-    let core = Arc::new(mock_worker(mocks));
+    TestSetup::new(
+        mock_worker(mocks),
+        probe.clone(),
+        RecordingInterceptor::default(),
+        |options| {
+            options.register_activities(probe);
+        },
+    )
+}
 
-    let failure = Arc::new(Mutex::new(None));
-    let client_options = ClientOptions::new(core.get_config().namespace.clone()).build();
-    let worker_options = WorkerOptions::new(core.get_config().task_queue.clone())
-        .register_activities(probe)
-        .worker_interceptor(FailureRecorder {
-            shut_down_regularly: AtomicBool::new(false),
-            failure: failure.clone(),
-        })
-        .build();
-    let worker = Worker::new_from_core_options(core.clone(), client_options, worker_options)
-        .expect("worker options are valid");
-    TestSetup {
-        worker,
-        core,
-        failure,
+/// Runs the worker until it returns or `guard` elapses, requesting shutdown once the probe is
+/// waiting if the test doesn't make polling fail instead.
+async fn run_guarded(
+    run: Pin<&mut impl Future<Output = Result<(), WorkerRunError>>>,
+    core: &CoreWorker,
+    probe: &CancellationProbe,
+    request_shutdown: bool,
+    guard: Duration,
+) -> Result<Result<(), WorkerRunError>, Elapsed> {
+    timeout(guard, async {
+        let request_shutdown = async {
+            if request_shutdown {
+                probe.waiting.notified().await;
+                core.initiate_shutdown();
+            }
+        };
+        tokio::join!(run, request_shutdown).0
+    })
+    .await
+}
+
+/// As [`run_guarded`], but for [`Worker::run_until`]. Fails with how far it got if it is stuck.
+async fn run_until_guarded(
+    worker: Worker,
+    core: Arc<CoreWorker>,
+    request_shutdown: Option<Arc<Notify>>,
+    guard: Duration,
+) -> Result<Result<(), WorkerRunError>, String> {
+    let core_weak = Arc::downgrade(&core);
+    drop(core);
+    let shutdown = async move {
+        match request_shutdown {
+            Some(request) => request.notified().await,
+            None => pending().await,
+        }
+    };
+    let mut run_until = pin!(worker.run_until(shutdown));
+    timeout(guard, &mut run_until).await.map_err(|_| {
+        format!(
+            "run_until is stuck. Finalizing Core: {}",
+            // `run_until` holds the only reference until it unwraps it to finalize Core
+            core_weak.strong_count() == 0
+        )
+    })
+}
+
+/// Finishes everything a stuck worker left behind, since that would block the end of the test too.
+async fn finish_run(
+    returned: Result<Result<(), WorkerRunError>, Elapsed>,
+    run: impl Future<Output = Result<(), WorkerRunError>>,
+    core: &CoreWorker,
+    probe: &CancellationProbe,
+    interceptor: &RecordingInterceptor,
+    guard: Duration,
+) -> Result<(), WorkerRunError> {
+    probe.release.notify_one();
+    if let Ok(result) = returned {
+        return result;
     }
+    let result = timeout(guard, run)
+        .await
+        .expect("run should return once its only activity finishes");
+    shut_down_while_draining(core, interceptor, guard).await;
+    result
+}
+
+async fn shut_down_while_draining(
+    core: &CoreWorker,
+    interceptor: &RecordingInterceptor,
+    guard: Duration,
+) {
+    // Completing activations without doing anything is enough for Core to be done with them
+    let complete_activation = async |run_id| {
+        core.complete_workflow_activation(WorkflowActivationCompletion::empty(run_id))
+            .await
+            .unwrap();
+    };
+    let drain_activity_polls =
+        async { while !matches!(core.poll_activity_task().await, Err(PollError::ShutDown)) {} };
+    let drain_workflow_polls = async {
+        loop {
+            match core.poll_workflow_activation().await {
+                Ok(activation) => complete_activation(activation.run_id).await,
+                Err(PollError::ShutDown) => break,
+                Err(_) => {}
+            }
+        }
+    };
+    let held_run_id = interceptor.held_run_id.lock().unwrap().take();
+    timeout(guard, async {
+        if let Some(run_id) = held_run_id {
+            complete_activation(run_id).await;
+        }
+        tokio::join!(core.shutdown(), drain_activity_polls, drain_workflow_polls)
+    })
+    .await
+    .expect("Core should shut down once all polling is drained");
 }
 
 /// Core rejects a task without a token, and surfaces that as the same `PollError::TonicError` as an
@@ -195,37 +270,26 @@ async fn run_until_returns_fatal_activity_poll_error() {
     let TestSetup {
         worker,
         core,
-        failure,
+        interceptor,
+        ..
     } = activity_worker(
         vec![fatal_poll_response().into()],
         CancellationProbe::default(),
     );
-    let core_weak = Arc::downgrade(&core);
-    drop(core);
 
-    let mut run_until = pin!(worker.run_until(pending::<()>()));
-    let result = timeout(HANG_GUARD, &mut run_until).await;
-    let failure = failure
-        .lock()
-        .unwrap()
-        .take()
-        .expect("the worker's polling loops should have failed");
-    let error = result
-        .unwrap_or_else(|_| {
-            panic!(
-                "run_until is stuck after its polling loops returned {failure:?}. Finalizing Core: \
-                 {}",
-                // `run_until` holds the only reference until it unwraps it to finalize Core
-                core_weak.strong_count() == 0
-            )
-        })
-        .expect_err("the worker should fail");
+    let returned = run_until_guarded(worker, core, None, HANG_GUARD).await;
+    let events = interceptor.events.snapshot();
+    let result = returned.unwrap_or_else(|stuck| panic!("{stuck}, events: {events:#?}"));
     assert_matches!(
-        &error,
-        WorkerRunError::Fatal { message, .. } if message == "activity polling failed"
+        result,
+        Err(WorkerRunError::Fatal { message, .. }) if message == "activity polling failed"
     );
-    assert_eq!(error.to_string(), failure.error);
-    assert!(failure.shut_down_regularly);
+    assert_matches!(
+        events.as_slice(),
+        [shutdown, returned] if shutdown == REGULAR_SHUTDOWN
+            && returned.starts_with("polling loops returned Err")
+            && returned.contains("activity polling failed")
+    );
 }
 
 /// `graceful_shutdown_period` promises that outstanding activities are cancelled once it elapses
@@ -247,38 +311,21 @@ async fn run_cancels_in_flight_activity_after_grace_period(#[case] poll_fails: b
     let TestSetup {
         mut worker,
         core,
-        failure,
+        probe,
+        interceptor,
     } = activity_worker(
         vec![
-            PollActivityTaskQueueResponse {
-                task_token: vec![1],
-                activity_id: "A1".to_owned(),
-                activity_type: Some(ActivityType {
-                    name: CancellationProbe::wait_for_cancel.name().to_owned(),
-                }),
-                ..Default::default()
-            }
-            .into(),
+            probe_activity_task().into(),
             QueueResponse {
                 resp: fatal_poll_response(),
                 delay_until: Some(until_second_response),
             },
         ],
-        probe.clone(),
+        probe,
     );
 
     let mut run = pin!(worker.run());
-    let returned = timeout(HANG_GUARD, async {
-        let request_shutdown = async {
-            if !poll_fails {
-                probe.waiting.notified().await;
-                core.initiate_shutdown();
-            }
-        };
-        tokio::join!(&mut run, request_shutdown).0
-    })
-    .await;
-
+    let returned = run_guarded(run.as_mut(), &core, &probe, !poll_fails, HANG_GUARD).await;
     let returned_by_itself = returned.is_ok();
     // If the worker is stuck, find out whether Core has a cancellation that nobody polls for
     let unpolled_task = if returned_by_itself {
@@ -287,43 +334,23 @@ async fn run_cancels_in_flight_activity_after_grace_period(#[case] poll_fails: b
         timeout(HANG_GUARD, core.poll_activity_task()).await.ok()
     };
 
-    // Finish everything before asserting, so that a failure leaves nothing blocked
-    probe.release.notify_one();
-    let result = match returned {
-        Ok(result) => result,
-        Err(_) => timeout(HANG_GUARD, run)
-            .await
-            .expect("run should return once its only activity finishes"),
-    };
-    if poll_fails {
-        shut_down_while_draining(&core).await;
-    }
+    let result = finish_run(returned, run, &core, &probe, &interceptor, HANG_GUARD).await;
 
-    let failure = failure.lock().unwrap().take();
     if poll_fails {
         assert_matches!(
             &result,
             Err(WorkerRunError::Fatal { message, .. }) if message == "activity polling failed"
         );
-        assert!(failure.is_some());
     } else {
         result.unwrap();
     }
     assert!(
         returned_by_itself && probe.cancelled.load(Ordering::SeqCst),
         "run returned without the test releasing the activity: {returned_by_itself}, activity was \
-         cancelled: {}, polling loops returned: {failure:?}, next activity task in Core: \
-         {unpolled_task:?}",
+         cancelled: {}, next activity task in Core: {unpolled_task:?}, events: {:#?}",
         probe.cancelled.load(Ordering::SeqCst),
+        interceptor.events.snapshot(),
     );
-}
-
-async fn shut_down_while_draining(core: &CoreWorker) {
-    let drain =
-        async { while !matches!(core.poll_activity_task().await, Err(PollError::ShutDown)) {} };
-    timeout(HANG_GUARD, async { tokio::join!(core.shutdown(), drain) })
-        .await
-        .expect("Core should shut down once activity polling is drained");
 }
 
 // Failures of one polling loop while another still has work. These need Core's workflow thread,
@@ -333,6 +360,7 @@ async fn shut_down_while_draining(core: &CoreWorker) {
 const REAL_TIME_HANG_GUARD: Duration = Duration::from_secs(10);
 const SHORT_GRACE_PERIOD: Duration = Duration::from_millis(100);
 
+const REGULAR_SHUTDOWN: &str = "polling loops ended without an error of their own";
 const ACTIVITY_POLL_FAILED: &str = "activity poll failed";
 const WORKFLOW_POLL_FAILED: &str = "workflow poll failed";
 const SHUTDOWN_RPC: &str = "ShutdownWorker received";
@@ -469,7 +497,7 @@ impl EventLog {
 }
 
 #[derive(Clone, Default)]
-struct MixedInterceptor {
+struct RecordingInterceptor {
     events: EventLog,
     /// Taken by the first activation, whose completion then waits to be released
     holds_completion: Arc<AtomicBool>,
@@ -481,7 +509,7 @@ struct MixedInterceptor {
 }
 
 #[async_trait::async_trait(?Send)]
-impl WorkerInterceptor for MixedInterceptor {
+impl WorkerInterceptor for RecordingInterceptor {
     fn run_worker<'a>(
         &'a self,
         input: RunWorkerInput<'a>,
@@ -513,9 +541,13 @@ impl WorkerInterceptor for MixedInterceptor {
     ) -> Result<(), anyhow::Error> {
         if activation.is_only_eviction() && self.rejects_evictions.load(Ordering::SeqCst) {
             self.eviction_rejected.notify_one();
-            anyhow::bail!(REJECTED_EVICTION);
+            anyhow::bail!("eviction rejected by the test");
         }
         Ok(())
+    }
+
+    fn on_shutdown(&self, _: &Worker) {
+        self.events.push(REGULAR_SHUTDOWN);
     }
 }
 
@@ -526,7 +558,7 @@ struct FakeServer {
     scenario: MixedScenario,
     activity_kind: ActivityKind,
     probe: CancellationProbe,
-    interceptor: MixedInterceptor,
+    interceptor: RecordingInterceptor,
     activity_polls: AtomicUsize,
     workflow_polls: AtomicUsize,
     workflow_poll_open: Notify,
@@ -534,7 +566,7 @@ struct FakeServer {
 }
 
 impl FakeServer {
-    async fn respond(&self, rpc: &str) -> Result<Vec<u8>, tonic::Status> {
+    async fn respond(&self, rpc: &str, proto: &[u8]) -> Result<Vec<u8>, tonic::Status> {
         Ok(match rpc {
             "DescribeNamespace" => describe_namespace(true).encode_to_vec(),
             "PollActivityTaskQueue" => {
@@ -578,7 +610,15 @@ impl FakeServer {
                 RespondActivityTaskCompletedResponse::default().encode_to_vec()
             }
             "RespondWorkflowTaskCompleted" => {
-                self.interceptor.events.push(WORKFLOW_TASK_REPORTED);
+                let completion = RespondWorkflowTaskCompletedRequest::decode(proto).unwrap();
+                let commands: Vec<_> = completion
+                    .commands
+                    .iter()
+                    .map(|c| c.command_type())
+                    .collect();
+                self.interceptor
+                    .events
+                    .push(format!("{WORKFLOW_TASK_REPORTED} with {commands:?}"));
                 RespondWorkflowTaskCompletedResponse::default().encode_to_vec()
             }
             "RespondWorkflowTaskFailed" => {
@@ -644,25 +684,23 @@ fn probe_activity_task() -> PollActivityTaskQueueResponse {
     }
 }
 
-struct MixedSetup {
-    worker: Worker,
-    core: Arc<CoreWorker>,
-    probe: CancellationProbe,
-    interceptor: MixedInterceptor,
-}
-
-/// Core's real pollers and client on top of `respond`, which gets the name of each RPC.
-async fn fake_connection<F>(respond: impl Fn(String) -> F + Send + Sync + 'static) -> Connection
+/// Core's real pollers and client on top of `respond`. Polls for one task of each type at a time.
+async fn fake_server_core<F>(
+    task_types: WorkerTaskTypes,
+    grace_period: Option<Duration>,
+    respond: impl Fn(GrpcRequest) -> F + Send + Sync + 'static,
+) -> CoreWorker
 where
     F: Future<Output = Result<Vec<u8>, tonic::Status>> + Send + 'static,
 {
-    Connection::connect(
+    init_integ_telem();
+    let connection = Connection::connect(
         ConnectionOptions::new(Url::parse("http://localhost:7233").unwrap())
             .identity("fake-server-worker")
             .skip_get_system_info(true)
             .service_override(CallbackBasedGrpcService {
                 callback: Arc::new(move |request| {
-                    let response = respond(request.rpc);
+                    let response = respond(request);
                     Box::pin(async move {
                         Ok(GrpcSuccessResponse {
                             headers: Default::default(),
@@ -675,22 +713,15 @@ where
             .build(),
     )
     .await
-    .unwrap()
-}
-
-fn fake_server_runtime() -> CoreRuntime {
-    CoreRuntime::new_assume_tokio(
+    .unwrap();
+    let runtime = CoreRuntime::new_assume_tokio(
         RuntimeOptions::builder()
             .heartbeat_interval(None)
             .build()
             .unwrap(),
     )
-    .unwrap()
-}
-
-/// Polls for one task of each type at a time.
-fn fake_worker_config(task_types: WorkerTaskTypes, grace_period: Option<Duration>) -> WorkerConfig {
-    WorkerConfig::builder()
+    .unwrap();
+    let config = WorkerConfig::builder()
         .namespace("default")
         .task_queue("fake-server-worker")
         .task_types(task_types)
@@ -702,13 +733,13 @@ fn fake_worker_config(task_types: WorkerTaskTypes, grace_period: Option<Duration
         .nexus_task_poller_behavior(PollerBehavior::SimpleMaximum(1))
         .maybe_graceful_shutdown_period(grace_period)
         .build()
-        .unwrap()
+        .unwrap();
+    init_worker(&runtime, config, connection).unwrap()
 }
 
-async fn mixed_worker(scenario: MixedScenario, activity_kind: ActivityKind) -> MixedSetup {
-    init_integ_telem();
+async fn mixed_worker(scenario: MixedScenario, activity_kind: ActivityKind) -> TestSetup {
     let probe = CancellationProbe::default();
-    let interceptor = MixedInterceptor::default();
+    let interceptor = RecordingInterceptor::default();
     interceptor
         .holds_completion
         .store(scenario.is_busy(), Ordering::SeqCst);
@@ -726,89 +757,24 @@ async fn mixed_worker(scenario: MixedScenario, activity_kind: ActivityKind) -> M
         workflow_poll_open: Notify::new(),
         shutdown: CancellationToken::new(),
     });
-    let connection = fake_connection(move |rpc| {
-        let server = server.clone();
-        async move { server.respond(&rpc).await }
-    })
-    .await;
-    let config = fake_worker_config(
+    let core = fake_server_core(
         WorkerTaskTypes {
             enable_nexus: false,
             ..WorkerTaskTypes::all()
         },
         Some(SHORT_GRACE_PERIOD),
-    );
-    let client_options = ClientOptions::new(config.namespace.clone()).build();
-    let mut worker_options = WorkerOptions::new(config.task_queue.clone())
-        .register_activities(probe.clone())
-        .worker_interceptor(interceptor.clone())
-        .build();
-    if activity_kind == ActivityKind::Local {
-        worker_options
-            .register_workflow::<LocalActivityWf>()
-            .unwrap();
-    }
-    let core = Arc::new(init_worker(&fake_server_runtime(), config, connection).unwrap());
-    let worker = Worker::new_from_core_options(core.clone(), client_options, worker_options)
-        .expect("worker options are valid");
-    MixedSetup {
-        worker,
-        core,
-        probe,
-        interceptor,
-    }
-}
-
-async fn drain_activity_polls(core: &CoreWorker) {
-    while !matches!(core.poll_activity_task().await, Err(PollError::ShutDown)) {}
-}
-
-/// Completes activations without doing anything, which is enough for Core to be done with them.
-async fn drain_workflow_polls(core: &CoreWorker) {
-    loop {
-        match core.poll_workflow_activation().await {
-            Ok(activation) => complete_activation(core, activation.run_id).await,
-            Err(PollError::ShutDown) => break,
-            Err(_) => {}
+        move |request| {
+            let server = server.clone();
+            async move { server.respond(&request.rpc, &request.proto).await }
+        },
+    )
+    .await;
+    TestSetup::new(core, probe.clone(), interceptor, |options| {
+        options.register_activities(probe);
+        if activity_kind == ActivityKind::Local {
+            options.register_workflow::<LocalActivityWf>().unwrap();
         }
-    }
-}
-
-async fn complete_activation(core: &CoreWorker, run_id: String) {
-    core.complete_workflow_activation(WorkflowActivationCompletion::empty(run_id))
-        .await
-        .unwrap();
-}
-
-/// Finishes everything a stuck worker left behind, since that would block the end of the test too.
-async fn finish_mixed_run(
-    returned: Result<Result<(), WorkerRunError>, Elapsed>,
-    run: impl Future<Output = Result<(), WorkerRunError>>,
-    core: &CoreWorker,
-    probe: &CancellationProbe,
-    interceptor: &MixedInterceptor,
-) -> Result<(), WorkerRunError> {
-    probe.release.notify_one();
-    if let Ok(result) = returned {
-        return result;
-    }
-    let result = timeout(REAL_TIME_HANG_GUARD, run)
-        .await
-        .expect("run should return once its only activity finishes");
-    timeout(REAL_TIME_HANG_GUARD, async {
-        let held_run_id = interceptor.held_run_id.lock().unwrap().take();
-        if let Some(run_id) = held_run_id {
-            complete_activation(core, run_id).await;
-        }
-        tokio::join!(
-            core.shutdown(),
-            drain_activity_polls(core),
-            drain_workflow_polls(core)
-        )
     })
-    .await
-    .expect("Core should shut down once all polling is drained");
-    result
 }
 
 /// As in [`run_cancels_in_flight_activity_after_grace_period`], but another loop's error must not
@@ -823,7 +789,7 @@ async fn finish_mixed_run(
 #[temporalio_macros::cloud_test_exclusion(crate::CloudTestExclusionReason::DoesNotUseServer)]
 #[tokio::test]
 async fn mixed_worker_run_cancels_in_flight_activity(#[case] scenario: MixedScenario) {
-    let MixedSetup {
+    let TestSetup {
         mut worker,
         core,
         probe,
@@ -831,15 +797,13 @@ async fn mixed_worker_run_cancels_in_flight_activity(#[case] scenario: MixedScen
     } = mixed_worker(scenario, ActivityKind::Remote).await;
 
     let mut run = pin!(worker.run());
-    let returned = timeout(REAL_TIME_HANG_GUARD, async {
-        let request_shutdown = async {
-            if scenario == MixedScenario::RequestedShutdown {
-                probe.waiting.notified().await;
-                core.initiate_shutdown();
-            }
-        };
-        tokio::join!(&mut run, request_shutdown).0
-    })
+    let returned = run_guarded(
+        run.as_mut(),
+        &core,
+        &probe,
+        scenario == MixedScenario::RequestedShutdown,
+        REAL_TIME_HANG_GUARD,
+    )
     .await;
 
     let returned_by_itself = returned.is_ok();
@@ -857,7 +821,15 @@ async fn mixed_worker_run_cancels_in_flight_activity(#[case] scenario: MixedScen
         )
     };
 
-    let result = finish_mixed_run(returned, run, &core, &probe, &interceptor).await;
+    let result = finish_run(
+        returned,
+        run,
+        &core,
+        &probe,
+        &interceptor,
+        REAL_TIME_HANG_GUARD,
+    )
+    .await;
 
     interceptor.events.assert_scenario(scenario);
     scenario.assert_result(&result);
@@ -880,7 +852,7 @@ async fn mixed_worker_run_cancels_in_flight_activity(#[case] scenario: MixedScen
 #[temporalio_macros::cloud_test_exclusion(crate::CloudTestExclusionReason::DoesNotUseServer)]
 #[tokio::test]
 async fn mixed_worker_run_reports_in_flight_local_activity(#[case] scenario: MixedScenario) {
-    let MixedSetup {
+    let TestSetup {
         mut worker,
         core,
         probe,
@@ -888,25 +860,39 @@ async fn mixed_worker_run_reports_in_flight_local_activity(#[case] scenario: Mix
     } = mixed_worker(scenario, ActivityKind::Local).await;
 
     let mut run = pin!(worker.run());
-    let returned = timeout(REAL_TIME_HANG_GUARD, async {
-        let request_shutdown = async {
-            if scenario == MixedScenario::RequestedShutdown {
-                probe.waiting.notified().await;
-                core.initiate_shutdown();
-            }
-        };
-        tokio::join!(&mut run, request_shutdown).0
-    })
+    let returned = run_guarded(
+        run.as_mut(),
+        &core,
+        &probe,
+        scenario == MixedScenario::RequestedShutdown,
+        REAL_TIME_HANG_GUARD,
+    )
     .await;
     let returned_by_itself = returned.is_ok();
     let events = interceptor.events.snapshot();
-    let result = finish_mixed_run(returned, run, &core, &probe, &interceptor).await;
+    let result = finish_run(
+        returned,
+        run,
+        &core,
+        &probe,
+        &interceptor,
+        REAL_TIME_HANG_GUARD,
+    )
+    .await;
 
     interceptor.events.assert_scenario(scenario);
     scenario.assert_result(&result);
+    // The marker is what carries the local activity's result
+    let reported = format!(
+        "{WORKFLOW_TASK_REPORTED} with {:?}",
+        [
+            CommandType::RecordMarker,
+            CommandType::CompleteWorkflowExecution
+        ]
+    );
     assert!(
         returned_by_itself
-            && [WORKFLOW_COMPLETED, WORKFLOW_TASK_REPORTED]
+            && [WORKFLOW_COMPLETED, &reported]
                 .iter()
                 .all(|e| events.iter().any(|h| h == e)),
         "run returned by itself: {returned_by_itself}, events until then: {events:#?}"
@@ -920,65 +906,21 @@ async fn mixed_worker_run_reports_in_flight_local_activity(#[case] scenario: Mix
 #[temporalio_macros::cloud_test_exclusion(crate::CloudTestExclusionReason::DoesNotUseServer)]
 #[tokio::test]
 async fn mixed_worker_run_until_returns(#[case] scenario: MixedScenario) {
-    let MixedSetup {
+    let TestSetup {
         worker,
         core,
         probe,
         interceptor,
     } = mixed_worker(scenario, ActivityKind::Remote).await;
-    let core_weak = Arc::downgrade(&core);
-    drop(core);
+    let request_shutdown =
+        (scenario == MixedScenario::RequestedShutdown).then(|| probe.waiting.clone());
 
-    let activity_waiting = probe.waiting.clone();
-    let shutdown = async move {
-        if scenario == MixedScenario::RequestedShutdown {
-            activity_waiting.notified().await;
-        } else {
-            pending::<()>().await;
-        }
-    };
-    let mut run_until = Box::pin(worker.run_until(shutdown));
-    let returned = timeout(REAL_TIME_HANG_GUARD, &mut run_until).await;
-    let returned_by_itself = returned.is_ok();
-    // `run_until` holds the only reference until it unwraps it to finalize Core
-    let finalizing_with_activity = core_weak.strong_count() == 0;
-    let returned = match returned {
-        Ok(result) => Ok(result),
-        Err(_) => {
-            probe.release.notify_one();
-            timeout(REAL_TIME_HANG_GUARD, &mut run_until).await
-        }
-    };
-    let finalizing = core_weak.strong_count() == 0;
-    drop(run_until);
+    let returned = run_until_guarded(worker, core, request_shutdown, REAL_TIME_HANG_GUARD).await;
 
     interceptor.events.assert_scenario(scenario);
-    if let Ok(result) = &returned {
-        scenario.assert_result(result);
-    }
-    assert!(
-        returned_by_itself,
-        "run_until is stuck. Finalizing Core: {finalizing_with_activity}. Once the test released \
-         the activity, it returned: {}, finalizing Core: {finalizing}, events: {:#?}",
-        returned.is_ok(),
-        interceptor.events.snapshot(),
-    );
-}
-
-const REJECTED_EVICTION: &str = "eviction rejected by the test";
-
-async fn shut_down_after_rejected_eviction(core: &CoreWorker, interceptor: &MixedInterceptor) {
-    let evicted_run_id = interceptor.held_run_id.lock().unwrap().take().unwrap();
-    timeout(REAL_TIME_HANG_GUARD, async {
-        complete_activation(core, evicted_run_id).await;
-        tokio::join!(
-            core.shutdown(),
-            drain_activity_polls(core),
-            drain_workflow_polls(core)
-        )
-    })
-    .await
-    .expect("Core should shut down once all polling is drained");
+    let result = returned
+        .unwrap_or_else(|stuck| panic!("{stuck}, events: {:#?}", interceptor.events.snapshot()));
+    scenario.assert_result(&result);
 }
 
 /// Another error while the loops drain Core is often a mere consequence of what shut down the
@@ -987,7 +929,7 @@ async fn shut_down_after_rejected_eviction(core: &CoreWorker, interceptor: &Mixe
 #[tokio::test]
 async fn run_returns_poll_error_despite_later_error() {
     let scenario = MixedScenario::ActivityPollFailsThenEvictionRejected;
-    let MixedSetup {
+    let TestSetup {
         mut worker,
         core,
         probe,
@@ -1003,7 +945,7 @@ async fn run_returns_poll_error_despite_later_error() {
     })
     .await
     .expect("run should return once its only activity finishes");
-    shut_down_after_rejected_eviction(&core, &interceptor).await;
+    shut_down_while_draining(&core, &interceptor, REAL_TIME_HANG_GUARD).await;
 
     interceptor.events.assert_scenario(scenario);
     scenario.assert_result(&result);
@@ -1200,18 +1142,10 @@ fn probe_nexus_task() -> PollNexusTaskQueueResponse {
     }
 }
 
-struct NexusSetup {
-    worker: Worker,
-    core: Arc<CoreWorker>,
-    probe: CancellationProbe,
-    events: EventLog,
-    handler_ended: Arc<Notify>,
-}
-
-async fn nexus_worker(scenario: NexusScenario, in_flight: InFlight) -> NexusSetup {
-    init_integ_telem();
+/// Also returns what is notified once the Nexus handler ended.
+async fn nexus_worker(scenario: NexusScenario, in_flight: InFlight) -> (TestSetup, Arc<Notify>) {
     let probe = CancellationProbe::default();
-    let interceptor = MixedInterceptor::default();
+    let interceptor = RecordingInterceptor::default();
     let events = interceptor.events.clone();
     let server = Arc::new(NexusServer {
         scenario,
@@ -1222,46 +1156,34 @@ async fn nexus_worker(scenario: NexusScenario, in_flight: InFlight) -> NexusSetu
         nexus_polls: AtomicUsize::new(0),
         shutdown: CancellationToken::new(),
     });
-    let connection = fake_connection(move |rpc| {
-        let server = server.clone();
-        async move { server.respond(&rpc).await }
-    })
-    .await;
     // Leaving activities out where they have no part shows that Nexus alone is enough to get stuck
     let has_activities =
         in_flight == InFlight::Activity || scenario == NexusScenario::ActivityPollFails;
-    let config = fake_worker_config(
+    let core = fake_server_core(
         WorkerTaskTypes {
             enable_remote_activities: has_activities,
             ..WorkerTaskTypes::nexus_only()
         },
         Some(GRACE_PERIOD),
-    );
-    let client_options = ClientOptions::new(config.namespace.clone()).build();
-    let mut worker_options =
-        WorkerOptions::new(config.task_queue.clone()).worker_interceptor(interceptor);
-    if has_activities {
-        worker_options = worker_options.register_activities(probe.clone());
-    }
+        move |request| {
+            let server = server.clone();
+            async move { server.respond(&request.rpc).await }
+        },
+    )
+    .await;
     let handler_ended = Arc::new(Notify::new());
-    let worker_options = worker_options
-        .register_nexus_service(ProbeHandlers {
-            probe: probe.clone(),
-            events: events.clone(),
-            ended: handler_ended.clone(),
-        })
-        .unwrap()
-        .build();
-    let core = Arc::new(init_worker(&fake_server_runtime(), config, connection).unwrap());
-    let worker = Worker::new_from_core_options(core.clone(), client_options, worker_options)
-        .expect("worker options are valid");
-    NexusSetup {
-        worker,
-        core,
-        probe,
+    let handlers = ProbeHandlers {
+        probe: probe.clone(),
         events,
-        handler_ended,
-    }
+        ended: handler_ended.clone(),
+    };
+    let setup = TestSetup::new(core, probe.clone(), interceptor, |options| {
+        if has_activities {
+            options.register_activities(probe);
+        }
+        options.register_nexus_service(handlers).unwrap();
+    });
+    (setup, handler_ended)
 }
 
 impl NexusScenario {
@@ -1294,69 +1216,38 @@ impl NexusScenario {
     }
 }
 
-async fn drain_nexus_polls(core: &CoreWorker) {
-    while !matches!(core.poll_nexus_task().await, Err(PollError::ShutDown)) {}
-}
-
-/// Also checks that Core's shutdown has nothing left to wait for once `run` returned.
+/// `run_until` could make up for what `run` leaves undone, so this checks `run` itself. Core's
+/// shutdown only completes afterwards if no loop stopped polling early.
 #[rstest::rstest]
 #[case::requested_shutdown(NexusScenario::RequestedShutdown)]
 #[case::nexus_poll_fails(NexusScenario::NexusPollFails)]
 #[temporalio_macros::cloud_test_exclusion(crate::CloudTestExclusionReason::DoesNotUseServer)]
 #[tokio::test(start_paused = true)]
 async fn nexus_worker_run_cancels_in_flight_activity(#[case] scenario: NexusScenario) {
-    let NexusSetup {
-        mut worker,
-        core,
-        probe,
-        events,
-        ..
-    } = nexus_worker(scenario, InFlight::Activity).await;
+    let (
+        TestSetup {
+            mut worker,
+            core,
+            probe,
+            interceptor,
+        },
+        _,
+    ) = nexus_worker(scenario, InFlight::Activity).await;
 
+    let request_shutdown = scenario == NexusScenario::RequestedShutdown;
     let mut run = pin!(worker.run());
-    let returned = timeout(HANG_GUARD, async {
-        let request_shutdown = async {
-            if scenario == NexusScenario::RequestedShutdown {
-                probe.waiting.notified().await;
-                core.initiate_shutdown();
-            }
-        };
-        tokio::join!(&mut run, request_shutdown).0
-    })
-    .await;
-    let returned_by_itself = returned.is_ok();
-    let events_when_returned = events.snapshot();
-
-    // Finish everything before asserting, so that a failure leaves nothing blocked
-    probe.release.notify_one();
-    let result = match returned {
-        Ok(result) => result,
-        Err(_) => timeout(HANG_GUARD, run)
-            .await
-            .expect("run should return once its only activity finishes"),
-    };
-    let mut shutdown = pin!(core.shutdown());
-    let core_was_drained = timeout(HANG_GUARD, &mut shutdown).await.is_ok();
-    if !core_was_drained {
-        timeout(HANG_GUARD, async {
-            tokio::join!(
-                shutdown,
-                drain_activity_polls(&core),
-                drain_nexus_polls(&core)
-            )
-        })
-        .await
-        .expect("Core should shut down once all polling is drained");
-    }
-
-    scenario.assert_happened(&events_when_returned);
-    assert!(scenario.matches_result(&result), "{result:?}");
+    let returned = run_guarded(run.as_mut(), &core, &probe, request_shutdown, HANG_GUARD).await;
     let cancelled = probe.cancelled.load(Ordering::SeqCst);
+    let events = interceptor.events.snapshot();
+    let core_was_drained = timeout(HANG_GUARD, core.shutdown()).await.is_ok();
+
+    scenario.assert_happened(&events);
     assert!(
-        returned_by_itself && cancelled && core_was_drained,
-        "run returned without the test releasing the activity: {returned_by_itself}, activity was \
-         cancelled: {cancelled}, Core was drained: {core_was_drained}, events before the test \
-         stepped in: {events_when_returned:#?}"
+        matches!(&returned, Ok(result) if scenario.matches_result(result))
+            && cancelled
+            && core_was_drained,
+        "run returned {returned:?}, activity was cancelled by then: {cancelled}, Core was \
+         drained: {core_was_drained}, events by then: {events:#?}"
     );
 }
 
@@ -1383,45 +1274,31 @@ async fn nexus_worker_run_until_returns(
     #[case] scenario: NexusScenario,
     #[case] in_flight: InFlight,
 ) {
-    let NexusSetup {
-        worker,
-        core,
-        probe,
-        events,
+    let (
+        TestSetup {
+            worker,
+            core,
+            probe,
+            interceptor,
+        },
         handler_ended,
-    } = nexus_worker(scenario, in_flight).await;
-    let core_weak = Arc::downgrade(&core);
-    drop(core);
+    ) = nexus_worker(scenario, in_flight).await;
+    let request_shutdown =
+        (scenario == NexusScenario::RequestedShutdown).then(|| probe.waiting.clone());
 
-    let in_flight_started = probe.waiting.clone();
-    let shutdown = async move {
-        if scenario == NexusScenario::RequestedShutdown {
-            in_flight_started.notified().await;
-        } else {
-            pending::<()>().await;
-        }
-    };
-    let mut run_until = Box::pin(worker.run_until(shutdown));
-    let returned = timeout(HANG_GUARD, &mut run_until).await;
-    // `run_until` holds the only reference until it unwraps it to finalize Core
-    let finalizing = core_weak.strong_count() == 0;
-    drop(run_until);
-    let had_handler = matches!(
+    let returned = run_until_guarded(worker, core, request_shutdown, HANG_GUARD).await;
+    if matches!(
         in_flight,
         InFlight::NexusHandler | InFlight::FinishingNexusHandler
-    );
-    if had_handler {
+    ) {
         timeout(HANG_GUARD, handler_ended.notified())
             .await
             .expect("the handler should have ended along with the worker");
     }
-    probe.release.notify_one();
 
-    let events = events.snapshot();
+    let events = interceptor.events.snapshot();
     scenario.assert_happened(&events);
-    let result = returned.unwrap_or_else(|_| {
-        panic!("run_until is stuck. Finalizing Core: {finalizing}, events: {events:#?}")
-    });
+    let result = returned.unwrap_or_else(|stuck| panic!("{stuck}, events: {events:#?}"));
     let expected_events: &[&str] = match in_flight {
         InFlight::Nothing | InFlight::Activity => &[],
         InFlight::NexusHandler => &[HANDLER_CANCELLED],
@@ -1447,22 +1324,27 @@ async fn nexus_worker_run_until_returns(
 #[temporalio_macros::cloud_test_exclusion(crate::CloudTestExclusionReason::DoesNotUseServer)]
 #[tokio::test(start_paused = true)]
 async fn run_until_returns_after_namespace_is_deleted(#[case] graceful: bool) {
-    init_integ_telem();
-    let connection = fake_connection(move |rpc| async move {
-        if rpc == "DescribeNamespace" {
-            return Ok(describe_namespace(graceful).encode_to_vec());
-        }
-        Err(tonic::Status::not_found("namespace was deleted"))
-    })
+    let core = fake_server_core(
+        WorkerTaskTypes::activity_only(),
+        None,
+        move |request| async move {
+            if request.rpc == "DescribeNamespace" {
+                return Ok(describe_namespace(graceful).encode_to_vec());
+            }
+            Err(tonic::Status::not_found("namespace was deleted"))
+        },
+    )
     .await;
-    let config = fake_worker_config(WorkerTaskTypes::activity_only(), None);
-    let client_options = ClientOptions::new(config.namespace.clone()).build();
-    let worker_options = WorkerOptions::new(config.task_queue.clone())
-        .register_activities(CancellationProbe::default())
-        .build();
-    let core = Arc::new(init_worker(&fake_server_runtime(), config, connection).unwrap());
-    let worker = Worker::new_from_core_options(core, client_options, worker_options)
-        .expect("worker options are valid");
+    let probe = CancellationProbe::default();
+    let worker = TestSetup::new(
+        core,
+        probe.clone(),
+        RecordingInterceptor::default(),
+        |options| {
+            options.register_activities(probe);
+        },
+    )
+    .worker;
 
     let result = timeout(5 * HANG_GUARD, worker.run_until(pending::<()>()))
         .await
@@ -1471,4 +1353,75 @@ async fn run_until_returns_after_namespace_is_deleted(#[case] graceful: bool) {
         result,
         Err(WorkerRunError::Fatal { message, .. }) if message == "activity polling failed"
     );
+}
+
+/// A process often exits once `run` returns, which would cut off whatever Core still has to do.
+/// `run_until` can't show this, since it waits for Core itself.
+#[rstest::rstest]
+#[case::requested_shutdown(false)]
+#[case::fatal_poll_error(true)]
+#[temporalio_macros::cloud_test_exclusion(crate::CloudTestExclusionReason::DoesNotUseServer)]
+#[tokio::test(start_paused = true)]
+async fn run_waits_for_core_shutdown(#[case] poll_fails: bool) {
+    let probe = CancellationProbe::default();
+    let answer_shutdown = Arc::new(Notify::new());
+    let core = fake_server_core(WorkerTaskTypes::activity_only(), None, {
+        let polling = probe.waiting.clone();
+        let answer_shutdown = answer_shutdown.clone();
+        move |request| {
+            let polling = polling.clone();
+            let answer_shutdown = answer_shutdown.clone();
+            async move {
+                match request.rpc.as_str() {
+                    "DescribeNamespace" => Ok(describe_namespace(false).encode_to_vec()),
+                    "ShutdownWorker" => {
+                        answer_shutdown.notified().await;
+                        Ok(ShutdownWorkerResponse::default().encode_to_vec())
+                    }
+                    _ if poll_fails => Err(message_too_large()),
+                    _ => {
+                        polling.notify_one();
+                        pending().await
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    let TestSetup {
+        mut worker,
+        core,
+        probe,
+        ..
+    } = TestSetup::new(
+        core,
+        probe.clone(),
+        RecordingInterceptor::default(),
+        |options| {
+            options.register_activities(probe);
+        },
+    );
+
+    let mut run = pin!(worker.run());
+    // Shorter than the RPC's own timeout. The paused clock only gets there once all that is left
+    // to happen is the answer.
+    let unanswered = Duration::from_secs(10);
+    let returned = run_guarded(run.as_mut(), &core, &probe, !poll_fails, unanswered).await;
+    assert!(
+        returned.is_err(),
+        "run returned {returned:?} while Core was still shutting down"
+    );
+
+    answer_shutdown.notify_one();
+    let result = timeout(HANG_GUARD, run)
+        .await
+        .expect("run should return once Core has shut down");
+    if poll_fails {
+        assert_matches!(
+            result,
+            Err(WorkerRunError::Fatal { message, .. }) if message == "activity polling failed"
+        );
+    } else {
+        result.unwrap();
+    }
 }
