@@ -1,0 +1,17 @@
+[package]
+name = "core-history"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+license-file = { workspace = true }
+
+[dependencies]
+prost = { workspace = true }
+prost-reflect = { version = "0.16", features = ["serde"] }
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2 = "0.10"
+temporalio-protos = { path = "../protos", features = ["serde_serialize", "vendored-protox"] }
+
+[lints]
+workspace = true
