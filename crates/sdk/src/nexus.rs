@@ -44,7 +44,7 @@ pub use temporalio_macros::{temporal_nexus_service_handler, temporal_operation};
 pub use temporalio_workflow::nexus::*;
 
 use crate::{
-    ApplicationFailure, CommonWorker, OutgoingError, WorkerRunError,
+    ApplicationFailure, CommonWorker, FatalPollError, OutgoingError, WorkerRunError,
     interceptors::{InterceptorValue, Next},
     panic_formatter,
 };
@@ -884,7 +884,11 @@ pub(crate) struct NexusHalf {
 }
 
 impl NexusHalf {
-    pub(crate) async fn run(&mut self, common: &CommonWorker) -> Result<(), WorkerRunError> {
+    pub(crate) async fn run(
+        &mut self,
+        common: &CommonWorker,
+        fatal_poll_error: &FatalPollError,
+    ) -> Result<(), WorkerRunError> {
         if self.services.is_empty() {
             return Ok(());
         }
@@ -913,10 +917,14 @@ impl NexusHalf {
                             }
                             continue;
                         }
-                        Err(source) => return Err(WorkerRunError::Fatal {
-                            message: "Nexus polling failed".to_owned(),
-                            source: Box::new(source),
-                        }),
+                        Err(source) => {
+                            fatal_poll_error.record(
+                                &common.worker,
+                                "Nexus polling failed",
+                                source,
+                            );
+                            continue;
+                        }
                     };
                     match task.variant {
                         Some(nexus_task::Variant::CancelTask(cancel)) => {
