@@ -15,6 +15,9 @@ use tokio::time::Instant;
 
 /// How long a replay retries a call during an outage of the storage service. Each successful call
 /// starts this time again.
+///
+/// The Workflow Task timeout doesn't end the calls. The server gives a Workflow Task that failed
+/// several times more time than this timeout, and a replay with many pages needs it.
 const MAX_OUTAGE: Duration = Duration::from_secs(8);
 /// The pause before the first retry of a call. It doubles with each retry, up to the maximum.
 const FIRST_RETRY_PAUSE: Duration = Duration::from_millis(100);
@@ -27,6 +30,9 @@ const MAX_REPLAY_PAGE_BYTES: i64 = 4 * 1024 * 1024;
 /// Maximum number of runs that replay from a Store at the same time, for all Workers that share a
 /// `StreamRuntimes`. After a deploy, every run replays. If they all did it together, each one would
 /// get a small share of the Store, and none would finish before its Workflow Task times out.
+///
+/// A run counts only at the Store of its first read of the replay. So a Store can also get the
+/// reads of runs that count at another Store.
 pub(super) const MAX_REPLAYS: usize = 4;
 
 /// The last page of a Stream that the replay of a run read.
