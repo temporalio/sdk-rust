@@ -104,6 +104,9 @@ impl ParallelWorkflowsWf {
 
 #[tokio::test]
 async fn parallel_workflows_same_queue() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"binding":"(capture_workflow_id, capture_run_id)","edits":[["\n    for i in 0..25 {\n        core.submit_workflow(","\n    let mut capture_roots = Vec::new();\n    for i in 0..25 {\n        let capture_handle = core.submit_workflow("],["\n        .unwrap();\n    }\n    core.run_until_done()","\n        .unwrap();\n        capture_roots.push((capture_handle.info().workflow_id.clone(), capture_handle.info().run_id.clone().expect(\"successful start has a run ID\")));\n    }\n    core.run_until_done()"]],"iterator":"&capture_roots","kind":"loop","run_id":"capture_run_id","workflow_id":"capture_workflow_id"},"factory":"factory_workflows_parallel_roots","id":"workflows.parallel_roots","initial_roots":25,"instances":1,"workflow_sources":{},"workflows":["ParallelWorkflowsWf"]}"###,
+    );
     let wf_name = "parallel_workflows_same_queue";
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -112,16 +115,32 @@ async fn parallel_workflows_same_queue() {
         .unwrap();
     let mut core = starter.worker().await;
     let task_queue = starter.get_task_queue().to_owned();
+    let mut capture_roots = Vec::new();
     for i in 0..25 {
-        core.submit_workflow(
-            ParallelWorkflowsWf::run,
-            (),
-            WorkflowStartOptions::new(task_queue.clone(), format!("{wf_name}-{i}")).build(),
-        )
-        .await
-        .unwrap();
+        let capture_handle = core
+            .submit_workflow(
+                ParallelWorkflowsWf::run,
+                (),
+                WorkflowStartOptions::new(task_queue.clone(), format!("{wf_name}-{i}")).build(),
+            )
+            .await
+            .unwrap();
+        capture_roots.push((
+            capture_handle.info().workflow_id.clone(),
+            capture_handle
+                .info()
+                .run_id
+                .clone()
+                .expect("successful start has a run ID"),
+        ));
     }
     core.run_until_done().await.unwrap();
+    for (workflow_id, run_id) in &capture_roots {
+        history_case
+            .export_for_id(&starter, workflow_id, run_id)
+            .await
+            .unwrap();
+    }
 }
 
 // Ideally this would be a unit test, but returning a pending future with mockall bloats the mock
@@ -523,6 +542,9 @@ impl SlowCompletesWf {
 
 #[tokio::test]
 async fn slow_completes_with_small_cache() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"binding":"(capture_workflow_id, capture_run_id)","edits":[["\n    for i in 0..20 {\n        worker\n","\n    let mut capture_roots = Vec::new();\n    for i in 0..20 {\n        let capture_handle = worker\n"],["\n            .unwrap();\n    }\n\n    struct SlowCompleter","\n            .unwrap();\n        capture_roots.push((capture_handle.info().workflow_id.clone(), capture_handle.info().run_id.clone().expect(\"successful start has a run ID\")));\n    }\n\n    struct SlowCompleter"]],"iterator":"&capture_roots","kind":"loop","run_id":"capture_run_id","workflow_id":"capture_workflow_id"},"factory":"factory_workflows_small_cache","id":"workflows.small_cache","initial_roots":20,"instances":1,"workflow_sources":{},"workflows":["SlowCompletesWf"]}"###,
+    );
     let wf_name = "slow_completes_with_small_cache";
     let mut starter = CoreWfStarter::new(wf_name);
     starter.set_core_tuner(Arc::new(TunerHolder::fixed_size(5, 10, 1, 1)));
@@ -534,8 +556,9 @@ async fn slow_completes_with_small_cache() {
         .unwrap();
     let mut worker = starter.worker().await;
     let task_queue = starter.get_task_queue().to_owned();
+    let mut capture_roots = Vec::new();
     for i in 0..20 {
-        worker
+        let capture_handle = worker
             .submit_workflow(
                 SlowCompletesWf::run,
                 (),
@@ -543,6 +566,14 @@ async fn slow_completes_with_small_cache() {
             )
             .await
             .unwrap();
+        capture_roots.push((
+            capture_handle.info().workflow_id.clone(),
+            capture_handle
+                .info()
+                .run_id
+                .clone()
+                .expect("successful start has a run ID"),
+        ));
     }
 
     struct SlowCompleter {}
@@ -558,6 +589,12 @@ async fn slow_completes_with_small_cache() {
         .run_until_done_intercepted(Some(SlowCompleter {}))
         .await
         .unwrap();
+    for (workflow_id, run_id) in &capture_roots {
+        history_case
+            .export_for_id(&starter, workflow_id, run_id)
+            .await
+            .unwrap();
+    }
 }
 
 #[tokio::test]

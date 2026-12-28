@@ -276,6 +276,9 @@ impl OnlyOneWorkflowSlotAndTwoPollers {
 #[rstest::rstest]
 #[tokio::test]
 async fn small_workflow_slots_and_pollers(#[values(false, true)] use_autoscaling: bool) {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"binding":"capture_root","edits":[["\n    worker\n        .submit_workflow(\n            OnlyOneWorkflowSlotAndTwoPollers::run,\n            (),\n            WorkflowStartOptions::new(task_queue.clone(), task_queue.clone()).build(),","\n    let capture_first = worker\n        .submit_workflow(\n            OnlyOneWorkflowSlotAndTwoPollers::run,\n            (),\n            WorkflowStartOptions::new(task_queue.clone(), task_queue.clone()).build(),"],["\n    worker\n        .submit_workflow(\n            OnlyOneWorkflowSlotAndTwoPollers::run,\n            (),\n            WorkflowStartOptions::new(task_queue.clone(), wf2id.clone()).build(),","\n    let capture_second = worker\n        .submit_workflow(\n            OnlyOneWorkflowSlotAndTwoPollers::run,\n            (),\n            WorkflowStartOptions::new(task_queue.clone(), wf2id.clone()).build(),"]],"iterator":"[capture_first.info(), capture_second.info()]","kind":"loop","run_id":"capture_root.run_id.as_deref().expect(\"successful start has run ID\")","workflow_id":"capture_root.workflow_id.as_str()"},"factory":"factory_polling_limited_slots","id":"polling.limited_slots","initial_roots":2,"instances":2,"workflow_sources":{},"workflows":["OnlyOneWorkflowSlotAndTwoPollers"]}"###,
+    );
     let wf_name = "only_one_workflow_slot_and_two_pollers";
     let mut starter = CoreWfStarter::new(wf_name);
     if use_autoscaling {
@@ -298,7 +301,7 @@ async fn small_workflow_slots_and_pollers(#[values(false, true)] use_autoscaling
         .unwrap();
     let mut worker = starter.worker().await;
     let task_queue = starter.get_task_queue().to_owned();
-    worker
+    let capture_first = worker
         .submit_workflow(
             OnlyOneWorkflowSlotAndTwoPollers::run,
             (),
@@ -307,7 +310,7 @@ async fn small_workflow_slots_and_pollers(#[values(false, true)] use_autoscaling
         .await
         .unwrap();
     let wf2id = format!("{}-2", starter.get_task_queue());
-    worker
+    let capture_second = worker
         .submit_workflow(
             OnlyOneWorkflowSlotAndTwoPollers::run,
             (),
@@ -336,6 +339,9 @@ async fn small_workflow_slots_and_pollers(#[values(false, true)] use_autoscaling
         .iter()
         .any(|e| e.event_type() == EventType::WorkflowTaskTimedOut);
     assert!(!any_task_timeouts);
+    for root in [capture_first.info(), capture_second.info()] {
+        history_case.export(&starter, Some(root)).await.unwrap();
+    }
 }
 
 #[temporalio_macros::cloud_test_exclusion(crate::CloudTestExclusionReason::RequiresLocalServer)]

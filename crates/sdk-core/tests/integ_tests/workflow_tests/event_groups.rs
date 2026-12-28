@@ -401,6 +401,9 @@ impl ActivityEventGroupPersistsWf {
 
 #[tokio::test]
 async fn event_group_markers_persist_to_history_events() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"default"},"factory":"factory_event_group_persistence","id":"event_groups.persisted_activity_markers","initial_roots":1,"instances":1,"workflows":["ActivityEventGroupPersistsWf"],"source_dependencies":[{"name":"PERSIST_TEST_MARKER_ID"},{"name":"PERSIST_TEST_MARKER_LABEL"},{"name":"PERSIST_TEST_LA_MARKER_ID"},{"name":"PERSIST_TEST_LA_MARKER_LABEL"}]}"###,
+    );
     let wf_name = "event_group_markers_persist_to_history_events";
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -441,6 +444,7 @@ async fn event_group_markers_persist_to_history_events() {
             PERSIST_TEST_LA_MARKER_LABEL
         )]
     );
+    history_case.export(&starter, None).await.unwrap();
 }
 
 #[allow(

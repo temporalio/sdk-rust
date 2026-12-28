@@ -125,6 +125,9 @@ fn replayer() -> WorkflowReplayer {
 
 #[tokio::test]
 async fn workflow_replayer_replays_completed_workflow() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_replayer_say_hello","id":"replayer.completed","initial_roots":1,"instances":1,"workflows":["SayHelloWorkflow"],"source_dependencies":[{"name":"SayHelloInput"},{"name":"SayHelloActivities"}]}"###,
+    );
     let (starter, mut worker) =
         replay_test_worker("workflow_replayer_replays_completed_workflow").await;
     let handle = worker
@@ -168,10 +171,17 @@ async fn workflow_replayer_replays_completed_workflow() {
         Some(starter.get_wf_id())
     );
     assert!(!cloned_result.history.events().is_empty());
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn workflow_replayer_replays_incomplete_workflow() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"inline","edits":[["\n        handle\n            .terminate(","\n        history_case.export(&starter, Some(handle.info())).await.unwrap();\n        handle\n            .terminate("]]},"factory":"factory_replayer_say_hello","id":"replayer.open_snapshot","initial_roots":1,"instances":1,"workflows":["SayHelloWorkflow"],"source_dependencies":[{"name":"SayHelloInput"},{"name":"SayHelloActivities"}]}"###,
+    );
     let (starter, mut worker) =
         replay_test_worker("workflow_replayer_replays_incomplete_workflow").await;
     let handle = worker
@@ -216,6 +226,10 @@ async fn workflow_replayer_replays_incomplete_workflow() {
                 .unwrap(),
         }
         .into();
+        history_case
+            .export(&starter, Some(handle.info()))
+            .await
+            .unwrap();
         handle
             .terminate(WorkflowTerminateOptions::default())
             .await
@@ -230,6 +244,9 @@ async fn workflow_replayer_replays_incomplete_workflow() {
 
 #[tokio::test]
 async fn workflow_replayer_replays_failed_workflow() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_replayer_say_hello","id":"replayer.workflow_failure","initial_roots":1,"instances":1,"workflows":["SayHelloWorkflow"],"source_dependencies":[{"name":"SayHelloInput"},{"name":"SayHelloActivities"}]}"###,
+    );
     let (starter, mut worker) =
         replay_test_worker("workflow_replayer_replays_failed_workflow").await;
     let handle = worker
@@ -256,6 +273,10 @@ async fn workflow_replayer_replays_failed_workflow() {
     let history = handle.fetch_history(Default::default());
 
     replayer().replay_workflow(history).await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -311,6 +332,9 @@ async fn workflow_replayer_reports_nondeterminism() {
 
 #[tokio::test]
 async fn workflow_replayer_replays_history_with_workflow_task_failure() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"inline","edits":[["\n        handle\n            .terminate(","\n        history_case.export(&starter, Some(handle.info())).await.unwrap();\n        handle\n            .terminate("]]},"factory":"factory_replayer_say_hello","id":"replayer.failed_task_snapshot","initial_roots":1,"instances":1,"workflows":["SayHelloWorkflow"],"source_dependencies":[{"name":"SayHelloInput"},{"name":"SayHelloActivities"}]}"###,
+    );
     let (starter, mut worker) =
         replay_test_worker("workflow_replayer_replays_history_with_workflow_task_failure").await;
     let handle = worker
@@ -347,6 +371,10 @@ async fn workflow_replayer_replays_history_with_workflow_task_failure() {
         )
         .await
         .unwrap();
+        history_case
+            .export(&starter, Some(handle.info()))
+            .await
+            .unwrap();
         handle
             .terminate(WorkflowTerminateOptions::default())
             .await
@@ -595,6 +623,9 @@ impl WorkerPlugin for ReplayConfigPlugin {
 
 #[tokio::test]
 async fn workflow_replayer_applies_plugins() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_replayer_say_hello","id":"replayer.plugin_fixture","initial_roots":1,"instances":1,"workflows":["SayHelloWorkflow"],"source_dependencies":[{"name":"SayHelloInput"},{"name":"SayHelloActivities"}]}"###,
+    );
     let (starter, mut worker) = replay_test_worker("workflow_replayer_applies_plugins").await;
     let handle = worker
         .submit_workflow(
@@ -686,6 +717,10 @@ async fn workflow_replayer_applies_plugins() {
     .unwrap();
     replayer
         .replay_workflow(History { events }.into())
+        .await
+        .unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
         .await
         .unwrap();
 }

@@ -25,6 +25,9 @@ impl EagerWf {
 
 #[tokio::test]
 async fn eager_wf_start() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"edits":[["\n    worker.expect_workflow_completion(starter.get_task_queue(), Some(res.run_id));","\n    let capture_run_id = res.run_id.clone();\n    worker.expect_workflow_completion(starter.get_task_queue(), Some(res.run_id));"]],"kind":"executions","roots":[["starter.get_task_queue()","capture_run_id"]]},"factory":"factory_eager_same_client","id":"eager.same_client","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["EagerWf"]}"###,
+    );
     let wf_name = "eager_wf_start";
     let mut starter = CoreWfStarter::new(wf_name);
     starter.workflow_options.enable_eager_workflow_start = true;
@@ -43,12 +46,20 @@ async fn eager_wf_start() {
     res.eager_workflow_task
         .as_ref()
         .expect("no eager workflow task");
+    let capture_run_id = res.run_id.clone();
     worker.expect_workflow_completion(starter.get_task_queue(), Some(res.run_id));
     worker.run_until_done().await.unwrap();
+    history_case
+        .export_for_id(&starter, starter.get_task_queue(), &capture_run_id)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn eager_wf_start_different_clients() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"edits":[["\n    worker.expect_workflow_completion(starter.get_task_queue(), Some(res.run_id));","\n    let capture_run_id = res.run_id.clone();\n    worker.expect_workflow_completion(starter.get_task_queue(), Some(res.run_id));"]],"kind":"executions","roots":[["starter.get_task_queue()","capture_run_id"]]},"factory":"factory_eager_different_clients","id":"eager.different_clients","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["EagerWf"]}"###,
+    );
     let wf_name = "eager_wf_start";
     let mut starter = CoreWfStarter::new(wf_name);
     starter.workflow_options.enable_eager_workflow_start = true;
@@ -73,8 +84,13 @@ async fn eager_wf_start_different_clients() {
     assert!(res.eager_workflow_task.is_none());
 
     //wf task delivered through default path
+    let capture_run_id = res.run_id.clone();
     worker.expect_workflow_completion(starter.get_task_queue(), Some(res.run_id));
     worker.run_until_done().await.unwrap();
+    history_case
+        .export_for_id(&starter, starter.get_task_queue(), &capture_run_id)
+        .await
+        .unwrap();
 }
 
 pub(crate) async fn eager_start(

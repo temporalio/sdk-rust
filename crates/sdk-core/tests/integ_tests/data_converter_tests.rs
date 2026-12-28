@@ -559,6 +559,9 @@ impl QueryUpdateFailureFallbackWorkflow {
 
 #[tokio::test]
 async fn custom_failure_converter_fallback_applied_to_workflow_failures() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_failure_converter_workflow","id":"converter.failure_workflow","initial_roots":1,"instances":1,"workflows":["WorkflowFailureFallbackWorkflow"],"source_dependencies":[{"name":"FailingFailureConverter"},{"name":"FAILURE_CONVERTER_ERROR_MESSAGE"},{"name":"WORKFLOW_FAILURE_MESSAGE"}]}"###,
+    );
     let wf_name = WorkflowFailureFallbackWorkflow::name();
     let mut starter = starter_with_failing_failure_converter(wf_name).await;
     starter
@@ -592,10 +595,17 @@ async fn custom_failure_converter_fallback_applied_to_workflow_failures() {
         failure.failure().failure_info.as_ref(),
         Some(FailureInfo::ApplicationFailureInfo(_))
     ));
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn custom_failure_converter_fallback_applied_to_activity_panic_failures() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_failure_converter_activity","id":"converter.failure_activity","initial_roots":1,"instances":1,"workflows":["ActivityPanicFallbackWorkflow"],"source_dependencies":[{"name":"FailingFailureConverter"},{"name":"FAILURE_CONVERTER_ERROR_MESSAGE"},{"name":"PanicActivities"},{"name":"ACTIVITY_PANIC_MESSAGE"}]}"###,
+    );
     let wf_name = ActivityPanicFallbackWorkflow::name();
     let mut starter = starter_with_failing_failure_converter(wf_name).await;
     starter.sdk_config.register_activities(PanicActivities);
@@ -640,10 +650,17 @@ async fn custom_failure_converter_fallback_applied_to_activity_panic_failures() 
         activity_failure.failure_info,
         Some(FailureInfo::ApplicationFailureInfo(_))
     ));
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn custom_failure_converter_fallback_applied_to_query_failures() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_failure_converter_handlers","id":"converter.failure_query","initial_roots":1,"instances":1,"workflows":["QueryUpdateFailureFallbackWorkflow"],"source_dependencies":[{"name":"FailingFailureConverter"},{"name":"FAILURE_CONVERTER_ERROR_MESSAGE"},{"name":"QUERY_FAILURE_MESSAGE"},{"name":"UPDATE_VALIDATOR_FAILURE_MESSAGE"},{"name":"UPDATE_HANDLER_FAILURE_MESSAGE"}]}"###,
+    );
     let wf_name = QueryUpdateFailureFallbackWorkflow::name();
     let mut starter = starter_with_failing_failure_converter(wf_name).await;
     starter
@@ -687,10 +704,17 @@ async fn custom_failure_converter_fallback_applied_to_query_failures() {
     let (_, worker_res) = tokio::join!(query_and_finish, worker.run_until_done());
     worker_res.unwrap();
     handle.get_result(Default::default()).await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn custom_failure_converter_fallback_applied_to_update_validation_failures() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_failure_converter_handlers","id":"converter.failure_validator","initial_roots":1,"instances":1,"workflows":["QueryUpdateFailureFallbackWorkflow"],"source_dependencies":[{"name":"FailingFailureConverter"},{"name":"FAILURE_CONVERTER_ERROR_MESSAGE"},{"name":"QUERY_FAILURE_MESSAGE"},{"name":"UPDATE_VALIDATOR_FAILURE_MESSAGE"},{"name":"UPDATE_HANDLER_FAILURE_MESSAGE"}]}"###,
+    );
     let wf_name = QueryUpdateFailureFallbackWorkflow::name();
     let mut starter = starter_with_failing_failure_converter(wf_name).await;
     starter
@@ -740,10 +764,17 @@ async fn custom_failure_converter_fallback_applied_to_update_validation_failures
     let (_, worker_res) = tokio::join!(update_and_finish, worker.run_until_done());
     worker_res.unwrap();
     handle.get_result(Default::default()).await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn custom_failure_converter_fallback_applied_to_update_handler_failures() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_failure_converter_handlers","id":"converter.failure_update","initial_roots":1,"instances":1,"workflows":["QueryUpdateFailureFallbackWorkflow"],"source_dependencies":[{"name":"FailingFailureConverter"},{"name":"FAILURE_CONVERTER_ERROR_MESSAGE"},{"name":"QUERY_FAILURE_MESSAGE"},{"name":"UPDATE_VALIDATOR_FAILURE_MESSAGE"},{"name":"UPDATE_HANDLER_FAILURE_MESSAGE"}]}"###,
+    );
     let wf_name = QueryUpdateFailureFallbackWorkflow::name();
     let mut starter = starter_with_failing_failure_converter(wf_name).await;
     starter
@@ -793,10 +824,17 @@ async fn custom_failure_converter_fallback_applied_to_update_handler_failures() 
     let (_, worker_res) = tokio::join!(update_and_finish, worker.run_until_done());
     worker_res.unwrap();
     handle.get_result(Default::default()).await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn data_converter_tracks_serialization_points() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_tracked_converter","id":"converter.tracked_points","initial_roots":1,"instances":1,"workflows":["DataConverterTestWorkflow"],"source_dependencies":[{"name":"TrackedWrapper"},{"name":"TrackedValue"},{"name":"TestActivities"}]}"###,
+    );
     let wf_name = DataConverterTestWorkflow::name();
     let mut starter = CoreWfStarter::new(wf_name);
     starter.sdk_config.register_activities(TestActivities);
@@ -849,6 +887,10 @@ async fn data_converter_tracks_serialization_points() {
         "Value should have been deserialized 4 times, was deserialized {} times",
         output.deserialize_count
     );
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -867,6 +909,9 @@ impl MultiArgs2Workflow {
 
 #[tokio::test]
 async fn multi_args_serializes_as_multiple_payloads() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"handle":"handle","kind":"handle"},"factory":"factory_converters_multi_payload_input","id":"converters.multi_payload_input","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["MultiArgs2Workflow"]}"###,
+    );
     let wf_name = MultiArgs2Workflow::name();
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -933,6 +978,10 @@ async fn multi_args_serializes_as_multiple_payloads() {
     let second_payload_data: i32 =
         serde_json::from_slice(&input_payloads.payloads[1].data).unwrap();
     assert_eq!(second_payload_data, 42);
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -950,6 +999,9 @@ impl BinaryNullWorkflow {
 
 #[tokio::test]
 async fn option_none_workflow_input_is_recorded_as_binary_null() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"handle":"handle","kind":"handle"},"factory":"factory_converters_binary_null","id":"converters.binary_null","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["BinaryNullWorkflow"]}"###,
+    );
     let wf_name = BinaryNullWorkflow::name();
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -987,6 +1039,10 @@ async fn option_none_workflow_input_is_recorded_as_binary_null() {
         b"binary/null"
     );
     assert!(input.payloads[0].data.is_empty());
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 /// A codec that XORs payload data with a key and tracks encode/decode operations.
@@ -1235,6 +1291,9 @@ async fn codec_errors_fail_tasks_and_retry(#[case] failure_point: CodecFailurePo
 
 #[tokio::test]
 async fn codec_encodes_and_decodes_payloads() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_tracked_xor_converter","id":"converter.xor_payloads","initial_roots":1,"instances":1,"workflows":["DataConverterTestWorkflow"],"source_dependencies":[{"name":"TrackedWrapper"},{"name":"TrackedValue"},{"name":"TestActivities"},{"name":"XorCodec"}]}"###,
+    );
     let wf_name = DataConverterTestWorkflow::name();
     let codec = Arc::new(XorCodec::new(0x42));
 
@@ -1290,10 +1349,17 @@ async fn codec_encodes_and_decodes_payloads() {
         codec.decode_count() > 0,
         "Codec should have decoded payloads, but decode_count was 0"
     );
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn describe_decodes_workflow_payload_fields() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_describe_xor_converter","id":"converter.describe_fields","initial_roots":1,"instances":1,"workflows":["DescribeDataConverterWorkflow"],"source_dependencies":[{"name":"TrackedWrapper"},{"name":"TrackedValue"},{"name":"TestActivities"},{"name":"XorCodec"}]}"###,
+    );
     let wf_name = DescribeDataConverterWorkflow::name();
     let codec = Arc::new(XorCodec::new(0x42));
 
@@ -1368,10 +1434,17 @@ async fn describe_decodes_workflow_payload_fields() {
     );
     assert_eq!(desc.static_summary(), Some("codec summary"));
     assert_eq!(desc.static_details(), Some("codec details"));
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn describe_decodes_user_metadata_with_ungated_xor_codec() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_describe_ungated_xor_converter","id":"converter.describe_ungated","initial_roots":1,"instances":1,"workflows":["DescribeDataConverterWorkflow"],"source_dependencies":[{"name":"TrackedWrapper"},{"name":"TrackedValue"},{"name":"TestActivities"},{"name":"XorCodec"}]}"###,
+    );
     let wf_name = DescribeDataConverterWorkflow::name();
     let codec = Arc::new(XorCodec::new_with_metadata_gate(0x42, false));
 
@@ -1433,10 +1506,17 @@ async fn describe_decodes_user_metadata_with_ungated_xor_codec() {
     // and describe both apply the codec to user metadata.
     assert_eq!(desc.static_summary(), Some("codec summary"));
     assert_eq!(desc.static_details(), Some("codec details"));
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn codec_roundtrips_activity_cancellation_details() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_cancellation_xor_converter","id":"converter.cancellation_details","initial_roots":1,"instances":1,"workflows":["CancellationDetailsWorkflow"],"source_dependencies":[{"name":"TrackedWrapper"},{"name":"TrackedValue"},{"name":"FailurePayloadActivities"},{"name":"XorCodec"}]}"###,
+    );
     let wf_name = CancellationDetailsWorkflow::name();
     let codec = Arc::new(XorCodec::new(0x42));
 
@@ -1482,10 +1562,17 @@ async fn codec_roundtrips_activity_cancellation_details() {
         codec.decode_count() > 0,
         "codec should decode cancellation details"
     );
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn codec_roundtrips_activity_heartbeat_timeout_details() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_heartbeat_xor_converter","id":"converter.heartbeat_details","initial_roots":1,"instances":1,"workflows":["HeartbeatDetailsWorkflow"],"source_dependencies":[{"name":"TrackedWrapper"},{"name":"TrackedValue"},{"name":"FailurePayloadActivities"},{"name":"XorCodec"}]}"###,
+    );
     let wf_name = HeartbeatDetailsWorkflow::name();
     let codec = Arc::new(XorCodec::new(0x42));
 
@@ -1531,4 +1618,8 @@ async fn codec_roundtrips_activity_heartbeat_timeout_details() {
         codec.decode_count() > 0,
         "codec should decode heartbeat details"
     );
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }

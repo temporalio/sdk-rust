@@ -15,6 +15,9 @@ use tokio::sync::Barrier;
 
 #[tokio::test]
 async fn timer_workflow_not_sticky() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"additional":[],"kind":"submitted"},"factory":"factory_timers_non_sticky","id":"timers.non_sticky","initial_roots":1,"instances":1,"workflow_sources":{"TimerWf":"crates/sdk-core/tests/integ_tests/workflow_tests/timers.rs"},"workflows":["TimerWf"]}"###,
+    );
     let wf_name = "timer_wf_not_sticky";
     let mut starter = CoreWfStarter::new(wf_name);
     starter.sdk_config.max_cached_workflows = 0_usize;
@@ -23,7 +26,7 @@ async fn timer_workflow_not_sticky() {
 
     let task_queue = starter.get_task_queue().to_owned();
     let workflow_id = starter.get_task_queue().to_owned();
-    worker
+    let capture_handle = worker
         .submit_workflow(
             TimerWf::run,
             (),
@@ -32,6 +35,10 @@ async fn timer_workflow_not_sticky() {
         .await
         .unwrap();
     worker.run_until_done().await.unwrap();
+    history_case
+        .export(&starter, Some(capture_handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]

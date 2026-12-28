@@ -304,6 +304,9 @@ impl SimplePluginWorkflow {
 
 #[tokio::test]
 async fn simple_plugin_configures_working_client_and_worker() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"inline","edits":[["\n    assert!(decode_calls.load(Ordering::Relaxed) > 0);","\n    assert!(decode_calls.load(Ordering::Relaxed) > 0);\n    history_case.export_client(&client, handle.info()).await.unwrap();"]]},"factory":"factory_simple_plugin","id":"plugins.simple_configuration","initial_roots":1,"instances":1,"workflows":["SimplePluginWorkflow"],"source_dependencies":[{"name":"SimplePluginActivities"},{"name":"CountingPayloadCodec"},{"name":"CountingWorkerInterceptor"}]}"###,
+    );
     let encode_calls = Arc::new(AtomicUsize::new(0));
     let decode_calls = Arc::new(AtomicUsize::new(0));
     let client_interceptor_calls = Arc::new(AtomicUsize::new(0));
@@ -371,6 +374,10 @@ async fn simple_plugin_configures_working_client_and_worker() {
     assert!(worker_interceptor_calls.load(Ordering::Relaxed) > 0);
     assert!(encode_calls.load(Ordering::Relaxed) > 0);
     assert!(decode_calls.load(Ordering::Relaxed) > 0);
+    history_case
+        .export_client(&client, handle.info())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

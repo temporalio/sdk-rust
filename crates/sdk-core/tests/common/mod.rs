@@ -3,6 +3,8 @@
 
 pub(crate) mod activity_functions;
 pub(crate) mod fake_grpc_server;
+mod history_corpus;
+pub(crate) type HistoryCase = history_corpus::Case;
 pub(crate) mod workflows;
 
 use anyhow::bail;

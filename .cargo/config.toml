@@ -11,6 +11,7 @@ incompatible-publish-age = "deny"
 CLI_VERSION_OVERRIDE = "v1.9.3-nexus-serialization-context"
 
 [alias]
+history-corpus = "run --quiet -p history-corpus --"
 # Aliases are strings rather than arrays because Cargo concatenates arrays from nested config
 # files, which duplicates the arguments when a checkout lives inside another (ex: worktrees).
 # During the transition to this new format update any older version of this file to the string based

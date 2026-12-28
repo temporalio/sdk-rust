@@ -13,6 +13,7 @@ members = [
     "crates/streams",
     "crates/sdk-core-c-bridge",
     "crates/changelog-release-notes",
+    "crates/history-corpus",
 ]
 resolver = "3"
 

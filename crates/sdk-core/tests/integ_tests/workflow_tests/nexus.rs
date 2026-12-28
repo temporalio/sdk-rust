@@ -112,6 +112,9 @@ impl NexusBasicWf {
 async fn nexus_basic(
     #[values(Outcome::Succeed, Outcome::Fail, Outcome::Timeout)] outcome: Outcome,
 ) {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"handle":"wf_handle","kind":"handle"},"factory":"factory_nexus_basic_outcomes","id":"nexus.basic_outcomes","initial_roots":1,"instances":3,"workflow_sources":{},"workflows":["NexusBasicWf"]}"###,
+    );
     let wf_name = "nexus_basic";
     let mut starter = CoreWfStarter::new(wf_name);
     starter.set_core_task_types(WorkerTaskTypes {
@@ -237,6 +240,10 @@ async fn nexus_basic(
     }
     wf_handle
         .fetch_history_and_replay(&mut worker)
+        .await
+        .unwrap();
+    history_case
+        .export(&starter, Some(wf_handle.info()))
         .await
         .unwrap();
 }
@@ -589,6 +596,9 @@ impl NexusCancelBeforeStartWf {
 )]
 #[tokio::test]
 async fn nexus_cancel_before_start() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_nexus_cancel_before_start","id":"nexus.cancel_before_schedule","initial_roots":1,"instances":1,"workflows":["NexusCancelBeforeStartWf"]}"###,
+    );
     let wf_name = "nexus_cancel_before_start";
     let mut starter = CoreWfStarter::new(wf_name);
     starter.set_core_task_types(WorkerTaskTypes {
@@ -617,6 +627,10 @@ async fn nexus_cancel_before_start() {
     worker.run_until_done().await.unwrap();
 
     handle.fetch_history_and_replay(&mut worker).await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -796,6 +810,9 @@ impl NexusMustCompleteTaskWf {
 #[rstest::rstest]
 #[tokio::test]
 async fn nexus_must_complete_task_to_shutdown(#[values(true, false)] use_grace_period: bool) {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_nexus_shutdown","id":"nexus.shutdown_outstanding_task","initial_roots":1,"instances":2,"workflows":["NexusMustCompleteTaskWf"]}"###,
+    );
     let wf_name = "nexus_must_complete_task_to_shutdown";
     let mut starter = CoreWfStarter::new(wf_name);
     starter.set_core_task_types(WorkerTaskTypes {
@@ -875,6 +892,10 @@ async fn nexus_must_complete_task_to_shutdown(#[values(true, false)] use_grace_p
     assert_eq!(complete_order_rx.recv().await.unwrap(), "t");
 
     handle.fetch_history_and_replay(&mut worker).await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]

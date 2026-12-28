@@ -128,6 +128,9 @@ impl InteractionWorkflow {
 
 #[tokio::test]
 async fn test_typed_signal() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"handle":"handle","kind":"handle"},"factory":"factory_client_typed_signal","id":"client.typed_signal","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["InteractionWorkflow"]}"###,
+    );
     let wf_name = InteractionWorkflow::name();
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -167,10 +170,17 @@ async fn test_typed_signal() {
 
     let result = handle.get_result(Default::default()).await.unwrap();
     assert_eq!(result.counter, 42);
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn test_typed_update() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"handle":"handle","kind":"handle"},"factory":"factory_client_typed_update","id":"client.typed_update","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["InteractionWorkflow"]}"###,
+    );
     let wf_name = InteractionWorkflow::name();
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -226,10 +236,17 @@ async fn test_typed_update() {
 
     let result = handle.get_result(Default::default()).await.unwrap();
     assert_eq!(result.counter, 999);
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn test_typed_query() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"handle":"handle","kind":"handle"},"factory":"factory_client_typed_query","id":"client.typed_query","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["InteractionWorkflow"]}"###,
+    );
     let wf_name = InteractionWorkflow::name();
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -295,10 +312,17 @@ async fn test_typed_query() {
 
     let result = handle.get_result(Default::default()).await.unwrap();
     assert_eq!(result.counter, 100);
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn test_update_validation() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"handle":"handle","kind":"handle"},"factory":"factory_client_update_validation","id":"client.update_validation","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["InteractionWorkflow"]}"###,
+    );
     let wf_name = InteractionWorkflow::name();
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -359,10 +383,17 @@ async fn test_update_validation() {
 
     let result = handle.get_result(Default::default()).await.unwrap();
     assert_eq!(result.counter, 42);
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn test_async_signal() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"handle":"handle","kind":"handle"},"factory":"factory_client_async_signal","id":"client.async_signal","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["InteractionWorkflow"]}"###,
+    );
     let wf_name = InteractionWorkflow::name();
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -423,10 +454,17 @@ async fn test_async_signal() {
     let result = handle.get_result(Default::default()).await.unwrap();
     assert_eq!(result.counter, 100);
     assert!(result.log.contains(&"async signal done".to_owned()));
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn test_fallible_query() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"handle":"handle","kind":"handle"},"factory":"factory_client_fallible_query","id":"client.fallible_query","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["InteractionWorkflow"]}"###,
+    );
     let wf_name = InteractionWorkflow::name();
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -492,10 +530,17 @@ async fn test_fallible_query() {
 
     let result = handle.get_result(Default::default()).await.unwrap();
     assert_eq!(result.counter, 100);
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn test_untyped_signal_query_update() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"handle":"handle","kind":"handle"},"factory":"factory_client_untyped_interaction","id":"client.untyped_interaction","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["InteractionWorkflow"]}"###,
+    );
     let wf_name = InteractionWorkflow::name();
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -567,10 +612,17 @@ async fn test_untyped_signal_query_update() {
 
     let result = handle.get_result(Default::default()).await.unwrap();
     assert_eq!(result.counter, 100);
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn test_typed_signal_query_update() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"handle":"handle","kind":"handle"},"factory":"factory_client_typed_interaction","id":"client.typed_interaction","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["InteractionWorkflow"]}"###,
+    );
     let wf_name = InteractionWorkflow::name();
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -639,6 +691,10 @@ async fn test_typed_signal_query_update() {
 
     let result = handle.get_result(Default::default()).await.unwrap();
     assert_eq!(result.counter, 100);
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -657,6 +713,9 @@ impl ImmediatelyCompletingWf {
 /// stored on the server and visible via `DescribeWorkflowExecution`.
 #[tokio::test]
 async fn static_summary_and_details_visible_after_start() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"handle":"handle","kind":"handle"},"factory":"factory_client_static_metadata","id":"client.static_metadata","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["ImmediatelyCompletingWf"]}"###,
+    );
     let wf_name = "static_summary_and_details_visible_after_start";
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -690,6 +749,10 @@ async fn static_summary_and_details_visible_after_start() {
 
     let details = description.static_details().expect("details present");
     assert_eq!(details, "my static details",);
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 struct RecordingClientInterceptor {
@@ -734,6 +797,9 @@ fn client_with_interceptors(
 
 #[tokio::test]
 async fn client_interceptors_respect_registration_order() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"inline","edits":[["\n    let workflow_id = format!(\"{test_name}_ba_{}\", rand_6_chars());","\n    let history_ab = handle.info().clone();\n    let workflow_id = format!(\"{test_name}_ba_{}\", rand_6_chars());"],["\n    worker.run_until_done().await.unwrap();","\n    worker.run_until_done().await.unwrap();\n    history_case.export(&starter, Some(&history_ab)).await.unwrap();\n    history_case.export(&starter, Some(handle.info())).await.unwrap();"]]},"factory":"factory_client_static_metadata","id":"client.interceptor_registration_order","initial_roots":2,"instances":1,"workflows":["ImmediatelyCompletingWf"]}"###,
+    );
     let test_name = "client_interceptors_respect_registration_order";
     let mut starter = CoreWfStarter::new(test_name);
     starter
@@ -761,6 +827,7 @@ async fn client_interceptors_respect_registration_order() {
     events.lock().clear();
     worker.expect_workflow_completion(workflow_id, handle.run_id().map(str::to_owned));
 
+    let history_ab = handle.info().clone();
     let workflow_id = format!("{test_name}_ba_{}", rand_6_chars());
     let handle = client_with_interceptors(&client, ["B", "A"], events.clone())
         .start_workflow(
@@ -777,4 +844,12 @@ async fn client_interceptors_respect_registration_order() {
     worker.expect_workflow_completion(workflow_id, handle.run_id().map(str::to_owned));
 
     worker.run_until_done().await.unwrap();
+    history_case
+        .export(&starter, Some(&history_ab))
+        .await
+        .unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }

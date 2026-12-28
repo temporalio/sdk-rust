@@ -54,6 +54,9 @@ impl SearchAttrUpdater {
 )]
 #[tokio::test]
 async fn sends_upsert() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"edits":[["\n    worker\n        .submit_wf(","\n    let capture_run_id = worker\n        .submit_wf("]],"kind":"executions","roots":[["wf_id.to_string()","capture_run_id"]]},"factory":"factory_search_attributes_upsert","id":"search_attributes.upsert","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["SearchAttrUpdater"]}"###,
+    );
     let wf_name = "sends_upsert_search_attrs";
     let wf_id = Uuid::new_v4();
     let mut starter = CoreWfStarter::new(wf_name);
@@ -63,7 +66,7 @@ async fn sends_upsert() {
         .unwrap();
     let mut worker = starter.worker().await;
     let task_queue = starter.get_task_queue().to_owned();
-    worker
+    let capture_run_id = worker
         .submit_wf(
             wf_name,
             vec![],
@@ -104,6 +107,10 @@ async fn sends_upsert() {
     let handle = client.get_workflow_handle::<UntypedWorkflow>(wf_id.to_string());
     handle
         .get_result(WorkflowGetResultOptions::default())
+        .await
+        .unwrap();
+    history_case
+        .export_for_id(&starter, &wf_id.to_string(), &capture_run_id)
         .await
         .unwrap();
 }

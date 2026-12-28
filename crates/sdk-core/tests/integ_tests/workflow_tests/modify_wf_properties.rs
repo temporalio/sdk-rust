@@ -44,6 +44,9 @@ impl MemoUpserter {
 
 #[tokio::test]
 async fn sends_modify_wf_props() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"edits":[["\n    worker.run_until_done().await.unwrap();","\n    let capture_run_id = run_id.clone();\n    worker.run_until_done().await.unwrap();"]],"kind":"executions","roots":[["wf_id.to_string()","capture_run_id"]]},"factory":"factory_properties_memo","id":"properties.memo","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["MemoUpserter"]}"###,
+    );
     let wf_name = "can_upsert_memo";
     let wf_id = Uuid::new_v4();
     let mut starter = CoreWfStarter::new(wf_name);
@@ -61,6 +64,7 @@ async fn sends_modify_wf_props() {
         )
         .await
         .unwrap();
+    let capture_run_id = run_id.clone();
     worker.run_until_done().await.unwrap();
 
     let client = starter.get_core_client().await;
@@ -82,6 +86,10 @@ async fn sends_modify_wf_props() {
         Some(9001)
     );
     assert!(!description.memo().contains_key(REMOVED_FIELD));
+    history_case
+        .export_for_id(&starter, &wf_id.to_string(), &capture_run_id)
+        .await
+        .unwrap();
 }
 
 #[workflow]

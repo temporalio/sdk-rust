@@ -204,6 +204,9 @@ impl ResourceBasedNonStickyWf {
 
 #[tokio::test]
 async fn resource_based_few_pollers_guarantees_non_sticky_poll() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"loop","binding":"(workflow_id, run_id)","edits":[["\n    for i in 0..20 {\n        worker\n","\n    let mut capture_roots = Vec::new();\n    for i in 0..20 {\n        let capture_handle = worker\n"],["\n            .unwrap();\n    }\n    worker.run_until_done()","\n            .unwrap();\n        capture_roots.push((capture_handle.info().workflow_id.clone(), capture_handle.info().run_id.clone().expect(\"successful start has a run ID\")));\n    }\n    worker.run_until_done()"]],"iterator":"&capture_roots","workflow_id":"workflow_id","run_id":"run_id"},"factory":"factory_resource_pollers","id":"workers.resource_poller_roots","initial_roots":20,"instances":1,"workflows":["ResourceBasedNonStickyWf"]}"###,
+    );
     let wf_name = "resource_based_few_pollers_guarantees_non_sticky_poll";
     let mut starter = CoreWfStarter::new(wf_name);
     // 3 pollers so the minimum slots of 2 can both be handed out to a sticky poller
@@ -221,8 +224,9 @@ async fn resource_based_few_pollers_guarantees_non_sticky_poll() {
     // Workflow doesn't actually need to do anything. We just need to see that we don't get stuck
     // by assigning all slots to sticky pollers.
     let task_queue = starter.get_task_queue().to_owned();
+    let mut capture_roots = Vec::new();
     for i in 0..20 {
-        worker
+        let capture_handle = worker
             .submit_workflow(
                 ResourceBasedNonStickyWf::run,
                 (),
@@ -230,8 +234,22 @@ async fn resource_based_few_pollers_guarantees_non_sticky_poll() {
             )
             .await
             .unwrap();
+        capture_roots.push((
+            capture_handle.info().workflow_id.clone(),
+            capture_handle
+                .info()
+                .run_id
+                .clone()
+                .expect("successful start has a run ID"),
+        ));
     }
     worker.run_until_done().await.unwrap();
+    for (workflow_id, run_id) in &capture_roots {
+        history_case
+            .export_for_id(&starter, workflow_id, run_id)
+            .await
+            .unwrap();
+    }
 }
 
 #[tokio::test]
@@ -352,6 +370,9 @@ impl PaginatedCompletionWf {
 )]
 #[tokio::test]
 async fn workflow_task_completion_pagination_test() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_completion_pagination","id":"workers.completion_pagination","initial_roots":1,"instances":1,"workflows":["PaginatedCompletionWf"]}"###,
+    );
     let wf_name = "wft_completion_pagination";
     let mut starter = CoreWfStarter::new_cloud_or_local(wf_name, "")
         .await
@@ -372,6 +393,10 @@ async fn workflow_task_completion_pagination_test() {
         .unwrap();
     worker.run_until_done().await.unwrap();
     handle.get_result(Default::default()).await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 // Serializes to between the default blob error limit (2 MiB) and the gRPC transport limit (4 MiB).
@@ -442,6 +467,9 @@ async fn oversize_wft_payload_fails_retryably_then_completes() {
 /// event, so the retry is checked via the attempt count.)
 #[tokio::test]
 async fn oversize_activity_result_fails_retryably_then_completes() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_oversize_activity_result","id":"workers.oversize_activity_result","initial_roots":1,"instances":1,"workflows":["OversizeActResultWf"],"source_dependencies":[{"name":"OversizeResultActs","scope":"oversize_activity_result_fails_retryably_then_completes"},{"name":"OVERSIZE_PAYLOAD_BYTES"}]}"###,
+    );
     let wf_name = "oversize_activity_result_retryable";
     let mut starter = CoreWfStarter::new(wf_name);
 
@@ -514,12 +542,19 @@ async fn oversize_activity_result_fails_retryably_then_completes() {
         max_attempt.load(Relaxed) >= 2,
         "activity should have retried after the oversized first attempt was rejected"
     );
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 /// Oversized heartbeat details fail the attempt (retryably) client-side; the activity retries and
 /// the workflow completes.
 #[tokio::test]
 async fn oversize_activity_heartbeat_fails_retryably_then_completes() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_oversize_activity_heartbeat","id":"workers.oversize_activity_heartbeat","initial_roots":1,"instances":1,"workflows":["OversizeHbWf"],"source_dependencies":[{"name":"OversizeHbActs","scope":"oversize_activity_heartbeat_fails_retryably_then_completes"},{"name":"OVERSIZE_PAYLOAD_BYTES"}]}"###,
+    );
     let wf_name = "oversize_activity_heartbeat_retryable";
     let mut starter = CoreWfStarter::new(wf_name);
 
@@ -594,12 +629,19 @@ async fn oversize_activity_heartbeat_fails_retryably_then_completes() {
         max_attempt.load(Relaxed) >= 2,
         "activity should have retried after the oversized heartbeat failed the first attempt"
     );
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 /// A payload over the warn threshold but under the error limit is sent to the server, the workflow
 /// completes and the worker emits the `[TMPRL1103]` warning carrying the expected structured context.
 #[tokio::test]
 async fn warn_band_payload_is_logged_and_completes() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_warn_band_payload","id":"workers.warn_band_payload","initial_roots":1,"instances":1,"workflows":["WarnBandWf"]}"###,
+    );
     let (log_consumer, mut log_rx) = CoreLogStreamConsumer::new(512);
     let telem = TelemetryOptions::builder()
         .logging(Logger::Push {
@@ -658,6 +700,10 @@ async fn warn_band_payload_is_logged_and_completes() {
         Ok(None) => panic!("log stream ended without a [TMPRL1103] warning"),
         Err(_) => panic!("timed out waiting for a [TMPRL1103] warning"),
     }
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 /// With the worker error limit disabled, an oversized activity result (under the gRPC transport
@@ -665,6 +711,9 @@ async fn warn_band_payload_is_logged_and_completes() {
 /// the workflow fails. Independent of how the gRPC hard limit is handled.
 #[tokio::test]
 async fn disabled_error_limit_lets_server_hard_fail() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_disabled_payload_limit","id":"workers.disabled_payload_limit","initial_roots":1,"instances":1,"workflows":["DisabledOversizeWf"],"source_dependencies":[{"name":"DisabledOversizeActs","scope":"disabled_error_limit_lets_server_hard_fail"},{"name":"OVERSIZE_PAYLOAD_BYTES"}]}"###,
+    );
     let wf_name = "disabled_error_limit_activity";
     let mut starter = CoreWfStarter::new(wf_name);
     starter.sdk_config.disable_payload_error_limit = true;
@@ -741,6 +790,10 @@ async fn disabled_error_limit_lets_server_hard_fail() {
         1,
         "the server's size failure is non-retryable, so the activity task isn't retried"
     );
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[temporalio_macros::cloud_test_exclusion(crate::CloudTestExclusionReason::DoesNotUseServer)]
@@ -1429,6 +1482,9 @@ where
 
 #[tokio::test]
 async fn test_custom_slot_supplier_simple() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"submitted","additional":[]},"factory":"factory_custom_slot_activity_workflow","id":"workers.custom_slot_activity_workflow","initial_roots":1,"instances":1,"workflows":["SlotSupplierWorkflow"]}"###,
+    );
     let wf_supplier = Arc::new(TrackingSlotSupplier::<WorkflowSlotKind>::new("workflow"));
     let activity_supplier = Arc::new(TrackingSlotSupplier::<ActivitySlotKind>::new("activity"));
     let local_activity_supplier = Arc::new(TrackingSlotSupplier::<LocalActivitySlotKind>::new(
@@ -1479,7 +1535,7 @@ async fn test_custom_slot_supplier_simple() {
     }
 
     let task_queue = starter.get_task_queue().to_owned();
-    worker
+    let capture_handle = worker
         .submit_workflow(
             SlotSupplierWorkflow::run,
             (),
@@ -1620,6 +1676,10 @@ async fn test_custom_slot_supplier_simple() {
         total_reserves, total_releases,
         "Number of reserves should equal number of releases"
     );
+    history_case
+        .export(&starter, Some(capture_handle.info()))
+        .await
+        .unwrap();
 }
 
 #[temporalio_macros::cloud_test_exclusion(crate::CloudTestExclusionReason::DoesNotUseServer)]
