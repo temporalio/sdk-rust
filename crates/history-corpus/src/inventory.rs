@@ -78,12 +78,12 @@ impl<'ast> Visit<'ast> for Calls {
 
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
         let name = node.method.to_string();
-        if name.starts_with("register_workflow") {
-            if let Some(arguments) = &node.turbofish {
-                for argument in &arguments.args {
-                    if let syn::GenericArgument::Type(ty) = argument {
-                        self.workflows.insert(ty.to_token_stream().to_string());
-                    }
+        if name.starts_with("register_workflow")
+            && let Some(arguments) = &node.turbofish
+        {
+            for argument in &arguments.args {
+                if let syn::GenericArgument::Type(ty) = argument {
+                    self.workflows.insert(ty.to_token_stream().to_string());
                 }
             }
         }

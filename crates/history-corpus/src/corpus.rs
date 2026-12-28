@@ -1012,6 +1012,17 @@ impl Corpus {
     }
 
     fn proven_configuration(&self, manifest: &Value) -> Result<String> {
+        // proc_macro2 retains span offsets in thread-local storage even after the AST is
+        // dropped. Large corpora must not accumulate every reconstruction on one thread.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| self.reconstruct_configuration(manifest))
+                .join()
+                .map_err(|_| anyhow::anyhow!("Source verification parser thread panicked"))?
+        })
+    }
+
+    fn reconstruct_configuration(&self, manifest: &Value) -> Result<String> {
         let items: Option<Vec<String>> = manifest
             .get("workflow_items")
             .map(|items| serde_json::from_value(items.clone()))
@@ -1473,6 +1484,53 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("checksum")
+        );
+    }
+
+    #[test]
+    fn source_reconstruction_rechecks_hashes_and_enrollment_after_a_success() {
+        let app = app();
+        let revision = app.revision("HEAD").unwrap();
+        let recipe = app
+            .recipes
+            .iter()
+            .find(|recipe| recipe.id == "timers.single")
+            .unwrap();
+        let paths = vec![sources::TIMERS.to_owned(), ACTIVITIES.to_owned()];
+        let items = vec!["TimerWf".to_owned()];
+        let source = sources::bundle_with_dependencies(
+            |path| app.blob(&revision, path),
+            Some(&items),
+            &paths,
+            &[],
+        )
+        .unwrap();
+        let mut manifest = json!({
+            "schema_version":2,"sdk":"temporalio-sdk","environment":"local-server",
+            "source_revision":revision,"workflow_items":items,"workflow_source_paths":paths,
+            "workflow_source_sha256":digest(source.as_bytes()),
+            "factory_source_revision":revision,"factory_source_path":TEMPLATE,
+            "factory_source_sha256":digest(&app.blob(&revision,TEMPLATE).unwrap()),
+            "enrollment_source_path":sources::TIMERS,"enrollment_test_id":recipe.test_id(),
+            "enrollment_sha256":digest(recipe.declaration.as_bytes()),
+            "replay_factory":recipe.id,
+        });
+        let expected = configuration_key(&manifest).unwrap();
+        assert_eq!(app.proven_configuration(&manifest).unwrap(), expected);
+        manifest["workflow_source_sha256"] = json!("changed");
+        assert!(
+            app.proven_configuration(&manifest)
+                .unwrap_err()
+                .to_string()
+                .contains("checksums")
+        );
+        manifest["workflow_source_sha256"] = json!(digest(source.as_bytes()));
+        manifest["enrollment_sha256"] = json!("changed");
+        assert!(
+            app.proven_configuration(&manifest)
+                .unwrap_err()
+                .to_string()
+                .contains("enrollment identity/checksum")
         );
     }
 

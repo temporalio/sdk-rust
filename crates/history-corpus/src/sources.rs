@@ -460,7 +460,7 @@ pub(crate) fn bundle(
         let source = &original_files[&candidates[0]];
         if name == "AsyncCompletionWorkflow" {
             let mut scoped = Vec::new();
-            for node in syn::parse_file(&source)?.items {
+            for node in syn::parse_file(source)?.items {
                 if let syn::Item::Use(node) = node
                     && !matches!(&node.tree, syn::UseTree::Path(path) if path.ident == "crate" || path.ident == "rstest")
                 {
@@ -483,23 +483,19 @@ pub(crate) fn bundle(
                 ("AsyncActivities", Some("async_activity_completions")),
             ] {
                 scoped.extend(
-                    named_items(&source, dependency, scope)?
+                    named_items(source, dependency, scope)?
                         .into_iter()
                         .map(str::to_owned),
                 );
             }
-            scoped.push(item(&source, "AsyncCompletionWorkflow")?.to_owned());
+            scoped.push(item(source, "AsyncCompletionWorkflow")?.to_owned());
             blocks.push(format!(
                 "mod original_async_activity_completions {{\n{}\npub(super) fn replay_options() -> anyhow::Result<temporalio_sdk::workflow_replayer::WorkflowReplayerOptions> {{ Ok(temporalio_sdk::workflow_replayer::WorkflowReplayerOptions::new().register_workflow::<AsyncCompletionWorkflow>()?.build()) }}\n}}\n",
                 scoped.join("\n")
             ));
             continue;
         }
-        blocks.extend(
-            workflow_parts(&source, name)?
-                .into_iter()
-                .map(str::to_owned),
-        );
+        blocks.extend(workflow_parts(source, name)?.into_iter().map(str::to_owned));
     }
     Ok(blocks.join("\n"))
 }
