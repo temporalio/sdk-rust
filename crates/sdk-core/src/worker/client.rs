@@ -1077,6 +1077,8 @@ impl WorkerClient for WorkerClientBag {
             identity: self.identity(),
             worker_heartbeat,
             resource_id: format!("worker:{}", self.worker_grouping_key()),
+            version: None,
+            heartbeat_timeout: None,
         };
         Ok(self
             .client

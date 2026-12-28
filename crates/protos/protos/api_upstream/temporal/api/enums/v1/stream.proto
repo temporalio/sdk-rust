@@ -46,4 +46,8 @@ enum StreamErrorReason {
     STREAM_ERROR_REASON_ALREADY_EXISTS = 10;
     // Stored data is invalid. Retrying cannot repair it (`DATA_LOSS`).
     STREAM_ERROR_REASON_STORE_CORRUPT = 11;
+    // The batch doesn't continue the Records that the Store wrote for its Workflow Task attempt.
+    // It leaves a gap after the last one, or it starts before the first one
+    // (`FAILED_PRECONDITION`).
+    STREAM_ERROR_REASON_OUT_OF_SEQUENCE = 12;
 }
