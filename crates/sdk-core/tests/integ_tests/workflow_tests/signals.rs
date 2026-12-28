@@ -66,6 +66,9 @@ impl SignalSender {
 
 #[tokio::test]
 async fn sends_signal_to_missing_wf() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"additional":[],"kind":"submitted"},"factory":"factory_signals_missing","id":"signals.missing","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["SignalSender","SignalReceiver"]}"###,
+    );
     let wf_name = "sends_signal_to_missing_wf";
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -75,7 +78,7 @@ async fn sends_signal_to_missing_wf() {
     let mut worker = starter.worker().await;
 
     let task_queue = starter.get_task_queue().to_owned();
-    worker
+    let capture_handle = worker
         .submit_workflow(
             SignalSender::run,
             (Uuid::new_v4().to_string(), true),
@@ -84,6 +87,10 @@ async fn sends_signal_to_missing_wf() {
         .await
         .unwrap();
     worker.run_until_done().await.unwrap();
+    history_case
+        .export(&starter, Some(capture_handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -170,6 +177,9 @@ impl WorkflowInterceptor for SignalHeaderWorkflowInterceptor {
 
 #[tokio::test]
 async fn sends_signal_to_other_wf() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"edits":[["\n    worker\n        .submit_wf(\n            \"sender\",","\n    let capture_receiver_run_id = receiver_run_id.clone();\n    let capture_sender_run_id = worker\n        .submit_wf(\n            \"sender\","]],"kind":"executions","roots":[["RECEIVER_WFID","capture_receiver_run_id"],["\"sends-signal-sender\"","capture_sender_run_id"]]},"factory":"factory_signals_external","id":"signals.external","initial_roots":2,"instances":1,"workflow_sources":{},"workflows":["SignalSender","SignalReceiver"]}"###,
+    );
     let mut starter = CoreWfStarter::new("sends_signal_to_other_wf");
     starter
         .sdk_config
@@ -190,7 +200,8 @@ async fn sends_signal_to_other_wf() {
         )
         .await
         .unwrap();
-    worker
+    let capture_receiver_run_id = receiver_run_id.clone();
+    let capture_sender_run_id = worker
         .submit_wf(
             "sender",
             vec![(receiver_run_id, false).as_json_payload().unwrap()],
@@ -199,10 +210,21 @@ async fn sends_signal_to_other_wf() {
         .await
         .unwrap();
     worker.run_until_done().await.unwrap();
+    history_case
+        .export_for_id(&starter, RECEIVER_WFID, &capture_receiver_run_id)
+        .await
+        .unwrap();
+    history_case
+        .export_for_id(&starter, "sends-signal-sender", &capture_sender_run_id)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn sends_signal_with_create_wf() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_signal_with_start_headers","id":"signals.with_start_headers","initial_roots":1,"instances":1,"workflows":["SignalWithCreateWfReceiver"],"source_dependencies":[{"name":"SignalHeaderWorkflowInterceptor"},{"name":"SIGNAME"}]}"###,
+    );
     let mut starter = CoreWfStarter::new("sends_signal_with_create_wf");
     starter
         .sdk_config
@@ -236,6 +258,10 @@ async fn sends_signal_with_create_wf() {
         Some(handle.run_id().unwrap().to_string()),
     );
     worker.run_until_done().await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -288,6 +314,9 @@ impl ChildSignalReceiver {
 
 #[tokio::test]
 async fn sends_signal_to_child() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"edits":[["\n    worker\n        .submit_wf(","\n    let capture_run_id = worker\n        .submit_wf("]],"kind":"executions","roots":[["\"sends-signal-to-child\"","capture_run_id"]]},"factory":"factory_signals_child","id":"signals.child","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["SignalsChild","ChildSignalReceiver"]}"###,
+    );
     let mut starter = CoreWfStarter::new("sends_signal_to_child");
     starter
         .sdk_config
@@ -300,7 +329,7 @@ async fn sends_signal_to_child() {
     let mut worker = starter.worker().await;
 
     let task_queue = starter.get_task_queue().to_owned();
-    worker
+    let capture_run_id = worker
         .submit_wf(
             "child_signaler",
             vec![().as_json_payload().unwrap()],
@@ -309,6 +338,10 @@ async fn sends_signal_to_child() {
         .await
         .unwrap();
     worker.run_until_done().await.unwrap();
+    history_case
+        .export_for_id(&starter, "sends-signal-to-child", &capture_run_id)
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -485,6 +518,9 @@ impl SignalSerializationFailure {
 
 #[tokio::test]
 async fn signal_serialization_failure() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_signal_serialization_failure","id":"signals.serialization_failure","initial_roots":1,"instances":1,"workflows":["SignalSerializationFailure"],"source_dependencies":[{"name":"BadSignalInput"}]}"###,
+    );
     let wf_name = "signal_serialization_failure";
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -509,6 +545,10 @@ async fn signal_serialization_failure() {
         result.contains("intentional serialization failure"),
         "expected serialization error message, got: {result}"
     );
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -558,6 +598,9 @@ impl CrossTypeSignalReceiver {
 
 #[tokio::test]
 async fn external_workflow_signal() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"additional":["receiver_handle"],"kind":"submitted"},"factory":"factory_signals_cross_type","id":"signals.cross_type","initial_roots":2,"instances":1,"workflow_sources":{},"workflows":["CrossTypeSignalSender","CrossTypeSignalReceiver"]}"###,
+    );
     let mut starter = CoreWfStarter::new("cross_type_signal_sends_successfully");
     starter
         .sdk_config
@@ -580,7 +623,7 @@ async fn external_workflow_signal() {
         .await
         .unwrap();
     let receiver_run_id = receiver_handle.run_id().unwrap();
-    worker
+    let capture_handle = worker
         .submit_workflow(
             CrossTypeSignalSender::run,
             (receiver_run_id.to_owned(), receiver_wfid.to_owned()),
@@ -589,4 +632,12 @@ async fn external_workflow_signal() {
         .await
         .unwrap();
     worker.run_until_done().await.unwrap();
+    history_case
+        .export(&starter, Some(capture_handle.info()))
+        .await
+        .unwrap();
+    history_case
+        .export(&starter, Some(receiver_handle.info()))
+        .await
+        .unwrap();
 }

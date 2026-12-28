@@ -41,6 +41,9 @@ impl ContinueAsNewWf {
 
 #[tokio::test]
 async fn continue_as_new_happy_path() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"additional":[],"kind":"submitted"},"factory":"factory_continue_as_new_chain","id":"continue_as_new.chain","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["ContinueAsNewWf"]}"###,
+    );
     let wf_name = "continue_as_new_happy_path";
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -50,7 +53,7 @@ async fn continue_as_new_happy_path() {
     let mut worker = starter.worker().await;
 
     let task_queue = starter.get_task_queue().to_owned();
-    worker
+    let capture_handle = worker
         .submit_workflow(
             ContinueAsNewWf::run,
             1u8,
@@ -59,6 +62,10 @@ async fn continue_as_new_happy_path() {
         .await
         .unwrap();
     worker.run_until_done().await.unwrap();
+    history_case
+        .export(&starter, Some(capture_handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -85,6 +92,9 @@ impl ContinueAsNewRandomWf {
 
 #[tokio::test]
 async fn continue_as_new_reseeds_named_random_streams() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_continue_as_new_random","id":"continue_as_new.random_streams","initial_roots":1,"instances":1,"workflows":["ContinueAsNewRandomWf"]}"###,
+    );
     let wf_name = "continue_as_new_reseeds_named_random_streams";
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -108,10 +118,17 @@ async fn continue_as_new_reseeds_named_random_streams() {
         first_value, continued_value,
         "continue-as-new should independently seed named streams"
     );
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn continue_as_new_multiple_concurrent() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"loop","edits":[["\n    for name in wf_names.clone() {\n        worker\n","\n    let mut capture_roots = Vec::new();\n    for name in wf_names.clone() {\n        let capture_handle = worker\n"],["\n            .unwrap();\n    }\n    worker.run_until_done()","\n            .unwrap();\n        capture_roots.push((capture_handle.info().workflow_id.clone(), capture_handle.info().run_id.clone().expect(\"successful start has a run ID\")));\n    }\n    worker.run_until_done()"]],"iterator":"&capture_roots","binding":"(workflow_id, run_id)","workflow_id":"workflow_id","run_id":"run_id"},"factory":"factory_continue_as_new_chain","id":"continue_as_new.concurrent_chains","initial_roots":20,"instances":1,"workflows":["ContinueAsNewWf"]}"###,
+    );
     let wf_name = "continue_as_new_multiple_concurrent";
     let mut starter = CoreWfStarter::new(wf_name);
     starter.sdk_config.max_cached_workflows = 5_usize;
@@ -124,8 +141,9 @@ async fn continue_as_new_multiple_concurrent() {
 
     let task_queue = starter.get_task_queue().to_owned();
     let wf_names = (1..=20).map(|i| format!("{wf_name}-{i}"));
+    let mut capture_roots = Vec::new();
     for name in wf_names.clone() {
-        worker
+        let capture_handle = worker
             .submit_workflow(
                 ContinueAsNewWf::run,
                 1u8,
@@ -133,8 +151,22 @@ async fn continue_as_new_multiple_concurrent() {
             )
             .await
             .unwrap();
+        capture_roots.push((
+            capture_handle.info().workflow_id.clone(),
+            capture_handle
+                .info()
+                .run_id
+                .clone()
+                .expect("successful start has a run ID"),
+        ));
     }
     worker.run_until_done().await.unwrap();
+    for (workflow_id, run_id) in &capture_roots {
+        history_case
+            .export_for_id(&starter, workflow_id, run_id)
+            .await
+            .unwrap();
+    }
 }
 
 #[workflow]
@@ -263,6 +295,9 @@ impl ClearSearchAttrsOnContinueAsNewWf {
 )]
 #[tokio::test]
 async fn clear_search_attributes_on_continue_as_new() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"submitted","additional":[]},"factory":"factory_continue_as_new_clear_search","id":"continue_as_new.clear_search_attributes","initial_roots":1,"instances":1,"workflows":["ClearSearchAttrsOnContinueAsNewWf"]}"###,
+    );
     let wf_name = "clear_search_attrs_on_continue_as_new";
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -272,7 +307,7 @@ async fn clear_search_attributes_on_continue_as_new() {
     let mut worker = starter.worker().await;
 
     let task_queue = starter.get_task_queue().to_owned();
-    worker
+    let capture_handle = worker
         .submit_workflow(
             ClearSearchAttrsOnContinueAsNewWf::run,
             true,
@@ -283,4 +318,8 @@ async fn clear_search_attributes_on_continue_as_new() {
         .await
         .unwrap();
     worker.run_until_done().await.unwrap();
+    history_case
+        .export(&starter, Some(capture_handle.info()))
+        .await
+        .unwrap();
 }

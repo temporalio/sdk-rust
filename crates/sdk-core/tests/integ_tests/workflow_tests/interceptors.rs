@@ -648,6 +648,9 @@ async fn workflow_context_is_branch_and_handler_local_during_replay() {
 
 #[tokio::test]
 async fn rejected_update_does_not_leave_a_handler_in_progress() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_workflow_handler_progress","id":"workflow_interceptors.rejected_update_progress","initial_roots":1,"instances":1,"workflows":["AllHandlersFinishedWorkflow"],"source_dependencies":[{"name":"PostHandlerTimerInterceptor"}]}"###,
+    );
     let mut starter = CoreWfStarter::new("rejected_update_does_not_leave_a_handler_in_progress");
     starter
         .sdk_config
@@ -694,6 +697,10 @@ async fn rejected_update_does_not_leave_a_handler_in_progress() {
     };
     let (_, worker_result) = join!(driver, worker.run_until_done());
     worker_result.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 struct NonTemporalPostHandlerInterceptor {
@@ -856,6 +863,9 @@ impl WorkflowInterceptor for RecordingWorkflowInterceptor {
 
 #[tokio::test]
 async fn workflow_interceptors_wrap_execute_in_order() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_workflow_interceptor_order","id":"workflow_interceptors.execute_order","initial_roots":1,"instances":1,"workflows":["InboundInterceptorOrderWorkflow"],"source_dependencies":[{"name":"RecordingWorkflowInterceptor"}]}"###,
+    );
     let mut starter = CoreWfStarter::new("workflow_interceptors_wrap_execute_in_order");
 
     let records = Arc::new(Mutex::new(Vec::new()));
@@ -905,6 +915,10 @@ async fn workflow_interceptors_wrap_execute_in_order() {
             "outer after".to_string(),
         ]
     );
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -960,6 +974,9 @@ impl WorkflowInterceptor for InitInputMutationInterceptor {
 
 #[tokio::test]
 async fn workflow_initialize_interceptor_mutates_init_input() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_workflow_init_interceptor","id":"workflow_interceptors.initialize_input","initial_roots":1,"instances":1,"workflows":["InitInputInterceptorWorkflow"],"source_dependencies":[{"name":"InitInputMutationInterceptor"}]}"###,
+    );
     let mut starter = CoreWfStarter::new("workflow_initialize_interceptor_mutates_init_input");
 
     let received_input = Arc::new(AtomicUsize::new(0));
@@ -994,6 +1011,10 @@ async fn workflow_initialize_interceptor_mutates_init_input() {
         handle.get_result(Default::default()).await.unwrap(),
         "intercepted"
     );
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -1235,6 +1256,9 @@ impl WorkflowInterceptor for SdkTimerBeforeNextInterceptor {
 
 #[tokio::test]
 async fn sdk_future_before_next_produces_an_activation() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_workflow_interceptor_timer","id":"workflow_interceptors.timer_before_next","initial_roots":1,"instances":1,"workflows":["ConstructionWakeWorkflow"],"source_dependencies":[{"name":"SdkTimerBeforeNextInterceptor"}]}"###,
+    );
     let mut starter = CoreWfStarter::new("sdk_future_before_next_produces_an_activation");
 
     starter
@@ -1268,6 +1292,10 @@ async fn sdk_future_before_next_produces_an_activation() {
 
     let history = starter.get_history().await;
     assert_eq!(nondeterministic_future_failure_count(&history), 0);
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[rstest::rstest]
@@ -1742,6 +1770,9 @@ impl WorkflowInterceptor for InboundContextOutboundInterceptor {
 
 #[tokio::test]
 async fn inbound_interceptor_context_operations_use_the_outbound_chain_around_next() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_inbound_context_outbound","id":"workflow_interceptors.context_outbound_chain","initial_roots":1,"instances":1,"workflows":["InboundContextOutboundWorkflow"],"source_dependencies":[{"name":"InboundContextOutboundInterceptor"}]}"###,
+    );
     let mut starter = CoreWfStarter::new(
         "inbound_interceptor_context_operations_use_the_outbound_chain_around_next",
     );
@@ -1785,6 +1816,10 @@ async fn inbound_interceptor_context_operations_use_the_outbound_chain_around_ne
             "inbound-after",
         ]
     );
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[allow(dead_code)]
@@ -1906,6 +1941,9 @@ impl WorkflowInterceptor for OutboundActivityInterceptor {
 
 #[tokio::test]
 async fn workflow_outbound_interceptors_mutate_activity_calls_and_results() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_outbound_activity_interceptor","id":"workflow_interceptors.activity_mutation","initial_roots":1,"instances":1,"workflows":["OutboundActivityInterceptorWorkflow"],"source_dependencies":[{"name":"OutboundActivityInterceptor"}]}"###,
+    );
     let mut starter =
         CoreWfStarter::new("workflow_outbound_interceptors_mutate_activity_calls_and_results");
     starter
@@ -1932,6 +1970,10 @@ async fn workflow_outbound_interceptors_mutate_activity_calls_and_results() {
         .unwrap();
     worker.run_until_done().await.unwrap();
     handle.get_result(Default::default()).await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -2005,6 +2047,9 @@ impl WorkflowInterceptor for OutboundChildInterceptor {
 
 #[tokio::test]
 async fn workflow_outbound_interceptors_wrap_child_start_and_completion() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_outbound_child_interceptor","id":"workflow_interceptors.child_mutation","initial_roots":1,"instances":1,"workflows":["OutboundChildInterceptorParent","OutboundChildInterceptorChild"],"source_dependencies":[{"name":"OutboundChildInterceptor"}]}"###,
+    );
     let mut starter =
         CoreWfStarter::new("workflow_outbound_interceptors_wrap_child_start_and_completion");
 
@@ -2034,4 +2079,8 @@ async fn workflow_outbound_interceptors_wrap_child_start_and_completion() {
         .unwrap();
     worker.run_until_done().await.unwrap();
     handle.get_result(Default::default()).await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }

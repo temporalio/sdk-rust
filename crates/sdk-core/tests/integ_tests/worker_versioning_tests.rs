@@ -171,6 +171,9 @@ impl ActivityHasDeploymentStampWf {
 
 #[tokio::test]
 async fn activity_has_deployment_stamp() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"default"},"factory":"factory_activity_deployment_stamp","id":"versioning.activity_stamp","initial_roots":1,"instances":1,"workflows":["ActivityHasDeploymentStampWf"]}"###,
+    );
     let wf_name = "activity_has_deployment_stamp";
     let mut starter = CoreWfStarter::new(wf_name);
     let deploy_name = format!("deployment-{}", starter.get_task_queue());
@@ -264,6 +267,7 @@ async fn activity_has_deployment_stamp() {
         .unwrap();
     // TODO: Can't actually verify this at the moment as the deployment options are not transferred
     //   to the event.
+    history_case.export(&starter, None).await.unwrap();
 }
 
 #[tokio::test]

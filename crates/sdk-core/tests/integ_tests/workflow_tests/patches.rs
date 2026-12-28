@@ -73,6 +73,9 @@ impl ChangesWf {
 
 #[tokio::test]
 async fn writes_change_markers() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"default"},"factory":"factory_patches_markers","id":"patches.markers","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["ChangesWf"]}"###,
+    );
     let wf_name = "writes_change_markers";
     let mut starter = CoreWfStarter::new(wf_name);
     starter.sdk_config.register_workflow::<ChangesWf>().unwrap();
@@ -80,6 +83,7 @@ async fn writes_change_markers() {
 
     starter.start_with_worker(wf_name, &mut worker).await;
     worker.run_until_done().await.unwrap();
+    history_case.export(&starter, None).await.unwrap();
 }
 
 /// This one simulates a run as if the worker had the "old" code, then it fails at the end as
@@ -1174,6 +1178,9 @@ impl ManyPatchesInOneWftWf {
 // over multiple WFTs. See https://github.com/temporalio/sdk-core/issues/1223.
 #[tokio::test]
 async fn patch_marker_size_overflow_replay_is_deterministic() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_patch_marker_overflow","id":"patches.marker_search_attribute_overflow","initial_roots":1,"instances":1,"workflows":["ManyPatchesInOneWftWf"],"source_dependencies":[{"name":"MANY_PATCHES_IN_ONE_WFT_COUNT"}]}"###,
+    );
     let wf_name = "patch_marker_size_overflow_replay_is_deterministic";
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -1221,4 +1228,8 @@ async fn patch_marker_size_overflow_replay_is_deterministic() {
     // Replay the workflow from the fetched history. This must succeed: the SDK must produce the
     // same sequence of upsert SA commands during replay as it did during the original execution.
     handle.fetch_history_and_replay(&mut worker).await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }

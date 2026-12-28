@@ -112,6 +112,9 @@ impl OneLocalActivityWf {
 
 #[tokio::test]
 async fn one_local_activity() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"handle":"handle","kind":"handle"},"factory":"factory_local_activity_echo","id":"local_activity.echo","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["OneLocalActivityWf"]}"###,
+    );
     let wf_name = "one_local_activity";
     let mut starter = CoreWfStarter::new(wf_name);
     starter.sdk_config.register_activities(StdActivities);
@@ -132,6 +135,10 @@ async fn one_local_activity() {
         .unwrap();
     worker.run_until_done().await.unwrap();
     handle.fetch_history_and_replay(&mut worker).await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -155,6 +162,9 @@ impl LocalActConcurrentWithTimerWf {
 
 #[tokio::test]
 async fn local_act_concurrent_with_timer() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"additional":[],"kind":"submitted"},"factory":"factory_local_activity_concurrent_timer","id":"local_activity.concurrent_timer","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["LocalActConcurrentWithTimerWf"]}"###,
+    );
     let wf_name = "local_act_concurrent_with_timer";
     let mut starter = CoreWfStarter::new(wf_name);
     starter.sdk_config.register_activities(StdActivities);
@@ -165,7 +175,7 @@ async fn local_act_concurrent_with_timer() {
     let mut worker = starter.worker().await;
 
     let task_queue = starter.get_task_queue().to_owned();
-    worker
+    let capture_handle = worker
         .submit_workflow(
             LocalActConcurrentWithTimerWf::run,
             (),
@@ -174,6 +184,10 @@ async fn local_act_concurrent_with_timer() {
         .await
         .unwrap();
     worker.run_until_done().await.unwrap();
+    history_case
+        .export(&starter, Some(capture_handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -198,6 +212,9 @@ impl LocalActThenTimerThenWaitResult {
 
 #[tokio::test]
 async fn local_act_then_timer_then_wait_result() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"additional":[],"kind":"submitted"},"factory":"factory_local_activity_timer_before_result","id":"local_activity.timer_before_result","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["LocalActThenTimerThenWaitResult"]}"###,
+    );
     let wf_name = "local_act_then_timer_then_wait_result";
     let mut starter = CoreWfStarter::new(wf_name);
     starter.sdk_config.register_activities(StdActivities);
@@ -208,7 +225,7 @@ async fn local_act_then_timer_then_wait_result() {
     let mut worker = starter.worker().await;
 
     let task_queue = starter.get_task_queue().to_owned();
-    worker
+    let capture_handle = worker
         .submit_workflow(
             LocalActThenTimerThenWaitResult::run,
             (),
@@ -217,6 +234,10 @@ async fn local_act_then_timer_then_wait_result() {
         .await
         .unwrap();
     worker.run_until_done().await.unwrap();
+    history_case
+        .export(&starter, Some(capture_handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -241,6 +262,9 @@ impl LocalActThenTimerThenWait {
 
 #[tokio::test]
 async fn long_running_local_act_with_timer() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"submitted","additional":[]},"factory":"factory_local_activity_long_timer","id":"local_activity.long_timer","initial_roots":1,"instances":1,"workflows":["LocalActThenTimerThenWait"]}"###,
+    );
     let wf_name = "long_running_local_act_with_timer";
     let mut starter = CoreWfStarter::new(wf_name);
     starter.workflow_options.task_timeout = Some(Duration::from_secs(1));
@@ -252,7 +276,7 @@ async fn long_running_local_act_with_timer() {
     let mut worker = starter.worker().await;
 
     let task_queue = starter.get_task_queue().to_owned();
-    worker
+    let capture_handle = worker
         .submit_workflow(
             LocalActThenTimerThenWait::run,
             (),
@@ -261,6 +285,10 @@ async fn long_running_local_act_with_timer() {
         .await
         .unwrap();
     worker.run_until_done().await.unwrap();
+    history_case
+        .export(&starter, Some(capture_handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -288,6 +316,9 @@ impl LocalActFanoutWf {
 
 #[tokio::test]
 async fn local_act_fanout() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"submitted","additional":[]},"factory":"factory_local_activity_fanout","id":"local_activity.fanout","initial_roots":1,"instances":1,"workflows":["LocalActFanoutWf"]}"###,
+    );
     let wf_name = "local_act_fanout";
     let mut starter = CoreWfStarter::new(wf_name);
     starter.set_core_tuner(Arc::new(TunerHolder::fixed_size(5, 1, 1, 1)));
@@ -299,7 +330,7 @@ async fn local_act_fanout() {
     let mut worker = starter.worker().await;
 
     let task_queue = starter.get_task_queue().to_owned();
-    worker
+    let capture_handle = worker
         .submit_workflow(
             LocalActFanoutWf::run,
             (),
@@ -308,6 +339,10 @@ async fn local_act_fanout() {
         .await
         .unwrap();
     worker.run_until_done().await.unwrap();
+    history_case
+        .export(&starter, Some(capture_handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -345,6 +380,9 @@ impl LocalActRetryTimerBackoff {
 
 #[tokio::test]
 async fn local_act_retry_timer_backoff() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_local_activity_retry_backoff","id":"local_activity.retry_backoff","initial_roots":1,"instances":1,"workflows":["LocalActRetryTimerBackoff"]}"###,
+    );
     let wf_name = "local_act_retry_timer_backoff";
     let mut starter = CoreWfStarter::new(wf_name);
     starter.set_core_cfg_mutator(|config| config.max_cached_workflows = 0);
@@ -389,6 +427,10 @@ async fn local_act_retry_timer_backoff() {
     assert_ne!(backoffs[0].activity_id, backoffs[1].activity_id);
     assert_eq!(backoffs[1].local_activity_origin.as_ref(), Some(first));
     handle.fetch_history_and_replay(&mut worker).await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[rstest::rstest]
@@ -397,6 +439,9 @@ async fn local_act_retry_timer_backoff() {
 #[case::abandon(ActivityCancellationType::Abandon)]
 #[tokio::test]
 async fn cancel_immediate(#[case] cancel_type: ActivityCancellationType) {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handles","handles":["capture_handle"],"edits":[["\n    worker\n        .submit_workflow(","\n    let capture_handle = worker\n        .submit_workflow("]]},"factory":"factory_la_cancel_immediate","id":"local_activity.immediate_cancellation","initial_roots":1,"instances":3,"workflows":["CancelImmediate"],"source_dependencies":[{"name":"EchoWithManualCancel","scope":"cancel_immediate"}]}"###,
+    );
     let wf_name = format!("cancel_immediate_{cancel_type:?}");
     // If we don't use this, we'd hang on shutdown for abandon cancel modes.
     let manual_cancel = CancellationToken::new();
@@ -469,7 +514,7 @@ async fn cancel_immediate(#[case] cancel_type: ActivityCancellationType) {
     let mut worker = starter.worker().await;
 
     let task_queue = starter.get_task_queue().to_owned();
-    worker
+    let capture_handle = worker
         .submit_workflow(
             CancelImmediate::run,
             cancel_type,
@@ -482,6 +527,10 @@ async fn cancel_immediate(#[case] cancel_type: ActivityCancellationType) {
             cancel_on_workflow_completed: false,
             token: manual_cancel,
         }))
+        .await
+        .unwrap();
+    history_case
+        .export(&starter, Some(capture_handle.info()))
         .await
         .unwrap();
 }
@@ -607,6 +656,9 @@ async fn cancel_after_act_starts(
     )]
     cancel_type: ActivityCancellationType,
 ) {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handles","handles":["capture_handle"],"edits":[["\n    worker\n        .submit_workflow(","\n    let capture_handle = worker\n        .submit_workflow("]]},"factory":"factory_la_cancel_after_start","id":"local_activity.cancel_after_start","initial_roots":1,"instances":9,"workflows":["CancelAfterActStartsWf"],"source_dependencies":[{"name":"EchoWithManualCancelAndBackoff","scope":"cancel_after_act_starts"}]}"###,
+    );
     let wf_name = format!("cancel_after_act_starts_{cancel_on_backoff:?}_{cancel_type:?}");
     // If we don't use this, we'd hang on shutdown for abandon cancel modes.
     let manual_cancel = CancellationToken::new();
@@ -734,7 +786,7 @@ async fn cancel_after_act_starts(
     let mut worker = starter.worker().await;
 
     let task_queue = starter.get_task_queue().to_owned();
-    worker
+    let capture_handle = worker
         .submit_workflow(
             CancelAfterActStartsWf::run,
             (bo_dur, cancel_type),
@@ -752,6 +804,10 @@ async fn cancel_after_act_starts(
         .await
         .unwrap();
     starter.shutdown().await;
+    history_case
+        .export(&starter, Some(capture_handle.info()))
+        .await
+        .unwrap();
 }
 
 #[rstest::rstest]
@@ -759,6 +815,9 @@ async fn cancel_after_act_starts(
 #[case::start(false)]
 #[tokio::test]
 async fn x_to_close_timeout(#[case] is_schedule: bool) {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"submitted","additional":[]},"factory":"factory_la_close_timeout","id":"local_activity.close_timeouts","initial_roots":1,"instances":2,"workflows":["XToCloseTimeoutWf"],"source_dependencies":[{"name":"LongRunningWithCancellation","scope":"x_to_close_timeout"}]}"###,
+    );
     let wf_name = format!(
         "{}_to_close_timeout",
         if is_schedule { "schedule" } else { "start" }
@@ -839,7 +898,7 @@ async fn x_to_close_timeout(#[case] is_schedule: bool) {
     let mut worker = starter.worker().await;
 
     let task_queue = starter.get_task_queue().to_owned();
-    worker
+    let capture_handle = worker
         .submit_workflow(
             XToCloseTimeoutWf::run,
             (sched, start, is_schedule),
@@ -848,6 +907,10 @@ async fn x_to_close_timeout(#[case] is_schedule: bool) {
         .await
         .unwrap();
     worker.run_until_done().await.unwrap();
+    history_case
+        .export(&starter, Some(capture_handle.info()))
+        .await
+        .unwrap();
 }
 
 #[rstest::rstest]
@@ -855,6 +918,9 @@ async fn x_to_close_timeout(#[case] is_schedule: bool) {
 #[case::not_cached(false)]
 #[tokio::test]
 async fn schedule_to_close_timeout_across_timer_backoff(#[case] cached: bool) {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"submitted","additional":[]},"factory":"factory_la_schedule_timeout_backoff","id":"local_activity.schedule_timeout_across_backoff","initial_roots":1,"instances":2,"workflows":["ScheduleToCloseTimeoutAcrossTimerBackoff"],"source_dependencies":[{"name":"FailWithAtomicCounter","scope":"schedule_to_close_timeout_across_timer_backoff"}]}"###,
+    );
     let wf_name = format!(
         "schedule_to_close_timeout_across_timer_backoff_{}",
         if cached { "cached" } else { "not_cached" }
@@ -930,7 +996,7 @@ async fn schedule_to_close_timeout_across_timer_backoff(#[case] cached: bool) {
     let mut worker = starter.worker().await;
 
     let task_queue = starter.get_task_queue().to_owned();
-    worker
+    let capture_handle = worker
         .submit_workflow(
             ScheduleToCloseTimeoutAcrossTimerBackoff::run,
             (),
@@ -942,10 +1008,17 @@ async fn schedule_to_close_timeout_across_timer_backoff(#[case] cached: bool) {
     // 3 attempts b/c first backoff is very small, then the next 2 attempts take at least 2 seconds
     // b/c of timer backoff.
     assert_eq!(3, num_attempts.load(Ordering::Relaxed));
+    history_case
+        .export(&starter, Some(capture_handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn timer_backoff_concurrent_with_non_timer_backoff() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"submitted","additional":[]},"factory":"factory_la_concurrent_backoff","id":"local_activity.concurrent_backoff_modes","initial_roots":1,"instances":1,"workflows":["TimerBackoffConcurrentWf"]}"###,
+    );
     let wf_name = "timer_backoff_concurrent_with_non_timer_backoff";
     let mut starter = CoreWfStarter::new(wf_name);
     starter.sdk_config.register_activities(StdActivities);
@@ -1006,7 +1079,7 @@ async fn timer_backoff_concurrent_with_non_timer_backoff() {
     let mut worker = starter.worker().await;
 
     let task_queue = starter.get_task_queue().to_owned();
-    worker
+    let capture_handle = worker
         .submit_workflow(
             TimerBackoffConcurrentWf::run,
             (),
@@ -1015,10 +1088,17 @@ async fn timer_backoff_concurrent_with_non_timer_backoff() {
         .await
         .unwrap();
     worker.run_until_done().await.unwrap();
+    history_case
+        .export(&starter, Some(capture_handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn repro_nondeterminism_with_timer_bug() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_la_timer_cancellation","id":"local_activity.timer_cancellation_replay","initial_roots":1,"instances":1,"workflows":["ReproNondeterminismWithTimerBugWf"]}"###,
+    );
     let wf_name = "repro_nondeterminism_with_timer_bug";
     let mut starter = CoreWfStarter::new(wf_name);
     starter.sdk_config.register_activities(StdActivities);
@@ -1084,6 +1164,10 @@ async fn repro_nondeterminism_with_timer_bug() {
         .build()
         .bind_untyped(client.clone());
     handle.fetch_history_and_replay(&mut worker).await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[temporalio_macros::cloud_test_exclusion(crate::CloudTestExclusionReason::DoesNotUseServer)]
@@ -1171,6 +1255,9 @@ async fn third_weird_la_nondeterminism_repro() {
 /// will be yielded and it will take another activation to unblock that LA).
 #[tokio::test]
 async fn la_resolve_same_time_as_other_cancel() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_la_resolution_cancel_order","id":"local_activity.resolution_cancel_order","initial_roots":1,"instances":1,"workflows":["LaResolveSameTimeAsOtherCancelWf"],"source_dependencies":[{"name":"DelayWithCancellation","scope":"la_resolve_same_time_as_other_cancel"}]}"###,
+    );
     let wf_name = "la_resolve_same_time_as_other_cancel";
     let mut starter = CoreWfStarter::new(wf_name);
 
@@ -1253,6 +1340,10 @@ async fn la_resolve_same_time_as_other_cancel() {
         .build()
         .bind_untyped(client.clone());
     handle.fetch_history_and_replay(&mut worker).await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[rstest::rstest]
@@ -1266,6 +1357,9 @@ async fn long_local_activity_with_update(
     #[case] update_interval_ms: u64,
     #[case] update_inner_timer: u64,
 ) {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_la_heartbeat_updates","id":"local_activity.heartbeat_updates","initial_roots":1,"instances":4,"workflows":["LongLocalActivityWithUpdateWf"]}"###,
+    );
     let wf_name = format!("{}-{}", ctx.name, ctx.case.unwrap());
     let mut starter = CoreWfStarter::new(&wf_name);
     starter.workflow_options.task_timeout = Some(Duration::from_secs(1));
@@ -1360,10 +1454,17 @@ async fn long_local_activity_with_update(
         .with_new_core_worker(Arc::new(replay_worker));
     worker.set_worker_interceptor(FailOnNondeterminismInterceptor {});
     worker.inner_mut().run().await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn local_activity_with_heartbeat_only_causes_one_wakeup() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_la_heartbeat_wakeup","id":"local_activity.heartbeat_wakeup_count","initial_roots":1,"instances":1,"workflows":["LocalActivityWithHeartbeatOnlyCausesOneWakeupWf"]}"###,
+    );
     let wf_name = "local_activity_with_heartbeat_only_causes_one_wakeup";
     let mut starter = CoreWfStarter::new(wf_name);
     starter.workflow_options.task_timeout = Some(Duration::from_secs(1));
@@ -1423,6 +1524,10 @@ async fn local_activity_with_heartbeat_only_causes_one_wakeup() {
     let r = handle.get_result(Default::default()).await.unwrap();
     assert_eq!(r, 2);
     handle.fetch_history_and_replay(&mut worker).await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -1447,6 +1552,9 @@ impl LocalActivityWithSummaryWf {
 
 #[tokio::test]
 async fn local_activity_with_summary() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_local_activity_summary","id":"local_activity.summary","initial_roots":1,"instances":1,"workflows":["LocalActivityWithSummaryWf"]}"###,
+    );
     let wf_name = "local_activity_with_summary";
     let mut starter = CoreWfStarter::new(wf_name);
     starter.sdk_config.register_activities(StdActivities);
@@ -1482,6 +1590,10 @@ async fn local_activity_with_summary() {
         "Echo summary",
         String::from_json_payload(summary).expect("failed to parse summary")
     );
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 /// This test verifies that when replaying we are able to resolve local activities whose data we
@@ -4456,6 +4568,9 @@ impl IncrementalLocalActivityResolutionActivities {
 
 #[tokio::test]
 async fn local_activity_resolutions_are_delivered_incrementally() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_la_incremental_resolutions","id":"local_activity.incremental_resolution_delivery","initial_roots":1,"instances":1,"workflows":["IncrementalLocalActivityResolutionWf"],"source_dependencies":[{"name":"IncrementalLocalActivityResolutionActivities"}]}"###,
+    );
     let wf_name = "local_activity_resolutions_are_delivered_incrementally";
     let long_started = Arc::new(Notify::new());
     let release_long = Arc::new(Notify::new());
@@ -4502,6 +4617,10 @@ async fn local_activity_resolutions_are_delivered_incrementally() {
         "the short LA sequence did not complete while the long LA was still running"
     );
     handle.fetch_history_and_replay(&mut worker).await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 /// With a zero-sized cache, a run keeps its workflow task until every local activity resolution has
@@ -5722,6 +5841,9 @@ impl WorkerInterceptor for HoldFirstLocalActivityResolutionCompletion {
 /// create two outstanding activations for the same run and panic.
 #[tokio::test]
 async fn heartbeat_timeout_does_not_overlap_local_activity_resolution_activation() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"submitted","additional":[]},"factory":"factory_la_heartbeat_activation_boundary","id":"local_activity.heartbeat_activation_boundary","initial_roots":1,"instances":1,"workflows":["HeartbeatTimeoutOverlapWf"],"source_dependencies":[{"name":"HeartbeatTimeoutOverlapActivities"}]}"###,
+    );
     let wf_name = "heartbeat_timeout_does_not_overlap_local_activity_resolution_activation";
     let wft_timeout = Duration::from_secs(4);
 
@@ -5745,7 +5867,7 @@ async fn heartbeat_timeout_does_not_overlap_local_activity_resolution_activation
     let mut worker = starter.worker().await;
 
     let task_queue = starter.get_task_queue().to_owned();
-    worker
+    let capture_handle = worker
         .submit_workflow(
             HeartbeatTimeoutOverlapWf::run,
             (),
@@ -5787,6 +5909,10 @@ async fn heartbeat_timeout_does_not_overlap_local_activity_resolution_activation
     );
 
     worker_result.unwrap();
+    history_case
+        .export(&starter, Some(capture_handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -5878,6 +6004,9 @@ impl WorkerInterceptor for ReleaseFirstAfterSecondResolved {
 /// LA2, and make the live history nondeterministic on replay.
 #[tokio::test]
 async fn replay_out_of_order_local_activity_markers_is_deterministic() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_la_out_of_order_markers","id":"local_activity.out_of_order_markers","initial_roots":1,"instances":1,"workflows":["OutOfOrderMarkerWorkflow"],"source_dependencies":[{"name":"OutOfOrderMarkerActivities"}]}"###,
+    );
     let test_name = "replay_out_of_order_local_activity_markers_is_deterministic";
     let mut starter = CoreWfStarter::new(test_name);
     starter.workflow_options.task_timeout = Some(Duration::from_secs(1));
@@ -5938,4 +6067,8 @@ async fn replay_out_of_order_local_activity_markers_is_deterministic() {
         .inner_mut()
         .with_new_core_worker(Arc::new(replay_core));
     worker.inner_mut().run().await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }

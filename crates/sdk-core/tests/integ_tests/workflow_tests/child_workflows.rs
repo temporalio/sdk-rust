@@ -86,6 +86,9 @@ impl HappyParent {
 
 #[tokio::test]
 async fn child_workflow_happy_path() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"handle":"handle","kind":"handle"},"factory":"factory_child_happy","id":"child.happy","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["ChildWf","HappyParent"]}"###,
+    );
     let mut starter = CoreWfStarter::new("child-workflows");
     starter
         .sdk_config
@@ -105,6 +108,10 @@ async fn child_workflow_happy_path() {
         .unwrap();
     worker.run_until_done().await.unwrap();
     handle.fetch_history_and_replay(&mut worker).await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -241,6 +248,9 @@ impl AbandonedChildResolvesPostCancelChild {
 
 #[tokio::test]
 async fn abandoned_child_resolves_post_cancel() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_abandoned_child_resolves","id":"children.abandoned_resolves_after_cancel","initial_roots":1,"instances":1,"workflows":["AbandonedChildResolvesPostCancelParent","AbandonedChildResolvesPostCancelChild"]}"###,
+    );
     let mut starter = CoreWfStarter::new("child-workflow-resolves-post-cancel");
     let ready = Arc::new(Notify::new());
     let ready_clone = ready.clone();
@@ -301,6 +311,10 @@ async fn abandoned_child_resolves_post_cancel() {
         wft_failures.is_empty(),
         "Expected no WorkflowTaskFailed events on child workflow, but found: {wft_failures:?}",
     );
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -344,6 +358,9 @@ impl CancelledChildGetsReasonChild {
 
 #[tokio::test]
 async fn cancelled_child_gets_reason() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"submitted","additional":[]},"factory":"factory_child_cancel_reason","id":"children.cancel_reason","initial_roots":1,"instances":1,"workflows":["CancelledChildGetsReasonParent","CancelledChildGetsReasonChild"]}"###,
+    );
     let wf_name = "cancelled-child-gets-reason";
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -357,7 +374,7 @@ async fn cancelled_child_gets_reason() {
     let mut worker = starter.worker().await;
 
     let task_queue = starter.get_task_queue().to_owned();
-    worker
+    let capture_handle = worker
         .submit_workflow(
             CancelledChildGetsReasonParent::run,
             (),
@@ -366,6 +383,10 @@ async fn cancelled_child_gets_reason() {
         .await
         .unwrap();
     worker.run_until_done().await.unwrap();
+    history_case
+        .export(&starter, Some(capture_handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -538,6 +559,9 @@ impl RuntimeParentCancelsChildWf {
 
 #[tokio::test]
 async fn cancel_child_workflow_runtime_shape() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"submitted","additional":[]},"factory":"factory_child_cancel_runtime_shape","id":"children.cancel_runtime_failure_shape","initial_roots":1,"instances":1,"workflows":["RuntimeParentCancelsChildWf","GrandchildCancelled"]}"###,
+    );
     let mut starter = CoreWfStarter::new("cancel-child-workflow-runtime-shape");
     starter
         .sdk_config
@@ -550,7 +574,7 @@ async fn cancel_child_workflow_runtime_shape() {
     let mut worker = starter.worker().await;
 
     let task_queue = starter.get_task_queue().to_owned();
-    worker
+    let capture_handle = worker
         .submit_workflow(
             RuntimeParentCancelsChildWf::run,
             (),
@@ -559,6 +583,10 @@ async fn cancel_child_workflow_runtime_shape() {
         .await
         .unwrap();
     worker.run_until_done().await.unwrap();
+    history_case
+        .export(&starter, Some(capture_handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -822,6 +850,9 @@ impl GrandchildCancellationWf {
 
 #[tokio::test]
 async fn child_workflow_cancellation_propigates() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"submitted","additional":[]},"factory":"factory_grandchild_cancellation","id":"children.grandchild_cancellation","initial_roots":1,"instances":1,"workflows":["GrandchildCancellationWf","PropagatesChildCancellationWf","GrandchildCancelled"]}"###,
+    );
     let mut starter = CoreWfStarter::new("child-workflow-cancellation-propigates");
     starter
         .sdk_config
@@ -838,7 +869,7 @@ async fn child_workflow_cancellation_propigates() {
     let mut worker = starter.worker().await;
 
     let task_queue = starter.get_task_queue().to_owned();
-    worker
+    let capture_handle = worker
         .submit_workflow(
             GrandchildCancellationWf::run,
             (),
@@ -847,6 +878,10 @@ async fn child_workflow_cancellation_propigates() {
         .await
         .unwrap();
     worker.run_until_done().await.unwrap();
+    history_case
+        .export(&starter, Some(capture_handle.info()))
+        .await
+        .unwrap();
 }
 
 #[rstest::rstest]
@@ -1376,6 +1411,9 @@ impl CancelChildBeforeStartedParent {
 
 #[tokio::test]
 async fn cancel_child_wf_before_started_event_real_server() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_cancel_child_before_started","id":"children.cancel_before_started","initial_roots":1,"instances":1,"workflows":["CancelChildBeforeStartedParent","AbandonedChildBugReproChild"]}"###,
+    );
     let mut starter = CoreWfStarter::new("child-wf-cancel-before-start");
     let barr = Arc::new(Notify::new());
     let barr_clone = barr.clone();
@@ -1441,6 +1479,10 @@ async fn cancel_child_wf_before_started_event_real_server() {
 
     // Replay the history to verify determinism
     handle.fetch_history_and_replay(&mut worker).await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -1465,6 +1507,9 @@ impl UntypedHappyParent {
 
 #[tokio::test]
 async fn untyped_child_workflow_happy_path() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"executions","edits":[["\n    worker\n        .submit_wf(","\n    let capture_run_id = worker\n        .submit_wf("]],"roots":[["\"untyped-parent\"","capture_run_id"]]},"factory":"factory_child_untyped","id":"child.untyped","initial_roots":1,"instances":1,"workflows":["UntypedHappyParent","ChildWf"],"source_dependencies":[{"name":"CHILD_WF_TYPE"}]}"###,
+    );
     let mut starter = CoreWfStarter::new("untyped-child-workflows");
     starter
         .sdk_config
@@ -1474,7 +1519,7 @@ async fn untyped_child_workflow_happy_path() {
     let mut worker = starter.worker().await;
 
     let task_queue = starter.get_task_queue().to_owned();
-    worker
+    let capture_run_id = worker
         .submit_wf(
             PARENT_WF_TYPE.to_owned(),
             vec![],
@@ -1483,6 +1528,10 @@ async fn untyped_child_workflow_happy_path() {
         .await
         .unwrap();
     worker.run_until_done().await.unwrap();
+    history_case
+        .export_for_id(&starter, "untyped-parent", &capture_run_id)
+        .await
+        .unwrap();
 }
 
 // --- Serialization failure tests ---
@@ -1557,6 +1606,9 @@ impl ChildStartSerializationFailParent {
 
 #[tokio::test]
 async fn child_workflow_start_serialization_failure_returns_error() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"executions","edits":[["\n    worker\n        .submit_wf(","\n    let capture_run_id = worker\n        .submit_wf("]],"roots":[["\"ser-fail-parent\"","capture_run_id"]]},"factory":"factory_child_start_serialization","id":"child.start_serialization_failure","initial_roots":1,"instances":1,"workflows":["ChildStartSerializationFailParent","UnserializableStartInputChild"],"source_dependencies":[{"name":"AlwaysFailsSerialize"}]}"###,
+    );
     let mut starter = CoreWfStarter::new("child-wf-start-ser-fail");
     starter
         .sdk_config
@@ -1569,7 +1621,7 @@ async fn child_workflow_start_serialization_failure_returns_error() {
     let mut worker = starter.worker().await;
 
     let task_queue = starter.get_task_queue().to_owned();
-    worker
+    let capture_run_id = worker
         .submit_wf(
             "ChildStartSerializationFailParent".to_owned(),
             vec![],
@@ -1578,6 +1630,10 @@ async fn child_workflow_start_serialization_failure_returns_error() {
         .await
         .unwrap();
     worker.run_until_done().await.unwrap();
+    history_case
+        .export_for_id(&starter, "ser-fail-parent", &capture_run_id)
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -1614,6 +1670,9 @@ impl ChildSignalSerializationFailParent {
 
 #[tokio::test]
 async fn child_workflow_signal_serialization_failure_returns_error() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"executions","edits":[["\n    worker\n        .submit_wf(","\n    let capture_run_id = worker\n        .submit_wf("]],"roots":[["\"signal-ser-fail-parent\"","capture_run_id"]]},"factory":"factory_child_signal_serialization","id":"child.signal_serialization_failure","initial_roots":1,"instances":1,"workflows":["ChildSignalSerializationFailParent","UnserializableSignalChild"],"source_dependencies":[{"name":"AlwaysFailsSerialize"}]}"###,
+    );
     let mut starter = CoreWfStarter::new("child-wf-signal-ser-fail");
     starter
         .sdk_config
@@ -1626,7 +1685,7 @@ async fn child_workflow_signal_serialization_failure_returns_error() {
     let mut worker = starter.worker().await;
 
     let task_queue = starter.get_task_queue().to_owned();
-    worker
+    let capture_run_id = worker
         .submit_wf(
             "ChildSignalSerializationFailParent".to_owned(),
             vec![],
@@ -1635,6 +1694,10 @@ async fn child_workflow_signal_serialization_failure_returns_error() {
         .await
         .unwrap();
     worker.run_until_done().await.unwrap();
+    history_case
+        .export_for_id(&starter, "signal-ser-fail-parent", &capture_run_id)
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -1715,6 +1778,9 @@ impl CancelResultFutureParent {
 
 #[tokio::test]
 async fn cancel_child_result_future_does_not_fail_wft() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"submitted","additional":[]},"factory":"factory_cancel_child_result_future","id":"children.cancel_result_future","initial_roots":1,"instances":1,"workflows":["CancelResultFutureParent","CancelledChildGetsReasonChild"]}"###,
+    );
     let wf_name = "cancel-child-result-future";
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -1729,7 +1795,7 @@ async fn cancel_child_result_future_does_not_fail_wft() {
 
     let task_queue = starter.get_task_queue().to_owned();
 
-    worker
+    let capture_handle = worker
         .submit_workflow(
             CancelResultFutureParent::run,
             (),
@@ -1742,6 +1808,10 @@ async fn cancel_child_result_future_does_not_fail_wft() {
     tokio::time::timeout(Duration::from_secs(30), worker.run_until_done())
         .await
         .expect("Timed out — workflow stuck in WFT failure loop")
+        .unwrap();
+    history_case
+        .export(&starter, Some(capture_handle.info()))
+        .await
         .unwrap();
 }
 
@@ -1801,6 +1871,9 @@ impl CancelExternalThenChildParent {
 
 #[tokio::test]
 async fn cancel_child_after_cancel_external_uses_correct_seq() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handles","handles":["external_handle","parent_handle"],"edits":[["\n    worker\n        .submit_workflow(\n            CancelExternalTarget::run,","\n    let external_handle = worker\n        .submit_workflow(\n            CancelExternalTarget::run,"],["\n    worker\n        .submit_workflow(\n            CancelExternalThenChildParent::run,","\n    let parent_handle = worker\n        .submit_workflow(\n            CancelExternalThenChildParent::run,"]]},"factory":"factory_external_then_child_cancel","id":"children.cancel_external_then_child","initial_roots":2,"instances":1,"workflows":["CancelExternalThenChildParent","CancelledChildGetsReasonChild","CancelExternalTarget"]}"###,
+    );
     let wf_name = "cancel-child-after-cancel-external";
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -1819,7 +1892,7 @@ async fn cancel_child_after_cancel_external_uses_correct_seq() {
 
     let task_queue = starter.get_task_queue().to_owned();
 
-    worker
+    let external_handle = worker
         .submit_workflow(
             CancelExternalTarget::run,
             (),
@@ -1829,7 +1902,7 @@ async fn cancel_child_after_cancel_external_uses_correct_seq() {
         .await
         .unwrap();
 
-    worker
+    let parent_handle = worker
         .submit_workflow(
             CancelExternalThenChildParent::run,
             (),
@@ -1839,4 +1912,12 @@ async fn cancel_child_after_cancel_external_uses_correct_seq() {
         .unwrap();
 
     worker.run_until_done().await.unwrap();
+    history_case
+        .export(&starter, Some(external_handle.info()))
+        .await
+        .unwrap();
+    history_case
+        .export(&starter, Some(parent_handle.info()))
+        .await
+        .unwrap();
 }

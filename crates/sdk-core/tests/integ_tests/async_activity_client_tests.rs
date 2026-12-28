@@ -35,6 +35,9 @@ async fn async_activity_completions(
     #[values(Outcome::Success, Outcome::Failure, Outcome::Cancellation)] outcome: Outcome,
     #[values(IdentifierType::TaskToken, IdentifierType::ById)] identifier_type: IdentifierType,
 ) {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"additional":[],"kind":"submitted"},"factory":"factory_activities_async_completion","id":"activities.async_completion","initial_roots":1,"instances":6,"workflow_sources":{},"workflows":["AsyncCompletionWorkflow"]}"###,
+    );
     let wf_name = format!("async_activity_{outcome:?}_{identifier_type:?}");
     let mut starter = CoreWfStarter::new(&wf_name);
     // Speeds up cancel test
@@ -217,7 +220,7 @@ async fn async_activity_completions(
     });
 
     let task_queue = starter.get_task_queue().to_owned();
-    worker
+    let capture_handle = worker
         .submit_workflow(
             AsyncCompletionWorkflow::run,
             outcome,
@@ -228,4 +231,8 @@ async fn async_activity_completions(
 
     worker.run_until_done().await.unwrap();
     completion_task.await.unwrap();
+    history_case
+        .export(&starter, Some(capture_handle.info()))
+        .await
+        .unwrap();
 }

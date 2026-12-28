@@ -96,6 +96,9 @@ async fn client_interceptor_start_workflow() {
 #[case::with_limit(Some(2))]
 #[tokio::test]
 async fn list_workflows(#[case] limit: Option<usize>) {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"binding":"(capture_workflow_id, capture_run_id)","edits":[],"iterator":"started_workflow_ids.iter().zip(expected_run_ids.iter())","kind":"loop","run_id":"capture_run_id.as_deref().expect(\"successful start has a run ID\")","workflow_id":"capture_workflow_id"},"factory":"factory_client_visibility_instances","id":"client.visibility_instances","initial_roots":5,"instances":2,"workflow_sources":{},"workflows":["EmptyWorkflow"]}"###,
+    );
     let test_name = "list_workflows_returns_started_workflows";
     let mut starter = CoreWfStarter::new(test_name);
     starter
@@ -208,6 +211,20 @@ async fn list_workflows(#[case] limit: Option<usize>) {
     .await
     .unwrap();
     assert!(workflow_count == num_workflows);
+    for (capture_workflow_id, capture_run_id) in
+        started_workflow_ids.iter().zip(expected_run_ids.iter())
+    {
+        history_case
+            .export_for_id(
+                &starter,
+                capture_workflow_id,
+                capture_run_id
+                    .as_deref()
+                    .expect("successful start has a run ID"),
+            )
+            .await
+            .unwrap();
+    }
 }
 
 #[tokio::test]

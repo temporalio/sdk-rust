@@ -50,6 +50,9 @@ impl CancelReceiver {
 
 #[tokio::test]
 async fn sends_cancel_to_other_wf() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"handles":["sender_handle","receiver_handle"],"kind":"handles"},"factory":"factory_cancel_external","id":"cancel.external","initial_roots":2,"instances":1,"workflow_sources":{},"workflows":["CancelSender","CancelReceiver"]}"###,
+    );
     let mut starter = CoreWfStarter::new("sends_cancel_to_other_wf");
     starter
         .sdk_config
@@ -98,10 +101,16 @@ async fn sends_cancel_to_other_wf() {
         receiver_result.contains("cancel-reason"),
         "expected cancel reason in message, got: {receiver_result}"
     );
+    for root in [sender_handle.info(), receiver_handle.info()] {
+        history_case.export(&starter, Some(root)).await.unwrap();
+    }
 }
 
 #[tokio::test]
 async fn cancel_missing_external_wf_returns_not_found() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"handle":"handle","kind":"handle"},"factory":"factory_cancel_missing_external","id":"cancel.missing_external","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["CancelSender","CancelReceiver"]}"###,
+    );
     let wf_name = "cancel_missing_external_wf_returns_not_found";
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -124,6 +133,10 @@ async fn cancel_missing_external_wf_returns_not_found() {
         .get_result(Default::default())
         .await
         .expect("workflow should observe a not-found cancellation error");
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]

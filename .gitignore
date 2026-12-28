@@ -1,5 +1,6 @@
 # Build files
 /target/
+/build/history-corpus/
 
 /.idea/
 *.iml

@@ -778,6 +778,9 @@ impl SlotSupplier for ReservationTrackingActivitySlotSupplier {
 
 #[tokio::test]
 async fn idle_activity_worker_reports_zero_slots_used() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"inline","edits":[["\n    let core_worker = worker.core_worker();","\n    let core_worker = worker.core_worker();\n    let history_execution = handle.info().clone();"],["\n    assert!(\n        metric_line.ends_with(\" 0\"),\n        \"idle activity worker should have no used slots, got: {metric_line}\"\n    );","\n    assert!(\n        metric_line.ends_with(\" 0\"),\n        \"idle activity worker should have no used slots, got: {metric_line}\"\n    );\n    history_case.export(&starter, Some(&history_execution)).await.unwrap();"]]},"factory":"factory_idle_activity_metric","id":"metrics.idle_activity","initial_roots":1,"instances":1,"workflows":["OneActivity"],"source_dependencies":[{"name":"BlockingActivity","scope":"idle_activity_worker_reports_zero_slots_used"}]}"###,
+    );
     let (telemopts, addr, _aborter) = prom_metrics(None);
     let rt = CoreRuntime::new_assume_tokio(get_integ_runtime_options(telemopts)).unwrap();
     let mut starter =
@@ -847,12 +850,12 @@ async fn idle_activity_worker_reports_zero_slots_used() {
         .await
         .unwrap();
     let core_worker = worker.core_worker();
+    let history_execution = handle.info().clone();
 
     let (run_result, metric_line) = join!(worker.inner_mut().run(), async move {
         activity_slots.wait_for_reservations(3).await;
         finish_activity.wait().await;
         handle.get_result(Default::default()).await.unwrap();
-
         let metric_line = eventually(
             || {
                 let endpoint = format!("http://{addr}/metrics");
@@ -882,6 +885,10 @@ async fn idle_activity_worker_reports_zero_slots_used() {
         metric_line.ends_with(" 0"),
         "idle activity worker should have no used slots, got: {metric_line}"
     );
+    history_case
+        .export(&starter, Some(&history_execution))
+        .await
+        .unwrap();
 }
 
 #[rstest::rstest]
@@ -1315,6 +1322,9 @@ async fn docker_metrics_with_prometheus(
 
 #[tokio::test]
 async fn activity_metrics() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"submitted","additional":[]},"factory":"factory_activity_metrics","id":"metrics.activity_outcomes","initial_roots":1,"instances":1,"workflows":["ActivityMetricsWf"],"source_dependencies":[{"name":"PassFailActivities","scope":"activity_metrics"}]}"###,
+    );
     let namespace = integ_namespace();
     let (telemopts, addr, _aborter) = prom_metrics(None);
     let rt = CoreRuntime::new_assume_tokio(get_integ_runtime_options(telemopts)).unwrap();
@@ -1426,7 +1436,7 @@ async fn activity_metrics() {
 
     let task_queue = starter.get_task_queue().to_owned();
     let workflow_id = wf_name.to_owned();
-    worker
+    let capture_handle = worker
         .submit_workflow(
             ActivityMetricsWf::run,
             (),
@@ -1497,6 +1507,10 @@ async fn activity_metrics() {
              task_queue=\"{task_queue}\",\
              workflow_type=\"{wf_type}\"}} 1"
     )));
+    history_case
+        .export(&starter, Some(capture_handle.info()))
+        .await
+        .unwrap();
 }
 
 #[temporalio_macros::cloud_test_exclusion(
@@ -1505,6 +1519,9 @@ async fn activity_metrics() {
 )]
 #[tokio::test]
 async fn nexus_metrics() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"submitted","additional":[]},"factory":"factory_nexus_metrics","id":"metrics.nexus_outcomes","initial_roots":1,"instances":1,"workflows":["NexusMetricsWf"]}"###,
+    );
     let (telemopts, addr, _aborter) = prom_metrics(None);
     let rt = CoreRuntime::new_assume_tokio(get_integ_runtime_options(telemopts)).unwrap();
     let wf_name = "nexus_metrics";
@@ -1570,7 +1587,7 @@ async fn nexus_metrics() {
 
     let task_queue = starter.get_task_queue().to_owned();
     let workflow_id = wf_name.to_owned();
-    worker
+    let capture_handle = worker
         .submit_workflow(
             NexusMetricsWf::run,
             endpoint,
@@ -1698,10 +1715,17 @@ async fn nexus_metrics() {
              namespace=\"{NAMESPACE}\",service_name=\"temporal-core-sdk\",\
              task_queue=\"{task_queue}\"}} 3"
     )));
+    history_case
+        .export(&starter, Some(capture_handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn evict_on_complete_does_not_count_as_forced_eviction() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"submitted","additional":[]},"factory":"factory_evict_on_complete_metric","id":"metrics.evict_on_complete","initial_roots":1,"instances":1,"workflows":["EvictOnCompleteWf"]}"###,
+    );
     let (telemopts, addr, _aborter) = prom_metrics(None);
     let rt = CoreRuntime::new_assume_tokio(get_integ_runtime_options(telemopts)).unwrap();
     let wf_name = "evict_on_complete_does_not_count_as_forced_eviction";
@@ -1726,7 +1750,7 @@ async fn evict_on_complete_does_not_count_as_forced_eviction() {
 
     let task_queue = starter.get_task_queue().to_owned();
     let workflow_id = wf_name.to_owned();
-    worker
+    let capture_handle = worker
         .submit_workflow(
             EvictOnCompleteWf::run,
             (),
@@ -1739,6 +1763,10 @@ async fn evict_on_complete_does_not_count_as_forced_eviction() {
     let body = get_text(format!("http://{addr}/metrics")).await;
     // Metric shouldn't show up at all, since it's zero the whole time.
     assert!(!body.contains("temporal_sticky_cache_total_forced_eviction"));
+    history_case
+        .export(&starter, Some(capture_handle.info()))
+        .await
+        .unwrap();
 }
 
 struct MetricRecordingSlotSupplier<SK> {
@@ -1796,6 +1824,9 @@ where
 
 #[tokio::test]
 async fn metrics_available_from_custom_slot_supplier() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"submitted","additional":[]},"factory":"factory_custom_slot_metric","id":"metrics.custom_slot_supplier","initial_roots":1,"instances":1,"workflows":["CustomSlotSupplierWf"]}"###,
+    );
     let (telemopts, addr, _aborter) = prom_metrics(None);
     let rt = CoreRuntime::new_assume_tokio(get_integ_runtime_options(telemopts)).unwrap();
     let mut starter =
@@ -1825,7 +1856,7 @@ async fn metrics_available_from_custom_slot_supplier() {
     }
 
     let task_queue = starter.get_task_queue().to_owned();
-    worker
+    let capture_handle = worker
         .submit_workflow(
             CustomSlotSupplierWf::run,
             (),
@@ -1839,6 +1870,10 @@ async fn metrics_available_from_custom_slot_supplier() {
     assert!(body.contains("custom_reserve"));
     assert!(body.contains("custom_mark_used"));
     assert!(body.contains("custom_release"));
+    history_case
+        .export(&starter, Some(capture_handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1969,6 +2004,9 @@ async fn sticky_queue_label_strategy(
     )]
     strategy: TaskQueueLabelStrategy,
 ) {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"submitted","additional":[]},"factory":"factory_sticky_label_metric","id":"metrics.sticky_queue_labels","initial_roots":1,"instances":2,"workflows":["StickyQueueLabelStrategyWf"]}"###,
+    );
     let namespace = integ_namespace();
     let (mut telemopts, addr, _aborter) = prom_metrics(Some(
         PrometheusExporterOptions::builder()
@@ -2001,7 +2039,7 @@ async fn sticky_queue_label_strategy(
     }
 
     let task_queue = starter.get_task_queue().to_owned();
-    worker
+    let capture_handle = worker
         .submit_workflow(
             StickyQueueLabelStrategyWf::run,
             (),
@@ -2057,10 +2095,17 @@ async fn sticky_queue_label_strategy(
         }
         _ => unreachable!("Test only covers UseNormal and UseNormalAndSticky"),
     }
+    history_case
+        .export(&starter, Some(capture_handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn resource_based_tuner_metrics() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"submitted","additional":[]},"factory":"factory_resource_tuner_metric","id":"metrics.resource_tuner","initial_roots":1,"instances":1,"workflows":["ResourceBasedTunerMetricsWf"]}"###,
+    );
     use temporalio_sdk_core::ResourceBasedTuner;
 
     let (telemopts, addr, _aborter) = prom_metrics(None);
@@ -2092,7 +2137,7 @@ async fn resource_based_tuner_metrics() {
 
     let task_queue = starter.get_task_queue().to_owned();
     let workflow_id = wf_name.to_owned();
-    worker
+    let capture_handle = worker
         .submit_workflow(
             ResourceBasedTunerMetricsWf::run,
             (),
@@ -2125,6 +2170,10 @@ async fn resource_based_tuner_metrics() {
         body.contains("temporal_resource_slots_cpu_pid_output"),
         "CPU PID output metric should be present"
     );
+    history_case
+        .export(&starter, Some(capture_handle.info()))
+        .await
+        .unwrap();
 }
 
 #[temporalio_macros::cloud_test_exclusion(crate::CloudTestExclusionReason::DoesNotUseServer)]

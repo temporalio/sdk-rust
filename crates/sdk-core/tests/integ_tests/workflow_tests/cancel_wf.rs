@@ -62,6 +62,9 @@ impl CancelledWithDetailsWf {
 
 #[tokio::test]
 async fn workflow_cancellation_records_details() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"handle":"wf_handle","kind":"handle"},"factory":"factory_cancel_workflow_details","id":"cancel.workflow_details","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["CancelledWithDetailsWf"]}"###,
+    );
     let wf_name = "workflow_cancellation_records_details";
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -97,10 +100,17 @@ async fn workflow_cancellation_records_details() {
             reason: "contract expired".to_owned(),
         }
     );
+    history_case
+        .export(&starter, Some(wf_handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn cancel_during_timer() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"handle":"wf_handle","kind":"handle"},"factory":"factory_cancel_wait_condition","id":"cancel.wait_condition","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["CancelledWf"]}"###,
+    );
     let wf_name = "cancel_during_timer";
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -141,6 +151,10 @@ async fn cancel_during_timer() {
         desc.raw_description.workflow_execution_info.unwrap().status,
         WorkflowExecutionStatus::Canceled as i32
     );
+    history_case
+        .export(&starter, Some(wf_handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -170,6 +184,9 @@ impl ShieldedCancellationWf {
 
 #[tokio::test]
 async fn detached_token_shields_work_after_workflow_cancellation() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"handle":"wf_handle","kind":"handle"},"factory":"factory_cancel_shielded","id":"cancel.shielded","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["ShieldedCancellationWf"]}"###,
+    );
     let wf_name = "detached_token_shields_work_after_workflow_cancellation";
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -198,6 +215,10 @@ async fn detached_token_shields_work_after_workflow_cancellation() {
         wf_handle.get_result(Default::default()).await.unwrap(),
         "shielded after shield me"
     );
+    history_case
+        .export(&starter, Some(wf_handle.info()))
+        .await
+        .unwrap();
 }
 
 struct CancellationPropagationActivities {
@@ -252,6 +273,9 @@ impl FailedCancellationDetailsWf {
 
 #[tokio::test]
 async fn workflow_failed_cancellation_propagates_details() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"wf_handle"},"factory":"factory_failed_cancellation_details","id":"cancel.failed_details","initial_roots":1,"instances":1,"workflows":["FailedCancellationDetailsWf"],"source_dependencies":[{"name":"CancellationPropagationActivities"},{"name":"CancellationDetails"}]}"###,
+    );
     let wf_name = "workflow_failed_cancellation_propagates_details";
     let mut starter = CoreWfStarter::new(wf_name);
     let started = Arc::new(Semaphore::new(0));
@@ -296,6 +320,10 @@ async fn workflow_failed_cancellation_propagates_details() {
             reason: "operation cancelled".to_owned(),
         }
     );
+    history_case
+        .export(&starter, Some(wf_handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -397,6 +425,9 @@ impl CancellationPropagationParent {
 
 #[tokio::test]
 async fn workflow_cancellation_propagates_to_operations() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"wf_handle"},"factory":"factory_cancellation_operations","id":"cancel.operations","initial_roots":1,"instances":1,"workflows":["CancellationPropagationParent","CancellationPropagationChild"],"source_dependencies":[{"name":"CancellationPropagationActivities"},{"name":"CancellationDetails"}]}"###,
+    );
     let wf_name = "workflow_cancellation_propagates_to_operations";
     let mut starter = CoreWfStarter::new(wf_name);
     let started = Arc::new(Semaphore::new(0));
@@ -451,6 +482,10 @@ async fn workflow_cancellation_propagates_to_operations() {
             reason: "operation cancelled".to_owned(),
         }
     );
+    history_case
+        .export(&starter, Some(wf_handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]

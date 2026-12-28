@@ -35,6 +35,9 @@ impl TimerWf {
 
 #[tokio::test]
 async fn timer_workflow_workflow_driver() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"default"},"factory":"factory_timers_single","id":"timers.single","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["TimerWf"]}"###,
+    );
     let wf_name = "timer_wf_new";
     let mut starter = CoreWfStarter::new(wf_name);
     starter.sdk_config.register_workflow::<TimerWf>().unwrap();
@@ -51,6 +54,7 @@ async fn timer_workflow_workflow_driver() {
         .await
         .unwrap();
     worker.run_until_done().await.unwrap();
+    history_case.export(&starter, None).await.unwrap();
 }
 
 #[tokio::test]
@@ -144,6 +148,9 @@ impl ParallelTimerWf {
 
 #[tokio::test]
 async fn parallel_timers() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"default"},"factory":"factory_timers_parallel","id":"timers.parallel","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["ParallelTimerWf"]}"###,
+    );
     let wf_name = "parallel_timers";
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -154,6 +161,7 @@ async fn parallel_timers() {
 
     starter.start_with_worker(wf_name, &mut worker).await;
     worker.run_until_done().await.unwrap();
+    history_case.export(&starter, None).await.unwrap();
 }
 
 #[workflow]

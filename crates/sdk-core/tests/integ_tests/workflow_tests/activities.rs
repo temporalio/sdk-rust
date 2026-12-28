@@ -312,6 +312,9 @@ impl CaughtActivityInputConversionFailureWorkflow {
 
 #[tokio::test]
 async fn multi_arg_activity() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"handle":"handle","kind":"handle"},"factory":"factory_activities_multi_argument","id":"activities.multi_argument","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["MultiArgActivityWorkflow"]}"###,
+    );
     let wf_name = MultiArgActivityWorkflow::name();
     let mut starter = CoreWfStarter::new(wf_name);
     starter.sdk_config.register_activities(StdActivities);
@@ -334,6 +337,10 @@ async fn multi_arg_activity() {
     worker.run_until_done().await.unwrap();
     let r = handle.get_result(Default::default()).await.unwrap();
     assert_eq!(r, "hello world");
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -413,6 +420,9 @@ async fn activity_input_conversion_failure_can_be_caught() {
 
 #[tokio::test]
 async fn one_activity_only() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"handle":"handle","kind":"handle"},"factory":"factory_activities_typed","id":"activities.typed","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["OneActivityWorkflow"]}"###,
+    );
     let wf_name = OneActivityWorkflow::name();
     let mut starter = CoreWfStarter::new(wf_name);
     starter.sdk_config.register_activities(StdActivities);
@@ -435,10 +445,17 @@ async fn one_activity_only() {
     worker.run_until_done().await.unwrap();
     let r = handle.get_result(Default::default()).await.unwrap();
     assert_eq!(r, input);
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn untyped_activity_only() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"handle":"handle","kind":"handle"},"factory":"factory_activities_untyped","id":"activities.untyped","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["UntypedActivityWorkflow"]}"###,
+    );
     let wf_name = UntypedActivityWorkflow::name();
     let mut starter = CoreWfStarter::new(wf_name);
     starter.sdk_config.register_activities(StdActivities);
@@ -461,10 +478,17 @@ async fn untyped_activity_only() {
     worker.run_until_done().await.unwrap();
     let r = handle.get_result(Default::default()).await.unwrap();
     assert_eq!(r, input);
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn activity_interceptor_wraps_activity_execution() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"handle":"handle","kind":"handle"},"factory":"factory_activities_inbound_order","id":"activities.inbound_order","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["OneActivityWorkflow"]}"###,
+    );
     let wf_name = OneActivityWorkflow::name();
     let mut starter = CoreWfStarter::new("activity_interceptor_wraps_activity_execution");
     starter.sdk_config.register_activities(StdActivities);
@@ -546,10 +570,17 @@ async fn activity_interceptor_wraps_activity_execution() {
             },
         ]
     );
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn activity_interceptor_wraps_local_activity_execution() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"handle":"handle","kind":"handle"},"factory":"factory_activities_local_inbound","id":"activities.local_inbound","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["OneLocalActivityWorkflow"]}"###,
+    );
     let wf_name = OneLocalActivityWorkflow::name();
     let mut starter = CoreWfStarter::new("activity_interceptor_wraps_local_activity_execution");
     starter.sdk_config.register_activities(StdActivities);
@@ -605,6 +636,10 @@ async fn activity_interceptor_wraps_local_activity_execution() {
             },
         ]
     );
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 struct MutatingActivityInboundInterceptor;
@@ -624,6 +659,9 @@ impl ActivityInboundInterceptor for MutatingActivityInboundInterceptor {
 
 #[tokio::test]
 async fn activity_inbound_interceptor_can_mutate_activity_input() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"handle":"handle","kind":"handle"},"factory":"factory_activities_inbound_mutation","id":"activities.inbound_mutation","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["OneActivityWorkflow"]}"###,
+    );
     let mut starter = CoreWfStarter::new("activity_inbound_interceptor_can_mutate_activity_input");
     starter.sdk_config.register_activities(StdActivities);
     starter
@@ -648,10 +686,17 @@ async fn activity_inbound_interceptor_can_mutate_activity_input() {
     worker.run_until_done().await.unwrap();
     let r = handle.get_result(Default::default()).await.unwrap();
     assert_eq!(r, "hello from input! mutated");
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn activity_interceptor_observes_activity_error() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_activity_interceptor_error","id":"activities.interceptor_error","initial_roots":1,"instances":1,"workflows":["ActivityFailureWorkflow"],"source_dependencies":[{"name":"FailingActivities","scope":"activity_interceptor_observes_activity_error"}]}"###,
+    );
     struct FailingActivities;
 
     #[activities]
@@ -741,10 +786,17 @@ async fn activity_interceptor_observes_activity_error() {
             },
         ]
     );
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn activity_interceptor_observes_activity_panic() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_activity_interceptor_panic","id":"activities.interceptor_panic","initial_roots":1,"instances":1,"workflows":["ActivityPanicWorkflow"],"source_dependencies":[{"name":"PanickingActivities","scope":"activity_interceptor_observes_activity_panic"}]}"###,
+    );
     struct PanickingActivities;
 
     #[activities]
@@ -837,10 +889,17 @@ async fn activity_interceptor_observes_activity_panic() {
             },
         ]
     );
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn activity_panics_are_retryable() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_activity_panic_retry","id":"activities.panic_retry","initial_roots":1,"instances":1,"workflows":["ActivityPanicRetryWorkflow"],"source_dependencies":[{"name":"PanicOnceActivities","scope":"activity_panics_are_retryable"}]}"###,
+    );
     struct PanicOnceActivities;
 
     #[activities]
@@ -900,10 +959,17 @@ async fn activity_panics_are_retryable() {
 
     worker.run_until_done().await.unwrap();
     assert_eq!(handle.get_result(Default::default()).await.unwrap(), 2);
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn unregistered_activity_type_fails_activity_task_not_worker() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_missing_activity","id":"activities.unregistered_type","initial_roots":1,"instances":1,"workflows":["MissingActivityWorkflow"],"source_dependencies":[{"name":"MissingActivities","scope":"unregistered_activity_type_fails_activity_task_not_worker"},{"name":"MISSING_ACTIVITY_TYPE","scope":"unregistered_activity_type_fails_activity_task_not_worker"}]}"###,
+    );
     const MISSING_ACTIVITY_TYPE: &str = "missing_activity";
 
     struct MissingActivities;
@@ -981,6 +1047,10 @@ async fn unregistered_activity_type_fails_activity_task_not_worker() {
             "Activity {MISSING_ACTIVITY_TYPE} is not registered on this worker, available activities: StdActivities::always_fail, StdActivities::concat, StdActivities::echo, StdActivities::no_op, default_act_type, delay",
         ),
     );
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1197,6 +1267,9 @@ async fn activity_non_retryable_failure_with_error() {
 
 #[tokio::test]
 async fn workflow_observes_non_retryable_activity() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"submitted","additional":[]},"factory":"factory_non_retryable_activity","id":"activities.non_retryable","initial_roots":1,"instances":1,"workflows":["NonRetryableActivityFailureWorkflow"],"source_dependencies":[{"name":"NonRetryableActivityErrorActivities","scope":"workflow_observes_non_retryable_activity"}]}"###,
+    );
     let mut starter = CoreWfStarter::new("workflow-observes-non-retryable-activity-failure");
     starter
         .sdk_config
@@ -1263,7 +1336,7 @@ async fn workflow_observes_non_retryable_activity() {
     }
 
     let task_queue = starter.get_task_queue().to_owned();
-    worker
+    let capture_handle = worker
         .submit_workflow(
             NonRetryableActivityFailureWorkflow::run,
             (),
@@ -1272,6 +1345,10 @@ async fn workflow_observes_non_retryable_activity() {
         .await
         .unwrap();
     worker.run_until_done().await.unwrap();
+    history_case
+        .export(&starter, Some(capture_handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1896,6 +1973,9 @@ impl OneActivityAbandonCancelledBeforeStarted {
 
 #[tokio::test]
 async fn one_activity_abandon_cancelled_before_started() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_abandon_before_start","id":"activities.abandon_before_start","initial_roots":1,"instances":1,"workflows":["OneActivityAbandonCancelledBeforeStarted"]}"###,
+    );
     let wf_name = "one_activity_abandon_cancelled_before_started";
     let mut starter = CoreWfStarter::new(wf_name);
     starter.sdk_config.register_activities(StdActivities);
@@ -1916,6 +1996,10 @@ async fn one_activity_abandon_cancelled_before_started() {
         .unwrap();
     worker.run_until_done().await.unwrap();
     handle.get_result(Default::default()).await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -1943,6 +2027,9 @@ impl OneActivityAbandonCancelledAfterComplete {
 
 #[tokio::test]
 async fn one_activity_abandon_cancelled_after_complete() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_abandon_after_complete","id":"activities.abandon_after_complete","initial_roots":1,"instances":1,"workflows":["OneActivityAbandonCancelledAfterComplete"]}"###,
+    );
     let wf_name = "one_activity_abandon_cancelled_after_complete";
     let mut starter = CoreWfStarter::new(wf_name);
     starter.sdk_config.register_activities(StdActivities);
@@ -1963,6 +2050,10 @@ async fn one_activity_abandon_cancelled_after_complete() {
         .unwrap();
     worker.run_until_done().await.unwrap();
     handle.get_result(Default::default()).await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 struct FailWhenReleasedActivities {
@@ -2115,6 +2206,9 @@ async fn one_activity_abandon_cancelled_then_fails() {
 
 #[tokio::test]
 async fn graceful_shutdown() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"submitted","additional":[]},"factory":"factory_graceful_activity_shutdown","id":"activities.graceful_shutdown","initial_roots":1,"instances":1,"workflows":["GracefulShutdownWorkflow"],"source_dependencies":[{"name":"SleeperActivities","scope":"graceful_shutdown"}]}"###,
+    );
     let wf_name = "graceful_shutdown";
     let mut starter = CoreWfStarter::new(wf_name);
     starter.sdk_config.graceful_shutdown_period = Some(Duration::from_millis(500));
@@ -2180,7 +2274,7 @@ async fn graceful_shutdown() {
     }
 
     let task_queue = starter.get_task_queue().to_owned();
-    worker
+    let capture_handle = worker
         .submit_workflow(
             GracefulShutdownWorkflow::run,
             (),
@@ -2207,10 +2301,17 @@ async fn graceful_shutdown() {
         worker.run_until_done().await.unwrap();
     };
     join!(shutdowner, runner);
+    history_case
+        .export(&starter, Some(capture_handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn activity_can_be_cancelled_by_local_timeout() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"submitted","additional":[]},"factory":"factory_activity_local_timeout","id":"activities.local_timeout","initial_roots":1,"instances":1,"workflows":["ActivityLocalTimeoutWorkflow"],"source_dependencies":[{"name":"CancellableEchoActivities","scope":"activity_can_be_cancelled_by_local_timeout"}]}"###,
+    );
     let wf_name = "activity_can_be_cancelled_by_local_timeout";
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -2285,7 +2386,7 @@ async fn activity_can_be_cancelled_by_local_timeout() {
     }
 
     let task_queue = starter.get_task_queue().to_owned();
-    worker
+    let capture_handle = worker
         .submit_workflow(
             ActivityLocalTimeoutWorkflow::run,
             (),
@@ -2295,6 +2396,10 @@ async fn activity_can_be_cancelled_by_local_timeout() {
         .unwrap();
     worker.run_until_done().await.unwrap();
     assert!(was_cancelled.load(Ordering::Relaxed));
+    history_case
+        .export(&starter, Some(capture_handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

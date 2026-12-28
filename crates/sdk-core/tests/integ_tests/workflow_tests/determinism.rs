@@ -173,6 +173,9 @@ impl RandomReplayWf {
 
 #[tokio::test]
 async fn random_workflow_replays() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"handle":"handle","kind":"handle"},"factory":"factory_determinism_random_streams","id":"determinism.random_streams","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["RandomReplayWf"]}"###,
+    );
     let wf_name = "random_workflow_replays";
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -199,6 +202,10 @@ async fn random_workflow_replays() {
         .unwrap()
         .expect("replayed workflow should return a result");
     assert_eq!(result, String::from_json_payload(&replay_result).unwrap());
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
     starter.shutdown().await;
 }
 

@@ -212,6 +212,9 @@ async fn many_act_fails_with_heartbeats() {
 
 #[tokio::test]
 async fn activity_doesnt_heartbeat_hits_timeout_then_completes() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"handle":"handle","kind":"handle"},"factory":"factory_activities_heartbeat_timeout","id":"activities.heartbeat_timeout","initial_roots":1,"instances":1,"workflow_sources":{},"workflows":["ActivityDoesntHeartbeatHitsTimeoutThenCompletesWf"]}"###,
+    );
     let wf_name = "activity_doesnt_heartbeat_hits_timeout_then_completes";
     let mut starter = CoreWfStarter::new(wf_name);
     starter.sdk_config.register_activities(StdActivities);
@@ -232,4 +235,8 @@ async fn activity_doesnt_heartbeat_hits_timeout_then_completes() {
         .unwrap();
     worker.run_until_done().await.unwrap();
     handle.get_result(Default::default()).await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }

@@ -47,6 +47,9 @@ impl ResetMeWf {
 
 #[tokio::test]
 async fn reset_workflow() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"inline","edits":[["\n    let run_id = handle.info().run_id.clone().unwrap();","\n    let run_id = handle.info().run_id.clone().unwrap();\n    let initial_execution = handle.info().clone();"],["\n        client\n            .reset_workflow_execution(","\n        let reset_response = client\n            .reset_workflow_execution("],["\n        starter.shutdown().await;","\n        let reset_execution = temporalio_client::WorkflowExecutionInfo::builder().namespace(client.namespace()).workflow_id(wf_name).run_id(reset_response.into_inner().run_id).build();\n        history_case.export(&starter, Some(&initial_execution)).await.unwrap();\n        history_case.export(&starter, Some(&reset_execution)).await.unwrap();\n        starter.shutdown().await;"]]},"factory":"factory_reset_workflow","id":"resets.original_and_reset_runs","initial_roots":2,"instances":1,"workflows":["ResetMeWf"],"source_dependencies":[{"name":"POST_RESET_SIG"}]}"###,
+    );
     let wf_name = "reset_me_wf";
     let mut starter = CoreWfStarter::new(wf_name);
 
@@ -72,12 +75,13 @@ async fn reset_workflow() {
         .await
         .unwrap();
     let run_id = handle.info().run_id.clone().unwrap();
+    let initial_execution = handle.info().clone();
 
     let mut client = starter.get_core_client().await;
     let resetter_fut = async {
         notify.notified().await;
         // Do the reset
-        client
+        let reset_response = client
             .reset_workflow_execution(
                 ResetWorkflowExecutionRequest {
                     namespace: client.namespace(),
@@ -105,6 +109,19 @@ async fn reset_workflow() {
 
         // Wait for the now-reset workflow to finish
         handle.get_result(Default::default()).await.unwrap();
+        let reset_execution = temporalio_client::WorkflowExecutionInfo::builder()
+            .namespace(client.namespace())
+            .workflow_id(wf_name)
+            .run_id(reset_response.into_inner().run_id)
+            .build();
+        history_case
+            .export(&starter, Some(&initial_execution))
+            .await
+            .unwrap();
+        history_case
+            .export(&starter, Some(&reset_execution))
+            .await
+            .unwrap();
         starter.shutdown().await;
     };
     let run_fut = worker.run_until_done();

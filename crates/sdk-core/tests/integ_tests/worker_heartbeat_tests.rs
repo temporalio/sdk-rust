@@ -709,6 +709,9 @@ static HISTORY_WF2_ACTIVITY_STARTED: Notify = Notify::const_new();
 static HISTORY_WF2_ACTIVITY_FINISH: Notify = Notify::const_new();
 #[tokio::test]
 async fn worker_heartbeat_sticky_cache_miss() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"inline","edits":[["\n        worker_core.initiate_shutdown();","\n        history_case.export_client(&client_for_orchestrator, handle1.info()).await.unwrap();\n        history_case.export_client(&client_for_orchestrator, handle2.info()).await.unwrap();\n        worker_core.initiate_shutdown();"]]},"factory":"factory_heartbeat_sticky_miss","id":"worker_heartbeat.sticky_miss","initial_roots":2,"instances":1,"workflows":["StickyCacheMissWf"],"source_dependencies":[{"name":"StickyCacheActivities","scope":"worker_heartbeat_sticky_cache_miss"},{"name":"HISTORY_WF1_ACTIVITY_STARTED"},{"name":"HISTORY_WF1_ACTIVITY_FINISH"},{"name":"HISTORY_WF2_ACTIVITY_STARTED"},{"name":"HISTORY_WF2_ACTIVITY_FINISH"}]}"###,
+    );
     let wf_name = "worker_heartbeat_cache_miss";
     let mut starter = new_no_metrics_starter(wf_name);
     starter.sdk_config.max_cached_workflows = 1_usize;
@@ -828,6 +831,14 @@ async fn worker_heartbeat_sticky_cache_miss() {
             .await
             .expect("wf2 result");
 
+        history_case
+            .export_client(&client_for_orchestrator, handle1.info())
+            .await
+            .unwrap();
+        history_case
+            .export_client(&client_for_orchestrator, handle2.info())
+            .await
+            .unwrap();
         worker_core.initiate_shutdown();
     };
 
@@ -850,6 +861,9 @@ async fn worker_heartbeat_sticky_cache_miss() {
 
 #[tokio::test]
 async fn worker_heartbeat_multiple_workers() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"inline","edits":[["\n    assert_eq!(describe_worker_b, filtered_b[0]);","\n    assert_eq!(describe_worker_b, filtered_b[0]);\n    history_case.export(&starter, Some(&WorkflowExecutionInfo::builder().namespace(client.namespace()).workflow_id(starter.workflow_options.workflow_id.clone()).build())).await.unwrap();\n    history_case.export(&starter_b, Some(&WorkflowExecutionInfo::builder().namespace(client.namespace()).workflow_id(starter_b.workflow_options.workflow_id.clone()).build())).await.unwrap();"]]},"factory":"factory_heartbeat_multiple_workers","id":"worker_heartbeat.multiple_workers","initial_roots":2,"instances":1,"workflows":["MultiWorkersWf"]}"###,
+    );
     let wf_name = "worker_heartbeat_multi_workers";
     let runtime_options = RuntimeOptions::builder()
         .telemetry_options(TelemetryOptions::builder().build())
@@ -1018,6 +1032,30 @@ async fn worker_heartbeat_multiple_workers() {
     .worker_heartbeat
     .unwrap();
     assert_eq!(describe_worker_b, filtered_b[0]);
+    history_case
+        .export(
+            &starter,
+            Some(
+                &WorkflowExecutionInfo::builder()
+                    .namespace(client.namespace())
+                    .workflow_id(starter.workflow_options.workflow_id.clone())
+                    .build(),
+            ),
+        )
+        .await
+        .unwrap();
+    history_case
+        .export(
+            &starter_b,
+            Some(
+                &WorkflowExecutionInfo::builder()
+                    .namespace(client.namespace())
+                    .workflow_id(starter_b.workflow_options.workflow_id.clone())
+                    .build(),
+            ),
+        )
+        .await
+        .unwrap();
 }
 
 static ACT_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -1184,6 +1222,9 @@ async fn worker_heartbeat_failure_metrics() {
 
 #[tokio::test]
 async fn worker_heartbeat_no_runtime_heartbeat() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"default"},"factory":"factory_no_runtime_heartbeat","id":"worker_heartbeat.disabled","initial_roots":1,"instances":1,"workflows":["NoRuntimeHeartbeatWf"]}"###,
+    );
     let wf_name = "worker_heartbeat_no_runtime_heartbeat";
     let runtimeopts = RuntimeOptions::builder()
         .telemetry_options(get_integ_telem_options())
@@ -1252,10 +1293,14 @@ async fn worker_heartbeat_no_runtime_heartbeat() {
         }
     });
     assert!(heartbeat.is_none());
+    history_case.export(&starter, None).await.unwrap();
 }
 
 #[tokio::test]
 async fn worker_heartbeat_skip_client_worker_set_check() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"default"},"factory":"factory_skip_worker_set_check","id":"worker_heartbeat.skip_worker_set_check","initial_roots":1,"instances":1,"workflows":["SkipClientWorkerSetCheckWf"]}"###,
+    );
     let wf_name = "worker_heartbeat_skip_client_worker_set_check";
     let runtimeopts = RuntimeOptions::builder()
         .telemetry_options(get_integ_telem_options())
@@ -1334,6 +1379,7 @@ async fn worker_heartbeat_skip_client_worker_set_check() {
             .environment
             .is_none()
     );
+    history_case.export(&starter, None).await.unwrap();
 }
 
 struct HeartbeatDriver {

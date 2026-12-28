@@ -903,6 +903,9 @@ async fn update_validation_gates_local_activity_dispatch(
 
 #[tokio::test]
 async fn update_with_local_acts() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_update_local_activities","id":"updates.local_activity_heartbeats","initial_roots":1,"instances":1,"workflows":["UpdateWithLocalActsWf"]}"###,
+    );
     let wf_name = "update_with_local_acts";
     let mut starter = CoreWfStarter::new(wf_name);
     // Short task timeout to get activities to heartbeat without taking ages
@@ -983,10 +986,17 @@ async fn update_with_local_acts() {
     };
     join!(update, run);
     handle.fetch_history_and_replay(&mut worker).await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn update_rejection_sdk() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_update_rejection","id":"updates.rejection","initial_roots":1,"instances":1,"workflows":["UpdateRejectionSdkWf"]}"###,
+    );
     let wf_name = "update_rejection_sdk";
     let mut starter = CoreWfStarter::new(wf_name);
     #[workflow]
@@ -1048,6 +1058,10 @@ async fn update_rejection_sdk() {
     };
     join!(update, run);
     handle.fetch_history_and_replay(&mut worker).await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1167,6 +1181,9 @@ async fn rejected_update_does_not_evaluate_conditions_sdk() {
 
 #[tokio::test]
 async fn update_fail_sdk() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_update_failure","id":"updates.failure","initial_roots":1,"instances":1,"workflows":["UpdateFailSdkWf"]}"###,
+    );
     let wf_name = "update_fail_sdk";
     let mut starter = CoreWfStarter::new(wf_name);
     #[workflow]
@@ -1219,10 +1236,17 @@ async fn update_fail_sdk() {
     };
     join!(update, run);
     handle.fetch_history_and_replay(&mut worker).await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn unknown_update_rejected_sdk() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_unknown_update","id":"updates.unknown_handler","initial_roots":1,"instances":1,"workflows":["UnknownUpdateRejectedSdkWf"]}"###,
+    );
     let wf_name = "unknown_update_rejected_sdk";
     let mut starter = CoreWfStarter::new(wf_name);
     starter
@@ -1294,10 +1318,17 @@ async fn unknown_update_rejected_sdk() {
         worker.run_until_done().await.unwrap();
     };
     join!(update, run);
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn update_timer_sequence() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_update_timer_sequence","id":"updates.timer_sequence","initial_roots":1,"instances":1,"workflows":["UpdateTimerSequenceWf"]}"###,
+    );
     let wf_name = "update_timer_sequence";
     let mut starter = CoreWfStarter::new(wf_name);
     #[workflow]
@@ -1355,10 +1386,17 @@ async fn update_timer_sequence() {
     };
     join!(update, run);
     handle.fetch_history_and_replay(&mut worker).await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn task_failure_during_validation() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_update_validator_panic","id":"updates.validator_panic","initial_roots":1,"instances":1,"workflows":["TaskFailureDuringValidationWf"]}"###,
+    );
     let wf_name = "task_failure_during_validation";
     let mut starter = CoreWfStarter::new(wf_name);
     starter.workflow_options.task_timeout = Some(Duration::from_secs(1));
@@ -1441,6 +1479,10 @@ async fn task_failure_during_validation() {
         Err(WorkflowUpdateError::Failed(failure))
             if failure.message.contains("intentional validator panic")
     );
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1594,6 +1636,9 @@ static BARR: LazyLock<Barrier> = LazyLock::new(|| Barrier::new(2));
 static ACT_RAN: AtomicBool = AtomicBool::new(false);
 #[tokio::test]
 async fn worker_restarted_in_middle_of_update() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_update_worker_restart","id":"updates.worker_restart","initial_roots":1,"instances":1,"workflows":["WorkerRestartedInMiddleOfUpdateWf"],"source_dependencies":[{"name":"BlockingActivities","scope":"worker_restarted_in_middle_of_update"},{"name":"BARR"},{"name":"ACT_RAN"}]}"###,
+    );
     let wf_name = "worker_restarted_in_middle_of_update";
     let mut starter = CoreWfStarter::new(wf_name);
 
@@ -1715,6 +1760,10 @@ async fn worker_restarted_in_middle_of_update() {
     };
     join!(update, run, stopper);
     handle.fetch_history_and_replay(&mut worker).await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1818,6 +1867,9 @@ async fn update_after_empty_wft() {
 
 #[tokio::test]
 async fn update_lost_on_activity_mismatch() {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_update_activity_mismatch","id":"updates.activity_mismatch_recovery","initial_roots":1,"instances":1,"workflows":["UpdateLostOnActivityMismatchWf"]}"###,
+    );
     let wf_name = "update_lost_on_activity_mismatch";
     let mut starter = CoreWfStarter::new(wf_name);
     starter.sdk_config.register_activities(StdActivities);
@@ -1890,6 +1942,10 @@ async fn update_lost_on_activity_mismatch() {
     };
     join!(update, runner);
     handle.fetch_history_and_replay(&mut worker).await.unwrap();
+    history_case
+        .export(&starter, Some(handle.info()))
+        .await
+        .unwrap();
 }
 
 #[workflow]
@@ -1938,6 +1994,9 @@ enum UpdateWithStartScenario {
 #[case::start_conflict(UpdateWithStartScenario::StartConflict)]
 #[tokio::test]
 async fn update_with_start(#[case] scenario: UpdateWithStartScenario) {
+    let history_case = crate::common::HistoryCase::new(
+        r###"{"capture":{"kind":"default"},"factory":"factory_update_with_start","id":"updates.with_start","initial_roots":1,"instances":4,"workflows":["UpdateWithStartWf"]}"###,
+    );
     let mut starter = CoreWfStarter::new("update_with_start");
     starter
         .sdk_config
@@ -2055,6 +2114,7 @@ async fn update_with_start(#[case] scenario: UpdateWithStartScenario) {
         worker.inner_mut().run().await.unwrap();
     };
     join!(interactions, run);
+    history_case.export(&starter, None).await.unwrap();
 }
 /// Hands out workflow task slots only against tickets the test grants, so a worker can be kept
 /// from polling (without being shut down and losing its cache) while another worker takes a task.
