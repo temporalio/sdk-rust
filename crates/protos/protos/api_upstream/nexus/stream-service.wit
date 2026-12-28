@@ -242,6 +242,9 @@ interface stream-service {
   record read-records-response {
     /// @nexus.doc "Resume after the last Record. An empty page keeps the request offset."
     records: list<stream-record>,
+    // Only Core sets a watch and reads this field, so the generated code leaves it out.
+    /// @nexus.omit
+    watched: option<bool>,
   }
 
   /// @nexus.proto "temporal.api.sdk.v1.DescribeStreamRequest"

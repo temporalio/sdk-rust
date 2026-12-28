@@ -362,6 +362,7 @@ mod tests {
         };
         ReadRecordsResponse {
             records: offsets.iter().map(record).collect(),
+            watched: false,
         }
     }
 
@@ -582,6 +583,7 @@ mod tests {
         answer.records[1].body.as_mut().unwrap().data = vec![0; 128];
         let first_two = ReadRecordsResponse {
             records: answer.records[..2].to_vec(),
+            watched: false,
         };
         let bytes = first_two.encoded_len() as i64;
         store.answers.lock().page = answer.clone();
@@ -601,6 +603,7 @@ mod tests {
             };
             let response = ReadRecordsResponse {
                 records: answer.records[..count].to_vec(),
+                watched: false,
             };
             assert_eq!(runtime.read_records(&read).await, Ok(response.clone()));
             assert_eq!(
