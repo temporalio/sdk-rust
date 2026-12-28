@@ -4,13 +4,14 @@
 //! Producer attempts, markers and replay against what the server records.
 
 use crate::{
-    common::{CoreWfStarter, integ_worker_config},
+    common::{CoreWfStarter, eventually, integ_worker_config},
     integ_tests::update_tests::TicketedWftSlots,
 };
 use futures_util::{StreamExt, stream};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use std::{
     collections::{HashMap, HashSet},
+    pin::pin,
     sync::Arc,
     time::Duration,
 };
@@ -49,8 +50,9 @@ use temporalio_common::{
             sdk::v1::{StreamRef, WorkflowTaskCompletedMetadata},
             taskqueue::v1::TaskQueue,
             workflowservice::v1::{
-                PollWorkflowTaskQueueRequest, ResetWorkflowExecutionRequest,
-                RespondWorkflowTaskCompletedRequest,
+                PauseWorkflowExecutionRequest, PollWorkflowTaskQueueRequest,
+                ResetWorkflowExecutionRequest, RespondWorkflowTaskCompletedRequest,
+                UnpauseWorkflowExecutionRequest,
             },
         },
     },
@@ -1442,6 +1444,82 @@ async fn a_store_outage_completes_the_task_at_its_heartbeat_with_no_local_activi
     assert_eq!(count_of(&history, EventType::WorkflowTaskCompleted), 2);
     let marker = core_flush_marker("s", 0, &[], &[1]);
     assert_eq!(markers_by_task(&history)[0], [marker]);
+}
+
+// A pause during a Workflow Task with a pending flush loses nothing. Core asks for a new Workflow
+// Task at the heartbeat, and the server refuses to create one for a paused Workflow.
+//
+// 1. The Workflow is paused, and then lang completes the activation with an append and a flush. The
+//    Store holds the append.
+// 2. The Workflow Task completes at its heartbeat.
+// 3. The Store writes the append. After the unpause, the cached run gets the result of the flush.
+#[tokio::test]
+async fn a_pause_during_a_workflow_task_keeps_its_flush() {
+    let settings = StreamSettings::default();
+    let (store, run) = start_with(
+        "pause_during_flush",
+        &["s"],
+        settings,
+        HEARTBEAT_TASK_TIMEOUT,
+    )
+    .await;
+    store.hold_stream("s");
+    run.poll().await;
+    let mut service = run.client.connection().workflow_service();
+    let pause = PauseWorkflowExecutionRequest {
+        namespace: run.client.namespace(),
+        workflow_id: run.starter.get_wf_id().to_string(),
+        run_id: run.run_id.clone(),
+        request_id: "pause".to_string(),
+        ..Default::default()
+    };
+    let paused = service.pause_workflow_execution(pause.into_request());
+    paused.await.unwrap();
+    run.respond(vec![append(1, "s"), flush(1, "s")]).await;
+    // Core completes the Workflow Task in this poll.
+    let mut next = pin!(run.poll());
+    // The server doesn't long-poll the History of a paused Workflow.
+    let paused_history = async || {
+        let history = run.history().await;
+        let is_paused = count_of(&history, EventType::WorkflowExecutionPaused) == 1;
+        is_paused
+            .then_some(history)
+            .ok_or("The Workflow Task is open")
+    };
+    let history = tokio::select! {
+        history = eventually(paused_history, TASK_TIMEOUT) => history.unwrap(),
+        activation = &mut next => panic!("expected no activation, received {activation:?}"),
+    };
+    let types = history.events.iter().map(|event| event.event_type());
+    let expected = [
+        EventType::WorkflowExecutionStarted,
+        EventType::WorkflowTaskScheduled,
+        EventType::WorkflowTaskStarted,
+        EventType::WorkflowTaskCompleted,
+        EventType::MarkerRecorded,
+        EventType::WorkflowExecutionPaused,
+    ];
+    assert_eq!(Vec::from_iter(types), expected);
+
+    store.release_stream("s");
+    store.wait_for_answers(1).await;
+    let unpause = UnpauseWorkflowExecutionRequest {
+        namespace: run.client.namespace(),
+        workflow_id: run.starter.get_wf_id().to_string(),
+        run_id: run.run_id.clone(),
+        request_id: "unpause".to_string(),
+        ..Default::default()
+    };
+    let unpaused = service.unpause_workflow_execution(unpause.into_request());
+    unpaused.await.unwrap();
+    let resumed = next.await;
+    assert_eq!(summary(&resumed), ["flush 1"]);
+    assert_eq!(
+        flush_results([&resumed]),
+        [flushed(1, store.offset("s", 0))]
+    );
+    run.respond(vec![complete()]).await;
+    assert_eq!(store.requests().len(), 1);
 }
 
 // A new run sends the append that was pending when the previous run left the cache.

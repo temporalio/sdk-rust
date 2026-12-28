@@ -91,6 +91,9 @@ relevant information.
 * Worker shutdown now waits for Nexus task slots to be released, as it already did for workflow
   and activity slots. Before, shutdown could finish while a Nexus poll or task completion still
   held a slot, so a custom slot supplier could see that slot released after shutdown.
+* A pause during a Workflow Task no longer loses its work if Core asks for a new Workflow Task, for
+  example at the heartbeat of a Local Activity. The server refuses such a completion for a paused
+  Workflow, so Core sends it again without asking for one. The run stays in the cache.
 * RPC calls with retries disabled no longer fail with `CANCELLED` ("operation was canceled") when
   they race the server closing a connection, for example at its maximum connection age. Core now
   sends a request again, up to 3 times, when the connection cancelled it before sending it.

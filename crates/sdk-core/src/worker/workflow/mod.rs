@@ -120,6 +120,10 @@ pub const LEGACY_QUERY_ID: &str = "legacy_query";
 /// necessary.
 const WFT_HEARTBEAT_TIMEOUT_FRACTION: f32 = 0.8;
 
+/// The start of the server's message for a completion that asks for a new Workflow Task while the
+/// Workflow is paused.
+const PAUSED_MESSAGE: &str = "Workflow is paused and force create";
+
 type Result<T, E = WFMachinesError> = result::Result<T, E>;
 type BoxedActivationStream = BoxStream<'static, Result<WorkflowStreamAction, PollError>>;
 type InternalFlagsRef = Rc<RefCell<InternalFlags>>;
@@ -467,11 +471,23 @@ impl Workflows {
 
                 let mut reset_last_started_to = None;
                 self.handle_wft_reporting_errs(run_id, || async {
-                    match self
-                        .client
-                        .complete_workflow_task(completion, self.shutdown_token.clone())
-                        .await
+                    let without_new_task = force_new_wft.then(|| WorkflowTaskCompletion {
+                        force_create_new_workflow_task: false,
+                        ..completion.clone()
+                    });
+                    let complete = |completion| {
+                        self.client
+                            .complete_workflow_task(completion, self.shutdown_token.clone())
+                    };
+                    let mut completed = complete(completion).await;
+                    // The server schedules a Workflow Task at the unpause, so Core doesn't have to
+                    // ask for one. Without the second call, the work of this one is lost.
+                    if let Some(completion) = without_new_task
+                        && completed.as_ref().is_err_and(is_paused)
                     {
+                        completed = complete(completion).await;
+                    }
+                    match completed {
                         Ok(response) => {
                             if let Some(record) = maybe_record_terminal_metric.take() {
                                 record(&run_metrics);
@@ -1326,6 +1342,12 @@ impl EvictionRequestResult {
             }
         }
     }
+}
+
+/// Returns true if the server refused a completion because it asks for a new Workflow Task of a
+/// paused Workflow. The server has no error type for this, so only the message tells it apart.
+fn is_paused(error: &tonic::Status) -> bool {
+    error.code() == tonic::Code::FailedPrecondition && error.message().starts_with(PAUSED_MESSAGE)
 }
 
 #[allow(clippy::type_complexity)]
