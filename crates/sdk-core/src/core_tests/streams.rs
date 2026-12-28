@@ -17,29 +17,36 @@ use crate::{
     worker::{
         LEGACY_QUERY_ID,
         client::{WorkflowTaskCompletion, mocks::mock_worker_client},
-        streams::{append_hash, record_marker},
+        streams::{append_hash, record_marker, record_read_marker},
     },
 };
 use futures_util::stream;
 use parking_lot::Mutex;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 use temporalio_common::protos::{
     coresdk::{
         ActivityTaskCompletion,
         activity_result::ActivityExecutionResult,
         activity_task::activity_task,
-        external_data::{StreamFlushMarkerData, StreamFlushOffset, stream_flush_marker_data},
+        external_data::{
+            StreamFailure, StreamFlushMarkerData, StreamFlushOffset, StreamReadDelivery,
+            StreamReadEntry, StreamReadMarkerData, stream_flush_marker_data, stream_read_delivery,
+        },
         workflow_activation::{
             WorkflowActivation, remove_from_cache::EvictionReason, resolve_stream_flush,
             workflow_activation_job::Variant as Job,
         },
         workflow_commands::{
-            ActivityCancellationType, CompleteWorkflowExecution, QueryResult, QuerySuccess,
-            RequestCancelActivity, ScheduleActivity, UpdateResponse, query_result, update_response,
-            workflow_command::Variant as Command,
+            ActivityCancellationType, CancelStreamSubscription, CompleteWorkflowExecution,
+            QueryResult, QuerySuccess, RequestCancelActivity, ScheduleActivity, SubscribeStream,
+            UpdateResponse, query_result, update_response, workflow_command::Variant as Command,
         },
-        workflow_completion::WorkflowActivationCompletion,
+        workflow_completion::{AwaitedSubscriptions, Success, WorkflowActivationCompletion},
     },
     temporal::api::{
         command::v1::{RecordMarkerCommandAttributes, command::Attributes},
@@ -48,13 +55,15 @@ use temporalio_common::protos::{
         failure::v1::Failure,
         history::v1::{MarkerRecordedEventAttributes, history_event},
         query::v1::WorkflowQuery,
+        sdk::v1::StreamRef,
         workflowservice::v1::{
             PollWorkflowTaskQueueResponse, RespondWorkflowTaskCompletedResponse,
         },
     },
 };
 use temporalio_streams::{
-    AnyReason, StreamError, StreamRuntime, StreamStore, attempt::attempt_key, record::StoreLimits,
+    AnyReason, StreamError, StreamRuntime, StreamStore, attempt::attempt_key,
+    proto::StreamErrorReason, record::StoreLimits,
 };
 use tokio::sync::Notify;
 
@@ -711,6 +720,43 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
     assert!(counts.iter().all(|count| *count > 0), "{counts:?}");
 }
 
+/// Returns the command for subscription 1 to Stream `s`.
+fn subscribe() -> Command {
+    let stream = StreamRef {
+        id: "s".to_string(),
+        store: STORE.to_string(),
+    };
+    SubscribeStream {
+        seq: 1,
+        stream: Some(stream),
+        ..Default::default()
+    }
+    .into()
+}
+
+/// Returns the marker of a Workflow Task in which the activation with this index gave a refusal to
+/// subscription 1.
+fn refusal_marker(activation_index: u64) -> RecordMarkerCommandAttributes {
+    let refusal = StreamReadDelivery {
+        activation_index,
+        time: Some(SystemTime::UNIX_EPOCH.into()),
+        result: Some(stream_read_delivery::Result::Failure(StreamFailure {
+            reason: StreamErrorReason::NotFound.as_str_name().to_string(),
+            message: "refused".to_string(),
+        })),
+    };
+    record_read_marker(&StreamReadMarkerData {
+        subscriptions: vec![StreamReadEntry {
+            seq: 1,
+            stream_id: "s".to_string(),
+            store: STORE.to_string(),
+            deliveries: vec![refusal],
+            ..Default::default()
+        }],
+        ..Default::default()
+    })
+}
+
 /// Returns the marker of a Workflow Task that had append 1 to Stream `s`, with one Record. If `seq`
 /// isn't 0, it's the marker of flush `seq`, which got its result in the activation with this index.
 fn append_marker(seq: u32, activation_index: u64) -> RecordMarkerCommandAttributes {
@@ -738,17 +784,35 @@ fn append_marker(seq: u32, activation_index: u64) -> RecordMarkerCommandAttribut
 //
 // In the cases, Workflow code does this for the Signal `go`:
 //
-// - `append`: It appends.
+// - `read`: It goes on awaiting its subscription. On the other Worker, it then got a refusal.
+// - `cancel`: It cancels its only subscription. On the other Worker, the refusal came with `go`.
+// - `append`: It appends, and it has no subscription.
 // - `flush`: It appends and flushes. On the other Worker, it then got the result of the flush.
 //
 // The server sends such a History if the Workflow Task starts after the dispatch of the query and
 // before the poll that takes it. A dev server test can't see when a query is between the two.
 #[rstest::rstest]
-#[case::append(vec![append(1, "s")], append_marker(0, 0), &["go"])]
-#[case::flush(vec![append(1, "s"), flush(1, "s")], append_marker(1, 1), &["go", "flush"])]
+#[case::read(vec![subscribe()], vec![], &[1], refusal_marker(1), &["go", "read"])]
+#[case::cancel(
+    vec![subscribe()],
+    vec![CancelStreamSubscription { seq: 1 }.into()],
+    &[],
+    refusal_marker(0),
+    &["go, read"]
+)]
+#[case::append(vec![], vec![append(1, "s")], &[], append_marker(0, 0), &["go"])]
+#[case::flush(
+    vec![],
+    vec![append(1, "s"), flush(1, "s")],
+    &[],
+    append_marker(1, 1),
+    &["go", "flush"]
+)]
 #[tokio::test]
 async fn a_run_replays_after_a_query_during_a_workflow_task(
+    #[case] init: Vec<Command>,
     #[case] go: Vec<Command>,
+    #[case] awaited: &[u32],
     #[case] marker: RecordMarkerCommandAttributes,
     #[case] replayed: &[&str],
 ) {
@@ -792,18 +856,32 @@ async fn a_run_replays_after_a_query_during_a_workflow_task(
             Job::SignalWorkflow(signal) => &signal.signal_name,
             Job::QueryWorkflow(_) => "query",
             Job::ResolveStreamFlush(_) => "flush",
+            Job::ResolveStreamRead(_) => "read",
             Job::RemoveFromCache(_) => "evict",
             other => panic!("unexpected job {other:?}"),
         });
         let names = Vec::from_iter(names);
         let commands = match names[0] {
+            "init" => init.clone(),
             "go" => go.clone(),
             "query" => vec![query_ok(LEGACY_QUERY_ID, Payload::default())],
             "end" => vec![complete()],
             _ => vec![],
         };
-        let run_id = activation.run_id.clone();
-        let completion = WorkflowActivationCompletion::from_cmds(run_id, commands);
+        let mut success = Success::from_variants(commands);
+        let seqs = match names[0] {
+            "init" if !init.is_empty() => &[1],
+            "go" => awaited,
+            _ => &[],
+        };
+        success.awaited_subscriptions = Some(AwaitedSubscriptions {
+            seqs: seqs.to_vec(),
+        });
+        let completion = WorkflowActivationCompletion {
+            run_id: activation.run_id.clone(),
+            status: Some(success.into()),
+            ..Default::default()
+        };
         let completed = worker.complete_workflow_activation(completion);
         completed.await.unwrap();
         seen.push(names.join(", "));

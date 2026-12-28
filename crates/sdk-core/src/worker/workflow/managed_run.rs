@@ -15,7 +15,7 @@ use crate::{
             WftFailureKind, WorkflowTaskInfo, fatal,
             history_update::HistoryPaginator,
             machines::WorkflowMachines,
-            streams::{RunStreams, StreamManager},
+            streams::{RunState, RunStreams, StreamManager, manager::Outcome},
         },
     },
 };
@@ -23,7 +23,7 @@ use futures_util::future::AbortHandle;
 use std::{
     collections::HashSet,
     mem,
-    ops::{Add, Sub},
+    ops::Sub,
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -108,6 +108,9 @@ pub(super) struct ManagedRun {
     /// its own (ex: WFT heartbeats while LAs run) have no behavior from lang, so they reuse this
     /// one rather than falling back to the worker's default.
     lang_versioning_behavior: VersioningBehavior,
+    /// When the run got its Workflow Task slot. The run keeps the slot if its next Workflow Task
+    /// comes in the response to a completion.
+    slot_since: Option<Instant>,
 }
 
 /// The Stream commands that lang sent before it completed the outstanding activation.
@@ -149,6 +152,7 @@ impl ManagedRun {
             completion_waiting_on_page_fetch: None,
             config,
             lang_versioning_behavior: VersioningBehavior::Unspecified,
+            slot_since: None,
         };
         let rua = me.incoming_wft(wft);
         (me, rua)
@@ -252,8 +256,10 @@ impl ManagedRun {
             "Applying new workflow task from server"
         );
         let is_incremental = work.is_incremental();
+        let attempt = work.attempt;
+        self.slot_since.get_or_insert(start_time);
         let wft_info = WorkflowTaskInfo {
-            attempt: work.attempt,
+            attempt,
             started_event_id: work.update.wft_started_id,
             started_time: work.started_time,
             previous_started_event_id: work.update.previous_wft_started_id,
@@ -283,6 +289,7 @@ impl ManagedRun {
             pending_queries.push(lq);
         }
 
+        let query_waits = !pending_queries.is_empty();
         self.paginator = Some(pwft.paginator);
         self.wft = Some(OutstandingTask {
             info: wft_info,
@@ -292,6 +299,7 @@ impl ManagedRun {
         });
         if let Some(waiting) = self.waiting_on_la.as_mut() {
             waiting.hb_timeout_handle.abort();
+            waiting.deadline = None;
             waiting.heartbeat_timeout_pending = false;
         }
 
@@ -305,6 +313,8 @@ impl ManagedRun {
             }));
         }
 
+        let reads = &mut self.wfm.machines.streams_mut().reads;
+        reads.task_received(work.received_at, attempt);
         // The update field is only populated in the event we hit the cache
         let activation = if work.update.is_real() {
             if is_incremental {
@@ -314,7 +324,7 @@ impl ManagedRun {
                 .new_work_from_server(work.update, work.messages, was_legacy_query)?
         } else {
             let r = self.wfm.get_next_activation()?;
-            if r.jobs.is_empty() {
+            if r.jobs.is_empty() && !self.wfm.machines.streams().waits_for_recorded_reads() {
                 return Err(RunUpdateErr {
                     source: crate::worker::workflow::fatal!(
                         "Machines created for {} with no jobs",
@@ -325,22 +335,25 @@ impl ManagedRun {
             }
             r
         };
+        // The Store works on the first reads while lang handles the activation.
+        self.note_read_state(query_waits);
+        self.wfm.machines.start_stream_reads()?;
         self.dispatch_store_requests();
 
+        if self.wfm.machines.streams().waits_for_recorded_reads() {
+            // The activation comes once the Store returned the Records of the read marker.
+            return Ok(None);
+        }
         if activation.jobs.is_empty() {
             if self.wfm.machines.outstanding_local_work() > 0 && self.wfm.ready_to_apply_next_wft()
             {
                 // If the activation has no jobs but Local Activities or Stream flushes are
                 // outstanding, we need to restart the WFT heartbeat.
-                if let Some(ref mut lawait) = self.waiting_on_la {
-                    lawait.hb_timeout_handle.abort();
-                    lawait.hb_timeout_handle = sink_heartbeat_timeout_start(
-                        self.wfm.machines.run_id.clone(),
-                        self.local_activity_request_sink.as_deref(),
-                        &self.run_streams,
-                        start_time,
-                        lawait.wft_timeout,
-                    );
+                if self.waiting_on_la.is_some() {
+                    // A page can have arrived before this Workflow Task.
+                    self.wfm.machines.drive_stream_reads()?;
+                    self.dispatch_store_requests();
+                    self.set_heartbeat();
                     // No activation needs to be sent to lang. We just need to wait for another
                     // heartbeat timeout or LAs to resolve
                     return Ok(None);
@@ -366,6 +379,9 @@ impl ManagedRun {
     ) -> Option<OutstandingTask> {
         debug!("Marking WFT completed");
         let retme = self.wft.take();
+        // A replay for a legacy query never goes live, so its end is here.
+        self.wfm.machines.streams_mut().end_read_replay();
+        self.dispatch_store_requests();
 
         if let Some(ot) = &retme
             && let Some(ct) = report_status.completion_time()
@@ -404,6 +420,11 @@ impl ManagedRun {
         retme
     }
 
+    /// Notes that the run gave its Workflow Task slot back.
+    pub(super) fn slot_released(&mut self) {
+        self.slot_since = None;
+    }
+
     /// Checks if any further activations need to go out for this run and produces them if so.
     pub(super) fn check_more_activations(&mut self) -> RunUpdateAct {
         let res = self._check_more_activations();
@@ -416,13 +437,22 @@ impl ManagedRun {
             return Ok(None);
         }
 
-        if self.wft.is_none() {
+        let Some(wft) = &self.wft else {
             // It doesn't make sense to do workflow work unless we have a WFT
+            return Ok(None);
+        };
+        let has_pending_queries = !wft.pending_queries.is_empty();
+
+        if self.wfm.machines.streams().waits_for_recorded_reads() {
+            // The replay goes on once the Store returned the Records.
             return Ok(None);
         }
 
-        // The Store can have made room for held appends while the last activation was outstanding.
+        // The Store can have made room for held appends, or responded to a read, while the last
+        // activation was outstanding.
         if !self.am_broken {
+            self.note_read_state(has_pending_queries);
+            self.wfm.machines.drive_stream_reads()?;
             self.dispatch_store_requests();
         }
 
@@ -449,17 +479,10 @@ impl ManagedRun {
                 run_id: self.run_id().to_string(),
             }))
         } else {
-            if !self.am_broken {
-                let has_pending_queries = self
-                    .wft
-                    .as_ref()
-                    .map(|wft| !wft.pending_queries.is_empty())
-                    .unwrap_or_default();
-                if has_pending_queries {
-                    return Ok(Some(ActivationOrAuto::ReadyForQueries(
-                        self.wfm.machines.get_wf_activation(),
-                    )));
-                }
+            if !self.am_broken && has_pending_queries {
+                return Ok(Some(ActivationOrAuto::ReadyForQueries(
+                    self.wfm.machines.get_wf_activation(),
+                )));
             }
             if self
                 .waiting_on_la
@@ -470,9 +493,29 @@ impl ManagedRun {
                     run_id: self.run_id().to_string(),
                 }))
             } else {
+                self.set_heartbeat();
                 Ok(None)
             }
         }
+    }
+
+    /// Starts the heartbeat timeout again if the open Workflow Task has another deadline now.
+    fn set_heartbeat(&mut self) {
+        let (Some(waiting), Some(wft)) = (&mut self.waiting_on_la, &self.wft) else {
+            return;
+        };
+        let deadline = task_deadline(&self.wfm.machines, wft.start_time, waiting.wft_timeout);
+        if waiting.deadline == Some(deadline) {
+            return;
+        }
+        waiting.deadline = Some(deadline);
+        waiting.hb_timeout_handle.abort();
+        waiting.hb_timeout_handle = sink_heartbeat_timeout_start(
+            self.wfm.machines.run_id.clone(),
+            self.local_activity_request_sink.as_deref(),
+            &self.run_streams,
+            deadline,
+        );
     }
 
     /// Returns true while a cancellation for one of this run's in-flight local activities is
@@ -499,6 +542,7 @@ impl ManagedRun {
         mut commands: Vec<WFCommand>,
         used_flags: Vec<u32>,
         mut versioning_behavior: VersioningBehavior,
+        awaited_subscriptions: Option<Vec<u32>>,
         resp_chan: Option<oneshot::Sender<ActivationCompleteResult>>,
         is_forced_failure: bool,
     ) -> Result<RunUpdateAct, Box<NextPageReq>> {
@@ -588,7 +632,8 @@ impl ManagedRun {
                 resp_chan,
             );
             let machines = &self.wfm.machines;
-            // `has_stream_work` misses the commands that a replay holds.
+            // `has_stream_work` misses the commands that a replay holds, and a subscription that
+            // Workflow code cancelled.
             if !machines.streams().has_commands() || !machines.query_applied_open_task() {
                 return Ok(None);
             }
@@ -616,6 +661,7 @@ impl ManagedRun {
                 resp_chan,
                 is_forced_failure,
                 versioning_behavior,
+                awaited_subscriptions,
             };
 
             // Verify we can actually apply the next workflow task, which will happen as part of
@@ -746,6 +792,17 @@ impl ManagedRun {
                 EvictionReason::Unspecified | EvictionReason::PaginationOrHistoryFetch
             );
 
+        // The Records of a replay arrive while lang has no activation, so a failure can come
+        // outside a completion. A replay Worker reports the result of its replay by this reason.
+        let reason = match cause {
+            WorkflowTaskFailedCause::NonDeterministicError
+                if is_auto_fail && self.config.replay_only =>
+            {
+                EvictionReason::Nondeterminism
+            }
+            _ => reason,
+        };
+
         // A broken run can't serve the query when the server retries it, so it leaves the cache.
         let rur = if is_no_report_query_fail && !self.am_broken {
             None
@@ -792,6 +849,7 @@ impl ManagedRun {
                     ))],
                     vec![],
                     VersioningBehavior::Unspecified, // Doesn't matter since we're failing wf
+                    None,
                     resp_chan,
                     true,
                 )
@@ -957,6 +1015,10 @@ impl ManagedRun {
             let mut commands = early.held;
             commands.extend(completion.commands);
             self.wfm.push_commands_and_iterate(commands)?;
+            if let Some(seqs) = completion.awaited_subscriptions {
+                self.wfm.machines.await_stream_subscriptions(seqs)?;
+            }
+            self.wfm.machines.replay_stream_reads()?;
             if let Some(update) = update_from_new_page {
                 self.wfm.feed_history_from_new_page(update);
             }
@@ -964,6 +1026,8 @@ impl ManagedRun {
             // records, so applying it would fail the workflow again.
             if !self.am_broken && !completion.is_forced_failure {
                 self.wfm.apply_next_task_if_ready()?;
+                self.note_read_state(data.has_pending_query || !data.query_responses.is_empty());
+                self.wfm.machines.drive_stream_reads()?;
             }
             let mut new_local_acts = self.wfm.drain_queued_local_activities();
             self.stamp_dispatching_task(&mut new_local_acts);
@@ -998,7 +1062,9 @@ impl ManagedRun {
                                 .to_string(),
                         )
                     })?;
-                Ok(Some((completion.start_time, wft_timeout)))
+                let deadline =
+                    task_deadline(&self.wfm.machines, completion.start_time, wft_timeout);
+                Ok(Some((deadline, wft_timeout)))
             }
         })();
 
@@ -1007,13 +1073,16 @@ impl ManagedRun {
                 if let Some(waiting) = self.waiting_on_la.take() {
                     waiting.hb_timeout_handle.abort();
                 }
+                // A due Timer starts the next Workflow Task, so this completion asks for none.
+                let heartbeats =
+                    completing_heartbeat_autocomplete && !self.wfm.machines.held_timer_is_due();
                 Ok(Some(self.prepare_complete_resp(
                     completion.resp_chan,
                     data,
-                    completing_heartbeat_autocomplete,
+                    heartbeats,
                 )))
             }
-            Ok(Some((start_t, wft_timeout))) => {
+            Ok(Some((deadline, wft_timeout))) => {
                 if let Some(wola) = self.waiting_on_la.as_mut() {
                     wola.hb_timeout_handle.abort();
                 }
@@ -1025,12 +1094,12 @@ impl ManagedRun {
                         self.run_id().to_string(),
                         self.local_activity_request_sink.as_deref(),
                         &self.run_streams,
-                        start_t,
-                        wft_timeout,
+                        deadline,
                     );
                     hb_timeout_handle.abort();
                     self.waiting_on_la = Some(WaitingOnLAs {
                         wft_timeout,
+                        deadline: Some(deadline),
                         hb_timeout_handle,
                         // Keep this set until the replacement WFT arrives. If pending workflow
                         // jobs prevent this completion from being reported, the heartbeat still
@@ -1045,12 +1114,12 @@ impl ManagedRun {
                 } else {
                     self.waiting_on_la = Some(WaitingOnLAs {
                         wft_timeout,
+                        deadline: Some(deadline),
                         hb_timeout_handle: sink_heartbeat_timeout_start(
                             self.run_id().to_string(),
                             self.local_activity_request_sink.as_deref(),
                             &self.run_streams,
-                            start_t,
-                            wft_timeout,
+                            deadline,
                         ),
                         heartbeat_timeout_pending: false,
                     });
@@ -1083,7 +1152,8 @@ impl ManagedRun {
         if self.activation_is_eviction()
             || (self.trying_to_evict.is_some()
                 && self.activation.is_none()
-                && !self.more_pending_work())
+                && !self.more_pending_work()
+                && !self.eviction_waits_for_reads())
         {
             debug!(resolution=?res, "Discarding local resolution for run about to be evicted");
             // The resolved attempt leaving the LA manager may be what lets the eviction go out
@@ -1105,6 +1175,24 @@ impl ManagedRun {
         } else {
             Ok(None)
         }
+    }
+
+    /// Tells the Stream reads what else the run has to do in its Workflow Task.
+    fn note_read_state(&mut self, query_waits: bool) {
+        self.wfm.machines.streams_mut().reads.run = RunState {
+            query_waits,
+            evicts: self.trying_to_evict.is_some(),
+            shuts_down: self.run_streams.shuts_down(),
+        };
+    }
+
+    /// Returns true if an eviction of the run has to wait for a read. Without that, two runs that
+    /// share one place in the cache can evict each other before any of their reads returns.
+    fn eviction_waits_for_reads(&self) -> bool {
+        let machines = &self.wfm.machines;
+        self.wft.is_some()
+            && (machines.streams().waits_for_recorded_reads()
+                || (machines.other_local_work() == 0 && machines.stream_reads_hold_task()))
     }
 
     pub(super) fn heartbeat_timeout(&mut self) -> RunUpdateAct {
@@ -1283,6 +1371,7 @@ impl ManagedRun {
                             // as long as there's no other outstanding work.
                             if self.activation.is_none()
                                 && (self.am_broken || !self.more_pending_work())
+                                && !self.eviction_waits_for_reads()
                             {
                                 // Drain normal activations before cancellation so eviction-induced
                                 // results cannot be applied alongside legitimate workflow work.
@@ -1429,6 +1518,8 @@ impl ManagedRun {
     ) -> FulfillableActivationComplete {
         let outstanding_las = self.wfm.machines.outstanding_local_activity_count() > 0;
         let workflow_id = self.wfm.machines.workflow_id.clone();
+        let kept_slot = self.slot_since.map_or(Duration::ZERO, |at| at.elapsed());
+        let hands_over = self.wfm.machines.stream_reads_hand_over(kept_slot);
         let broken_eviction = data.activation_was_eviction && self.am_broken;
         let eviction_may_report =
             data.activation_was_eviction && self.wft.is_some() && !broken_eviction;
@@ -1511,6 +1602,7 @@ impl ManagedRun {
                     sdk_metadata: committed.sdk_metadata,
                     versioning_behavior: data.versioning_behavior,
                     attempt,
+                    hands_over,
                 },
                 metrics: self.metrics.clone(),
             })
@@ -1741,11 +1833,8 @@ fn sink_heartbeat_timeout_start(
     run_id: String,
     sink: Option<&dyn LocalActivityRequestSink>,
     streams: &RunStreams,
-    wft_start_time: Instant,
-    wft_timeout: Duration,
+    deadline: Instant,
 ) -> AbortHandle {
-    // The heartbeat deadline is 80% of the WFT timeout
-    let deadline = wft_start_time.add(wft_timeout.mul_f32(WFT_HEARTBEAT_TIMEOUT_FRACTION));
     let (abort_handle, abort_reg) = AbortHandle::new_pair();
     if let Some(la_sink) = sink {
         la_sink.sink_reqs(vec![LocalActRequest::StartHeartbeatTimeout {
@@ -1762,9 +1851,22 @@ fn sink_heartbeat_timeout_start(
     abort_handle
 }
 
+/// Returns when Core completes a Workflow Task that waits for local work. The time is the limit of
+/// the Stream reads if there is one, and 80% of the WFT timeout otherwise.
+fn task_deadline(
+    machines: &WorkflowMachines,
+    wft_start_time: Instant,
+    timeout: Duration,
+) -> Instant {
+    let limit = machines.stream_reads_limit();
+    limit.unwrap_or(wft_start_time + timeout.mul_f32(WFT_HEARTBEAT_TIMEOUT_FRACTION))
+}
+
 /// Tracks the heartbeat while a workflow task has outstanding local activities.
 struct WaitingOnLAs {
     wft_timeout: Duration,
+    /// When the heartbeat timeout ends. `None` if a new Workflow Task stopped it.
+    deadline: Option<Instant>,
     /// Can be used to abort heartbeat timeouts
     hb_timeout_handle: AbortHandle,
     /// Defers the heartbeat when lang must finish an outstanding activation before Core can safely
@@ -1839,7 +1941,11 @@ impl WorkflowManager {
     /// Let this workflow know that something we've been waiting locally on has resolved, like a
     /// local activity or side effect
     fn notify_of_local_result(&mut self, resolved: LocalResolution) -> Result<()> {
-        if self.awaiting_activation_completion || self.awaiting_next_wft {
+        // A replay waits for these Records with no activation. The replay for a legacy query also
+        // does that before the next WFT.
+        let replays = matches!(&resolved, LocalResolution::Stream(resolution)
+            if matches!(resolution.outcome, Outcome::ReadAgain { .. }));
+        if !replays && (self.awaiting_activation_completion || self.awaiting_next_wft) {
             debug!(
                 resolution = ?resolved,
                 awaiting_activation_completion = self.awaiting_activation_completion,
@@ -1961,6 +2067,8 @@ struct RunActivationCompletion {
     /// unblock. Must always be `Some` when initialized.
     resp_chan: Option<oneshot::Sender<ActivationCompleteResult>>,
     versioning_behavior: VersioningBehavior,
+    /// The Stream subscriptions that Workflow code awaits. `None` keeps the last list.
+    awaited_subscriptions: Option<Vec<u32>>,
 }
 #[derive(Debug, derive_more::From)]
 enum ActOrFulfill {

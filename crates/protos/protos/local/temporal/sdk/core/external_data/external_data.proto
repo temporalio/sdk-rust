@@ -105,11 +105,79 @@ message StreamFlushOffset {
   bytes last_offset = 1;
 }
 
-// The reason and message of a failed Stream call. Lang receives both in a `StreamFlushFailure`.
+// The reason and message of a failed Stream call. Lang receives both in a `StreamFlushFailure` or a
+// `StreamReadFailure`.
 message StreamFailure {
   // The name of a `temporal.api.enums.v1.StreamErrorReason` value, such as
   // `STREAM_ERROR_REASON_FENCED`. History keeps the name, so the enum can't rename a value.
   string reason = 1;
   // The error message, truncated to 4096 bytes.
   string message = 2;
+}
+
+// The data of a `core_stream_read` marker. It says what one Workflow Task delivered to the Stream
+// subscriptions of the run. Core stores it as a JSON payload in the marker's `data` detail, like
+// `StreamFlushMarkerData`.
+//
+// Core records one marker for each Workflow Task that delivered something. The marker has no Record
+// data. A replay reads the Records from the Store again, checks them against `hash`, and delivers
+// them in the same activations.
+message StreamReadMarkerData {
+  // One entry for each subscription that received something, in the order of `seq`.
+  repeated StreamReadEntry subscriptions = 1;
+  // Core suggests Continue-As-New from the next Workflow Task on, because the run has read a lot
+  // and a replay reads all of it again. The marker records the suggestion, so a replay by a Core
+  // version with other limits repeats it.
+  bool suggest_continue_as_new = 2;
+}
+
+message StreamReadEntry {
+  // The `seq` of the `SubscribeStream` command.
+  uint32 seq = 1;
+  string stream_id = 2;
+  // The Store name in the command's `stream`, empty if it has none. Replay checks it and
+  // `stream_id` against the command.
+  string store = 3;
+  // The offset of the last Record that the subscription received before this Workflow Task, or the
+  // `after_offset` of its command if there is none. The first delivery starts with the Record after
+  // it.
+  bytes after_offset = 4;
+  repeated StreamReadDelivery deliveries = 5;
+  // A hash of the Records of all deliveries, empty if there are none. The first byte is the version
+  // of the hash.
+  //
+  // In version 1, the 16 bytes after it are the start of a SHA-256 of these parts of each Record,
+  // in Stream order:
+  //
+  // * The offset.
+  // * The number of metadata entries of the body, and the key and the value of each one. The
+  //   entries are sorted by key.
+  // * The data of the body.
+  // * The number of `external_payloads` of the body, and the `size_bytes` of each one as 8 bytes
+  //   with the most significant byte first.
+  //
+  // Any other number has 4 bytes with the most significant byte first. A byte string has its length
+  // before it, as such a number. The Producer isn't a part of the hash, because an SDK upgrade can
+  // add a kind of Producer or a field to one.
+  bytes hash = 6;
+}
+
+message StreamReadDelivery {
+  // The index of the activation that delivered the result, counted from 0 within its Workflow Task.
+  uint64 activation_index = 1;
+  // The Workflow time of the delivery. It's the start time of the Workflow Task plus the time since
+  // Core received the Workflow Task.
+  google.protobuf.Timestamp time = 2;
+  oneof result {
+    // The number of Records.
+    uint32 records = 3;
+    StreamReadBackoffData backoff = 4;
+    StreamFailure failure = 5;
+  }
+}
+
+message StreamReadBackoffData {
+  google.protobuf.Duration duration = 1;
+  // Why Core couldn't read the Stream.
+  StreamFailure cause = 2;
 }

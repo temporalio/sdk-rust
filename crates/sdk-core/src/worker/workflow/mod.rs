@@ -132,6 +132,7 @@ type InternalFlagsRef = Rc<RefCell<InternalFlags>>;
 pub(crate) struct Workflows {
     task_queue: String,
     local_tx: UnboundedSender<LocalInput>,
+    streams: Arc<StreamManager>,
     processing_task: TakeCell<thread::JoinHandle<()>>,
     activation_poll: tokio::sync::Mutex<ActivationPollState>,
     client: Arc<dyn WorkerClient>,
@@ -197,9 +198,12 @@ impl Workflows {
         let (local_tx, local_rx) = unbounded_channel();
         let (fetch_tx, fetch_rx) = unbounded_channel();
         let streams = Arc::new(StreamManager::new(
-            basics.worker_config.stream_runtimes.clone(),
+            &basics.worker_config,
+            &client,
             local_tx.clone(),
+            basics.shutdown_token.clone(),
         ));
+        let run_streams = streams.clone();
         let shutdown_tok = basics.shutdown_token.clone();
         let task_queue = basics.worker_config.task_queue.clone();
         let max_eager_activity_reservations_per_workflow_task = basics
@@ -261,7 +265,7 @@ impl Workflows {
                         extracted_wft_stream,
                         locals_stream,
                         local_activity_request_sink,
-                        streams,
+                        run_streams,
                     );
 
                     while let Some(output) = stream.next().await {
@@ -291,6 +295,7 @@ impl Workflows {
         Self {
             task_queue,
             local_tx,
+            streams,
             processing_task: TakeCell::new(processing_task),
             activation_poll: tokio::sync::Mutex::new(ActivationPollState {
                 stream: UnboundedReceiverStream::new(activation_rx).boxed(),
@@ -420,6 +425,7 @@ impl Workflows {
                         sdk_metadata,
                         mut versioning_behavior,
                         attempt,
+                        hands_over,
                     },
                 metrics: run_metrics,
             } => {
@@ -461,10 +467,12 @@ impl Workflows {
                         .workflow_task_completion_size_limit(),
                     resource_id: format!("workflow:{workflow_id}"),
                 };
-                let sticky_attrs = self.sticky_attrs.clone();
+                // The sticky queue of a Worker that shuts down has no poller for the next WFT.
+                let leaves = hands_over && self.shutdown_token.is_cancelled();
+                let sticky_attrs = self.sticky_attrs.clone().filter(|_| !leaves);
                 // Do not return new WFT if we would not cache, because returned new WFTs are
                 // always partial.
-                if sticky_attrs.is_none() {
+                if sticky_attrs.is_none() || hands_over {
                     completion.return_new_workflow_task = false;
                 }
                 completion.sticky_attributes = sticky_attrs;
@@ -864,6 +872,7 @@ impl Workflows {
                 anyhow!("Error joining workflow processing thread: {as_str:?}")
             })?;
         }
+        self.streams.shutdown().await;
         Ok(())
     }
 
@@ -1133,6 +1142,8 @@ struct WFTWithPaginator {
 struct PreparedWFT {
     task_token: TaskToken,
     attempt: u32,
+    /// When the Worker received the task. It can wait for a place in the cache after that.
+    received_at: Instant,
     started_time: Option<SystemTime>,
     execution: WorkflowExecution,
     workflow_type: String,
@@ -1321,6 +1332,9 @@ pub(crate) enum ActivationAction {
         sdk_metadata: WorkflowTaskCompletedMetadata,
         versioning_behavior: VersioningBehavior,
         attempt: u32,
+        /// Set if this Worker doesn't take the next WFT from the response, so that another run or
+        /// another Worker gets its turn.
+        hands_over: bool,
     },
     /// We should respond to a legacy query request
     RespondLegacyQuery { result: Box<QueryResult> },
@@ -1609,6 +1623,7 @@ fn validate_completion(
                 commands,
                 used_flags: success.used_internal_flags,
                 versioning_behavior: success.versioning_behavior.try_into().unwrap_or_default(),
+                awaited_subscriptions: success.awaited_subscriptions.map(|awaited| awaited.seqs),
             })
         }
         Some(workflow_activation_completion::Status::Failed(failure)) => {
@@ -1633,6 +1648,8 @@ enum ValidatedCompletion {
         commands: Vec<WFCommand>,
         used_flags: Vec<u32>,
         versioning_behavior: VersioningBehavior,
+        /// The Stream subscriptions that Workflow code awaits. `None` keeps the last list.
+        awaited_subscriptions: Option<Vec<u32>>,
     },
     Fail {
         run_id: String,
@@ -1761,6 +1778,8 @@ enum WFCommandVariant {
     RequestCancelNexusOperation(RequestCancelNexusOperation),
     AppendToStream(AppendToStream),
     FlushStream(FlushStream),
+    SubscribeStream(SubscribeStream),
+    CancelStreamSubscription(CancelStreamSubscription),
 }
 
 impl TryFrom<WorkflowCommand> for WFCommand {
@@ -1824,6 +1843,10 @@ impl TryFrom<WorkflowCommand> for WFCommand {
             }
             workflow_command::Variant::AppendToStream(s) => WFCommandVariant::AppendToStream(s),
             workflow_command::Variant::FlushStream(s) => WFCommandVariant::FlushStream(s),
+            workflow_command::Variant::SubscribeStream(s) => WFCommandVariant::SubscribeStream(s),
+            workflow_command::Variant::CancelStreamSubscription(s) => {
+                WFCommandVariant::CancelStreamSubscription(s)
+            }
         };
         Ok(Self {
             variant,
@@ -2031,8 +2054,9 @@ impl LocalActivityRequestSink for LAReqSink {
 /// 5. all others
 /// 6. local activity resolutions
 /// 7. stream flush results
-/// 8. queries
-/// 9. evictions
+/// 8. stream read results
+/// 9. queries
+/// 10. evictions
 ///
 /// See the [WorkflowActivation] docstring for more detail
 ///
@@ -2061,6 +2085,14 @@ fn prepare_to_ship_activation(wfa: &mut WorkflowActivation) {
         // Unwrapping is fine here since we'll never issue empty variants
         let j1v = j1.variant.as_ref().unwrap();
         let j2v = j2.variant.as_ref().unwrap();
+        // Two reads can get their pages in either order, and only the `seq` is the same in a
+        // replay.
+        fn read_seq(v: &workflow_activation_job::Variant) -> u32 {
+            match v {
+                workflow_activation_job::Variant::ResolveStreamRead(read) => read.seq,
+                _ => 0,
+            }
+        }
         fn variant_ordinal(v: &workflow_activation_job::Variant) -> u8 {
             match v {
                 workflow_activation_job::Variant::InitializeWorkflow(_) => 0,
@@ -2070,17 +2102,19 @@ fn prepare_to_ship_activation(wfa: &mut WorkflowActivation) {
                 workflow_activation_job::Variant::DoUpdate(_) => 3,
                 workflow_activation_job::Variant::ResolveActivity(ra) if ra.is_local => 5,
                 workflow_activation_job::Variant::ResolveStreamFlush(_) => 6,
+                workflow_activation_job::Variant::ResolveStreamRead(_) => 7,
                 // In principle we should never actually need to sort these with the others, since
                 // queries always get their own activation, but, maintaining the semantic is
                 // reasonable.
-                workflow_activation_job::Variant::QueryWorkflow(_) => 7,
+                workflow_activation_job::Variant::QueryWorkflow(_) => 8,
                 // Also shouldn't ever end up anywhere but the end by construction, but no harm in
                 // double-checking.
-                workflow_activation_job::Variant::RemoveFromCache(_) => 8,
+                workflow_activation_job::Variant::RemoveFromCache(_) => 9,
                 _ => 4,
             }
         }
-        variant_ordinal(j1v).cmp(&variant_ordinal(j2v))
+        let order = |v| (variant_ordinal(v), read_seq(v));
+        order(j1v).cmp(&order(j2v))
     });
 }
 

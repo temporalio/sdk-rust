@@ -82,6 +82,7 @@ pub mod coresdk {
                     commands: v,
                     used_internal_flags: vec![],
                     versioning_behavior: VersioningBehavior::Unspecified.into(),
+                    awaited_subscriptions: None,
                 }
             }
         }
@@ -1287,6 +1288,9 @@ pub mod coresdk {
                         workflow_activation_job::Variant::ResolveStreamFlush(r) => {
                             write!(f, "ResolveStreamFlush({})", r.seq)
                         }
+                        workflow_activation_job::Variant::ResolveStreamRead(r) => {
+                            write!(f, "ResolveStreamRead({})", r.seq)
+                        }
                     }
                 }
             }
@@ -1664,6 +1668,18 @@ pub mod coresdk {
             impl Display for FlushStream {
                 fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
                     write!(f, "FlushStream({})", self.seq)
+                }
+            }
+
+            impl Display for SubscribeStream {
+                fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+                    write!(f, "SubscribeStream({})", self.seq)
+                }
+            }
+
+            impl Display for CancelStreamSubscription {
+                fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+                    write!(f, "CancelStreamSubscription({})", self.seq)
                 }
             }
 

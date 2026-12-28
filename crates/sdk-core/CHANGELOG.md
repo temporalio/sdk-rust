@@ -53,6 +53,23 @@ relevant information.
   If new appends would exceed `max_pending_append_bytes`, Core holds them. If they still don't fit
   at the Workflow Task heartbeat, Core fails the Workflow Task with `StreamFailure`. Set the fields
   with `StreamRuntimes::with_settings` or `StreamRuntimes::with_store_settings`.
+* [lang-internal] The new `SubscribeStream` command reads a Stream for Workflow code, until lang
+  sends `CancelStreamSubscription`. In `awaited_subscriptions` of each completion, lang lists the
+  subscriptions that Workflow code awaits. Lang receives Records, a backoff or a failure in the new
+  `ResolveStreamRead` job. For a backoff, lang starts a Timer and awaits the subscription after it.
+  Core sets `continue_as_new_suggested` also after a run read a lot from Streams.
+* [lang-internal] While Workflow code awaits a Stream, Core keeps the Workflow Task open until
+  `read_window` of `StreamSettings` passes without a Record, or up to 8 seconds on a busy Stream.
+  Then the run waits without a Workflow Task. An Activity with the type
+  `temporal-sys/stream-notifier` wakes it with an Update that leaves no event in History. This needs
+  a server with standalone Activities, and a Store with `due_watches` and `remove_watches`.
+* [lang-internal] Each Worker with Workflows has one more Activity poller for each Store that has
+  `due_watches`, also if its Workflows only append.
+* The Update `__temporal_stream_wake` and the Activity type `temporal-sys/stream-notifier` are
+  reserved for reads of Streams. Core rejects this Update in every Workflow run.
+* [lang-internal] A replay of a run that read a Stream reads the same Records again. If the Stream
+  doesn't have them any more, Core fails the Workflow Task with `StreamFailure`. So replay Workers
+  need the Store of the run.
 * [lang-internal] Stream commands need a Workflow run with Workflow Task chunking off. That needs a
   Core built with the `disable_workflow_task_chunking` feature and a server that supports SDK
   metadata. If a run with chunking on issues a Stream command, Core fails the Workflow Task.

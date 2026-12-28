@@ -1,11 +1,15 @@
 use crate::{
-    AppendError, CreateError, DescribeError, ReadError,
+    AnyReason, AppendError, CreateError, DescribeError, ReadError, StreamError, WatchError,
     proto::{
         AppendRecordsRequest, AppendRecordsResponse, CreateStreamRequest, CreateStreamResponse,
-        DescribeStreamRequest, DescribeStreamResponse, ReadRecordsRequest, ReadRecordsResponse,
+        DescribeStreamRequest, DescribeStreamResponse, DueWatch, DueWatchesRequest,
+        ReadRecordsRequest, ReadRecordsResponse, RemoveWatchesRequest, RemoveWatchesResponse,
     },
 };
-use futures_util::future::BoxFuture;
+use futures_util::{
+    future::{BoxFuture, ready},
+    stream::{BoxStream, once},
+};
 
 /// A Store for Temporal Streams. The SDK resolves a Stream ref to a Store and passes it the
 /// Stream id. A Nexus operation carries the create or append request id in its envelope. These
@@ -37,10 +41,10 @@ use futures_util::future::BoxFuture;
 /// may still take effect. Handle a resend even when the first try is still running. Reuse a
 /// connection only after consuming its pending response.
 ///
-/// Return [`AnyReason::StoreUnavailable`](crate::AnyReason::StoreUnavailable) from a create, a
-/// describe or a read for an outage that a retry may resolve. A Store retries an append through an
-/// outage instead (see [`Self::append_records`]). A read outage at the read limit or final check
-/// fails the Workflow Task.
+/// If a retry may resolve an outage, return
+/// [`AnyReason::StoreUnavailable`](crate::AnyReason::StoreUnavailable), and the caller tries the
+/// call again. An append is different. The Store itself retries it through an outage (see
+/// [`Self::append_records`]).
 ///
 /// # Runtime checks
 ///
@@ -49,7 +53,10 @@ use futures_util::future::BoxFuture;
 ///
 /// - A Stream id has 1 to [`MAX_STREAM_ID_BYTES`](crate::ids::MAX_STREAM_ID_BYTES) bytes.
 ///   Request ids have no length limit.
-/// - A read has a valid offset length, nonnegative page limits and a nonnegative wait.
+/// - A read has a valid offset length, nonnegative page limits and a nonnegative wait. A read with
+///   a watch has no wait.
+/// - A `due_watches` request has a notifier and a nonnegative `redeliver_after`. A
+///   `remove_watches` request has a notifier.
 /// - A create has a known conflict policy.
 /// - An append has a complete Producer, at least one Record and a body for each Record. A
 ///   Workflow Producer has a `sequence` of 1 or more, and any other Producer has 0.
@@ -58,7 +65,8 @@ use futures_util::future::BoxFuture;
 ///
 /// The runtime checks response offsets and the presence of a body and Producer on each Record
 /// it returns. A malformed response gives [`StoreCorrupt`](crate::AnyReason::StoreCorrupt).
-/// A Record over the caller's limit gives [`Unsupported`](crate::AnyReason::Unsupported).
+/// If a read with a watch returns no Record and the Store didn't keep the watch, the read gives
+/// [`Unsupported`](crate::AnyReason::Unsupported).
 /// The Store remains responsible for guarantees that span calls, including resend detection
 /// and returning every Record in order.
 pub trait StreamStore: Send + Sync + 'static {
@@ -183,6 +191,9 @@ pub trait StreamStore: Send + Sync + 'static {
     ///
     /// If no Record is ready, wait for a Record or until `wait` expires. With zero or no wait,
     /// return immediately.
+    ///
+    /// If no Record is ready and the request has a `watch`, keep the watch, set `watched` and
+    /// return immediately. See [`Self::due_watches`].
     fn read_records<'a>(
         &'a self,
         request: &'a ReadRecordsRequest,
@@ -194,4 +205,90 @@ pub trait StreamStore: Send + Sync + 'static {
         &'a self,
         request: &'a DescribeStreamRequest,
     ) -> BoxFuture<'a, Result<DescribeStreamResponse, DescribeError>>;
+
+    /// Send the due watches of one notifier, until the caller drops the stream.
+    ///
+    /// A watch says that a Workflow run waits for the next Record of a Stream. Core leaves one with
+    /// its last read before the run stops waiting in the Worker. A watch is due when its Stream has
+    /// a Record after the offset of that read. The notifier then wakes the run.
+    ///
+    /// Only a read in Workflow code needs this method and [`Self::remove_watches`]. The defaults
+    /// return [`Unsupported`](crate::AnyReason::Unsupported), and clients and Activities can still
+    /// use the Store.
+    ///
+    /// # No lost wake
+    ///
+    /// A read that keeps a watch and an append can't miss each other. Either the read returns the
+    /// Record, or this method sends the watch. A Store has two ways to do that:
+    ///
+    /// - An append writes its Records and marks its Stream as due in one atomic step. The read also
+    ///   has to check for a Record and write the watch in one atomic step. So the append finds the
+    ///   watch, or the read finds the Record.
+    /// - An append leaves no mark. While a stream of watches is open, the Store compares the
+    ///   offsets of the watches with their Streams on a timer. The read can check for a Record and
+    ///   write the watch in two steps, in either order.
+    ///
+    /// A watch can also become due while no stream is open. So a new stream first sends each watch
+    /// that is already due.
+    ///
+    /// A read must find the Records of each append that returned before the read started.
+    ///
+    /// # How often a Store sends a watch
+    ///
+    /// The `id`, the Stream and the offset together identify a watch. Keep the watch until a
+    /// [`Self::remove_watches`] request has it, because a notifier can crash after it received the
+    /// watch. Wait for `redeliver_after` before you send it again, also on another stream. If the
+    /// request has no `redeliver_after`, wait for 10 seconds.
+    ///
+    /// For example, a run left a watch on Stream `orders` after offset 5:
+    ///
+    /// 1. At 12:00:00, a client appends the Record with offset 6. The Store sends the watch.
+    /// 2. The Worker of the notifier crashes. Another Worker opens a stream at 12:00:04.
+    /// 3. At 12:00:10, the Store sends the watch again, on the new stream.
+    /// 4. The notifier wakes the run and removes the watch.
+    ///
+    /// Two Workers can each have a stream of the same notifier for a short time. Send a watch on
+    /// only one of them.
+    ///
+    /// Two Workers can also have the same run for a short time. So if the run leaves a watch after
+    /// offset 6 before the notifier removes the one after offset 5, keep both.
+    ///
+    /// When a Stream expires, the Store can drop its watches that aren't due. An expiry makes no
+    /// watch due. So a run that waits for a Record of that Stream gets the refusal of its read only
+    /// in its next Workflow Task.
+    ///
+    /// # Many watches and failures
+    ///
+    /// If more watches are due than the notifier takes, the Streams take turns. Don't read more
+    /// than 100 watches ahead of the notifier.
+    ///
+    /// The stream stays open while the Store works. If the Store loses its connection, send an
+    /// error, and the notifier opens a new stream. If only one Stream or a part of the storage
+    /// service fails, still send the watches of the others.
+    fn due_watches(
+        &self,
+        _request: &DueWatchesRequest,
+    ) -> BoxStream<'static, Result<DueWatch, WatchError>> {
+        Box::pin(once(ready(Err(no_watches()))))
+    }
+
+    /// Remove the watches that a notifier handled. Ignore a watch that the Store doesn't have.
+    ///
+    /// If the request has no watch, check that the Store responds, and that this process has what
+    /// [`Self::due_watches`] needs. In a Store on Redis, that's the right to subscribe to a
+    /// channel. Core makes this call before the first read of a Worker, and before a Worker runs
+    /// the notifier.
+    fn remove_watches<'a>(
+        &'a self,
+        _request: &'a RemoveWatchesRequest,
+    ) -> BoxFuture<'a, Result<RemoveWatchesResponse, WatchError>> {
+        Box::pin(ready(Err(no_watches())))
+    }
+}
+
+fn no_watches() -> WatchError {
+    StreamError::new(
+        AnyReason::Unsupported,
+        "This Store has no due_watches, which a read in Workflow code needs",
+    )
 }

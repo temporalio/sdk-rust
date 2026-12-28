@@ -2108,8 +2108,14 @@ impl SlotSupplier for TicketedWftSlots {
 /// lacks the flag (ex: an older SDK version mid-deploy) runs the first persisted task, and the
 /// cached worker later receives the full history from the normal queue, it must replay that
 /// history the same way a cold replay does.
+///
+/// Core rejects a wake for a Stream itself, so lang doesn't see that update. Any client can send
+/// one during the delay.
+#[rstest::rstest]
 #[tokio::test]
-async fn cached_run_replays_other_workers_first_task_after_discarded_first_task() {
+async fn cached_run_replays_other_workers_first_task_after_discarded_first_task(
+    #[values("upd", "__temporal_stream_wake")] update: &str,
+) {
     let lang_flag = 2;
     let mut starter = CoreWfStarter::new("cached_run_after_discarded_first_task");
     starter.set_core_task_types(WorkerTaskTypes::workflow_only());
@@ -2165,7 +2171,7 @@ async fn cached_run_replays_other_workers_first_task_after_discarded_first_task(
     let update_task = async {
         handle
             .execute_update(
-                UntypedUpdate::new("upd"),
+                UntypedUpdate::new(update),
                 RawValue::empty(),
                 WorkflowExecuteUpdateOptions::default(),
             )
@@ -2174,25 +2180,29 @@ async fn cached_run_replays_other_workers_first_task_after_discarded_first_task(
     let reject_task = async {
         let act = core.poll_workflow_activation().await.unwrap();
         assert!(!act.is_replaying);
-        let pid = assert_matches!(
-            act.jobs.as_slice(),
-            [
-                WorkflowActivationJob {
-                    variant: Some(workflow_activation_job::Variant::InitializeWorkflow(_)),
-                },
-                WorkflowActivationJob {
-                    variant: Some(workflow_activation_job::Variant::DoUpdate(d)),
-                },
-            ] => d.protocol_instance_id.clone()
+        let (init, updates) = act.jobs.split_first().unwrap();
+        assert_matches!(
+            init.variant,
+            Some(workflow_activation_job::Variant::InitializeWorkflow(_))
         );
         let mut cmds = init_cmds(&act);
-        cmds.push(
-            UpdateResponse {
-                protocol_instance_id: pid,
-                response: Some(update_response::Response::Rejected("nope".into())),
-            }
-            .into(),
-        );
+        if update == "upd" {
+            let pid = assert_matches!(
+                updates,
+                [WorkflowActivationJob {
+                    variant: Some(workflow_activation_job::Variant::DoUpdate(d)),
+                }] => d.protocol_instance_id.clone()
+            );
+            cmds.push(
+                UpdateResponse {
+                    protocol_instance_id: pid,
+                    response: Some(update_response::Response::Rejected("nope".into())),
+                }
+                .into(),
+            );
+        } else {
+            assert!(updates.is_empty(), "{updates:?}");
+        }
         let mut completion = WorkflowActivationCompletion::from_cmds(act.run_id, cmds);
         completion.add_internal_flags(lang_flag);
         core.complete_workflow_activation(completion).await.unwrap();

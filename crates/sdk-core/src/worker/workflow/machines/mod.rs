@@ -17,6 +17,7 @@ mod patch_state_machine;
 mod signal_external_state_machine;
 mod stream_flush_state_machine;
 mod stream_marker_state_machine;
+mod stream_subscription_state_machine;
 mod timer_state_machine;
 mod update_state_machine;
 mod upsert_search_attributes_state_machine;
@@ -50,6 +51,7 @@ use std::{
 };
 use stream_flush_state_machine::StreamFlushMachine;
 use stream_marker_state_machine::StreamMarkerMachine;
+use stream_subscription_state_machine::StreamSubscriptionMachine;
 use temporalio_common::{
     fsm_trait::{StateMachine, TransitionResult},
     protos::temporal::api::{
@@ -88,6 +90,7 @@ enum Machines {
     NexusOperationMachine,
     StreamFlushMachine,
     StreamMarkerMachine,
+    StreamSubscriptionMachine,
 }
 
 /// Extends [rustfsm::StateMachine] with some functionality specific to the temporal SDK.

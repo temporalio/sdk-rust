@@ -3,6 +3,7 @@
 //! A real server writes the History and counts the Workflow Task attempts. These tests check
 //! Producer attempts, markers and replay against what the server records.
 
+use super::streams_reads::{self, SHORT_WINDOW, Turn, subscribe, turn};
 use crate::{
     common::{CoreWfStarter, eventually, integ_worker_config},
     integ_tests::update_tests::TicketedWftSlots,
@@ -19,7 +20,8 @@ use std::{
 use temporalio_client::{
     Client, NamespacedClient, UntypedQuery, UntypedSignal, UntypedUpdate, UntypedWorkflow,
     UntypedWorkflowHandle, WorkflowExecuteUpdateOptions, WorkflowFetchHistoryOptions,
-    WorkflowQueryOptions, WorkflowSignalOptions, errors::WorkflowUpdateError,
+    WorkflowQueryOptions, WorkflowSignalOptions,
+    errors::{WorkflowInteractionError, WorkflowUpdateError},
     grpc::WorkflowService,
 };
 use temporalio_common::{
@@ -79,7 +81,7 @@ use temporalio_streams::{
 use tokio::sync::Semaphore;
 use tonic::IntoRequest;
 
-const STORE: &str = "mem";
+pub(super) const STORE: &str = "mem";
 
 /// The Workflow Task timeout of most tests. It has this value for two reasons:
 ///
@@ -87,16 +89,16 @@ const STORE: &str = "mem";
 ///   the default of 10 seconds.
 /// - If a Workflow Task is lost, the server schedules it again after this timeout, which is before
 ///   [`bounded`] fails the test.
-const TASK_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const TASK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The Workflow Task timeout of the tests that wait for a Workflow Task heartbeat.
 ///
 /// Core completes or fails the Workflow Task at 80% of the timeout, and the server times it out at
 /// 100%. The second between the two keeps a slow runner from a timeout, which would give the append
 /// another attempt.
-const HEARTBEAT_TASK_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const HEARTBEAT_TASK_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn append(seq: u32, id: &str) -> Command {
+pub(super) fn append(seq: u32, id: &str) -> Command {
     append_cmd(STORE, seq, id)
 }
 
@@ -114,16 +116,16 @@ fn append_bodies(bodies: Vec<Payload>) -> Command {
     command.into()
 }
 
-fn flush(seq: u32, id: &str) -> Command {
+pub(super) fn flush(seq: u32, id: &str) -> Command {
     flush_cmd(STORE, seq, id)
 }
 
-fn local_activity(seq: u32) -> Command {
+pub(super) fn local_activity(seq: u32) -> Command {
     let cancel = ActivityCancellationType::TryCancel;
     schedule_local_activity_cmd(seq, &seq.to_string(), cancel, Duration::from_secs(60))
 }
 
-fn complete() -> Command {
+pub(super) fn complete() -> Command {
     CompleteWorkflowExecution { result: None }.into()
 }
 
@@ -135,17 +137,17 @@ fn respond_to_update(id: &str, response: update_response::Response) -> Command {
     .into()
 }
 
-fn reject(update: &str) -> Command {
+pub(super) fn reject(update: &str) -> Command {
     let rejected = update_response::Response::Rejected(Failure::default());
     respond_to_update(update, rejected)
 }
 
-fn accept(update: &str) -> Command {
+pub(super) fn accept(update: &str) -> Command {
     respond_to_update(update, update_response::Response::Accepted(()))
 }
 
 /// Completes the accepted Update `update`.
-fn complete_update(update: &str) -> Command {
+pub(super) fn complete_update(update: &str) -> Command {
     let completed = update_response::Response::Completed(Payload::default());
     respond_to_update(update, completed)
 }
@@ -189,7 +191,9 @@ fn completes_after(
 }
 
 /// Returns Worker runtimes that serve each Store under its name.
-fn runtimes<const N: usize>(stores: [(&str, Arc<dyn StreamStore>); N]) -> StreamRuntimes {
+pub(super) fn runtimes<const N: usize>(
+    stores: [(&str, Arc<dyn StreamStore>); N],
+) -> StreamRuntimes {
     let stores = stores.map(|(name, store)| {
         let runtime = StreamRuntime::new(store, StoreLimits::default());
         (name.to_string(), Arc::new(runtime))
@@ -198,7 +202,7 @@ fn runtimes<const N: usize>(stores: [(&str, Arc<dyn StreamStore>); N]) -> Stream
 }
 
 /// Returns a starter for a Workflow whose Worker has `runtimes`.
-fn starter(name: &str, runtimes: StreamRuntimes) -> CoreWfStarter {
+pub(super) fn starter(name: &str, runtimes: StreamRuntimes) -> CoreWfStarter {
     let mut starter = CoreWfStarter::new(name);
     starter.workflow_options.task_timeout = Some(TASK_TIMEOUT);
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
@@ -210,7 +214,7 @@ async fn start(name: &str, ids: &[&str]) -> (Arc<MemoryStore>, TestRun) {
     start_with(name, ids, StreamSettings::default(), TASK_TIMEOUT).await
 }
 
-async fn start_with(
+pub(super) async fn start_with(
     name: &str,
     ids: &[&str],
     settings: StreamSettings,
@@ -223,8 +227,46 @@ async fn start_with(
     (store, TestRun::start(starter).await)
 }
 
+/// Starts a Workflow with the Stream `s` on a Worker that can take one Workflow Task only, until
+/// the test grants more tickets. That Worker keeps the run in its cache. Also returns the starter
+/// of another Worker with the same Task Queue and no cache.
+pub(super) async fn start_with_two_workers(
+    name: &str,
+) -> (
+    Arc<MemoryStore>,
+    TestRun,
+    Arc<TicketedWftSlots>,
+    CoreWfStarter,
+) {
+    let store = MemoryStore::with_streams(&["s"]).await;
+    let settings = StreamSettings::builder().read_window(SHORT_WINDOW).build();
+    let runtimes = runtimes([(STORE, store.clone())]).with_settings(settings);
+    let mut starter = starter(name, runtimes.clone());
+    let mut other = starter.clone_no_worker();
+    // A Worker with Activities stops only while lang polls for them.
+    other.set_core_task_types(WorkerTaskTypes::workflow_only());
+    let other_runtimes = runtimes.clone();
+    other.set_core_cfg_mutator(move |config| {
+        config.stream_runtimes = other_runtimes.clone();
+        config.max_cached_workflows = 0;
+    });
+    starter.set_core_cfg_mutator(move |config| {
+        config.stream_runtimes = runtimes.clone();
+        config.sticky_queue_schedule_to_start_timeout = Duration::from_secs(1);
+    });
+    let slots = Arc::new(TicketedWftSlots {
+        nonsticky: Semaphore::new(1),
+        sticky: Semaphore::new(0),
+    });
+    let mut tuner = TunerBuilder::default();
+    tuner.workflow_slot_supplier(slots.clone());
+    starter.set_core_tuner(Arc::new(tuner.build()));
+    let run = TestRun::start(starter).await;
+    (store, run, slots, other)
+}
+
 /// Awaits `run`, and fails a stuck test after 60 seconds.
-async fn bounded<T>(run: impl Future<Output = T>) -> T {
+pub(super) async fn bounded<T>(run: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(60), run)
         .await
         .expect("The test is stuck")
@@ -232,7 +274,7 @@ async fn bounded<T>(run: impl Future<Output = T>) -> T {
 
 /// Returns the next activation of `worker`, and prints it. If a test gets stuck, its output shows
 /// how far the run got.
-async fn poll(worker: &Worker) -> WorkflowActivation {
+pub(super) async fn poll(worker: &Worker) -> WorkflowActivation {
     let activation = bounded(worker.poll_workflow_activation()).await.unwrap();
     println!("{activation}");
     activation
@@ -258,16 +300,16 @@ async fn step(
 
 /// A Workflow on the dev server, with the Worker that runs it. The test takes the place of lang, so
 /// it polls each activation and completes it with commands.
-struct TestRun {
-    starter: CoreWfStarter,
-    core: Arc<Worker>,
-    client: Client,
+pub(super) struct TestRun {
+    pub(super) starter: CoreWfStarter,
+    pub(super) core: Arc<Worker>,
+    pub(super) client: Client,
     handle: UntypedWorkflowHandle<Client>,
-    run_id: String,
+    pub(super) run_id: String,
 }
 
 impl TestRun {
-    async fn start(mut starter: CoreWfStarter) -> Self {
+    pub(super) async fn start(mut starter: CoreWfStarter) -> Self {
         let core = starter.get_core_worker().await;
         let client = starter.get_core_client().await;
         let run_id = starter.start_wf().await;
@@ -281,7 +323,7 @@ impl TestRun {
         }
     }
 
-    async fn poll(&self) -> WorkflowActivation {
+    pub(super) async fn poll(&self) -> WorkflowActivation {
         poll(&self.core).await
     }
 
@@ -290,7 +332,7 @@ impl TestRun {
     }
 
     /// Fails the outstanding activation.
-    async fn fail(&self, message: &str, cause: Option<WorkflowTaskFailedCause>) {
+    pub(super) async fn fail(&self, message: &str, cause: Option<WorkflowTaskFailedCause>) {
         let failed = WorkflowActivationCompletion::fail(&self.run_id, message.into(), cause);
         self.core
             .complete_workflow_activation(failed)
@@ -358,13 +400,13 @@ impl TestRun {
     }
 
     /// Sends `commands` to Core before the completion of the outstanding activation.
-    fn hand_over(&self, commands: impl IntoIterator<Item = Command>) {
+    pub(super) fn hand_over(&self, commands: impl IntoIterator<Item = Command>) {
         let commands = commands.into_iter().map(Into::into).collect();
         self.core.submit_stream_commands(&self.run_id, commands);
     }
 
     /// Returns the activity id and the task token of the next Local Activity that starts.
-    async fn next_local_activity(&self) -> (String, Vec<u8>) {
+    pub(super) async fn next_local_activity(&self) -> (String, Vec<u8>) {
         let task = bounded(self.core.poll_activity_task()).await.unwrap();
         let Some(activity_task::Variant::Start(start)) = task.variant else {
             panic!("expected a Local Activity start, received {task:?}");
@@ -372,7 +414,11 @@ impl TestRun {
         (start.activity_id, task.task_token)
     }
 
-    async fn end_local_activity(&self, task_token: Vec<u8>, result: ActivityExecutionResult) {
+    pub(super) async fn end_local_activity(
+        &self,
+        task_token: Vec<u8>,
+        result: ActivityExecutionResult,
+    ) {
         let done = ActivityTaskCompletion {
             task_token,
             result: Some(result),
@@ -380,16 +426,19 @@ impl TestRun {
         self.core.complete_activity_task(done).await.unwrap();
     }
 
-    async fn signal(&self, name: &str) {
+    pub(super) async fn signal(&self, name: &str) {
+        self.try_signal(name).await.unwrap();
+    }
+
+    /// Sends Signal `name`. Fails if the Workflow has ended.
+    pub(super) async fn try_signal(&self, name: &str) -> Result<(), WorkflowInteractionError> {
         let options = WorkflowSignalOptions::default();
-        self.handle
-            .signal(UntypedSignal::new(name), RawValue::empty(), options)
-            .await
-            .unwrap();
+        let signal = UntypedSignal::new(name);
+        self.handle.signal(signal, RawValue::empty(), options).await
     }
 
     /// Sends Update `name`, which is also its id, and waits for its result.
-    async fn update(&self, name: &str) -> Result<RawValue, WorkflowUpdateError> {
+    pub(super) async fn update(&self, name: &str) -> Result<RawValue, WorkflowUpdateError> {
         let mut options = WorkflowExecuteUpdateOptions::default();
         options.update_id = Some(name.to_string());
         let update = UntypedUpdate::new(name);
@@ -400,20 +449,20 @@ impl TestRun {
         .await
     }
 
-    async fn query(&self) {
+    pub(super) async fn query(&self) {
         let query = UntypedQuery::<UntypedWorkflow>::new("q");
         let options = WorkflowQueryOptions::default();
         let answer = self.handle.query(query, RawValue::empty(), options);
         bounded(answer).await.unwrap();
     }
 
-    async fn history(&self) -> History {
+    pub(super) async fn history(&self) -> History {
         self.starter.get_history().await
     }
 
     /// Waits until the History has `count` events of `event_type`. The fetch long-polls the server
     /// for each new event.
-    async fn wait_for_events(&self, event_type: EventType, count: usize) {
+    pub(super) async fn wait_for_events(&self, event_type: EventType, count: usize) {
         let options = WorkflowFetchHistoryOptions::builder()
             .wait_new_event(true)
             .build();
@@ -427,22 +476,23 @@ impl TestRun {
 }
 
 /// Returns the reason of the eviction in `activation`, if it has one.
-fn eviction_reason(activation: &WorkflowActivation) -> Option<EvictionReason> {
+pub(super) fn eviction_reason(activation: &WorkflowActivation) -> Option<EvictionReason> {
     match &activation.jobs[0].variant {
         Some(Job::RemoveFromCache(eviction)) => Some(eviction.reason()),
         _ => None,
     }
 }
 
-fn is_eviction(activation: &WorkflowActivation) -> bool {
+pub(super) fn is_eviction(activation: &WorkflowActivation) -> bool {
     eviction_reason(activation).is_some()
 }
 
-/// Returns a short name for `job`, such as `init`, `flush 3`, `local 2` or `signal go`.
+/// Returns a short name for `job`, such as `init`, `flush 3`, `read 1`, `local 2` or `signal go`.
 fn job_name(job: &Job) -> String {
     match job {
         Job::InitializeWorkflow(_) => "init".to_string(),
         Job::ResolveStreamFlush(flush) => format!("flush {}", flush.seq),
+        Job::ResolveStreamRead(read) => format!("read {}", read.seq),
         Job::ResolveActivity(local) => format!("local {}", local.seq),
         Job::FireTimer(timer) => format!("timer {}", timer.seq),
         Job::SignalWorkflow(signal) => format!("signal {}", signal.signal_name),
@@ -455,7 +505,7 @@ fn job_name(job: &Job) -> String {
 }
 
 /// Returns the [`job_name`] of each job of `activation`.
-fn summary(activation: &WorkflowActivation) -> Vec<String> {
+pub(super) fn summary(activation: &WorkflowActivation) -> Vec<String> {
     let jobs = activation
         .jobs
         .iter()
@@ -463,11 +513,11 @@ fn summary(activation: &WorkflowActivation) -> Vec<String> {
     jobs.map(job_name).collect()
 }
 
-fn summaries(activations: &[WorkflowActivation]) -> Vec<Vec<String>> {
+pub(super) fn summaries(activations: &[WorkflowActivation]) -> Vec<Vec<String>> {
     activations.iter().map(summary).collect()
 }
 
-fn flush_results<'a>(
+pub(super) fn flush_results<'a>(
     activations: impl IntoIterator<Item = &'a WorkflowActivation>,
 ) -> Vec<ResolveStreamFlush> {
     let jobs = activations
@@ -497,7 +547,7 @@ fn failure_of(result: &ResolveStreamFlush) -> (Reason, &str) {
     (failure.reason(), &failure.message)
 }
 
-fn count_of(history: &History, event_type: EventType) -> usize {
+pub(super) fn count_of(history: &History, event_type: EventType) -> usize {
     let events = history.events.iter();
     events
         .filter(|event| event.event_type() == event_type)
@@ -505,7 +555,7 @@ fn count_of(history: &History, event_type: EventType) -> usize {
 }
 
 /// Returns the cause and the failure message of the only failed Workflow Task in `history`.
-fn task_failure(history: &History) -> (WorkflowTaskFailedCause, String) {
+pub(super) fn task_failure(history: &History) -> (WorkflowTaskFailedCause, String) {
     let events = history.events.iter();
     let mut failures = events.filter_map(|event| match &event.attributes {
         Some(Attributes::WorkflowTaskFailedEventAttributes(failed)) => Some(failed),
@@ -577,6 +627,14 @@ fn core_flush_marker(
     }
 }
 
+/// Returns a Worker with `runtimes` that replays `history`.
+pub(super) fn replay_worker(history: &History, runtimes: StreamRuntimes) -> Worker {
+    let history = HistoryForReplay::new(history.clone(), "fake".to_owned());
+    let mut config = integ_worker_config("stream_replay");
+    config.stream_runtimes = runtimes;
+    init_replay_worker(ReplayWorkerInput::new(config, stream::iter([history]))).unwrap()
+}
+
 /// Replays `history` on a Worker with `runtimes`, and completes each activation with the commands
 /// of `workflow`. Returns the activations before the eviction, and its reason.
 async fn replay(
@@ -584,11 +642,7 @@ async fn replay(
     runtimes: StreamRuntimes,
     mut workflow: impl FnMut(&WorkflowActivation) -> Vec<Command>,
 ) -> (Vec<WorkflowActivation>, EvictionReason) {
-    let history = HistoryForReplay::new(history.clone(), "fake".to_owned());
-    let mut config = integ_worker_config("stream_replay");
-    config.stream_runtimes = runtimes;
-    let input = ReplayWorkerInput::new(config, stream::iter([history]));
-    let worker = init_replay_worker(input).unwrap();
+    let worker = replay_worker(history, runtimes);
     let mut activations = vec![];
     loop {
         let activation = step(&worker, |activation| match eviction_reason(activation) {
@@ -1366,7 +1420,8 @@ async fn flushes_around_updates_replay_as_the_first_run() {
 }
 
 // If a Stream command isn't valid, Core fails its Workflow Task and doesn't call the Store. The
-// cases are a repeated `seq`, an append over the limits of its Store, and a Store with no runtime.
+// cases are a repeated `seq`, an append over the limits of its Store, a Store with no runtime and a
+// wait for a subscription that lang never opened.
 //
 // The `seq` of an append is part of its request id. If two appends had the same `seq`, a Store
 // would treat the second one as a retry of the first one, and wouldn't write it.
@@ -1383,13 +1438,18 @@ async fn flushes_around_updates_replay_as_the_first_run() {
     vec![flush_cmd("other", 1, "s")],
     "no Stream runtime for the Store `other`"
 )]
+#[case::awaits_unknown(
+    turn([subscribe(1, "s"), subscribe(3, "s")], [2]),
+    "Lang never opened Stream subscription 2"
+)]
 #[tokio::test]
 async fn a_stream_command_that_is_not_valid_fails_its_workflow_task(
-    #[case] commands: Vec<Command>,
+    #[case] bad: impl Into<Turn>,
     #[case] message: &str,
 ) {
     let (store, run) = start("stream_command_not_valid", &["s"]).await;
-    run.step(|_| commands).await;
+    let init = run.poll().await;
+    streams_reads::respond(&run.core, &init.run_id, bad.into()).await;
     run.evicted().await;
     run.step(|_| vec![complete()]).await;
 
@@ -1598,14 +1658,19 @@ async fn appends_handed_over_early_reach_the_store_before_the_completion() {
     assert_eq!(store.bodies("s"), [1, 2, 3]);
 }
 
-// An append fails its Workflow Task in a run with Workflow Task chunking on, because a replay of
-// such a run could deliver its flush results in other activations.
+// A Stream command fails its Workflow Task in a run with Workflow Task chunking on, because a
+// replay of such a run could deliver its flush results and its Records in other activations.
 //
 // The test completes the first two Workflow Tasks itself. The first completion leaves chunking on,
 // and that sets the mode of the run. The second one asks to turn chunking off, with no effect.
+#[rstest::rstest]
+#[case::append(append(1, "s"))]
+#[case::subscribe(subscribe(1, "s"))]
 #[tokio::test]
-async fn an_append_fails_its_workflow_task_in_a_run_with_chunking_on() {
-    let (store, run) = start("append_with_chunking_on", &["s"]).await;
+async fn a_stream_command_fails_its_workflow_task_in_a_run_with_chunking_on(
+    #[case] command: Command,
+) {
+    let (store, run) = start("command_with_chunking_on", &["s"]).await;
     let mut client = run.client.clone();
     let namespace = client.namespace().to_owned();
     let task_queue = TaskQueue {
@@ -1639,8 +1704,7 @@ async fn an_append_fails_its_workflow_task_in_a_run_with_chunking_on() {
             .unwrap();
         run.signal(name).await;
     }
-    run.drive(script([("signal go", vec![append(1, "s")])]))
-        .await;
+    run.drive(script([("signal go", vec![command])])).await;
 
     assert_eq!(store.requests(), []);
     let (_, message) = task_failure(&run.history().await);
@@ -2181,30 +2245,9 @@ async fn a_new_run_drops_the_late_result_of_a_stopped_call() {
 #[case::query(true)]
 #[tokio::test]
 async fn a_cached_run_that_missed_a_task_replays_from_history(#[case] query_first: bool) {
-    let store = MemoryStore::with_streams(&["s"]).await;
+    let (store, run, slots, mut other_starter) =
+        start_with_two_workers("cached_stream_run_missed_a_task").await;
     store.hold_stream("s");
-    let runtimes = runtimes([(STORE, store.clone())]);
-    let mut starter = CoreWfStarter::new("cached_stream_run_missed_a_task");
-    starter.set_core_task_types(WorkerTaskTypes::workflow_only());
-    let mut other_starter = starter.clone_no_worker();
-    let other_runtimes = runtimes.clone();
-    other_starter.set_core_cfg_mutator(move |config| {
-        config.stream_runtimes = other_runtimes.clone();
-        config.max_cached_workflows = 0;
-    });
-    starter.set_core_cfg_mutator(move |config| {
-        config.stream_runtimes = runtimes.clone();
-        config.sticky_queue_schedule_to_start_timeout = Duration::from_secs(1);
-    });
-    // The first Worker can take Workflow Task 1 only, until the test grants more tickets.
-    let slots = Arc::new(TicketedWftSlots {
-        nonsticky: Semaphore::new(1),
-        sticky: Semaphore::new(0),
-    });
-    let mut tuner = TunerBuilder::default();
-    tuner.workflow_slot_supplier(slots.clone());
-    starter.set_core_tuner(Arc::new(tuner.build()));
-    let run = TestRun::start(starter).await;
     let workflow = script([
         ("init", vec![append(1, "s")]),
         ("signal go", vec![flush(1, "s")]),

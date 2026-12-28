@@ -408,6 +408,11 @@ pub trait WorkerClient: Sync + Send {
     fn connection(&self) -> Option<Connection> {
         None
     }
+    /// Return a client for a Worker that Core runs for itself in the same Namespace. It has no
+    /// versioning. Returns `None` for a mock client.
+    fn internal_client(&self) -> Option<Arc<dyn WorkerClient>> {
+        None
+    }
     /// Return server capabilities
     fn capabilities(&self) -> Option<Capabilities>;
     /// Return workers using this client
@@ -1094,6 +1099,17 @@ impl WorkerClient for WorkerClientBag {
 
     fn connection(&self) -> Option<Connection> {
         Some(self.connection.inner_clone())
+    }
+
+    fn internal_client(&self) -> Option<Arc<dyn WorkerClient>> {
+        Some(Arc::new(Self::new(
+            self.connection.clone(),
+            self.namespace.clone(),
+            WorkerVersioningStrategy::None {
+                build_id: "1.0".to_owned(),
+            },
+            Uuid::new_v4(),
+        )))
     }
 
     fn capabilities(&self) -> Option<Capabilities> {

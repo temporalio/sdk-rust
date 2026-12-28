@@ -33,6 +33,18 @@ message Success {
     repeated uint32 used_internal_flags = 6;
     // The versioning behavior this workflow is currently using
     temporal.api.enums.v1.VersioningBehavior versioning_behavior = 7;
+    // The Stream subscriptions that Workflow code awaits now. Core delivers a page only to one of
+    // them.
+    //
+    // Lang sets this field in each completion of an activation in which Workflow code ran, also if
+    // the list is empty. If a completion doesn't have the field, for example the completion of a
+    // query, Core keeps the last list.
+    AwaitedSubscriptions awaited_subscriptions = 8;
+}
+
+message AwaitedSubscriptions {
+    // The `seq` of each awaited `SubscribeStream`, in any order.
+    repeated uint32 seqs = 1;
 }
 
 // Failure to activate or execute a workflow

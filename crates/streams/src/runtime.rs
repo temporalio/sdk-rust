@@ -1,14 +1,22 @@
 use crate::{
-    AnyReason, AppendError, CreateError, DescribeError, ReadError, StreamError, StreamStore,
+    AnyError, AnyReason, AppendError, CreateError, DescribeError, ReadError, StreamError,
+    StreamStore, WatchError,
     ids::{MAX_OFFSET_BYTES, validate_offset, validate_stream_id},
     proto::{
         AppendRecordsRequest, AppendRecordsResponse, CreateStreamRequest, CreateStreamResponse,
-        DescribeStreamRequest, DescribeStreamResponse, ReadRecordsRequest, ReadRecordsResponse,
+        DescribeStreamRequest, DescribeStreamResponse, DueWatch, DueWatchesRequest,
+        ReadRecordsRequest, ReadRecordsResponse, RemoveWatchesRequest, RemoveWatchesResponse,
         StreamIdConflictPolicy,
     },
-    record::{StoreLimits, field_len, producer_len, stored_len},
+    record::{StoreLimits, field_len},
+};
+use futures_util::{
+    StreamExt,
+    future::ready,
+    stream::{BoxStream, once},
 };
 use prost::Message;
+use prost_types::Duration;
 use std::{fmt, sync::Arc};
 
 /// Validates requests to a [`StreamStore`] and its individual responses against the Store
@@ -121,6 +129,9 @@ impl StreamRuntime {
     /// whenever the Store has something to return. `max_bytes` counts each Record as the page
     /// encodes it, with the tag and the length of its field. The runtime checks only the Records
     /// that it keeps.
+    ///
+    /// If the request has a `watch`, the response has at least one Record, or the Store kept the
+    /// watch. A Store that does neither gives [`AnyReason::Unsupported`].
     pub async fn read_records(
         &self,
         request: &ReadRecordsRequest,
@@ -158,13 +169,21 @@ impl StreamRuntime {
         if request.max_bytes < 0 {
             return Err(StreamError::invalid_argument("max_bytes must be 0 or more"));
         }
-        if let Some(wait) = request.wait {
-            if wait.seconds < 0 || wait.nanos < 0 {
-                return Err(StreamError::invalid_argument("wait must be 0 or more"));
+        validate_time("wait", request.wait)?;
+        if let Some(watch) = &request.watch {
+            let size = watch.id.len();
+            if size == 0 || size > MAX_WATCH_ID_BYTES {
+                return Err(StreamError::invalid_argument(format!(
+                    "The id of the watch has {size} bytes, and it must have 1 to \
+                     {MAX_WATCH_ID_BYTES}"
+                )));
             }
-            if wait.seconds > 315_576_000_000 || wait.nanos >= 1_000_000_000 {
+            if watch.notifier.is_empty() {
+                return Err(StreamError::invalid_argument("The watch has no notifier"));
+            }
+            if request.wait.is_some_and(|wait| wait != Duration::default()) {
                 return Err(StreamError::invalid_argument(
-                    "wait exceeds the protobuf Duration range",
+                    "A read with a watch can't have a wait",
                 ));
             }
         }
@@ -189,13 +208,45 @@ impl StreamRuntime {
             .store
             .read_records(lookahead.as_ref().unwrap_or(request))
             .await?;
-        fit_page(
-            page,
-            &request.after_offset,
-            max_records,
-            max_bytes,
-            max_record_bytes,
-        )
+        if request.watch.is_some() && page.records.is_empty() && !page.watched {
+            return Err(StreamError::new(
+                AnyReason::Unsupported,
+                "The Store returned no Record and didn't keep the watch of the read",
+            ));
+        }
+        fit_page(page, &request.after_offset, max_records, max_bytes)
+    }
+
+    /// Returns the due watches of one notifier. See [`StreamStore::due_watches`].
+    pub fn due_watches(
+        &self,
+        request: &DueWatchesRequest,
+    ) -> BoxStream<'static, Result<DueWatch, WatchError>> {
+        let valid = validate_notifier(&request.notifier)
+            .and_then(|()| validate_time("redeliver_after", request.redeliver_after));
+        if let Err(error) = valid {
+            return once(ready(Err(error))).boxed();
+        }
+        let watches = self.store.due_watches(request).map(|watch| {
+            let watch = watch?;
+            // The notifier sends the watch back to remove it, so a bad one would fail that call.
+            validate_offset(
+                &watch.after_offset,
+                "The offset of a watch from the Store",
+                AnyReason::StoreCorrupt,
+            )?;
+            Ok(watch)
+        });
+        watches.boxed()
+    }
+
+    /// Removes the watches that a notifier handled. See [`StreamStore::remove_watches`].
+    pub async fn remove_watches(
+        &self,
+        request: &RemoveWatchesRequest,
+    ) -> Result<RemoveWatchesResponse, WatchError> {
+        validate_notifier(&request.notifier)?;
+        self.store.remove_watches(request).await
     }
 
     /// Returns the offset of the newest Record of a Stream as `last_offset`.
@@ -219,8 +270,38 @@ impl StreamRuntime {
 pub struct ReadPage {
     /// The Store's answer, trimmed to the caps of the read and checked.
     pub response: ReadRecordsResponse,
-    /// True if the runtime trimmed at least one Record from the end of the page.
+    /// True if the runtime trimmed at least one Record from the end of the page. If it's false,
+    /// the Stream can still have more Records. A Store leaves out a next Record that doesn't fit
+    /// the request, and a Record can be larger than `max_record_bytes`.
     pub more: bool,
+}
+
+/// Maximum length of the id of a watch in bytes. Core builds the id from a Workflow id and a run
+/// id, and the server limits a Workflow id to 1,000 bytes by default.
+const MAX_WATCH_ID_BYTES: usize = 1100;
+
+fn validate_notifier(notifier: &str) -> Result<(), AnyError> {
+    if notifier.is_empty() {
+        return Err(StreamError::invalid_argument("The request has no notifier"));
+    }
+    Ok(())
+}
+
+fn validate_time(field: &str, time: Option<Duration>) -> Result<(), AnyError> {
+    let Some(Duration { seconds, nanos }) = time else {
+        return Ok(());
+    };
+    if seconds < 0 || nanos < 0 {
+        return Err(StreamError::invalid_argument(format!(
+            "{field} must be 0 or more"
+        )));
+    }
+    if seconds > 315_576_000_000 || nanos >= 1_000_000_000 {
+        return Err(StreamError::invalid_argument(format!(
+            "{field} exceeds the protobuf Duration range"
+        )));
+    }
+    Ok(())
 }
 
 // The extra budget lets a full page include one more Record.
@@ -239,7 +320,6 @@ fn fit_page(
     after_offset: &[u8],
     max_records: usize,
     max_bytes: usize,
-    max_record_bytes: usize,
 ) -> Result<ReadPage, ReadError> {
     // The trim comes first, so a Record that the caller doesn't get can't fail the read.
     let mut bytes = 0;
@@ -279,21 +359,10 @@ fn fit_page(
         }
         // A later version of the API can add a kind of Producer, which this build decodes as a
         // Producer with no kind. So only a Record with no Producer at all breaks the contract.
-        let (Some(producer), Some(body)) = (record.producer.as_ref(), record.body.as_ref()) else {
+        if record.producer.is_none() || record.body.is_none() {
             return Err(StreamError::store_corrupt(format!(
                 "The Store gave Record {at} with no Producer or no body"
             )));
-        };
-        // The limit is this runtime's, so another runtime of the Store may take the Record.
-        let size = stored_len(producer_len(producer), Some(body));
-        if size > max_record_bytes {
-            return Err(StreamError::new(
-                AnyReason::Unsupported,
-                format!(
-                    "The Store gave Record {at} with {size} bytes, and this runtime takes at most \
-                     {max_record_bytes}"
-                ),
-            ));
         }
         newest = &record.offset;
     }
@@ -308,7 +377,7 @@ mod tests {
     use super::*;
     use crate::{
         AnyError, AppendReason,
-        proto::{AppendRecord, StreamRecord},
+        proto::{AppendRecord, DueWatch, StreamRecord, StreamWatch},
         record::DEFAULT_MAX_RECORD_BYTES,
         test_store::{Received, Scripted, client, runtime, task, workflow},
     };
@@ -340,6 +409,23 @@ mod tests {
     fn valid_read() -> ReadRecordsRequest {
         ReadRecordsRequest {
             stream_id: "s".to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn watching_read() -> ReadRecordsRequest {
+        ReadRecordsRequest {
+            watch: Some(StreamWatch {
+                id: "w/r".to_string(),
+                notifier: "n".to_string(),
+            }),
+            ..valid_read()
+        }
+    }
+
+    fn valid_due() -> DueWatchesRequest {
+        DueWatchesRequest {
+            notifier: "n".to_string(),
             ..Default::default()
         }
     }
@@ -429,6 +515,25 @@ mod tests {
                 .map(drop)
                 .map_err(|e| e.to_string())
         };
+        let watching = async |change: fn(&mut ReadRecordsRequest)| {
+            let mut request = watching_read();
+            change(&mut request);
+            runtime
+                .read_records(&request)
+                .await
+                .map(drop)
+                .map_err(|e| e.to_string())
+        };
+        let due = async |change: fn(&mut DueWatchesRequest)| {
+            let mut request = valid_due();
+            change(&mut request);
+            let watch = runtime.due_watches(&request).next().await.unwrap();
+            watch.map(drop).map_err(|e| e.to_string())
+        };
+        let remove = async || {
+            let removed = runtime.remove_watches(&Default::default()).await;
+            removed.map(drop).map_err(|e| e.to_string())
+        };
         let invalid = |message: &str| AnyError::invalid_argument(message).to_string();
         let no_id = || invalid("The Stream id is empty");
         let cases = [
@@ -505,6 +610,27 @@ mod tests {
                 invalid("wait exceeds the protobuf Duration range"),
             ),
             (describe(|r| r.stream_id.clear()).await, no_id()),
+            (
+                watching(|r| r.wait = seconds(1)).await,
+                invalid("A read with a watch can't have a wait"),
+            ),
+            (
+                watching(|r| r.watch.as_mut().unwrap().id = "a".repeat(1101)).await,
+                invalid("The id of the watch has 1101 bytes, and it must have 1 to 1100"),
+            ),
+            (
+                watching(|r| r.watch.as_mut().unwrap().notifier.clear()).await,
+                invalid("The watch has no notifier"),
+            ),
+            (
+                due(|r| r.notifier.clear()).await,
+                invalid("The request has no notifier"),
+            ),
+            (
+                due(|r| r.redeliver_after = seconds(-1)).await,
+                invalid("redeliver_after must be 0 or more"),
+            ),
+            (remove().await, invalid("The request has no notifier")),
         ];
         for (result, error) in cases {
             assert_eq!(result, Err(error));
@@ -630,26 +756,47 @@ mod tests {
             max_records: 1,
             ..valid_read()
         };
-        for body in [
-            None,
-            Some(Payload {
-                data: vec![0; DEFAULT_MAX_RECORD_BYTES],
-                ..Default::default()
-            }),
+        let mut answer = page(&["a", "b"]);
+        answer.records[1].body = None;
+        store.answers.lock().page = answer;
+        let response = page(&["a"]);
+        assert_eq!(runtime.read_records(&read).await, Ok(response.clone()));
+        assert_eq!(
+            runtime.read_records_with_more(&read).await,
+            Ok(ReadPage {
+                response,
+                more: true
+            })
+        );
+        assert!(runtime.read_records_with_more(&valid_read()).await.is_err());
+    }
+
+    // Core stops reading after the Store kept a watch, and only the watch wakes the run then. A
+    // Store that doesn't know watches ignores the field, and Core must not take its empty page for
+    // a kept watch.
+    #[tokio::test]
+    async fn a_read_with_a_watch_returns_a_record_or_the_store_keeps_the_watch() {
+        let (store, runtime) = runtime();
+        let unsupported = StreamError::new(
+            AnyReason::Unsupported,
+            "The Store returned no Record and didn't keep the watch of the read",
+        );
+        for (offsets, watched, valid) in [
+            (&["a"][..], false, true),
+            (&[], true, true),
+            (&[], false, false),
         ] {
-            let mut answer = page(&["a", "b"]);
-            answer.records[1].body = body;
-            store.answers.lock().page = answer;
-            let response = page(&["a"]);
-            assert_eq!(runtime.read_records(&read).await, Ok(response.clone()));
-            assert_eq!(
-                runtime.read_records_with_more(&read).await,
-                Ok(ReadPage {
-                    response,
-                    more: true
-                })
-            );
-            assert!(runtime.read_records_with_more(&valid_read()).await.is_err());
+            let answer = ReadRecordsResponse {
+                watched,
+                ..page(offsets)
+            };
+            store.answers.lock().page = answer.clone();
+            let expected = if valid {
+                Ok(answer)
+            } else {
+                Err(unsupported.clone())
+            };
+            assert_eq!(runtime.read_records(&watching_read()).await, expected);
         }
     }
 
@@ -692,11 +839,6 @@ mod tests {
             answer
         };
         let large = broken(|r| r.body.as_mut().unwrap().data = vec![0; DEFAULT_MAX_RECORD_BYTES]);
-        let stored = StreamRecord {
-            offset: vec![],
-            ..large.records[1].clone()
-        };
-        let size = stored.encoded_len();
         let reads = [
             ("", page(&["a", "b"]), None),
             ("a", page(&["b"]), None),
@@ -718,6 +860,8 @@ mod tests {
             ("", page(&["a", "a"]), Some(second)),
             ("", broken(|r| r.producer = None), Some(incomplete)),
             ("", broken(|r| r.body = None), Some(incomplete)),
+            // The limit for a Record is for appends only.
+            ("", large, None),
         ];
         for (after_offset, answer, corrupt) in reads {
             store.answers.lock().page = answer.clone();
@@ -727,17 +871,6 @@ mod tests {
             };
             expect(runtime.read_records(&read).await, answer, corrupt);
         }
-        // The Record size is the limit of the runtime, so a Record over the default is one that
-        // this runtime can't take, and a larger limit takes it.
-        store.answers.lock().page = large.clone();
-        let too_large = format!(
-            "The Store gave Record 1 with {size} bytes, and this runtime takes at most 1572864"
-        );
-        let refused = StreamError::new(AnyReason::Unsupported, too_large);
-        assert_eq!(runtime.read_records(&valid_read()).await, Err(refused));
-        let larger = StoreLimits::default().with_max_record_bytes(size).unwrap();
-        let larger = StreamRuntime::new(store.clone(), larger);
-        assert_eq!(larger.read_records(&valid_read()).await, Ok(large));
         let appends = [
             ("b", None),
             (longest.as_str(), None),
@@ -771,6 +904,16 @@ mod tests {
                 answer,
                 corrupt,
             );
+        }
+        let long_watch = "The offset of a watch from the Store has 1025 bytes, more than 1024";
+        for (after_offset, corrupt) in [("a", None), (long.as_str(), Some(long_watch))] {
+            let watch = DueWatch {
+                after_offset: after_offset.as_bytes().to_vec(),
+                ..Default::default()
+            };
+            store.answers.lock().watch = watch.clone();
+            let received = runtime.due_watches(&valid_due()).next().await;
+            expect(received.unwrap(), watch, corrupt);
         }
     }
 }
