@@ -57,6 +57,7 @@ use temporalio_sdk_core::{
     telemetry::MetricsCallBuffer,
 };
 use tokio::{sync::Notify, time::sleep};
+use tokio_util::sync::CancellationToken;
 use tonic::IntoRequest;
 use url::Url;
 
@@ -860,7 +861,26 @@ async fn worker_heartbeat_multiple_workers() {
     let mut starter = CoreWfStarter::new_with_runtime(wf_name, runtime);
     starter.sdk_config.max_cached_workflows = 5_usize;
     starter.set_core_tuner(Arc::new(TunerHolder::fixed_size(5, 10, 10, 10)));
-    starter.sdk_config.register_activities(StdActivities);
+
+    let environments_observed = CancellationToken::new();
+    struct HoldActivities {
+        release: CancellationToken,
+    }
+    #[activities]
+    impl HoldActivities {
+        #[activity]
+        async fn hold(
+            self: Arc<Self>,
+            _ctx: ActivityContext,
+            _: String,
+        ) -> Result<(), ActivityError> {
+            self.release.cancelled().await;
+            Ok(())
+        }
+    }
+    starter.sdk_config.register_activities(HoldActivities {
+        release: environments_observed.clone(),
+    });
     starter
         .sdk_config
         .register_workflow::<MultiWorkersWf>()
@@ -876,7 +896,15 @@ async fn worker_heartbeat_multiple_workers() {
     #[workflow_methods]
     impl MultiWorkersWf {
         #[run]
-        async fn run(_ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
+        async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
+            // Environment info is only sent until a heartbeat is accepted, and each heartbeat
+            // replaces the last one, so it can be missed if the worker shuts down too early.
+            ctx.execute_activity(
+                HoldActivities::hold,
+                "hold".to_string(),
+                ActivityOptions::start_to_close_timeout(Duration::from_secs(20)),
+            )
+            .await?;
             Ok(())
         }
     }
@@ -884,6 +912,10 @@ async fn worker_heartbeat_multiple_workers() {
     let mut worker_a = starter.worker().await;
 
     let mut starter_b = starter.clone_no_worker();
+    // The workers shut down independently, so neither may be handed the other's tasks.
+    let task_queue_b = format!("{}_b", starter_b.sdk_config.task_queue);
+    starter_b.sdk_config.task_queue = task_queue_b.clone();
+    starter_b.workflow_options.task_queue = task_queue_b;
     starter_b.workflow_options.workflow_id = format!("{wf_name}_b");
     let mut worker_b = starter_b.worker().await;
 
@@ -897,7 +929,7 @@ async fn worker_heartbeat_multiple_workers() {
         .await;
 
     let initial_heartbeats_fut = async {
-        eventually(
+        let heartbeats = eventually(
             || {
                 let client = client.clone();
                 let worker_a_key = worker_a_key.clone();
@@ -925,7 +957,9 @@ async fn worker_heartbeat_multiple_workers() {
             Duration::from_secs(7),
         )
         .await
-        .unwrap()
+        .unwrap();
+        environments_observed.cancel();
+        heartbeats
     };
     let worker_a_run = worker_a.run_until_done();
     let worker_b_run = worker_b.run_until_done();
