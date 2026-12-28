@@ -5,6 +5,7 @@ use crate::{
         worker_control_task_queue,
     },
 };
+use futures_util::FutureExt;
 use parking_lot::RwLock;
 use prost::Message;
 use std::{
@@ -43,10 +44,19 @@ use uuid::Uuid;
 /// worker heartbeats to the server. This invokes callbacks on all workers in the same process that
 /// share the same namespace.
 pub(crate) struct SharedNamespaceWorker {
-    callbacks_map: Arc<RwLock<HashMap<Uuid, WorkerCallbacks>>>,
+    callbacks_map: Arc<RwLock<HashMap<Uuid, RegisteredWorker>>>,
     namespace: String,
     cancel: CancellationToken,
     worker_control_task_queue_enabled: Arc<AtomicBool>,
+    workers_changed: Arc<Notify>,
+}
+
+struct RegisteredWorker {
+    callbacks: WorkerCallbacks,
+    /// Whether a heartbeat RPC which included this registration has succeeded. Belongs to the
+    /// registration rather than to the worker instance key, so that an RPC which outlives the
+    /// registration can't mark a later one as reported.
+    reported: Arc<AtomicBool>,
 }
 
 impl SharedNamespaceWorker {
@@ -57,9 +67,9 @@ impl SharedNamespaceWorker {
         telemetry: Option<WorkerTelemetry>,
         namespace_description: Arc<NamespaceDescriptionSource>,
     ) -> Result<Self, anyhow::Error> {
-        let reset_notify = Arc::new(Notify::new());
+        let workers_changed = Arc::new(Notify::new());
         let cancel = CancellationToken::new();
-        let callbacks_map = Arc::new(RwLock::new(HashMap::<Uuid, WorkerCallbacks>::new()));
+        let callbacks_map = Arc::new(RwLock::new(HashMap::<Uuid, RegisteredWorker>::new()));
         let worker_control_task_queue_enabled = Arc::new(AtomicBool::new(false));
 
         tokio::spawn({
@@ -68,6 +78,7 @@ impl SharedNamespaceWorker {
             let callbacks_map = callbacks_map.clone();
             let cancel = cancel.clone();
             let worker_control_task_queue_enabled = worker_control_task_queue_enabled.clone();
+            let workers_changed = workers_changed.clone();
             async move {
                 let worker_commands_supported = match namespace_description
                     .resolve(|| client.describe_namespace())
@@ -96,21 +107,26 @@ impl SharedNamespaceWorker {
                 async fn tick_heartbeat(
                     client: &Arc<dyn WorkerClient>,
                     namespace: &str,
-                    callbacks_map: &Arc<RwLock<HashMap<Uuid, WorkerCallbacks>>>,
+                    callbacks_map: &Arc<RwLock<HashMap<Uuid, RegisteredWorker>>>,
                 ) -> bool {
                     let hb_callbacks: Vec<_> = callbacks_map
                         .read()
                         .values()
-                        .filter_map(|cb| {
-                            (cb.heartbeat)()
-                                .map(|heartbeat| (heartbeat, cb.heartbeat_success.clone()))
+                        .filter_map(|worker| {
+                            (worker.callbacks.heartbeat)().map(|heartbeat| {
+                                (
+                                    heartbeat,
+                                    worker.callbacks.heartbeat_success.clone(),
+                                    worker.reported.clone(),
+                                )
+                            })
                         })
                         .collect();
                     if hb_callbacks.is_empty() {
                         return false;
                     }
                     let mut hb_to_send = Vec::with_capacity(hb_callbacks.len());
-                    for (heartbeat, _) in &hb_callbacks {
+                    for (heartbeat, _, _) in &hb_callbacks {
                         let mut heartbeat = heartbeat.clone();
                         // All of these heartbeat details rely on a client. To avoid circular
                         // dependencies, this must be populated from within SharedNamespaceWorker
@@ -127,7 +143,8 @@ impl SharedNamespaceWorker {
                         }
                         warn!(error=?e, "Network error while sending worker heartbeat");
                     } else {
-                        for (_, heartbeat_success) in hb_callbacks {
+                        for (_, heartbeat_success, reported) in hb_callbacks {
+                            reported.store(true, Ordering::Relaxed);
                             if let Some(heartbeat_success) = heartbeat_success {
                                 heartbeat_success();
                             }
@@ -139,7 +156,7 @@ impl SharedNamespaceWorker {
                 // Returns true if the polling loop should stop.
                 async fn handle_nexus_poll(
                     worker: &Worker,
-                    callbacks_map: &Arc<RwLock<HashMap<Uuid, WorkerCallbacks>>>,
+                    callbacks_map: &Arc<RwLock<HashMap<Uuid, RegisteredWorker>>>,
                     nexus_result: Result<NexusTask, PollError>,
                 ) -> bool {
                     match nexus_result {
@@ -216,16 +233,31 @@ impl SharedNamespaceWorker {
                 }
 
                 let mut ticker = tokio::time::interval(heartbeat_interval);
+                // The first tick is immediate and covers every worker started by then. Reacting to
+                // their notifications before it would report them twice in a row.
+                ticker.tick().await;
+                let mut periodic_heartbeat_due = true;
                 loop {
-                    tokio::select! {
-                        _ = ticker.tick() => {
-                            if tick_heartbeat(&client, &namespace, &callbacks_map).await {
-                                break;
-                            }
-                        }
-                        _ = reset_notify.notified() => ticker.reset(),
-                        _ = cancel.cancelled() => break,
+                    // What follows covers any earlier notification. Leaving it stored would cause
+                    // an immediate retry if the heartbeat fails, rather than one at the next tick.
+                    let _ = workers_changed.notified().now_or_never();
+                    // Workers which haven't started have no heartbeat, so registering one only causes
+                    // an RPC if a started worker is still unreported, such as after a failure.
+                    // Retrying that early is fine, since each notification allows only one attempt.
+                    let heartbeat_due = periodic_heartbeat_due
+                        || callbacks_map.read().values().any(|worker| {
+                            !worker.reported.load(Ordering::Relaxed)
+                                && (worker.callbacks.heartbeat)().is_some()
+                        });
+                    if heartbeat_due && tick_heartbeat(&client, &namespace, &callbacks_map).await {
+                        break;
                     }
+                    periodic_heartbeat_due = tokio::select! {
+                        _ = ticker.tick() => true,
+                        // Stores a permit if notified during an RPC, so that isn't missed.
+                        _ = workers_changed.notified() => false,
+                        _ = cancel.cancelled() => break,
+                    };
                 }
             }
         });
@@ -235,6 +267,7 @@ impl SharedNamespaceWorker {
             namespace,
             cancel,
             worker_control_task_queue_enabled,
+            workers_changed,
         })
     }
 }
@@ -245,18 +278,31 @@ impl SharedNamespaceWorkerTrait for SharedNamespaceWorker {
     }
 
     fn register_callback(&self, worker_instance_key: Uuid, callbacks: WorkerCallbacks) {
-        self.callbacks_map
-            .write()
-            .insert(worker_instance_key, callbacks);
+        self.callbacks_map.write().insert(
+            worker_instance_key,
+            RegisteredWorker {
+                callbacks,
+                reported: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        // A worker whose client was replaced may have started already, which it only notifies of
+        // once.
+        self.workers_changed.notify_one();
     }
 
     fn unregister_callback(&self, worker_instance_key: Uuid) -> (Option<WorkerCallbacks>, bool) {
         let mut callbacks_map = self.callbacks_map.write();
-        let callbacks = callbacks_map.remove(&worker_instance_key);
+        let callbacks = callbacks_map
+            .remove(&worker_instance_key)
+            .map(|worker| worker.callbacks);
         if callbacks_map.is_empty() {
             self.cancel.cancel();
         }
         (callbacks, callbacks_map.is_empty())
+    }
+
+    fn notify_worker_started(&self) {
+        self.workers_changed.notify_one();
     }
 
     fn num_workers(&self) -> usize {
@@ -271,7 +317,7 @@ impl SharedNamespaceWorkerTrait for SharedNamespaceWorker {
 
 async fn handle_worker_command_task(
     worker: &Worker,
-    callbacks_map: &Arc<RwLock<HashMap<Uuid, WorkerCallbacks>>>,
+    callbacks_map: &Arc<RwLock<HashMap<Uuid, RegisteredWorker>>>,
     task: NexusTask,
 ) {
     let Some(nexus_task::Variant::Task(poll_resp)) = task.variant else {
@@ -312,7 +358,7 @@ async fn handle_worker_command_task(
                 let cancel_callbacks: Vec<_> = callbacks_map
                     .read()
                     .values()
-                    .filter_map(|cb| cb.cancel_activity.clone())
+                    .filter_map(|worker| worker.callbacks.cancel_activity.clone())
                     .collect();
                 for cb in cancel_callbacks {
                     if cb(tt.clone()) {
@@ -374,22 +420,36 @@ async fn handle_worker_command_task(
 mod tests {
     use crate::{
         WorkerClient,
-        test_help::{WorkerExt, test_worker_cfg},
+        test_help::{NAMESPACE, WorkerExt, test_worker_cfg},
         worker,
-        worker::{PollerBehavior, client::mocks::mock_worker_client},
+        worker::{
+            PollError, PollerBehavior, WorkerVersioningStrategy,
+            client::{
+                WorkerClientBag,
+                mocks::{mock_manual_worker_client, mock_worker_client},
+            },
+        },
     };
+    use futures_util::FutureExt;
     use prost::Message;
+    use rstest::rstest;
     use std::{
+        future,
         sync::{
             Arc, Mutex,
             atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         time::Duration,
     };
-    use temporalio_client::worker::{SharedNamespaceWorkerTrait, WorkerCallbacks};
+    use temporalio_client::{
+        Connection, ConnectionOptions, SharedReplaceableClient,
+        callback_based::{CallbackBasedGrpcService, GrpcSuccessResponse},
+        worker::{SharedNamespaceWorkerTrait, WorkerCallbacks},
+    };
     use temporalio_common::{
         protos::temporal::api::{
             common::v1::Payload,
+            enums::v1::{TaskQueueType, WorkerStatus},
             namespace::v1::{NamespaceInfo, namespace_info::Capabilities},
             nexus::v1::{
                 Request, StartOperationRequest, request, response, start_operation_response,
@@ -400,12 +460,20 @@ mod tests {
                 worker_command, worker_command_result,
             },
             workflowservice::v1::{
-                DescribeNamespaceResponse, PollNexusTaskQueueResponse,
+                DescribeNamespaceResponse, GetSystemInfoResponse, PollActivityTaskQueueRequest,
+                PollNexusTaskQueueResponse, RecordWorkerHeartbeatRequest,
                 RecordWorkerHeartbeatResponse, RespondNexusTaskCompletedResponse,
+                ShutdownWorkerRequest, ShutdownWorkerResponse,
             },
         },
         worker::WorkerTaskTypes,
     };
+    use tokio::{
+        sync::mpsc::{UnboundedReceiver, unbounded_channel},
+        time::Instant,
+    };
+    use tokio_util::sync::CancellationToken;
+    use url::Url;
     use uuid::Uuid;
 
     #[tokio::test]
@@ -846,5 +914,825 @@ mod tests {
             ),
             "Result should be CancelActivity"
         );
+    }
+
+    const STARTUP_TEST_INTERVAL: Duration = Duration::from_secs(60);
+    /// Far enough below the interval that a periodic tick can never be mistaken for a heartbeat
+    /// caused by the worker starting.
+    const PROMPT_WINDOW: Duration = Duration::from_secs(1);
+
+    #[derive(Debug)]
+    struct RecordedHeartbeat {
+        at: Instant,
+        workers: Vec<(String, WorkerStatus)>,
+    }
+
+    impl RecordedHeartbeat {
+        fn now(heartbeats: Vec<WorkerHeartbeat>) -> Self {
+            Self {
+                at: Instant::now(),
+                workers: heartbeats
+                    .into_iter()
+                    .map(|hb| (hb.worker_instance_key.clone(), hb.status()))
+                    .collect(),
+            }
+        }
+
+        fn status_of(&self, worker_instance_key: Uuid) -> Option<WorkerStatus> {
+            let key = worker_instance_key.to_string();
+            self.workers
+                .iter()
+                .find_map(|(k, status)| (*k == key).then_some(*status))
+        }
+
+        fn includes(&self, worker_instance_key: Uuid) -> bool {
+            self.status_of(worker_instance_key).is_some()
+        }
+    }
+
+    fn heartbeats_supported() -> DescribeNamespaceResponse {
+        DescribeNamespaceResponse {
+            namespace_info: Some(NamespaceInfo {
+                capabilities: Some(Capabilities {
+                    worker_heartbeats: true,
+                    ..Capabilities::default()
+                }),
+                ..NamespaceInfo::default()
+            }),
+            ..DescribeNamespaceResponse::default()
+        }
+    }
+
+    /// Drives real workers against a client whose namespace description is withheld until
+    /// `allow_ticks` is cancelled. The heartbeat ticker is only created after that description
+    /// arrives, so the gate decides whether a worker starts before or after the first tick.
+    ///
+    /// Requires a paused, single-threaded runtime. Virtual time then only moves once every task is
+    /// idle, so reaching a deadline proves that all work possible before it has already happened.
+    struct StartupHarness {
+        client: Arc<dyn WorkerClient>,
+        allow_ticks: CancellationToken,
+        /// Heartbeat RPCs are issued but don't complete while a test holds this.
+        heartbeat_rpc_gate: Arc<tokio::sync::Mutex<()>>,
+        /// Applies to heartbeat RPCs issued while set.
+        fail_heartbeat_rpcs: Arc<AtomicBool>,
+        heartbeats: UnboundedReceiver<RecordedHeartbeat>,
+        /// Only available with `over_connection`. Otherwise the channel is closed.
+        shutdown_heartbeats: UnboundedReceiver<WorkerHeartbeat>,
+        polls: UnboundedReceiver<String>,
+    }
+
+    fn client_for(connection: &Connection) -> Arc<dyn WorkerClient> {
+        Arc::new(WorkerClientBag::new(
+            SharedReplaceableClient::new(connection.clone()),
+            NAMESPACE.to_string(),
+            WorkerVersioningStrategy::None {
+                build_id: String::new(),
+            },
+            Uuid::new_v4(),
+        ))
+    }
+
+    fn heartbeating_worker(
+        client: Arc<dyn WorkerClient>,
+        task_types: WorkerTaskTypes,
+    ) -> worker::Worker {
+        let mut config = test_worker_cfg()
+            .activity_task_poller_behavior(PollerBehavior::SimpleMaximum(1_usize))
+            .nexus_task_poller_behavior(PollerBehavior::SimpleMaximum(1_usize))
+            .max_outstanding_activities(1_usize)
+            .build()
+            .unwrap();
+        config.task_types = task_types;
+        worker::Worker::new(
+            config,
+            None,
+            client,
+            None,
+            Some(STARTUP_TEST_INTERVAL),
+            Some(Arc::new(EnvironmentInfo::default())),
+        )
+        .unwrap()
+    }
+
+    impl StartupHarness {
+        fn new() -> Self {
+            let allow_ticks = CancellationToken::new();
+            let heartbeat_rpc_gate = Arc::new(tokio::sync::Mutex::new(()));
+            let fail_heartbeat_rpcs = Arc::new(AtomicBool::new(false));
+            let (heartbeats_tx, heartbeats) = unbounded_channel();
+            let (polls_tx, polls) = unbounded_channel();
+            let mut mock = mock_manual_worker_client();
+            mock.expect_set_heartbeat_client_fields().returning(|_| ());
+            let gate = allow_ticks.clone();
+            mock.expect_describe_namespace().returning(move || {
+                let gate = gate.clone();
+                async move {
+                    gate.cancelled().await;
+                    Ok(heartbeats_supported())
+                }
+                .boxed()
+            });
+            // Recorded when the RPC is issued rather than when it resolves, so that a failed RPC
+            // could not be mistaken for one that was never sent.
+            let gate = heartbeat_rpc_gate.clone();
+            let fail_rpcs = fail_heartbeat_rpcs.clone();
+            mock.expect_record_worker_heartbeat()
+                .returning(move |_, heartbeats| {
+                    let fail = fail_rpcs.load(Ordering::Relaxed);
+                    let _ = heartbeats_tx.send(RecordedHeartbeat::now(heartbeats));
+                    let gate = gate.clone();
+                    async move {
+                        drop(gate.lock().await);
+                        if fail {
+                            return Err(tonic::Status::unavailable("heartbeat failure"));
+                        }
+                        Ok(RecordWorkerHeartbeatResponse::default())
+                    }
+                    .boxed()
+                });
+            // Polls stay outstanding, as completing them immediately would keep the runtime busy
+            // and stop virtual time from ever advancing.
+            let tx = polls_tx.clone();
+            mock.expect_poll_workflow_task().returning(move |opts, _| {
+                let _ = tx.send(opts.task_queue);
+                future::pending().boxed()
+            });
+            let tx = polls_tx.clone();
+            mock.expect_poll_nexus_task().returning(move |opts, _| {
+                let _ = tx.send(opts.task_queue);
+                future::pending().boxed()
+            });
+            mock.expect_poll_activity_task().returning(move |opts, _| {
+                let _ = polls_tx.send(opts.task_queue);
+                future::pending().boxed()
+            });
+            Self {
+                client: Arc::new(mock),
+                allow_ticks,
+                heartbeat_rpc_gate,
+                fail_heartbeat_rpcs,
+                heartbeats,
+                shutdown_heartbeats: unbounded_channel().1,
+                polls,
+            }
+        }
+
+        /// Uses a real connection and worker client, since replacing a worker's client swaps out
+        /// state which a mock would have to imitate. Only suitable for a single worker, as each
+        /// one needs its own client in order to be replaced independently.
+        async fn over_connection() -> (Self, Connection) {
+            let allow_ticks = CancellationToken::new();
+            let heartbeat_rpc_gate = Arc::new(tokio::sync::Mutex::new(()));
+            let fail_heartbeat_rpcs = Arc::new(AtomicBool::new(false));
+            let (heartbeats_tx, heartbeats) = unbounded_channel();
+            let (shutdown_heartbeats_tx, shutdown_heartbeats) = unbounded_channel();
+            let (polls_tx, polls) = unbounded_channel();
+            let describe_gate = allow_ticks.clone();
+            let rpc_gate = heartbeat_rpc_gate.clone();
+            let fail_rpcs = fail_heartbeat_rpcs.clone();
+            let service = CallbackBasedGrpcService {
+                callback: Arc::new(move |request| {
+                    let heartbeats_tx = heartbeats_tx.clone();
+                    let shutdown_heartbeats_tx = shutdown_heartbeats_tx.clone();
+                    let polls_tx = polls_tx.clone();
+                    let describe_gate = describe_gate.clone();
+                    let rpc_gate = rpc_gate.clone();
+                    let fail = fail_rpcs.load(Ordering::Relaxed);
+                    async move {
+                        let proto = match request.rpc.as_str() {
+                            "GetSystemInfo" => GetSystemInfoResponse::default().encode_to_vec(),
+                            "DescribeNamespace" => {
+                                describe_gate.cancelled().await;
+                                heartbeats_supported().encode_to_vec()
+                            }
+                            "RecordWorkerHeartbeat" => {
+                                let req =
+                                    RecordWorkerHeartbeatRequest::decode(request.proto).unwrap();
+                                let _ = heartbeats_tx
+                                    .send(RecordedHeartbeat::now(req.worker_heartbeat));
+                                drop(rpc_gate.lock().await);
+                                if fail {
+                                    return Err(tonic::Status::unavailable("heartbeat failure"));
+                                }
+                                RecordWorkerHeartbeatResponse::default().encode_to_vec()
+                            }
+                            "PollActivityTaskQueue" => {
+                                let req =
+                                    PollActivityTaskQueueRequest::decode(request.proto).unwrap();
+                                let _ = polls_tx.send(req.task_queue.unwrap().name);
+                                future::pending().await
+                            }
+                            "ShutdownWorker" => {
+                                let req = ShutdownWorkerRequest::decode(request.proto).unwrap();
+                                if let Some(heartbeat) = req.worker_heartbeat {
+                                    let _ = shutdown_heartbeats_tx.send(heartbeat);
+                                }
+                                ShutdownWorkerResponse {}.encode_to_vec()
+                            }
+                            rpc => panic!("unexpected RPC: {rpc}"),
+                        };
+                        Ok(GrpcSuccessResponse {
+                            headers: Default::default(),
+                            proto,
+                        })
+                    }
+                    .boxed()
+                }),
+            };
+            let connection = Connection::connect(
+                ConnectionOptions::new(Url::parse("http://localhost:7233").unwrap())
+                    .service_override(service)
+                    .dns_load_balancing(None)
+                    .build(),
+            )
+            .await
+            .unwrap();
+            let harness = Self {
+                client: client_for(&connection),
+                allow_ticks,
+                heartbeat_rpc_gate,
+                fail_heartbeat_rpcs,
+                heartbeats,
+                shutdown_heartbeats,
+                polls,
+            };
+            (harness, connection)
+        }
+
+        fn new_worker(&self) -> worker::Worker {
+            self.new_worker_with(WorkerTaskTypes::activity_only())
+        }
+
+        fn new_worker_with(&self, task_types: WorkerTaskTypes) -> worker::Worker {
+            heartbeating_worker(self.client.clone(), task_types)
+        }
+
+        /// Returns once the worker's first poll RPC is outstanding.
+        async fn start_polling(&mut self, worker: &worker::Worker) -> Instant {
+            let started_at = Instant::now();
+            tokio::select! {
+                r = worker.poll_activity_task() => panic!("poll unexpectedly resolved: {r:?}"),
+                polled = self.polls.recv() => {
+                    assert_eq!(polled.as_ref(), Some(&worker.get_config().task_queue));
+                }
+            }
+            assert_eq!(
+                Instant::now(),
+                started_at,
+                "starting a worker must not let virtual time reach a heartbeat tick"
+            );
+            started_at
+        }
+
+        async fn heartbeats_until(&mut self, deadline: Instant) -> Vec<RecordedHeartbeat> {
+            let mut recorded = vec![];
+            while let Ok(hb) = tokio::time::timeout_at(deadline, self.heartbeats.recv()).await {
+                recorded.push(hb.expect("mock client outlives the test"));
+            }
+            recorded
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_started_after_first_tick_heartbeats_promptly() {
+        let mut harness = StartupHarness::new();
+        let worker = harness.new_worker();
+        let worker_key = worker.worker_instance_key();
+        let first_tick = Instant::now();
+        harness.allow_ticks.cancel();
+        let before_start = harness.heartbeats_until(first_tick + PROMPT_WINDOW).await;
+
+        let started_at = harness.start_polling(&worker).await;
+        let prompt = harness.heartbeats_until(started_at + PROMPT_WINDOW).await;
+        let periodic = harness
+            .heartbeats_until(first_tick + STARTUP_TEST_INTERVAL + PROMPT_WINDOW)
+            .await;
+        worker.drain_pollers_and_shutdown().await;
+
+        assert!(
+            before_start.is_empty(),
+            "a worker which has not started must not be reported; heartbeats: {before_start:?}"
+        );
+        assert_eq!(prompt.len(), 1, "heartbeats: {prompt:?}");
+        assert!(prompt[0].includes(worker_key));
+        // The first tick sent nothing, but the schedule is counted from it. Had it only happened
+        // once the worker started, this heartbeat would be later.
+        assert_eq!(periodic.len(), 1, "heartbeats: {periodic:?}");
+        assert_eq!(periodic[0].at, first_tick + STARTUP_TEST_INTERVAL);
+        assert!(periodic[0].includes(worker_key));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn workers_joining_running_loop_heartbeat_promptly_without_shifting_its_schedule() {
+        let mut harness = StartupHarness::new();
+        let worker_a = harness.new_worker();
+        let first_at = harness.start_polling(&worker_a).await;
+        harness.allow_ticks.cancel();
+        let mut heartbeats = harness
+            .heartbeats_until(first_at + STARTUP_TEST_INTERVAL / 2)
+            .await;
+        let worker_b = harness.new_worker();
+        let b_started_at = harness.start_polling(&worker_b).await;
+        heartbeats.extend(
+            harness
+                .heartbeats_until(first_at + STARTUP_TEST_INTERVAL * 3 / 4)
+                .await,
+        );
+        // Registered but not started across a periodic tick.
+        let worker_c = harness.new_worker();
+        heartbeats.extend(
+            harness
+                .heartbeats_until(first_at + STARTUP_TEST_INTERVAL * 7 / 4)
+                .await,
+        );
+        let c_started_at = harness.start_polling(&worker_c).await;
+        heartbeats.extend(
+            harness
+                .heartbeats_until(first_at + STARTUP_TEST_INTERVAL * 7 / 2)
+                .await,
+        );
+        let keys = [&worker_a, &worker_b, &worker_c].map(|w| w.worker_instance_key());
+        for worker in [worker_a, worker_b, worker_c] {
+            worker.drain_pollers_and_shutdown().await;
+        }
+
+        let reported: Vec<_> = heartbeats
+            .iter()
+            .map(|hb| (hb.at, keys.map(|key| hb.includes(key))))
+            .collect();
+        assert_eq!(
+            reported,
+            [
+                (first_at, [true, false, false]),
+                (b_started_at, [true, true, false]),
+                (first_at + STARTUP_TEST_INTERVAL, [true, true, false]),
+                (c_started_at, [true, true, true]),
+                (first_at + STARTUP_TEST_INTERVAL * 2, [true, true, true]),
+                (first_at + STARTUP_TEST_INTERVAL * 3, [true, true, true]),
+            ],
+            "each start must cause one heartbeat and leave the periodic ones where they were"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_started_during_loop_startup_is_not_reported_twice() {
+        let mut harness = StartupHarness::new();
+        let worker = harness.new_worker();
+        let worker_key = worker.worker_instance_key();
+
+        // The loop is now waiting on the namespace description, so both its first tick and any
+        // reaction to the worker starting are still to come.
+        let started_at = harness.start_polling(&worker).await;
+        assert!(harness.heartbeats.is_empty());
+        harness.allow_ticks.cancel();
+        let prompt = harness.heartbeats_until(started_at + PROMPT_WINDOW).await;
+        worker.drain_pollers_and_shutdown().await;
+
+        assert_eq!(prompt.len(), 1, "heartbeats: {prompt:?}");
+        assert_eq!(prompt[0].at, started_at);
+        assert!(prompt[0].includes(worker_key));
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn only_first_poll_of_any_task_type_causes_startup_heartbeat(
+        #[values(TaskQueueType::Workflow, TaskQueueType::Activity, TaskQueueType::Nexus)]
+        first_poll: TaskQueueType,
+    ) {
+        let mut harness = StartupHarness::new();
+        let worker = harness.new_worker_with(WorkerTaskTypes::all());
+        let worker_key = worker.worker_instance_key();
+        let first_tick = Instant::now();
+        harness.allow_ticks.cancel();
+        let before_start = harness.heartbeats_until(first_tick + PROMPT_WINDOW).await;
+
+        // Waiting for the poll RPCs instead would be racy, since workflow polls are issued by a
+        // thread which paused time doesn't wait for.
+        let poll_once = |task_type| {
+            let pending = match task_type {
+                TaskQueueType::Workflow => {
+                    worker.poll_workflow_activation().now_or_never().is_none()
+                }
+                TaskQueueType::Activity => worker.poll_activity_task().now_or_never().is_none(),
+                TaskQueueType::Nexus => worker.poll_nexus_task().now_or_never().is_none(),
+                TaskQueueType::Unspecified => unreachable!(),
+            };
+            assert!(pending);
+        };
+        // While the worker is unreported, every notification causes an RPC. The loop goes idle
+        // between polls, so redundant notifications can't be merged into one either.
+        harness.fail_heartbeat_rpcs.store(true, Ordering::Relaxed);
+        poll_once(first_poll);
+        let prompt = harness
+            .heartbeats_until(Instant::now() + PROMPT_WINDOW)
+            .await;
+        let mut after_later_polls = vec![];
+        for task_type in [
+            TaskQueueType::Workflow,
+            TaskQueueType::Activity,
+            TaskQueueType::Nexus,
+        ] {
+            poll_once(task_type);
+            after_later_polls.extend(
+                harness
+                    .heartbeats_until(Instant::now() + PROMPT_WINDOW)
+                    .await,
+            );
+        }
+        let periodic = harness
+            .heartbeats_until(first_tick + STARTUP_TEST_INTERVAL + PROMPT_WINDOW)
+            .await;
+        // Shutting down waits for the workflow thread.
+        tokio::time::resume();
+        worker.initiate_shutdown();
+        // The helper below doesn't drain Nexus polls, which shutdown waits for once there was one.
+        assert!(matches!(
+            worker.poll_nexus_task().await,
+            Err(PollError::ShutDown)
+        ));
+        worker.drain_pollers_and_shutdown().await;
+
+        assert!(before_start.is_empty(), "heartbeats: {before_start:?}");
+        assert_eq!(prompt.len(), 1, "heartbeats: {prompt:?}");
+        assert!(prompt[0].includes(worker_key));
+        assert!(
+            after_later_polls.is_empty(),
+            "only the first poll starts the worker; heartbeats: {after_later_polls:?}"
+        );
+        assert_eq!(periodic.len(), 1, "heartbeats: {periodic:?}");
+        // Counted from the first tick, so this also shows that it came before the first poll.
+        assert_eq!(periodic[0].at, first_tick + STARTUP_TEST_INTERVAL);
+        assert!(periodic[0].includes(worker_key));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn workers_started_during_heartbeat_rpc_share_next_heartbeat() {
+        let mut harness = StartupHarness::new();
+        let worker_a = harness.new_worker();
+        harness.start_polling(&worker_a).await;
+        harness.allow_ticks.cancel();
+        harness.heartbeats.recv().await.unwrap();
+
+        let rpc_gate = harness.heartbeat_rpc_gate.clone();
+        let hold_rpc = rpc_gate.lock().await;
+        harness.heartbeats.recv().await.unwrap();
+        // That RPC's contents are fixed and it can't complete, so neither of these workers can be
+        // part of it, and the loop is not waiting for events when they start.
+        let worker_b = harness.new_worker();
+        let worker_c = harness.new_worker();
+        let started_at = harness.start_polling(&worker_b).await;
+        harness.start_polling(&worker_c).await;
+        assert!(harness.heartbeats.is_empty());
+        drop(hold_rpc);
+
+        let prompt = harness.heartbeats_until(started_at + PROMPT_WINDOW).await;
+        let keys = [&worker_b, &worker_c].map(|w| w.worker_instance_key());
+        for worker in [worker_a, worker_b, worker_c] {
+            worker.drain_pollers_and_shutdown().await;
+        }
+
+        assert_eq!(
+            prompt.len(),
+            1,
+            "workers which started during an RPC must be reported by one following RPC; \
+             heartbeats: {prompt:?}"
+        );
+        assert!(keys.iter().all(|key| prompt[0].includes(*key)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_shut_down_immediately_after_starting_is_not_reported_running() {
+        let mut harness = StartupHarness::new();
+        let worker = harness.new_worker();
+        let worker_key = worker.worker_instance_key();
+        // Shows that the loop ticked, and keeps it alive once the other worker is gone.
+        let running = harness.new_worker();
+        harness.start_polling(&running).await;
+        harness.allow_ticks.cancel();
+        let first = harness.heartbeats.recv().await.unwrap();
+        assert!(!first.includes(worker_key));
+
+        // Polling once starts the worker without yielding, so the loop can only react to that
+        // after shutdown has begun.
+        assert!(worker.poll_activity_task().now_or_never().is_none());
+        worker.initiate_shutdown();
+        // The worker stays registered until it's finalized, so the loop must still react.
+        let during_shutdown = harness
+            .heartbeats_until(Instant::now() + PROMPT_WINDOW)
+            .await;
+        worker.drain_pollers_and_shutdown().await;
+        let finalized_at = Instant::now();
+        let after_shutdown = harness
+            .heartbeats_until(finalized_at + STARTUP_TEST_INTERVAL * 2)
+            .await;
+        running.drain_pollers_and_shutdown().await;
+
+        let statuses: Vec<_> = during_shutdown
+            .iter()
+            .map(|hb| hb.status_of(worker_key))
+            .collect();
+        assert_eq!(statuses, [Some(WorkerStatus::ShuttingDown)]);
+        assert!(
+            !after_shutdown.is_empty(),
+            "the loop must outlive the worker"
+        );
+        assert!(
+            !after_shutdown.iter().any(|hb| hb.includes(worker_key)),
+            "heartbeats: {after_shutdown:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_shut_down_before_starting_is_never_reported() {
+        let mut harness = StartupHarness::new();
+        let worker = harness.new_worker();
+        let worker_key = worker.worker_instance_key();
+        // Shows when the loop ticks.
+        let running = harness.new_worker();
+        harness.start_polling(&running).await;
+        harness.allow_ticks.cancel();
+        let first = harness.heartbeats.recv().await.unwrap();
+        assert!(!first.includes(worker_key));
+
+        worker.initiate_shutdown();
+        // Lang has to poll until this happens, even if it never polled before.
+        assert!(matches!(
+            worker.poll_activity_task().await,
+            Err(PollError::ShutDown)
+        ));
+        // The worker is still registered, so this covers both a prompt and a periodic heartbeat.
+        let heartbeats = harness
+            .heartbeats_until(first.at + STARTUP_TEST_INTERVAL + PROMPT_WINDOW)
+            .await;
+        worker.drain_pollers_and_shutdown().await;
+        running.drain_pollers_and_shutdown().await;
+
+        assert_eq!(heartbeats.len(), 1, "heartbeats: {heartbeats:?}");
+        assert_eq!(heartbeats[0].at, first.at + STARTUP_TEST_INTERVAL);
+        assert!(!heartbeats[0].includes(worker_key));
+    }
+
+    #[rstest]
+    #[case::before_any_heartbeat(None)]
+    #[case::after_failed_heartbeat(Some(false))]
+    #[case::after_accepted_heartbeat(Some(true))]
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_heartbeat_includes_environment_unless_already_accepted(
+        #[case] earlier_heartbeat_accepted: Option<bool>,
+    ) {
+        let (mut harness, _connection) = StartupHarness::over_connection().await;
+        let worker = harness.new_worker();
+        let started_at = harness.start_polling(&worker).await;
+        if let Some(accepted) = earlier_heartbeat_accepted {
+            harness
+                .fail_heartbeat_rpcs
+                .store(!accepted, Ordering::Relaxed);
+            harness.allow_ticks.cancel();
+        }
+        let next_tick = started_at + STARTUP_TEST_INTERVAL;
+        let earlier = harness.heartbeats_until(next_tick + PROMPT_WINDOW).await;
+
+        worker.initiate_shutdown();
+        let shutdown_heartbeat =
+            tokio::time::timeout(PROMPT_WINDOW, harness.shutdown_heartbeats.recv())
+                .await
+                .expect("ShutdownWorker must be sent with a heartbeat")
+                .unwrap();
+        harness.allow_ticks.cancel();
+        worker.drain_pollers_and_shutdown().await;
+
+        assert_eq!(
+            earlier.is_empty(),
+            earlier_heartbeat_accepted.is_none(),
+            "heartbeats: {earlier:?}"
+        );
+        // The client retries failures itself, so an attempt failing doesn't mean that Core knows.
+        // The loop only handles its next tick once it has the first heartbeat's result, though.
+        assert_eq!(
+            earlier.iter().any(|hb| hb.at == next_tick),
+            earlier_heartbeat_accepted.is_some(),
+            "heartbeats: {earlier:?}"
+        );
+        assert_eq!(shutdown_heartbeat.status(), WorkerStatus::ShuttingDown);
+        assert_eq!(
+            shutdown_heartbeat.environment.is_some(),
+            earlier_heartbeat_accepted != Some(true)
+        );
+    }
+
+    #[rstest]
+    #[case::without_heartbeat_loop(false)]
+    #[case::with_running_heartbeat_loop(true)]
+    #[tokio::test(start_paused = true)]
+    async fn started_worker_keeps_heartbeating_after_replacing_client(
+        #[case] destination_has_loop: bool,
+    ) {
+        let (mut source, _) = StartupHarness::over_connection().await;
+        let (mut destination, destination_connection) = StartupHarness::over_connection().await;
+        let worker = source.new_worker();
+        let worker_key = worker.worker_instance_key();
+        source.start_polling(&worker).await;
+        source.allow_ticks.cancel();
+        let on_source = source.heartbeats.recv().await.unwrap();
+        assert!(on_source.includes(worker_key));
+
+        destination.allow_ticks.cancel();
+        let destination_worker = if destination_has_loop {
+            let worker = destination.new_worker();
+            destination.start_polling(&worker).await;
+            destination.heartbeats.recv().await.unwrap();
+            Some(worker)
+        } else {
+            None
+        };
+
+        // Halfway between ticks, so that none can be mistaken for a reaction to the replacement.
+        tokio::time::advance(STARTUP_TEST_INTERVAL / 2).await;
+        worker.replace_client(destination_connection).unwrap();
+        let replaced_at = Instant::now();
+        let on_destination = destination
+            .heartbeats_until(replaced_at + STARTUP_TEST_INTERVAL + PROMPT_WINDOW)
+            .await;
+        worker.drain_pollers_and_shutdown().await;
+        if let Some(worker) = destination_worker {
+            worker.drain_pollers_and_shutdown().await;
+        }
+
+        assert!(
+            source.heartbeats.is_empty(),
+            "the worker must stop being reported on the connection it left"
+        );
+        let first_on_destination = on_destination
+            .iter()
+            .find(|hb| hb.includes(worker_key))
+            .expect("the worker must eventually be reported on its new connection")
+            .at;
+        let reported_after = first_on_destination - replaced_at;
+        assert!(
+            reported_after < PROMPT_WINDOW,
+            "the worker was first reported {reported_after:?} after replacing its client"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_in_failed_heartbeat_still_needs_reporting() {
+        let mut harness = StartupHarness::new();
+        let worker = harness.new_worker();
+        let worker_key = worker.worker_instance_key();
+        harness.start_polling(&worker).await;
+        harness.fail_heartbeat_rpcs.store(true, Ordering::Relaxed);
+        harness.allow_ticks.cancel();
+        let failed = harness.heartbeats.recv().await.unwrap();
+        assert!(failed.includes(worker_key));
+        harness.fail_heartbeat_rpcs.store(false, Ordering::Relaxed);
+        let retries = harness.heartbeats_until(failed.at + PROMPT_WINDOW).await;
+
+        // Registering a worker makes the loop check for unreported ones. These never start, so any
+        // heartbeat this causes can only be for the first worker.
+        let idle_worker = harness.new_worker();
+        let after_failure = harness
+            .heartbeats_until(Instant::now() + PROMPT_WINDOW)
+            .await;
+        let other_idle_worker = harness.new_worker();
+        let after_success = harness
+            .heartbeats_until(Instant::now() + PROMPT_WINDOW)
+            .await;
+        let idle_keys = [&idle_worker, &other_idle_worker].map(|w| w.worker_instance_key());
+        for worker in [worker, idle_worker, other_idle_worker] {
+            worker.drain_pollers_and_shutdown().await;
+        }
+
+        assert!(
+            retries.is_empty(),
+            "a failure alone must not cause another RPC before the next tick; heartbeats: \
+             {retries:?}"
+        );
+        assert_eq!(after_failure.len(), 1, "heartbeats: {after_failure:?}");
+        assert!(after_failure[0].includes(worker_key));
+        assert!(!idle_keys.iter().any(|key| after_failure[0].includes(*key)));
+        assert!(
+            after_success.is_empty(),
+            "registering a worker which hasn't started must not cause an RPC once all others were \
+             reported; heartbeats: {after_success:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_for_previous_registration_does_not_cover_new_one() {
+        let (mut harness, connection) = StartupHarness::over_connection().await;
+        // Keeps the loop alive while the other worker isn't registered.
+        let loop_owner = harness.new_worker();
+        let worker = heartbeating_worker(client_for(&connection), WorkerTaskTypes::activity_only());
+        let worker_key = worker.worker_instance_key();
+        harness.start_polling(&loop_owner).await;
+        harness.start_polling(&worker).await;
+
+        let rpc_gate = harness.heartbeat_rpc_gate.clone();
+        let hold_rpc = rpc_gate.lock().await;
+        harness.allow_ticks.cancel();
+        let for_previous = harness.heartbeats.recv().await.unwrap();
+        assert!(for_previous.includes(worker_key));
+        // Unregisters the worker and registers it again with the same loop.
+        worker.replace_client(connection).unwrap();
+        drop(hold_rpc);
+        let for_new = harness
+            .heartbeats_until(for_previous.at + PROMPT_WINDOW)
+            .await;
+        worker.drain_pollers_and_shutdown().await;
+        loop_owner.drain_pollers_and_shutdown().await;
+
+        assert_eq!(
+            for_new.len(),
+            1,
+            "the new registration must be reported once, even though an RPC for the previous one \
+             succeeded after it was made; heartbeats: {for_new:?}"
+        );
+        assert!(for_new[0].includes(worker_key));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_started_after_replacing_client_heartbeats_promptly_on_new_connection() {
+        let (source, _) = StartupHarness::over_connection().await;
+        let (mut destination, destination_connection) = StartupHarness::over_connection().await;
+        let worker = source.new_worker();
+        let worker_key = worker.worker_instance_key();
+        source.allow_ticks.cancel();
+        let destination_worker = destination.new_worker();
+        destination.start_polling(&destination_worker).await;
+        destination.allow_ticks.cancel();
+        destination.heartbeats.recv().await.unwrap();
+
+        worker.replace_client(destination_connection).unwrap();
+        // Virtual time only advances once the loop is idle, so it has handled the registration by
+        // the end of this. Only the worker starting can cause the next heartbeat.
+        let before_start = destination
+            .heartbeats_until(Instant::now() + PROMPT_WINDOW)
+            .await;
+        let started_at = destination.start_polling(&worker).await;
+        let prompt = destination
+            .heartbeats_until(started_at + PROMPT_WINDOW)
+            .await;
+        worker.drain_pollers_and_shutdown().await;
+        destination_worker.drain_pollers_and_shutdown().await;
+
+        assert!(
+            before_start.is_empty(),
+            "moving a worker which hasn't started must not cause an RPC; heartbeats: \
+             {before_start:?}"
+        );
+        assert_eq!(prompt.len(), 1, "heartbeats: {prompt:?}");
+        assert!(prompt[0].includes(worker_key));
+        assert!(
+            source.heartbeats.is_empty(),
+            "the worker must not be reported on the connection it left"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_rpc_outliving_worker_leaves_other_registrations_alone() {
+        let mut harness = StartupHarness::new();
+        let remaining = harness.new_worker();
+        let remaining_key = remaining.worker_instance_key();
+        let departing = harness.new_worker();
+        let departing_key = departing.worker_instance_key();
+        harness.start_polling(&remaining).await;
+        harness.start_polling(&departing).await;
+
+        let rpc_gate = harness.heartbeat_rpc_gate.clone();
+        let hold_rpc = rpc_gate.lock().await;
+        harness.allow_ticks.cancel();
+        let in_flight = harness.heartbeats.recv().await.unwrap();
+        assert!(in_flight.includes(departing_key));
+        departing.drain_pollers_and_shutdown().await;
+        let joining = harness.new_worker();
+        let joining_key = joining.worker_instance_key();
+        harness.start_polling(&joining).await;
+        assert!(harness.heartbeats.is_empty());
+        drop(hold_rpc);
+
+        let released_at = Instant::now();
+        let prompt = harness.heartbeats_until(released_at + PROMPT_WINDOW).await;
+        let later = harness
+            .heartbeats_until(released_at + STARTUP_TEST_INTERVAL + PROMPT_WINDOW)
+            .await;
+        remaining.drain_pollers_and_shutdown().await;
+        joining.drain_pollers_and_shutdown().await;
+
+        assert_eq!(
+            prompt.len(),
+            1,
+            "a worker which wasn't in the RPC still has to be reported after it succeeds; \
+             heartbeats: {prompt:?}"
+        );
+        assert!(!later.is_empty(), "the loop must keep running");
+        for hb in prompt.iter().chain(&later) {
+            assert!(
+                hb.includes(remaining_key)
+                    && hb.includes(joining_key)
+                    && !hb.includes(departing_key),
+                "only registered workers must be reported; heartbeat: {hb:?}"
+            );
+        }
     }
 }

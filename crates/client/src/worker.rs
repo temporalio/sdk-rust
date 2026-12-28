@@ -381,6 +381,10 @@ pub trait SharedNamespaceWorkerTrait {
     /// the shared worker itself can be shut down.
     fn unregister_callback(&self, worker_instance_key: Uuid) -> (Option<WorkerCallbacks>, bool);
 
+    /// Called after a worker which may be registered here has started, meaning that its heartbeat
+    /// callback now returns data.
+    fn notify_worker_started(&self) {}
+
     /// Returns the number of workers registered to this shared worker.
     fn num_workers(&self) -> usize;
 
@@ -464,6 +468,14 @@ impl ClientWorkerSet {
         self.worker_manager
             .write()
             .finalize_unregister(worker_instance_key)
+    }
+
+    /// Tells the namespace's shared worker, if there is one, that a worker has started.
+    #[doc(hidden)]
+    pub fn notify_worker_started(&self, namespace: &str) {
+        if let Some(shared_worker) = self.worker_manager.read().shared_worker.get(namespace) {
+            shared_worker.notify_worker_started();
+        }
     }
 
     /// Returns the worker grouping key, which is unique for each worker.

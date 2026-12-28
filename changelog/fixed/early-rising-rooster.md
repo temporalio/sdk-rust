@@ -1,0 +1,1 @@
+Starting a worker now prompts a worker heartbeat instead of leaving the worker unreported until the next heartbeat interval. If that heartbeat fails, the worker is still included in the next periodic one.

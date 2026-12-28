@@ -75,6 +75,9 @@ relevant information.
 * RPC calls with retries disabled no longer fail with `CANCELLED` ("operation was canceled") when
   they race the server closing a connection, for example at its maximum connection age. Core now
   sends a request again, up to 3 times, when the connection cancelled it before sending it.
+* A worker's first poll, or replacing the client of a worker which already polled, now prompts a
+  worker heartbeat instead of leaving the worker unreported until the next heartbeat interval. If
+  that heartbeat fails, the worker is still included in the next periodic one.
 
 ## [0.13.0] - 2026-12-07
 
