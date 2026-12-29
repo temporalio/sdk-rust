@@ -4718,6 +4718,7 @@ dependencies = [
  "erased-serde",
  "futures",
  "futures-util",
+ "lru 0.19.0",
  "nexus-rpc",
  "parking_lot",
  "prost",
