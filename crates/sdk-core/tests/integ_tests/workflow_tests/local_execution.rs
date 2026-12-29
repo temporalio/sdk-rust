@@ -9,14 +9,17 @@ use std::{
     time::{Duration, SystemTime},
 };
 use temporalio_client::WorkflowHistory;
-use temporalio_common::protos::{
-    constants::LOCAL_ACTIVITY_MARKER_NAME,
-    coresdk::{FromJsonPayloadExt, common::extract_local_activity_marker_details},
-    temporal::api::{
-        common::v1::RetryPolicy,
-        enums::v1::{EventType, PendingActivityState},
-        failure::v1::failure::FailureInfo,
-        history::v1::history_event::Attributes,
+use temporalio_common::{
+    Priority,
+    protos::{
+        constants::LOCAL_ACTIVITY_MARKER_NAME,
+        coresdk::{FromJsonPayloadExt, common::extract_local_activity_marker_details},
+        temporal::api::{
+            common::v1::RetryPolicy,
+            enums::v1::{EventType, PendingActivityState},
+            failure::v1::failure::FailureInfo,
+            history::v1::history_event::Attributes,
+        },
     },
 };
 use temporalio_macros::{activities, workflow, workflow_methods};
@@ -37,6 +40,85 @@ impl Arithmetic {
     async fn increment(_: ActivityContext, input: u32) -> Result<u32, ActivityError> {
         Ok(input + 1)
     }
+}
+
+#[workflow]
+#[derive(Default)]
+struct ConflictingLocalExecutionOptions;
+
+#[workflow_methods]
+impl ConflictingLocalExecutionOptions {
+    #[run]
+    async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
+        ctx.execute_activity(
+            Arithmetic::increment,
+            0_u32,
+            ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5))
+                .allow_local_execution(true)
+                .priority(Priority::builder().fairness_key("tenant").build())
+                .build(),
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn local_execution_rejects_priority_by_failing_the_workflow_task() {
+    let mut starter = CoreWfStarter::new("local_execution_rejects_priority");
+    starter
+        .sdk_config
+        .register_activities(Arithmetic)
+        .register_workflow_with_options::<ConflictingLocalExecutionOptions>(
+            WorkflowRegistrationOptions::builder()
+                .local_execution(LocalExecutionOptions::default())
+                .build(),
+        )
+        .unwrap();
+    let mut worker = starter.worker().await;
+    let handle = worker
+        .submit_workflow(
+            ConflictingLocalExecutionOptions::run,
+            (),
+            starter.workflow_options.clone(),
+        )
+        .await
+        .unwrap();
+    let shutdown = worker.inner_mut().shutdown_handle();
+    let (worker_result, observed_failure) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(worker.inner_mut().run(), async {
+            let result = eventually(
+                || async {
+                    let events = handle.fetch_history(Default::default()).into_events().await?;
+                    anyhow::ensure!(events.iter().any(|e| matches!(
+                        &e.attributes,
+                        Some(Attributes::WorkflowTaskFailedEventAttributes(a))
+                            if a.failure.as_ref().is_some_and(|f|
+                                f.message.contains("Local Execution cannot be used with Activity priority or fairness"))
+                    )));
+                    Ok::<_, anyhow::Error>(())
+                },
+                Duration::from_secs(10),
+            )
+            .await;
+            shutdown();
+            result
+        })
+    })
+    .await
+    .unwrap();
+    worker_result.unwrap();
+    observed_failure.unwrap();
+    let events = handle
+        .fetch_history(Default::default())
+        .into_events()
+        .await
+        .unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.event_type() == EventType::ActivityTaskScheduled)
+    );
 }
 
 #[workflow]

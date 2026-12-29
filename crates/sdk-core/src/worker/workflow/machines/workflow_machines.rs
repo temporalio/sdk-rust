@@ -1561,6 +1561,15 @@ impl WorkflowMachines {
     /// immediately unblock lang side without having it to poll for an actual workflow task from the
     /// server.
     fn handle_driven_results(&mut self, results: Vec<WFCommand>) -> Result<()> {
+        // Check the whole activation before any command in it can start local work.
+        for cmd in &results {
+            if let WFCommandVariant::AddActivity(attrs) = &cmd.variant
+                && attrs.allow_local_execution
+                && let Some(option) = self.unsupported_local_execution_option(attrs)
+            {
+                return Err(fatal!("Local Execution cannot be used with {option}"));
+            }
+        }
         for cmd in results {
             let WFCommand {
                 variant,

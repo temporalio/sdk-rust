@@ -10,12 +10,16 @@ use crate::{
 use std::time::{Duration, SystemTime};
 use temporalio_common::protos::{
     coresdk::{
+        common::VersioningIntent,
         workflow_activation::{FireTimer, WorkflowActivationJob, workflow_activation_job},
-        workflow_commands::{CancelTimer, CompleteWorkflowExecution, StartTimer, workflow_command},
+        workflow_commands::{
+            CancelTimer, CompleteWorkflowExecution, ScheduleActivity, StartTimer, workflow_command,
+        },
         workflow_completion::WorkflowActivationCompletion,
     },
     temporal::api::{
-        enums::v1::{CommandType, EventType},
+        common::v1::Priority,
+        enums::v1::{CommandType, EventType, WorkflowTaskFailedCause},
         history::v1::{
             TimerCanceledEventAttributes, TimerStartedEventAttributes,
             WorkflowTaskCompletedEventAttributes,
@@ -26,6 +30,145 @@ use temporalio_common::protos::{
         },
     },
 };
+
+#[rstest::rstest]
+#[case::priority("priority", "Activity priority or fairness")]
+#[case::fairness("fairness", "Activity priority or fairness")]
+#[case::compatible_version("compatible", "an explicit Activity versioning intent")]
+#[case::default_version("default", "an explicit Activity versioning intent")]
+#[case::different_queue(
+    "queue",
+    "an Activity Task Queue different from the Workflow Task Queue"
+)]
+#[tokio::test]
+async fn local_execution_conflict_fails_workflow_task(
+    #[case] setting: &str,
+    #[case] option: &'static str,
+) {
+    let mut history = TestHistoryBuilder::default();
+    history.add_by_type(EventType::WorkflowExecutionStarted);
+    history.add_workflow_task_scheduled_and_started();
+    let mut client = mock_worker_client();
+    client.expect_complete_workflow_task().never();
+    client
+        .expect_fail_workflow_task()
+        .once()
+        .returning(move |_, cause, failure| {
+            assert_eq!(
+                cause,
+                WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure
+            );
+            assert!(failure.unwrap().message.contains(option));
+            Ok(Default::default())
+        });
+    let mock = MockPollCfg::from_resp_batches(
+        DEFAULT_WORKFLOW_TYPE,
+        history,
+        [ResponseType::AllHistory],
+        client,
+    );
+    let core = mock_worker(build_mock_pollers(mock));
+    let task = core.poll_workflow_activation().await.unwrap();
+    let mut invalid = local_execution_activity(2);
+    match setting {
+        "priority" => {
+            invalid.priority = Some(Priority {
+                priority_key: 1,
+                ..Default::default()
+            })
+        }
+        "fairness" => {
+            invalid.priority = Some(Priority {
+                fairness_key: "tenant".into(),
+                ..Default::default()
+            })
+        }
+        "compatible" => invalid.versioning_intent = VersioningIntent::Compatible.into(),
+        "default" => invalid.versioning_intent = VersioningIntent::Default.into(),
+        "queue" => invalid.task_queue = "different-queue".into(),
+        _ => unreachable!(),
+    }
+    core.complete_workflow_activation(WorkflowActivationCompletion::from_cmds(
+        task.run_id,
+        vec![local_execution_activity(1).into(), invalid.into()],
+    ))
+    .await
+    .unwrap();
+
+    let eviction = core.poll_workflow_activation().await.unwrap();
+    assert_matches!(
+        eviction.jobs.as_slice(),
+        [WorkflowActivationJob {
+            variant: Some(workflow_activation_job::Variant::RemoveFromCache(_)),
+        }]
+    );
+    core.complete_workflow_activation(WorkflowActivationCompletion::empty(eviction.run_id))
+        .await
+        .unwrap();
+    core.drain_pollers_and_shutdown().await;
+}
+
+#[tokio::test]
+async fn local_execution_preserves_ordinary_dispatch_without_a_conflict() {
+    let mut history = TestHistoryBuilder::default();
+    history.add_by_type(EventType::WorkflowExecutionStarted);
+    history.add_workflow_task_scheduled_and_started();
+    let mut mock = MockPollCfg::from_resp_batches(
+        DEFAULT_WORKFLOW_TYPE,
+        history,
+        [ResponseType::AllHistory],
+        mock_worker_client(),
+    );
+    mock.completion_mock_fn = Some(Box::new(|completion| {
+        let commands: Vec<_> = completion
+            .commands
+            .iter()
+            .map(|c| c.command_type())
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                CommandType::ScheduleActivityTask,
+                CommandType::ScheduleActivityTask,
+                CommandType::CompleteWorkflowExecution,
+            ]
+        );
+        Ok(Default::default())
+    }));
+    let core = mock_worker(build_mock_pollers(mock));
+    let task = core.poll_workflow_activation().await.unwrap();
+    core.complete_workflow_activation(WorkflowActivationCompletion::from_cmds(
+        task.run_id,
+        vec![
+            local_execution_activity(1).into(),
+            ScheduleActivity {
+                allow_local_execution: false,
+                priority: Some(Priority {
+                    priority_key: 1,
+                    ..Default::default()
+                }),
+                ..local_execution_activity(2)
+            }
+            .into(),
+            CompleteWorkflowExecution { result: None }.into(),
+        ],
+    ))
+    .await
+    .unwrap();
+
+    core.drain_pollers_and_shutdown().await;
+}
+
+fn local_execution_activity(seq: u32) -> ScheduleActivity {
+    ScheduleActivity {
+        seq,
+        activity_id: seq.to_string(),
+        activity_type: "test_activity".into(),
+        start_to_close_timeout: Some(Duration::from_secs(5).try_into().unwrap()),
+        allow_local_execution: true,
+        ..Default::default()
+    }
+}
 
 #[tokio::test]
 async fn local_execution_replays_timer_canceled_in_the_task_which_started_it() {

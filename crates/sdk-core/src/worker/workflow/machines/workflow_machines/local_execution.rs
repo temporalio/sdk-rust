@@ -21,7 +21,9 @@ use temporalio_common::protos::{
     TaskToken,
     coresdk::{
         activity_result::{self as ar, ActivityResolution, Success, activity_resolution},
+        common::VersioningIntent,
         workflow_activation::{FireTimer, ResolveActivity},
+        workflow_commands::ScheduleActivity,
     },
     temporal::api::{
         command::v1::{
@@ -272,6 +274,22 @@ impl WorkflowMachines {
         });
     }
 
+    pub(super) fn unsupported_local_execution_option(
+        &self,
+        attrs: &ScheduleActivity,
+    ) -> Option<&'static str> {
+        if attrs.priority.is_some() {
+            Some("Activity priority or fairness")
+        } else if attrs.versioning_intent != VersioningIntent::Unspecified as i32 {
+            Some("an explicit Activity versioning intent")
+        } else if !attrs.task_queue.is_empty() && attrs.task_queue != self.worker_config.task_queue
+        {
+            Some("an Activity Task Queue different from the Workflow Task Queue")
+        } else {
+            None
+        }
+    }
+
     pub(super) fn start_local_execution_activity(&mut self, key: MachineKey, seq: u32) {
         if !self.can_start_local_execution() || self.local_execution.inherited_dispatch_options {
             return;
@@ -291,14 +309,7 @@ impl WorkflowMachines {
         else {
             return;
         };
-        // Match eager dispatch's queue and opt-out checks in addition to the explicit local opt-in.
-        if !attrs.request_eager_execution
-            || attrs.priority.is_some()
-            || !attrs
-                .task_queue
-                .as_ref()
-                .is_none_or(|q| q.name.is_empty() || q.name == self.worker_config.task_queue)
-        {
+        if !attrs.request_eager_execution {
             return;
         }
         let attempt = Arc::new(LocalExecutionAttempt::new(

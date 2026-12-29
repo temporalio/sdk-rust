@@ -43,6 +43,8 @@ relevant information.
 * Core supports per-call opt-in to Local Execution for timers and regular Activities when the
   server offers it. Activity retries can run locally while the Workflow Task stays open; the
   server takes over unfinished work when the task checkpoints.
+* Activities that opt into Local Execution and explicitly set priority, fairness, version routing,
+  or a different Task Queue fail the Workflow Task without being scheduled.
 * Core supports worker-level opt-in to Activity CompletionWithStart. Eligible Activity successes
   can advance a cached Workflow and commit its commands in the same request.
 

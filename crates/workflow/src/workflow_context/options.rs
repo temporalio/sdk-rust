@@ -290,8 +290,8 @@ pub struct ActivityOptions {
     pub do_not_eagerly_execute: bool,
     /// Allow this regular Activity to start before the server durably schedules it.
     ///
-    /// The Activity can run again if the Workflow Task does not commit. Priority and fairness
-    /// require server dispatch; an invocation with priority options is not eligible.
+    /// The Activity can run again if the Workflow Task does not commit. Combining Local Execution
+    /// with priority, fairness, or a different Activity Task Queue fails the Workflow Task.
     ///
     /// Falls back to ordinary dispatch when the server doesn't offer Local Execution or
     /// a compatible Activity slot isn't available. Activities that complete asynchronously
@@ -345,7 +345,6 @@ impl ActivityOptions {
         let event_group_markers = EventGroup::to_markers(self.event_groups);
         #[cfg(not(feature = "experimental"))]
         let event_group_markers = Vec::new();
-        let allow_local_execution = self.allow_local_execution && self.priority.is_none();
         command_with_metadata(
             workflow_command::Variant::ScheduleActivity(ScheduleActivity {
                 seq,
@@ -373,7 +372,7 @@ impl ActivityOptions {
                 retry_policy: self.retry_policy.map(Into::into),
                 priority: self.priority.map(Into::into),
                 do_not_eagerly_execute: self.do_not_eagerly_execute,
-                allow_local_execution,
+                allow_local_execution: self.allow_local_execution,
                 ..Default::default()
             }),
             self.summary,
@@ -1154,7 +1153,7 @@ mod tests {
     }
 
     #[test]
-    fn activity_with_priority_keeps_server_dispatch_even_when_local_execution_is_requested() {
+    fn activity_with_priority_preserves_local_execution_opt_in_for_core_validation() {
         let command = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(3))
             .allow_local_execution(true)
             .priority(Priority::builder().fairness_key("tenant").build())
@@ -1163,7 +1162,7 @@ mod tests {
         let Some(workflow_command::Variant::ScheduleActivity(activity)) = command.variant else {
             panic!("expected ScheduleActivity command");
         };
-        assert!(!activity.allow_local_execution);
+        assert!(activity.allow_local_execution);
         assert_eq!(activity.priority.unwrap().fairness_key, "tenant");
     }
 

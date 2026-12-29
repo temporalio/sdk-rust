@@ -109,7 +109,8 @@ message ScheduleActivity {
     // The Priority to use for this activity
     temporal.api.common.v1.Priority priority = 16;
     // Permission to start this regular Activity before the Workflow Task completion is recorded.
-    // Does not apply when the Activity requires server-side dispatch features.
+    // An explicit server-only scheduling option, such as Priority or versioning intent, fails
+    // the Workflow Task without scheduling the Activity.
     bool allow_local_execution = 17;
 }
 

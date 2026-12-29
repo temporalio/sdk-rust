@@ -112,9 +112,10 @@ coroutines to receive new results. Budget expiry (by default 80% of Workflow Tas
 the same boundary.
 
 Core starts an opted-in Activity only when it can reserve a regular Activity slot through the
-eager-dispatch slot supplier. Priority and fairness require ordinary dispatch, as do Activities
-using abandon cancellation. Core retries an Activity using the Workflow's retry policy while
-the task can still hold local work. At checkpoint, Core reports terminal outcomes, hands off
+eager-dispatch slot supplier. Explicit priority, fairness, version routing, or a different Activity
+Task Queue conflicts with Local Execution and fails the Workflow Task. Activities using abandon
+cancellation fall back to ordinary dispatch. Core retries an Activity using the Workflow's retry
+policy while the task can still hold local work. At checkpoint, Core reports terminal outcomes, hands off
 running attempts, and gives the server the last failure for any retry that has not started.
 `ActivityInfo.retry_policy` for a locally started attempt reflects the Workflow's requested
 policy, not namespace configuration.
