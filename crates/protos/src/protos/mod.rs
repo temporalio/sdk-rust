@@ -321,10 +321,15 @@ pub mod coresdk {
 
         impl ActivityTask {
             pub fn start_from_poll_resp(r: PollActivityTaskQueueResponse) -> Self {
-                let scheduled_event_id = if r.activity_run_id.is_empty() {
-                    scheduled_event_id(&r.task_token)
-                } else {
+                // A standalone Activity has no scheduling event. A Server that doesn't set
+                // `scheduled_event_id` leaves it at 0, so Core falls back to the ID inside the
+                // task token.
+                let scheduled_event_id = if !r.activity_run_id.is_empty() {
                     0
+                } else if r.scheduled_event_id > 0 {
+                    r.scheduled_event_id
+                } else {
+                    scheduled_event_id(&r.task_token)
                 };
                 let (workflow_id, run_id) = r
                     .workflow_execution
@@ -3196,6 +3201,28 @@ mod sdk_helpers {
             assert!(start.run_id.is_empty());
             assert_eq!(start.scheduled_event_id, 5);
             assert_eq!(start.workflow_execution.unwrap().run_id, "wf-run-456");
+        }
+
+        #[test]
+        fn start_from_poll_resp_prefers_the_poll_response_field() {
+            let event_id = |field: i64, run_id: &str| {
+                let resp = PollActivityTaskQueueResponse {
+                    task_token: vec![0x20, 5],
+                    scheduled_event_id: field,
+                    activity_run_id: run_id.to_string(),
+                    ..Default::default()
+                };
+                match ActivityTask::start_from_poll_resp(resp).variant {
+                    Some(activity_task::activity_task::Variant::Start(s)) => s.scheduled_event_id,
+                    _ => panic!("expected Start variant"),
+                }
+            };
+            assert_eq!(event_id(7, ""), 7);
+            // A Server that doesn't set the field leaves it at 0. A negative value isn't valid.
+            assert_eq!(event_id(0, ""), 5);
+            assert_eq!(event_id(-1, ""), 5);
+            // A standalone Activity has no scheduling event.
+            assert_eq!(event_id(7, "run"), 0);
         }
 
         #[test]

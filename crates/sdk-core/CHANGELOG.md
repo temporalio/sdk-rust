@@ -42,6 +42,9 @@ relevant information.
   carries them.
 
 ### Changed
+* [lang-internal] Core takes the Activity task `Start.scheduled_event_id` from the poll response,
+  and from the task token when the Server doesn't set it there. Core reports zero when neither
+  place has a valid event ID.
 * [lang-internal] `StreamStore` methods borrow their request and request id, so a bridge's Store
   clones whatever it keeps past the call. `StreamRuntime` takes the same Store requests by
   reference, with the Stream id in place of the SDK request's Stream ref, and `create_stream`
