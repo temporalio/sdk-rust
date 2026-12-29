@@ -123,6 +123,29 @@ jobs:
           name: state-machine-coverage
           path: machine_coverage/
 
+  fresh-history-replay:
+    name: Fresh history export and replay
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          mise-install-args: protoc
+          rust-cache-key: fresh-history-replay
+          save-cache: false
+      - name: Export all enrolled checkout histories and strictly replay every export
+        run: |
+          cargo history-corpus \
+            --native-build-dir "$RUNNER_TEMP/fresh-history-native" \
+            fresh --output "$RUNNER_TEMP/fresh-history"
+
   test-all-features:
     name: Unit tests (all features, Linux x64)
     timeout-minutes: 30
@@ -455,6 +478,7 @@ jobs:
       - build-and-lint
       - test
       - test-all-features
+      - fresh-history-replay
       - integ-tests
       - integ-tests-all-features
       - c-bridge-static-link-test
@@ -462,6 +486,10 @@ jobs:
       - heavy-tests
     runs-on: ubuntu-latest
     steps:
+      - name: Require fresh history export and replay, including when skipped
+        env:
+          FRESH_RESULT: ${{ needs.fresh-history-replay.result }}
+        run: test "$FRESH_RESULT" = success
       - name: Fail if any check failed or was cancelled
         if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
         run: exit 1

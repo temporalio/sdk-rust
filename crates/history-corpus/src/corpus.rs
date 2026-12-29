@@ -131,6 +131,64 @@ fn commit_sha(value: &str) -> Result<&str> {
 }
 
 impl Corpus {
+    pub(crate) async fn fresh(&self, output: &Path) -> Result<()> {
+        let revision = self.revision("HEAD")?;
+        let selected: Vec<_> = self.recipes.iter().collect();
+        ensure!(!selected.is_empty(), "Fresh selection is empty");
+        let output = std::path::absolute(output)?;
+        ensure!(!output.exists(), "Fresh gate requires a new output path");
+        fs::create_dir_all(&output)?;
+        let report_path = output.join("fresh.json");
+        let exports = output.join("exports");
+        let replay_path = output.join("replay.json");
+        let capture_path = exports.join(format!("capture-revision-{}.json", &revision[..12]));
+        let mut status = json!({
+            "passed":false,"phase":"capture","runtime_revision":revision,
+            "selection":"all-enrolled","deduplication":false,
+        });
+        write_json(&report_path, &status)?;
+        let result = async {
+            ensure!(
+                self.capture(&revision, false, &exports, false, false, &[])
+                    .await?,
+                "Fresh export failed; no cases may be deduplicated or accepted"
+            );
+            status["phase"] = json!("replay");
+            write_json(&report_path, &status)?;
+            ensure!(
+                self.replay(&exports, &revision, &replay_path, None).await?,
+                "Strict fresh replay failed"
+            );
+            status["phase"] = json!("accounting");
+            write_json(&report_path, &status)?;
+            crate::fresh::validate(
+                &exports,
+                &read_json(&capture_path)?,
+                &read_json(&replay_path)?,
+                &revision,
+                &selected,
+            )
+        }
+        .await;
+        match result {
+            Ok(summary) => {
+                status
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(summary.as_object().unwrap().clone());
+                status["phase"] = json!("complete");
+                write_json(&report_path, &status)?;
+                println!("{}", serde_json::to_string_pretty(&status)?);
+                Ok(())
+            }
+            Err(error) => {
+                status["error"] = json!(format!("{error:#}"));
+                write_json(&report_path, &status)?;
+                Err(error)
+            }
+        }
+    }
+
     pub(crate) fn verify_sources(&self, directory: &Path, report: &Path) -> Result<()> {
         let mut checked = Vec::new();
         for path in cases(&fs::canonicalize(directory)?)? {
@@ -978,20 +1036,38 @@ impl Corpus {
                 &directory.join("replay"),
             )
             .await?;
-            sessions.push(json!({"workspace": directory, "failure_phase": failure}));
             let outcomes: Vec<Value> = if results.exists() {
                 serde_json::from_slice(&fs::read(results)?)?
             } else {
                 Vec::new()
             };
+            let reported_paths: Option<BTreeSet<PathBuf>> = outcomes
+                .iter()
+                .map(|outcome| outcome["case"].as_str().map(PathBuf::from))
+                .collect();
+            let complete = outcomes.len() == group.len()
+                && reported_paths.as_ref()
+                    == Some(&group.iter().map(|(path, _, _)| path.clone()).collect())
+                && outcomes.iter().all(|outcome| {
+                    outcome["passed"].is_boolean()
+                        && outcome["skipped"].is_null()
+                        && outcome["expected_failure"].is_null()
+                        && (outcome["passed"] != true || outcome["error"].is_null())
+                });
+            let failure = failure.or(if complete {
+                None
+            } else {
+                Some("outcome-accounting")
+            });
+            sessions.push(json!({"workspace": directory, "failure_phase": failure}));
             for (path, _, checksum) in group {
                 let outcome = outcomes
                     .iter()
                     .find(|outcome| outcome["case"] == json!(path));
                 records.push(json!({
                     "case": path, "case_sha256": checksum,
-                    "passed": outcome.is_some_and(|outcome| outcome["passed"] == true),
-                    "phase": if failure == Some("compile") { "compile" } else { "replay" },
+                    "passed": failure.is_none() && outcome.is_some_and(|outcome| outcome["passed"] == true),
+                    "phase": failure.unwrap_or("replay"),
                     "error": outcome.map_or_else(|| json!(format!("No result; phase={failure:?}")), |outcome| outcome["error"].clone()),
                     "workspace": directory,
                 }));

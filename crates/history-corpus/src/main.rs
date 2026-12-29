@@ -1,6 +1,7 @@
 mod corpus;
 mod enrollment;
 mod fingerprints;
+mod fresh;
 mod inventory;
 mod ledger;
 mod process;
@@ -23,6 +24,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Export the checkout's release-intended selection and strictly replay every fresh case.
+    Fresh {
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Reconcile every pinned release definition with source, instances, reviews and exact receipts.
     ReleaseLedger {
         #[arg(long)]
@@ -167,11 +173,18 @@ async fn main() -> Result<()> {
     };
     let load_enrollments = matches!(
         &command,
-        Action::Capture { .. } | Action::Enrollments { .. } | Action::Inventory { .. }
+        Action::Capture { .. }
+            | Action::Fresh { .. }
+            | Action::Enrollments { .. }
+            | Action::Inventory { .. }
     );
     let mut app = corpus::Corpus::from_current_directory(load_enrollments)?;
     app.native_build_dir = cli.native_build_dir;
     let passed = match command {
+        Action::Fresh { output } => {
+            app.fresh(&output).await?;
+            true
+        }
         Action::ReleaseLedger { .. } | Action::ReviewRelease { .. } => unreachable!(),
         Action::Verify { corpus, report } => {
             app.verify_sources(&corpus, &report)?;

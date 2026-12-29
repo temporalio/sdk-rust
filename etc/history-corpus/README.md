@@ -46,6 +46,40 @@ Both archive configuration and child Cargo environments select those directories
 including parameter listing and nested canonical runner builds. No existing
 shared target is cleaned or changed.
 
+## Fresh export/replay PR gate
+
+The canonical current-checkout export entrypoint is:
+
+```sh
+cargo history-corpus --native-build-dir "$PWD/build/history-corpus/fresh-native" \
+  fresh --output build/history-corpus/fresh-check
+```
+
+Commit the checkout first and choose a new output directory. This runs the same
+test-local selection as release capture, including every declared parameter
+instance and root, against the committed checkout's real local CLI server.
+It then strictly replays **every exported case** against a build of that same
+checkout, before any comparison or deduplication. Development exports remain
+identified as development exports, not as histories from a published release.
+
+`exports/` retains original history/manifest bytes and the capture receipt;
+`replay.json` records native replay outcomes; `fresh.json` is the gate result.
+The gate requires nonempty exports, exact capture/instance/root accounting and
+exactly one strict, checksum-matching replay pass per export. Histories with no
+completed workflow task are explicit non-producer records, not silent skips.
+Missing, duplicate, skipped, failed or stale outcomes fail the command.
+
+PR validation and release preparation invoke this same entrypoint from their
+committed checkouts. It always exercises the complete enrolled selection: there
+is no PR-only selection, replay-only shortcut or publication mode.
+
+The existing PR aggregate requires the fresh job's result to be `success`;
+failure, cancellation and a skipped fresh job cannot satisfy that requirement.
+The job runs for fork PRs with read-only permissions, no secrets or persisted Git
+credentials, and no raw-history artifact upload. It fetches no corpus, uses no
+production pin or comparator, and performs no publication. Hosted CI and local
+runs use this same Cargo entrypoint.
+
 ## Release accounting
 
 Generate a release ledger to account for every definition in a pinned release
