@@ -7,12 +7,13 @@ Normal `cargo integ-test` runs do not export histories.
 
 ## Replay a reviewed published corpus
 
-Use an explicitly reviewed immutable corpus revision. This tooling does not
-enable a CI workflow or install a production corpus pin.
+The reviewed corpus snapshot is pinned in `.github/history-corpus-revision`.
+The following commands replay it locally; the fresh-history CI job does not
+read this pin.
 
 ```sh
 SDK_REVISION=$(git rev-parse HEAD)
-CORPUS_REVISION='REPLACE_WITH_REVIEWED_FULL_CORPUS_COMMIT'
+CORPUS_REVISION=$(cargo history-corpus approved-ref --trusted-revision "$SDK_REVISION")
 git clone https://github.com/temporalio/sdk-history-corpus.git history-corpus
 git -C history-corpus checkout --detach "$CORPUS_REVISION"
 cargo history-corpus fetch-sources history-corpus/rust
