@@ -1,3 +1,4 @@
+use super::SDK_FAILURE_SOURCE;
 use crate::retry_logic::ValidatedRetryPolicy;
 use parking_lot::Mutex;
 use std::{
@@ -78,6 +79,7 @@ impl ActivityOutcome {
     pub(crate) fn cancelled(details: Option<Payloads>) -> Self {
         Self::Failed(
             Box::new(Failure {
+                source: SDK_FAILURE_SOURCE.to_owned(),
                 failure_info: Some(FailureInfo::CanceledFailureInfo(CanceledFailureInfo {
                     details,
                     ..Default::default()
@@ -284,6 +286,7 @@ impl LocalExecutionAttempt {
     fn timeout_failure(kind: TimeoutType, attempt: &LocalExecutionActivityAttempt) -> Failure {
         Failure {
             message: "Activity attempt timed out".to_owned(),
+            source: SDK_FAILURE_SOURCE.to_owned(),
             failure_info: Some(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo {
                 timeout_type: kind as i32,
                 last_heartbeat_details: attempt.last_heartbeat_details.clone(),
@@ -447,10 +450,13 @@ impl LocalExecutionAttempt {
                         ActivityOutcome::cancelled(details)
                     }
                     Status::Cancelled(_) => ActivityOutcome::Failed(
-                        Box::new(Failure::application_failure(
-                            "Activity worker cancelled the attempt".into(),
-                            false,
-                        )),
+                        Box::new(Failure {
+                            source: SDK_FAILURE_SOURCE.to_owned(),
+                            ..Failure::application_failure(
+                                "Activity worker cancelled the attempt".into(),
+                                false,
+                            )
+                        }),
                         RetryState::InProgress,
                     ),
                     Status::WillCompleteAsync(_) => {
@@ -701,6 +707,7 @@ mod tests {
         assert!(first.start().is_some());
         let failure = Failure {
             message: "first attempt failed".into(),
+            source: "Activity".into(),
             failure_info: Some(FailureInfo::ApplicationFailureInfo(
                 ApplicationFailureInfo {
                     next_retry_delay: Some(prost_types::Duration::default()),

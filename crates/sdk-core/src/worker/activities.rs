@@ -76,6 +76,8 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tracing::Span;
 
+const SDK_FAILURE_SOURCE: &str = "SDK";
+
 type OutstandingActMap = Arc<parking_lot::Mutex<HashMap<TaskToken, RemoteInFlightActInfo>>>;
 type QueuedLocalExecutionAttempts =
     Arc<parking_lot::Mutex<HashMap<TaskToken, Arc<LocalExecutionAttempt>>>>;
@@ -405,10 +407,13 @@ impl WorkerActivityTasks {
                 }
                 if matches!(status, aer::Status::WillCompleteAsync(_)) {
                     status = aer::Status::Failed(ar::Failure {
-                        failure: Some(Failure::application_failure(
-                            "An Activity started before its schedule was recorded cannot complete asynchronously".to_owned(),
-                            true,
-                        )),
+                        failure: Some(Failure {
+                            source: SDK_FAILURE_SOURCE.to_owned(),
+                            ..Failure::application_failure(
+                                "An Activity started before its schedule was recorded cannot complete asynchronously".to_owned(),
+                                true,
+                            )
+                        }),
                         ..Default::default()
                     });
                 }
@@ -1177,7 +1182,7 @@ fn activity_token_for_cancel(
 fn worker_shutdown_failure() -> Failure {
     Failure {
         message: "Worker is shutting down and this activity did not complete in time".to_string(),
-        source: "".to_string(),
+        source: SDK_FAILURE_SOURCE.to_owned(),
         stack_trace: "".to_string(),
         encoded_attributes: None,
         cause: None,
@@ -1245,6 +1250,7 @@ async fn fail_oversized_heartbeat(
 pub(super) fn make_payloads_too_large_failure(violation: &PayloadLimitViolation) -> Failure {
     Failure {
         message: violation.to_string(),
+        source: SDK_FAILURE_SOURCE.to_owned(),
         failure_info: Some(FailureInfo::ApplicationFailureInfo(
             ApplicationFailureInfo {
                 r#type: crate::worker::PAYLOADS_TOO_LARGE_FAILURE_TYPE.to_string(),

@@ -937,6 +937,23 @@ async fn local_execution_reports_terminal_outcome_and_replays(
         .find(|event| event.event_type() == event_type)
         .unwrap();
     assert_eq!(outcome.activation_index, Some(0));
+    let (activity_failure, expected_source) = match &outcome.attributes {
+        Some(Attributes::ActivityTaskTimedOutEventAttributes(a)) => (&a.failure, "SDK"),
+        Some(Attributes::ActivityTaskFailedEventAttributes(a)) => (&a.failure, ""),
+        _ => panic!("expected a terminal Activity failure"),
+    };
+    assert_eq!(activity_failure.as_ref().unwrap().source, expected_source);
+    let workflow_failure = events
+        .iter()
+        .find_map(|event| match &event.attributes {
+            Some(Attributes::WorkflowExecutionFailedEventAttributes(a)) => a.failure.as_ref(),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        workflow_failure.cause.as_ref().unwrap().source,
+        expected_source,
+    );
     assert!(events.iter().any(|event| matches!(
         &event.attributes,
         Some(Attributes::ActivityTaskStartedEventAttributes(a)) if a.attempt == maximum_attempts
@@ -1071,6 +1088,7 @@ async fn local_execution_retries_after_first_attempt_fails(
                 if info.timeout_type() == temporalio_common::protos::temporal::api::enums::v1::TimeoutType::StartToClose
         ),
         LocalExecutionFailure::OversizedResult | LocalExecutionFailure::OversizedHeartbeat => {
+            assert_eq!(last_failure.source, "SDK");
             assert!(matches!(
                 last_failure.failure_info.as_ref(),
                 Some(FailureInfo::ApplicationFailureInfo(info)) if info.r#type == "PayloadsTooLarge"

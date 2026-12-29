@@ -1143,6 +1143,7 @@ fn assert_payloads_too_large_retryable(
     failure: &Option<temporalio_common::protos::temporal::api::failure::v1::Failure>,
 ) {
     let failure = failure.as_ref().expect("failure present");
+    assert_eq!(failure.source, "SDK");
     assert_matches!(
         &failure.failure_info,
         Some(FailureInfo::ApplicationFailureInfo(afi))
