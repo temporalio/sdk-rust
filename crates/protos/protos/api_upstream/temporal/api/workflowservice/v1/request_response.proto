@@ -469,8 +469,8 @@ message RespondWorkflowTaskCompletedRequest {
     temporal.api.common.v1.WorkerVersionStamp worker_version_stamp = 10 [deprecated = true];
     // Protocol messages piggybacking on a WFT as a transport
     repeated temporal.api.protocol.v1.Message messages = 11;
-    // Data recorded for the SDK in history. The server interprets local_execution_activations to
-    // associate the events it writes with the activation that observed them.
+    // Data the SDK wishes to record for itself, but server need not interpret, and does not
+    // directly impact workflow state.
     temporal.api.sdk.v1.WorkflowTaskCompletedMetadata sdk_metadata = 12;
     // Local usage data collected for metering
     temporal.api.common.v1.MeteringMetadata metering_metadata = 13;
@@ -544,8 +544,6 @@ message RespondWorkflowTaskCompletedResponse {
     message AdoptedActivityTask {
         // ID of the Activity from the LocalExecutionActivityScheduled command.
         string activity_id = 1;
-        // Attempt number from the running Activity handoff.
-        int32 attempt = 2;
         // Token for the normal Activity heartbeat and completion RPCs for this attempt.
         bytes task_token = 3;
     }

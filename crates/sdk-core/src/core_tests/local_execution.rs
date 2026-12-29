@@ -16,7 +16,10 @@ use temporalio_common::protos::{
     },
     temporal::api::{
         enums::v1::{CommandType, EventType},
-        history::v1::{TimerCanceledEventAttributes, WorkflowTaskCompletedEventAttributes},
+        history::v1::{
+            TimerCanceledEventAttributes, TimerStartedEventAttributes,
+            WorkflowTaskCompletedEventAttributes,
+        },
         sdk::v1::{
             WorkflowTaskCompletedMetadata,
             workflow_task_completed_metadata::LocalExecutionActivation,
@@ -29,37 +32,48 @@ async fn local_execution_replays_timer_canceled_in_the_task_which_started_it() {
     let mut t = TestHistoryBuilder::default();
     t.add_by_type(EventType::WorkflowExecutionStarted);
     t.add_workflow_task_scheduled_and_started();
+    let first_time = SystemTime::now() + Duration::from_secs(1);
+    let second_time = first_time + Duration::from_secs(1);
     let completed_id = t.add(WorkflowTaskCompletedEventAttributes {
         scheduled_event_id: 2,
         started_event_id: 3,
         sdk_metadata: Some(WorkflowTaskCompletedMetadata {
-            local_execution_activations: vec![LocalExecutionActivation {
-                workflow_time: Some(Default::default()),
-                event_ids: vec![7],
-            }],
+            local_execution_activations: vec![
+                LocalExecutionActivation {
+                    workflow_time: Some(first_time.into()),
+                },
+                LocalExecutionActivation {
+                    workflow_time: Some(second_time.into()),
+                },
+            ],
             ..Default::default()
         }),
         ..Default::default()
     });
-    let canceled_timer = t.add_timer_started("1".to_string());
-    let fired_timer = t.add_timer_started("2".to_string());
-    for started in [canceled_timer, fired_timer] {
-        t.modify_event(started, |e| {
-            if let Some(
-                temporalio_common::protos::temporal::api::history::v1::history_event::Attributes::TimerStartedEventAttributes(a),
-            ) = &mut e.attributes
-            {
-                a.workflow_task_completed_event_id = completed_id;
-            }
-        });
-    }
-    t.add_timer_fired(fired_timer, "2".to_string());
+    let [canceled_timer, first_timer, second_timer] = ["1", "2", "3"].map(|id| {
+        t.add(TimerStartedEventAttributes {
+            timer_id: id.to_string(),
+            workflow_task_completed_event_id: completed_id,
+            ..Default::default()
+        })
+    });
+    t.add_timer_fired(second_timer, "3".to_string());
+    t.last_event().unwrap().activation_index = Some(0);
+    t.add_timer_fired(first_timer, "2".to_string());
+    t.last_event().unwrap().activation_index = Some(0);
     t.add(TimerCanceledEventAttributes {
         timer_id: "1".to_string(),
         started_event_id: canceled_timer,
         workflow_task_completed_event_id: completed_id,
         ..Default::default()
     });
+    let last_timer = t.add(TimerStartedEventAttributes {
+        timer_id: "4".to_string(),
+        workflow_task_completed_event_id: completed_id,
+        ..Default::default()
+    });
+    t.add_timer_fired(last_timer, "4".to_string());
+    t.last_event().unwrap().activation_index = Some(1);
     t.add_workflow_execution_completed();
 
     let mock = MockPollCfg::from_resp_batches(
@@ -76,26 +90,52 @@ async fn local_execution_replays_timer_canceled_in_the_task_which_started_it() {
         vec![
             start_timer_cmd(1, Duration::from_secs(10)),
             start_timer_cmd(2, Duration::from_secs(1)),
+            start_timer_cmd(3, Duration::from_secs(1)),
         ],
     ))
     .await
     .unwrap();
 
     let task = core.poll_workflow_activation().await.unwrap();
+    assert_eq!(task.timestamp, Some(first_time.into()));
     assert_matches!(
         task.jobs.as_slice(),
-        [WorkflowActivationJob {
-            variant: Some(workflow_activation_job::Variant::FireTimer(FireTimer {
-                seq: 2
-            })),
-        }]
+        [
+            WorkflowActivationJob {
+                variant: Some(workflow_activation_job::Variant::FireTimer(FireTimer {
+                    seq: 3
+                })),
+            },
+            WorkflowActivationJob {
+                variant: Some(workflow_activation_job::Variant::FireTimer(FireTimer {
+                    seq: 2
+                })),
+            }
+        ]
     );
     core.complete_workflow_activation(WorkflowActivationCompletion::from_cmds(
         task.run_id,
         vec![
             CancelTimer { seq: 1 }.into(),
-            CompleteWorkflowExecution { result: None }.into(),
+            start_timer_cmd(4, Duration::from_secs(1)),
         ],
+    ))
+    .await
+    .unwrap();
+
+    let task = core.poll_workflow_activation().await.unwrap();
+    assert_eq!(task.timestamp, Some(second_time.into()));
+    assert_matches!(
+        task.jobs.as_slice(),
+        [WorkflowActivationJob {
+            variant: Some(workflow_activation_job::Variant::FireTimer(FireTimer {
+                seq: 4
+            })),
+        }]
+    );
+    core.complete_workflow_activation(WorkflowActivationCompletion::from_cmds(
+        task.run_id,
+        vec![CompleteWorkflowExecution { result: None }.into()],
     ))
     .await
     .unwrap();
@@ -128,16 +168,16 @@ async fn local_execution_reports_cancel_of_a_timer_armed_in_an_earlier_activatio
         let commands: Vec<_> = completion
             .commands
             .iter()
-            .map(|c| c.command_type())
+            .map(|c| (c.command_type(), c.activation_index))
             .collect();
         assert_eq!(
             commands,
             [
-                CommandType::LocalExecutionTimerStarted,
-                CommandType::LocalExecutionTimerStarted,
-                CommandType::LocalExecutionTimerFired,
-                CommandType::LocalExecutionTimerCanceled,
-                CommandType::CompleteWorkflowExecution,
+                (CommandType::LocalExecutionTimerStarted, None),
+                (CommandType::LocalExecutionTimerStarted, None),
+                (CommandType::LocalExecutionTimerFired, Some(0)),
+                (CommandType::LocalExecutionTimerCanceled, None),
+                (CommandType::CompleteWorkflowExecution, None),
             ]
         );
         Ok(Default::default())

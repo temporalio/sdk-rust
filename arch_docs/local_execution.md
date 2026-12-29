@@ -188,6 +188,10 @@ scope. It does not change which operations are eligible for local execution.
   wall-clock budgets or assume the current worker has the same live policy. An awaited checkpoint
   must replay its suspension without issuing an RPC. How to identify an explicit checkpoint on
   replay remains open.
+- The server copies `activation_index` from each Activity resolution or timer firing command to
+  its outcome event. Replay groups those events in history order and looks up each batch's workflow
+  time by zero-based index in the Workflow Task's SDK metadata. An outcome without an index was
+  not delivered inside that task, even if the server recorded it as part of the checkpoint.
 
 ## Open questions
 

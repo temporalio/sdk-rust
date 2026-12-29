@@ -1751,7 +1751,7 @@ impl ProtoCommandExt for ProtoCommand {
             attributes: Some(attributes),
             user_metadata: annotations.metadata,
             event_group_markers: annotations.event_group_markers,
-            local_execution_activation_index: 0,
+            activation_index: None,
         }
     }
 }

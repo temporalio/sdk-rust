@@ -420,13 +420,10 @@ message Command {
     // Event Group Markers attached to the command by the workflow author.
     repeated temporal.api.sdk.v1.EventGroupMarker event_group_markers = 302;
 
-    // For a locally executed Activity or timer outcome delivered to workflow code within this
-    // Workflow Task, the 1-based index into
-    // WorkflowTaskCompletedMetadata.local_execution_activations. Outcomes delivered together
-    // share an index and must be reported in delivery order. A cancellation command can use this
-    // index if it directly produces a terminal outcome, rather than only requesting cancellation.
-    // Zero means the command does not supply an outcome to a local execution activation.
-    int32 local_execution_activation_index = 303;
+    // For a Local Execution Activity resolution or timer firing delivered to workflow code
+    // within this Workflow Task, the zero-based index into
+    // WorkflowTaskCompletedMetadata.local_execution_activations. Unset for all other commands.
+    optional int32 activation_index = 303;
 
     // The command details. The type must match that in `command_type`.
     oneof attributes {

@@ -1247,6 +1247,12 @@ message HistoryEvent {
     temporal.api.common.v1.Principal principal = 303;
     // Event group markers attached to this event.
     repeated temporal.api.sdk.v1.EventGroupMarker event_group_markers = 304;
+    // Copied from the command that reported this locally executed Activity or timer outcome.
+    // It is not set on other events produced by that command.
+    // Replay delivers outcomes with the same index together, in history order, using the timestamp
+    // recorded at this zero-based index in the preceding WorkflowTaskCompleted event.
+    // Unset if the outcome was not delivered during that Workflow Task.
+    optional int32 activation_index = 305;
     // The event details. The type must match that in `event_type`.
     oneof attributes {
         WorkflowExecutionStartedEventAttributes workflow_execution_started_event_attributes = 6;

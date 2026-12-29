@@ -15,7 +15,7 @@ use temporalio_common::protos::{
         common::v1::RetryPolicy,
         enums::v1::{EventType, PendingActivityState},
         failure::v1::failure::FailureInfo,
-        history::v1::{WorkflowTaskCompletedEventAttributes, history_event::Attributes},
+        history::v1::history_event::Attributes,
     },
 };
 use temporalio_macros::{activities, workflow, workflow_methods};
@@ -121,20 +121,12 @@ async fn local_execution_with_activity_completion_with_start(
         .into_events()
         .await
         .unwrap();
-    let local_execution_results: Vec<_> = events
-        .iter()
-        .filter_map(|event| match &event.attributes {
-            Some(Attributes::WorkflowTaskCompletedEventAttributes(a)) => Some(a),
-            _ => None,
-        })
-        .flat_map(local_activation_event_ids)
-        .collect();
-    let completions: Vec<_> = events
+    let completion_indexes: Vec<_> = events
         .iter()
         .filter(|event| event.event_type() == EventType::ActivityTaskCompleted)
+        .map(|event| event.activation_index)
         .collect();
-    assert_eq!(completions.len(), 3);
-    assert_eq!(local_execution_results, [completions[0].event_id]);
+    assert_eq!(completion_indexes, [Some(0), None, None]);
     let starts: Vec<_> = events
         .iter()
         .filter_map(|e| match &e.attributes {
@@ -257,24 +249,19 @@ async fn local_execution_chain_replays() {
         .as_ref()
         .unwrap()
         .local_execution_activations;
+    assert_eq!(activations.len(), 5);
+    assert!(activations.iter().all(|a| a.workflow_time.is_some()));
     assert_eq!(
-        activations
+        events
             .iter()
-            .map(|activation| {
-                assert_eq!(activation.event_ids.len(), 1);
-                let event = events
-                    .iter()
-                    .find(|event| event.event_id == activation.event_ids[0])
-                    .unwrap();
-                event.event_type()
-            })
+            .filter_map(|e| e.activation_index.map(|index| (index, e.event_type())))
             .collect::<Vec<_>>(),
         [
-            EventType::ActivityTaskCompleted,
-            EventType::TimerFired,
-            EventType::ActivityTaskCompleted,
-            EventType::TimerFired,
-            EventType::ActivityTaskCompleted
+            (0, EventType::ActivityTaskCompleted),
+            (1, EventType::TimerFired),
+            (2, EventType::ActivityTaskCompleted),
+            (3, EventType::TimerFired),
+            (4, EventType::ActivityTaskCompleted)
         ],
     );
     let patch = events
@@ -396,7 +383,11 @@ async fn local_execution_with_legacy_local_activity_replays() {
     let mut completed = Vec::new();
     let mut legacy_markers = Vec::new();
     let mut local_execution_results = Vec::new();
+    let mut latest_completed_task = None;
     for event in &events {
+        if event.activation_index.is_some() {
+            local_execution_results.push((event.event_id, latest_completed_task.unwrap()));
+        }
         match &event.attributes {
             Some(Attributes::ActivityTaskScheduledEventAttributes(attrs)) => {
                 scheduled.push((event.event_id, attrs.activity_id.as_str()));
@@ -412,16 +403,8 @@ async fn local_execution_with_legacy_local_activity_replays() {
             {
                 legacy_markers.push((event.event_id, attrs));
             }
-            Some(Attributes::WorkflowTaskCompletedEventAttributes(attrs)) => {
-                if let Some(metadata) = &attrs.sdk_metadata {
-                    local_execution_results.extend(
-                        metadata
-                            .local_execution_activations
-                            .iter()
-                            .flat_map(|activation| &activation.event_ids)
-                            .map(|&result_id| (result_id, event.event_id)),
-                    );
-                }
+            Some(Attributes::WorkflowTaskCompletedEventAttributes(_)) => {
+                latest_completed_task = Some(event.event_id);
             }
             _ => {}
         }
@@ -598,12 +581,9 @@ async fn local_execution_hands_off_running_activity_and_armed_timer() {
         .into_events()
         .await
         .unwrap();
-    let (checkpoint, checkpoint_attrs) = history
+    let checkpoint = history
         .iter()
-        .find_map(|e| match &e.attributes {
-            Some(Attributes::WorkflowTaskCompletedEventAttributes(a)) => Some((e, a)),
-            _ => None,
-        })
+        .find(|e| e.event_type() == EventType::WorkflowTaskCompleted)
         .unwrap();
     let started_activity = history
         .iter()
@@ -626,32 +606,18 @@ async fn local_execution_hands_off_running_activity_and_armed_timer() {
     );
     let fired_timer = history
         .iter()
-        .find_map(|e| match &e.attributes {
-            Some(Attributes::TimerFiredEventAttributes(a))
-                if a.started_event_id == started_timer.event_id =>
-            {
-                Some(e.event_id)
-            }
-            _ => None,
+        .find(|e| {
+            matches!(&e.attributes, Some(Attributes::TimerFiredEventAttributes(a))
+                if a.started_event_id == started_timer.event_id)
         })
         .expect("the handed-off timer must fire");
-    assert!(
-        !local_activation_event_ids(checkpoint_attrs).any(|id| id == fired_timer),
+    assert_eq!(
+        fired_timer.activation_index, None,
         "the handed-off timer must not fire in the checkpoint that armed it"
     );
     assert!(history.iter().any(|e| matches!(
         &e.attributes, Some(Attributes::ActivityTaskScheduledEventAttributes(a)) if a.input.is_some()
     )));
-}
-
-fn local_activation_event_ids(
-    checkpoint: &WorkflowTaskCompletedEventAttributes,
-) -> impl Iterator<Item = i64> + '_ {
-    checkpoint
-        .sdk_metadata
-        .iter()
-        .flat_map(|metadata| &metadata.local_execution_activations)
-        .flat_map(|activation| activation.event_ids.iter().copied())
 }
 
 #[workflow]
@@ -752,8 +718,8 @@ async fn local_execution_buffering_policy_controls_timer_checkpoint() {
         let mut completion_task_id = None;
         for event in &history {
             match &event.attributes {
-                Some(Attributes::WorkflowTaskCompletedEventAttributes(a)) => {
-                    checkpoint.get_or_insert((event.event_id, a));
+                Some(Attributes::WorkflowTaskCompletedEventAttributes(_)) => {
+                    checkpoint.get_or_insert(event.event_id);
                 }
                 Some(Attributes::ActivityTaskCompletedEventAttributes(_)) => {
                     activity_result_id = Some(event.event_id);
@@ -773,7 +739,7 @@ async fn local_execution_buffering_policy_controls_timer_checkpoint() {
                 _ => {}
             }
         }
-        let (checkpoint_id, checkpoint) = checkpoint.unwrap();
+        let checkpoint_id = checkpoint.unwrap();
         let (timer_id, timer_task_id) = timer_start.unwrap();
         let (fired_id, fired_start_id) = timer_fire.unwrap();
         let completed_by = completion_task_id.unwrap();
@@ -797,7 +763,13 @@ async fn local_execution_buffering_policy_controls_timer_checkpoint() {
             );
         }
         assert_eq!(
-            local_activation_event_ids(checkpoint).collect::<Vec<_>>(),
+            history
+                .iter()
+                .filter(|e| e.event_id > checkpoint_id)
+                .take_while(|e| e.event_type() != EventType::WorkflowTaskCompleted)
+                .filter(|e| e.activation_index.is_some())
+                .map(|e| e.event_id)
+                .collect::<Vec<_>>(),
             expected_local_outcomes,
             "{case}: local outcomes in the first checkpoint"
         );

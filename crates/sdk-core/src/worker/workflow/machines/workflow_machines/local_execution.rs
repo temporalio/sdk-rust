@@ -12,7 +12,7 @@ use crate::{
     },
 };
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
@@ -98,7 +98,7 @@ impl LocalExecutionReport {
         for (id, attempt) in &self.adoptions {
             if let Some(token) = tasks
                 .iter()
-                .find(|t| &t.activity_id == id && t.attempt == 1 && !t.task_token.is_empty())
+                .find(|t| &t.activity_id == id && !t.task_token.is_empty())
             {
                 attempt.finish_adoption(Some(TaskToken::from(token.task_token.clone())));
             } else {
@@ -521,7 +521,7 @@ impl WorkflowMachines {
             return;
         }
         let time = task.server_start + now.duration_since(task.earliest);
-        let activation_index = (task.activations.len() + 1) as i32;
+        let activation_index = Some(task.activations.len() as i32);
         let omit_inputs = task.policy.omit_completed_activity_inputs;
         let origin = task.earliest;
         let time = self.set_current_time(time);
@@ -532,7 +532,6 @@ impl WorkflowMachines {
             .activations
             .push(LocalExecutionActivation {
                 workflow_time: Some(time.into()),
-                event_ids: Vec::new(),
             });
         for (key, seq, result) in ready {
             self.local_execution.delivered.insert(key);
@@ -545,14 +544,16 @@ impl WorkflowMachines {
                 });
                 self.drive_me.send_job(activity_result(seq, result).into());
             } else {
-                let mut command: Command = Cmd::LocalExecutionTimerFiredCommandAttributes(
-                    LocalExecutionTimerFiredCommandAttributes {
-                        timer_id: seq.to_string(),
-                        fire_time_offset: now.duration_since(origin).try_into().ok(),
-                    },
-                )
-                .into();
-                command.local_execution_activation_index = activation_index;
+                let command = Command {
+                    activation_index,
+                    ..Cmd::LocalExecutionTimerFiredCommandAttributes(
+                        LocalExecutionTimerFiredCommandAttributes {
+                            timer_id: seq.to_string(),
+                            fire_time_offset: now.duration_since(origin).try_into().ok(),
+                        },
+                    )
+                    .into()
+                };
                 self.commands.push_back(CommandAndMachine {
                     machine: key,
                     command,
@@ -617,7 +618,7 @@ impl WorkflowMachines {
                             task.policy.omit_completed_activity_inputs,
                             None,
                         );
-                        let command = activity_resolved(id, completed, task.earliest, 0);
+                        let command = activity_resolved(id, completed, task.earliest, None);
                         let at = if terminating {
                             self.commands
                                 .iter()
@@ -661,64 +662,76 @@ impl WorkflowMachines {
     }
 }
 
-fn replay_batches(events: &[HistoryEvent], started_id: i64) -> Result<VecDeque<ReplayBatch>> {
-    let Some(activations) = events.iter().find_map(|e| match &e.attributes {
-        Some(Hist::WorkflowTaskCompletedEventAttributes(a)) if a.started_event_id == started_id => {
-            a.sdk_metadata
-                .as_ref()
-                .map(|m| &m.local_execution_activations)
-        }
-        _ => None,
-    }) else {
-        return Ok(VecDeque::new());
-    };
-    if activations.is_empty() {
-        return Ok(VecDeque::new());
-    }
-    let by_id: std::collections::HashMap<_, _> =
-        events.iter().map(|e| (e.event_id, &e.attributes)).collect();
-    activations
+fn replay_batches(
+    events: &[HistoryEvent],
+    activations: &[LocalExecutionActivation],
+) -> Result<VecDeque<ReplayBatch>> {
+    let mut tagged = events
         .iter()
-        .map(|batch| {
-            let time = batch
-                .workflow_time
-                .and_then(|t| t.try_into().ok())
-                .ok_or_else(|| {
-                    nondeterminism!("Local execution activation is missing its workflow time")
-                })?;
-            let outcomes = batch
-                .event_ids
-                .iter()
-                .map(|id| match by_id.get(id).and_then(|a| a.as_ref()) {
-                    Some(Hist::TimerFiredEventAttributes(e)) => {
-                        Ok(ReplayOutcome::Timer(e.timer_id.parse().map_err(|_| {
-                            nondeterminism!(
-                                "Recorded local timer has invalid timer ID {}",
-                                e.timer_id
-                            )
-                        })?))
+        .filter_map(|e| e.activation_index.map(|index| (index, e)))
+        .peekable();
+    let schedules = if activations.is_empty() {
+        HashMap::new()
+    } else {
+        events
+            .iter()
+            .filter_map(|e| match &e.attributes {
+                Some(Hist::ActivityTaskScheduledEventAttributes(a)) => Some((e.event_id, a)),
+                _ => None,
+            })
+            .collect::<HashMap<_, _>>()
+    };
+    let mut batches = VecDeque::new();
+    for (position, activation) in activations.iter().enumerate() {
+        let index = position as i32;
+        let time = activation
+            .workflow_time
+            .and_then(|t| t.try_into().ok())
+            .ok_or_else(|| {
+                nondeterminism!("Local execution activation {index} is missing its workflow time")
+            })?;
+        let mut outcomes = Vec::new();
+        while let Some((_, event)) = tagged.next_if(|(recorded, _)| *recorded == index) {
+            let event_id = event.event_id;
+            let outcome = match &event.attributes {
+                Some(Hist::TimerFiredEventAttributes(e)) => {
+                    ReplayOutcome::Timer(e.timer_id.parse().map_err(|_| {
+                        nondeterminism!("Recorded local timer has invalid timer ID {}", e.timer_id)
+                    })?)
+                }
+                Some(Hist::ActivityTaskCompletedEventAttributes(a)) => {
+                    let schedule = schedules.get(&a.scheduled_event_id).ok_or_else(|| {
+                        nondeterminism!(
+                            "Local Activity result {event_id} has no schedule in the same task"
+                        )
+                    })?;
+                    ReplayOutcome::Activity {
+                        id: schedule.activity_id.clone(),
+                        result: a.result.clone(),
                     }
-                    Some(Hist::ActivityTaskCompletedEventAttributes(a)) => {
-                        let Some(Hist::ActivityTaskScheduledEventAttributes(schedule)) =
-                            by_id.get(&a.scheduled_event_id).and_then(|a| a.as_ref())
-                        else {
-                            return Err(nondeterminism!(
-                                "Local Activity result {id} has no schedule in the same task"
-                            ));
-                        };
-                        Ok(ReplayOutcome::Activity {
-                            id: schedule.activity_id.clone(),
-                            result: a.result.clone(),
-                        })
-                    }
-                    _ => Err(nondeterminism!(
-                        "Local execution activation refers to an unsupported outcome event {id}"
-                    )),
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Ok(ReplayBatch { time, outcomes })
-        })
-        .collect()
+                }
+                _ => {
+                    return Err(nondeterminism!(
+                        "Local execution activation refers to an unsupported outcome event {event_id}"
+                    ));
+                }
+            };
+            outcomes.push(outcome);
+        }
+        if outcomes.is_empty() {
+            return Err(nondeterminism!(
+                "Local execution activation {index} has no outcomes in delivery order"
+            ));
+        }
+        batches.push_back(ReplayBatch { time, outcomes });
+    }
+    if let Some((index, event)) = tagged.next() {
+        return Err(nondeterminism!(
+            "Unexpected local execution activation index {index} on outcome event {}",
+            event.event_id
+        ));
+    }
+    Ok(batches)
 }
 
 impl LocalExecution {
@@ -732,19 +745,36 @@ impl LocalExecution {
     }
 
     pub(super) fn load_replay(&mut self, next: &[HistoryEvent], started_id: i64) -> Result<()> {
-        self.replay = replay_batches(next, started_id)?;
+        self.replay.clear();
         self.replay_cancels.clear();
         self.replay_timer_cancels.clear();
-        let Some(completed_id) = next.iter().find_map(|e| match &e.attributes {
-            Some(Hist::WorkflowTaskCompletedEventAttributes(a))
-                if a.started_event_id == started_id =>
-            {
-                Some(e.event_id)
-            }
-            _ => None,
-        }) else {
+        let Some((position, completed)) =
+            next.iter()
+                .enumerate()
+                .find_map(|(i, e)| match &e.attributes {
+                    Some(Hist::WorkflowTaskCompletedEventAttributes(a))
+                        if a.started_event_id == started_id =>
+                    {
+                        Some((i, a))
+                    }
+                    _ => None,
+                })
+        else {
             return Ok(());
         };
+        let completed_id = next[position].event_id;
+        let outcomes = &next[position + 1..];
+        let end = outcomes
+            .iter()
+            .position(|e| e.event_type() == EventType::WorkflowTaskCompleted)
+            .unwrap_or(outcomes.len());
+        self.replay = replay_batches(
+            &outcomes[..end],
+            completed
+                .sdk_metadata
+                .as_ref()
+                .map_or(&[], |m| m.local_execution_activations.as_slice()),
+        )?;
         for e in next {
             if let Some(Hist::ActivityTaskCancelRequestedEventAttributes(request)) = &e.attributes
                 && request.workflow_task_completed_event_id == completed_id
@@ -849,21 +879,22 @@ fn activity_resolved(
     id: String,
     completed: CompletedAttempt,
     origin: Instant,
-    index: i32,
+    activation_index: Option<i32>,
 ) -> Command {
-    let mut command: Command = Cmd::LocalExecutionActivityResolvedCommandAttributes(
-        LocalExecutionActivityResolvedCommandAttributes {
-            activity_id: id,
-            last_attempt: Some(completed.attempt),
-            resolution_time_offset: completed.finished.duration_since(origin).try_into().ok(),
-            outcome: Some(resolved::Outcome::Completed(resolved::Completed {
-                result: completed.result.map(Into::into),
-            })),
-        },
-    )
-    .into();
-    command.local_execution_activation_index = index;
-    command
+    Command {
+        activation_index,
+        ..Cmd::LocalExecutionActivityResolvedCommandAttributes(
+            LocalExecutionActivityResolvedCommandAttributes {
+                activity_id: id,
+                last_attempt: Some(completed.attempt),
+                resolution_time_offset: completed.finished.duration_since(origin).try_into().ok(),
+                outcome: Some(resolved::Outcome::Completed(resolved::Completed {
+                    result: completed.result.map(Into::into),
+                })),
+            },
+        )
+        .into()
+    }
 }
 
 fn activity_result(
