@@ -96,11 +96,6 @@ message StartTimerCommandAttributes {
     // (-- api-linter: core::0140::prepositions=disabled
     //     aip.dev/not-precedent: "to" is used to indicate interval. --)
     google.protobuf.Duration start_to_fire_timeout = 2;
-
-    // If present, the time the worker armed the timer, measured from the current Workflow Task's
-    // start. A zero duration is valid. If the timer is still pending, the server uses this time plus
-    // start_to_fire_timeout as the deadline rather than restarting the timer at completion.
-    google.protobuf.Duration local_execution_start_time_offset = 3;
 }
 
 message CompleteWorkflowExecutionCommandAttributes {
@@ -112,9 +107,7 @@ message FailWorkflowExecutionCommandAttributes {
 }
 
 message CancelTimerCommandAttributes {
-    // ID from the corresponding StartTimer command, including one earlier in this completion.
-    // Canceling a pending locally armed timer in the same completion prevents the server from
-    // scheduling it.
+    // The same timer id from the start timer command
     string timer_id = 1;
 }
 
@@ -312,6 +305,9 @@ message LocalExecutionActivityScheduledCommandAttributes {
     ScheduleActivityTaskCommandAttributes activity = 1;
     // Time the Activity was scheduled locally, measured from the current Workflow Task's start.
     google.protobuf.Duration schedule_time_offset = 2;
+    // Set for a pending Activity. The server takes it over when this completion commits.
+    // A terminal outcome for this schedule must not be reported in the same completion.
+    LocalExecutionActivityHandoff handoff = 3;
 }
 
 // A snapshot of the current or last attempt; earlier attempts are not reported individually.
@@ -324,43 +320,84 @@ message LocalExecutionActivityAttempt {
     // Time of the latest heartbeat on this attempt, measured from the current Workflow Task's
     // start. Unset if this attempt did not heartbeat.
     google.protobuf.Duration last_heartbeat_time_offset = 3;
-    // Latest heartbeat details, which may come from an earlier attempt.
+    // Latest heartbeat details, which may come from an earlier attempt. Workers need not set this
+    // when reporting a successful outcome.
     temporal.api.common.v1.Payloads last_heartbeat_details = 4;
     // Most recent failure preceding this attempt, if known.
     temporal.api.failure.v1.Failure previous_attempt_failure = 5;
 }
 
-// Reports a successful attempt that finished before the Workflow Task completion was submitted.
-message LocalExecutionActivityCompletedCommandAttributes {
-    // ID from a preceding LocalExecutionActivityScheduled command in this completion.
-    string activity_id = 1;
-    // The attempt that completed locally.
-    LocalExecutionActivityAttempt last_attempt = 2;
-    // Time the attempt completed, measured from the current Workflow Task's start.
-    google.protobuf.Duration completion_time_offset = 3;
-    // The result returned by the Activity, if any.
-    temporal.api.common.v1.Payloads result = 4;
+message LocalExecutionActivityHandoff {
+    oneof state {
+        // An attempt the worker already started. The server registers it without dispatching again.
+        LocalExecutionActivityAttempt running = 1;
+        // The worker has not started another attempt. The server computes when to dispatch it.
+        RetryBackoff retry_backoff = 2;
+    }
+
+    message RetryBackoff {
+        // Number of the last attempt completed on the worker, starting at 1.
+        int32 last_attempt = 1;
+        // Time that attempt failed, measured from the current Workflow Task's start.
+        google.protobuf.Duration failure_time_offset = 2;
+        // Failure of that attempt, used by the server to apply the retry policy.
+        temporal.api.failure.v1.Failure failure = 3;
+        // Latest heartbeat details from local execution, if any.
+        temporal.api.common.v1.Payloads last_heartbeat_details = 4;
+    }
 }
 
-// Reports a terminal unsuccessful outcome. Timeout and cancellation failure info produce the ordinary
-// timeout and cancellation outcomes. A cancellation acknowledgment requires a preceding
-// RequestCancelLocalExecutionActivity command in this completion.
-message LocalExecutionActivityFailedCommandAttributes {
+// Reports the terminal outcome of a locally executed Activity, reached before the Workflow Task
+// completion was submitted.
+message LocalExecutionActivityResolvedCommandAttributes {
     // ID from a preceding LocalExecutionActivityScheduled command in this completion.
     string activity_id = 1;
     // The last local attempt. Its start time is unset for cancellation during retry backoff.
     LocalExecutionActivityAttempt last_attempt = 2;
     // Time the terminal outcome occurred, measured from the current Workflow Task's start.
-    google.protobuf.Duration failure_time_offset = 3;
-    // The terminal failure reported by the Activity or produced by the worker.
-    temporal.api.failure.v1.Failure failure = 4;
-    // Why the SDK resolved the Activity rather than retrying it. Not used for cancellation.
-    temporal.api.enums.v1.RetryState retry_state = 5;
+    google.protobuf.Duration resolution_time_offset = 3;
+
+    oneof outcome {
+        Completed completed = 4;
+        Failed failed = 5;
+    }
+
+    message Completed {
+        // The result returned by the Activity, if any.
+        temporal.api.common.v1.Payloads result = 1;
+    }
+
+    // An unsuccessful outcome. Timeout and cancellation failure info produce the ordinary timeout
+    // and cancellation outcomes. A cancellation acknowledgment requires a preceding
+    // RequestCancelLocalExecutionActivity command in this completion.
+    message Failed {
+        // The terminal failure reported by the Activity or produced by the worker.
+        temporal.api.failure.v1.Failure failure = 1;
+        // Why the SDK resolved the Activity rather than retrying it. Not used for cancellation.
+        temporal.api.enums.v1.RetryState retry_state = 2;
+    }
+}
+
+// Starts a timer that the worker has armed locally. If it is still pending when the completion
+// commits, the server uses start_time_offset plus the timer's start_to_fire_timeout as the deadline
+// rather than restarting the timer.
+message LocalExecutionTimerStartedCommandAttributes {
+    // The normal timer options.
+    StartTimerCommandAttributes timer = 1;
+    // Time the worker armed the timer, measured from the current Workflow Task's start.
+    google.protobuf.Duration start_time_offset = 2;
+}
+
+// Cancels a pending timer from a preceding LocalExecutionTimerStarted command in this completion.
+// For a timer started by an earlier completion, use CancelTimer.
+message LocalExecutionTimerCanceledCommandAttributes {
+    // ID from the LocalExecutionTimerStarted command.
+    string timer_id = 1;
 }
 
 // Reports that a timer armed by the worker fired before the Workflow Task completion was submitted.
 message LocalExecutionTimerFiredCommandAttributes {
-    // ID from a preceding StartTimer command for a locally armed timer in this completion.
+    // ID from a preceding LocalExecutionTimerStarted command in this completion.
     string timer_id = 1;
     // Time the worker observed the firing, measured from the current Workflow Task's start.
     google.protobuf.Duration fire_time_offset = 2;
@@ -413,9 +450,10 @@ message Command {
         ScheduleNexusOperationCommandAttributes schedule_nexus_operation_command_attributes = 18;
         RequestCancelNexusOperationCommandAttributes request_cancel_nexus_operation_command_attributes = 19;
         LocalExecutionActivityScheduledCommandAttributes local_execution_activity_scheduled_command_attributes = 20;
-        LocalExecutionActivityCompletedCommandAttributes local_execution_activity_completed_command_attributes = 21;
-        LocalExecutionActivityFailedCommandAttributes local_execution_activity_failed_command_attributes = 22;
+        LocalExecutionActivityResolvedCommandAttributes local_execution_activity_resolved_command_attributes = 21;
+        LocalExecutionTimerStartedCommandAttributes local_execution_timer_started_command_attributes = 22;
         LocalExecutionTimerFiredCommandAttributes local_execution_timer_fired_command_attributes = 23;
         RequestCancelLocalExecutionActivityCommandAttributes request_cancel_local_execution_activity_command_attributes = 24;
+        LocalExecutionTimerCanceledCommandAttributes local_execution_timer_canceled_command_attributes = 25;
     }
 }

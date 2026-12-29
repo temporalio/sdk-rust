@@ -26,7 +26,7 @@ use temporalio_common::protos::{
     coresdk::{workflow_commands::QueryResult, workflow_completion},
     google::rpc::Status as RpcStatus,
     temporal::api::{
-        command::v1::{Command, command},
+        command::v1::Command,
         common::v1::{
             MeteringMetadata, Payloads, WorkerVersionCapabilities, WorkerVersionStamp,
             WorkflowExecution,
@@ -86,8 +86,7 @@ pub(crate) static REQUEST_TOO_LARGE_KEY: &str = "request-too-large";
 enum WftCompletionPages {
     /// Send as a single request: it fits within a page, or it cannot be split.
     Single(RespondWorkflowTaskCompletedRequest),
-    /// Messages and metadata ride on the final page. The server buffers commands and handoffs
-    /// together so a handoff must stay on the same page as its Activity schedule.
+    /// Messages and metadata ride on the final page.
     Paginated {
         intermediate_pages: Vec<RespondWorkflowTaskCompletedRequest>,
         final_page: RespondWorkflowTaskCompletedRequest,
@@ -95,10 +94,10 @@ enum WftCompletionPages {
 }
 
 /// Split a completion that may exceed `max_page_bytes` into pages that each stay under it, by
-/// distributing commands in order, keeping each Activity handoff with its schedule.
+/// distributing commands in order.
 ///
 /// Falls back to [WftCompletionPages::Single] when the request already fits, has no commands to
-/// distribute, or has a command (with any associated handoff) that cannot fit on a page.
+/// distribute, or has a command that cannot fit on a page.
 fn paginate_wft_completion(
     mut request: RespondWorkflowTaskCompletedRequest,
     max_page_bytes: usize,
@@ -121,63 +120,30 @@ fn paginate_wft_completion(
         return WftCompletionPages::Single(request);
     }
 
-    let mut handoff_by_id = HashMap::new();
-    for (index, handoff) in request.local_execution_activity_handoffs.iter().enumerate() {
-        if handoff_by_id
-            .insert(handoff.activity_id.as_str(), index)
-            .is_some()
-        {
-            return WftCompletionPages::Single(request);
-        }
-    }
     let base_len = intermediate_template.encoded_len();
     // Reserve the page number's wire overhead (two-byte tag and up to
     // five bytes for a non-negative int32). This avoids quadratic encoded_len calls.
     let body_capacity = max_page_bytes.saturating_sub(base_len + 7);
     let mut command_items = Vec::with_capacity(request.commands.len());
     let mut packed_len = 0;
-    // An Activity ID can be reused after its first invocation resolves. A pending handoff
-    // belongs to the most recent schedule for that ID, not an earlier completed invocation.
-    for command in request.commands.iter().rev() {
-        let handoff_index = match &command.attributes {
-            Some(command::Attributes::LocalExecutionActivityScheduledCommandAttributes(
-                schedule,
-            )) => schedule
-                .activity
-                .as_ref()
-                .and_then(|activity| handoff_by_id.remove(activity.activity_id.as_str())),
-            _ => None,
-        };
+    for command in &request.commands {
         let command_len = command.encoded_len();
-        let mut item_len = 1 + prost::length_delimiter_len(command_len) + command_len;
-        if let Some(index) = handoff_index {
-            let handoff_len = request.local_execution_activity_handoffs[index].encoded_len();
-            item_len += 2 + prost::length_delimiter_len(handoff_len) + handoff_len;
-        }
+        let item_len = 1 + prost::length_delimiter_len(command_len) + command_len;
         if item_len > body_capacity {
             return WftCompletionPages::Single(request);
         }
         packed_len += item_len;
-        command_items.push((item_len, handoff_index));
-    }
-    if !handoff_by_id.is_empty() {
-        // A malformed completion must not lose handoffs (or buffer a partial command list).
-        return WftCompletionPages::Single(request);
+        command_items.push(item_len);
     }
     if request_len - packed_len + 7 > max_page_bytes {
         // Pagination cannot help if the final page's unsplittable fields are too large.
         return WftCompletionPages::Single(request);
     }
-    command_items.reverse();
     let commands = std::mem::take(&mut request.commands);
-    let mut handoffs = std::mem::take(&mut request.local_execution_activity_handoffs)
-        .into_iter()
-        .map(Some)
-        .collect::<Vec<_>>();
     let mut intermediate = Vec::new();
     let mut current = intermediate_template.clone();
     let mut current_len = 0;
-    for (command, (item_len, handoff_index)) in commands.into_iter().zip(command_items) {
+    for (command, item_len) in commands.into_iter().zip(command_items) {
         if current_len + item_len > body_capacity {
             current.page_number = intermediate.len() as i32;
             intermediate.push(std::mem::replace(
@@ -188,11 +154,6 @@ fn paginate_wft_completion(
         }
         current_len += item_len;
         current.commands.push(command);
-        if let Some(index) = handoff_index {
-            current
-                .local_execution_activity_handoffs
-                .extend(handoffs[index].take());
-        }
     }
     current.page_number = intermediate.len() as i32;
     intermediate.push(current);
@@ -693,7 +654,6 @@ impl WorkerClient for WorkerClientBag {
         let request = RespondWorkflowTaskCompletedRequest {
             task_token: request.task_token.into(),
             commands: request.commands,
-            local_execution_activity_handoffs: request.local_execution_activity_handoffs,
             messages: request.messages,
             identity: self.identity(),
             sticky_attributes: request.sticky_attributes,
@@ -759,7 +719,7 @@ impl WorkerClient for WorkerClientBag {
 
         // The server rejects the completion with REQUEST_TOO_LARGE and terminates the workflow once
         // the buffered command bytes exceed the namespace limit, so fail here instead of sending
-        // doomed pages. Only commands and handoffs count toward the buffer limit.
+        // doomed pages. Only commands count toward the buffer limit.
         if let Some(limit) = wft_completion_size_limit {
             let buffered_command_bytes: usize = intermediate_pages
                 .iter()
@@ -768,11 +728,6 @@ impl WorkerClient for WorkerClientBag {
                         .iter()
                         .map(Message::encoded_len)
                         .sum::<usize>()
-                        + page
-                            .local_execution_activity_handoffs
-                            .iter()
-                            .map(Message::encoded_len)
-                            .sum::<usize>()
                 })
                 .sum();
             if buffered_command_bytes > limit {
@@ -1277,8 +1232,6 @@ pub struct WorkflowTaskCompletion {
     pub task_token: TaskToken,
     /// A list of new commands to send to the server, such as starting a timer.
     pub commands: Vec<Command>,
-    /// Pending regular Activity attempts the server takes over when completion commits.
-    pub local_execution_activity_handoffs: Vec<LocalExecutionActivityHandoff>,
     /// A list of protocol messages to send to the server.
     pub messages: Vec<ProtocolMessage>,
     /// If set, indicate that next task should be queued on sticky queue with given attributes.
@@ -1625,12 +1578,7 @@ mod tests {
     mod pagination {
         use super::*;
         use temporalio_common::protos::temporal::api::{
-            command::v1::{
-                CompleteWorkflowExecutionCommandAttributes, LocalExecutionActivityAttempt,
-                LocalExecutionActivityCompletedCommandAttributes,
-                LocalExecutionActivityScheduledCommandAttributes,
-                ScheduleActivityTaskCommandAttributes,
-            },
+            command::v1::{CompleteWorkflowExecutionCommandAttributes, command},
             common::v1::{Payload, Payloads},
             errordetails::v1::WorkflowExecutionAlreadyStartedFailure,
         };
@@ -1729,103 +1677,6 @@ mod tests {
             assert!(!page.intermediate_page);
         }
 
-        #[test]
-        fn pagination_keeps_local_execution_handoffs_with_their_schedules() {
-            let ids = ["a", "b", "c"];
-            let mut request = request_with(
-                ids.iter()
-                    .map(|id| {
-                        command::Attributes::LocalExecutionActivityScheduledCommandAttributes(
-                            LocalExecutionActivityScheduledCommandAttributes {
-                                activity: Some(ScheduleActivityTaskCommandAttributes {
-                                    activity_id: (*id).to_owned(),
-                                    ..Default::default()
-                                }),
-                                schedule_time_offset: Some(PbDuration::default()),
-                            },
-                        )
-                        .into()
-                    })
-                    .collect(),
-            );
-            // The first invocation of "a" completes before the second is scheduled. Its result
-            // pushes the second invocation and its handoff onto a later page.
-            request.commands.splice(
-                0..0,
-                [
-                    request.commands[0].clone(),
-                    command::Attributes::LocalExecutionActivityCompletedCommandAttributes(
-                        LocalExecutionActivityCompletedCommandAttributes {
-                            activity_id: "a".to_owned(),
-                            result: Some(Payloads {
-                                payloads: vec![Payload {
-                                    data: vec![0; 2 * 1024 * 1024],
-                                    ..Default::default()
-                                }],
-                            }),
-                            ..Default::default()
-                        },
-                    )
-                    .into(),
-                ],
-            );
-            // Do not depend on the SDK providing handoffs in command order.
-            request.local_execution_activity_handoffs = ids
-                .iter()
-                .rev()
-                .map(|id| LocalExecutionActivityHandoff {
-                    activity_id: (*id).to_owned(),
-                    state: Some(local_execution_activity_handoff::State::Running(
-                        LocalExecutionActivityAttempt {
-                            attempt: 5,
-                            last_heartbeat_details: Some(Payloads {
-                                payloads: vec![Payload {
-                                    data: vec![0; 1536 * 1024],
-                                    ..Default::default()
-                                }],
-                            }),
-                            ..Default::default()
-                        },
-                    )),
-                })
-                .collect();
-            assert!(request.encoded_len() > 4 * 1024 * 1024);
-            let WftCompletionPages::Paginated {
-                intermediate_pages,
-                final_page,
-            } = paginate_wft_completion(request, MAX_WFT_COMPLETION_PAGE_SIZE)
-            else {
-                panic!("expected multiple pages");
-            };
-            assert!(final_page.local_execution_activity_handoffs.is_empty());
-            let (completed_page, running_pages) = intermediate_pages.split_first().unwrap();
-            assert_eq!(completed_page.commands.len(), 2);
-            assert!(completed_page.local_execution_activity_handoffs.is_empty());
-            let mut scheduled_ids = Vec::new();
-            for page in running_pages {
-                assert!(page.encoded_len() <= MAX_WFT_COMPLETION_PAGE_SIZE);
-                let page_ids = page.commands.iter().map(|command| {
-                    let Some(
-                        command::Attributes::LocalExecutionActivityScheduledCommandAttributes(
-                            schedule,
-                        ),
-                    ) = &command.attributes
-                    else {
-                        panic!("expected local schedule");
-                    };
-                    schedule.activity.as_ref().unwrap().activity_id.as_str()
-                });
-                assert!(
-                    page_ids.clone().eq(page
-                        .local_execution_activity_handoffs
-                        .iter()
-                        .map(|handoff| handoff.activity_id.as_str()))
-                );
-                scheduled_ids.extend(page_ids);
-            }
-            assert_eq!(scheduled_ids, ids);
-        }
-
         // Pack the detail with `Any::from_msg` so its `type_url` is derived from the message name,
         // the way the server sets it, rather than a hand-written string.
         fn status_with_detail<M: prost::Name>(detail: &M) -> tonic::Status {
@@ -1921,7 +1772,6 @@ mod tests {
                 pagination_enabled: true,
                 wft_completion_size_limit: None,
                 resource_id: "workflow:shared-wf".to_string(),
-                local_execution_activity_handoffs: vec![],
                 activity_completion_with_start: false,
             };
             client
@@ -2026,7 +1876,6 @@ mod tests {
                 pagination_enabled: true,
                 wft_completion_size_limit: None,
                 resource_id: String::new(),
-                local_execution_activity_handoffs: vec![],
                 activity_completion_with_start: false,
             };
 
@@ -2105,7 +1954,6 @@ mod tests {
                 pagination_enabled: true,
                 wft_completion_size_limit: Some(1024 * 1024),
                 resource_id: String::new(),
-                local_execution_activity_handoffs: vec![],
                 activity_completion_with_start: false,
             };
             let err = client
@@ -2194,7 +2042,6 @@ mod tests {
                 pagination_enabled: true,
                 wft_completion_size_limit: None,
                 resource_id: String::new(),
-                local_execution_activity_handoffs: vec![],
                 activity_completion_with_start: false,
             };
             client
@@ -2286,7 +2133,6 @@ mod tests {
                 pagination_enabled: true,
                 wft_completion_size_limit: None,
                 resource_id: String::new(),
-                local_execution_activity_handoffs: vec![],
                 activity_completion_with_start: false,
             };
 
@@ -2374,7 +2220,6 @@ mod tests {
                 pagination_enabled: true,
                 wft_completion_size_limit: None,
                 resource_id: String::new(),
-                local_execution_activity_handoffs: vec![],
                 activity_completion_with_start: false,
             };
 

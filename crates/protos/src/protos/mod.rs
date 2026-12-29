@@ -1781,11 +1781,14 @@ pub mod temporal {
                             Attributes::LocalExecutionActivityScheduledCommandAttributes(_) => {
                                 CommandType::LocalExecutionActivityScheduled
                             }
-                            Attributes::LocalExecutionActivityCompletedCommandAttributes(_) => {
-                                CommandType::LocalExecutionActivityCompleted
+                            Attributes::LocalExecutionActivityResolvedCommandAttributes(_) => {
+                                CommandType::LocalExecutionActivityResolved
                             }
-                            Attributes::LocalExecutionActivityFailedCommandAttributes(_) => {
-                                CommandType::LocalExecutionActivityFailed
+                            Attributes::LocalExecutionTimerStartedCommandAttributes(_) => {
+                                CommandType::LocalExecutionTimerStarted
+                            }
+                            Attributes::LocalExecutionTimerCanceledCommandAttributes(_) => {
+                                CommandType::LocalExecutionTimerCanceled
                             }
                             Attributes::LocalExecutionTimerFiredCommandAttributes(_) => {
                                 CommandType::LocalExecutionTimerFired
@@ -1808,7 +1811,6 @@ pub mod temporal {
                             Self::StartTimerCommandAttributes(StartTimerCommandAttributes {
                                 timer_id: s.seq.to_string(),
                                 start_to_fire_timeout: s.start_to_fire_timeout,
-                                local_execution_start_time_offset: None,
                             })
                         }
                     }

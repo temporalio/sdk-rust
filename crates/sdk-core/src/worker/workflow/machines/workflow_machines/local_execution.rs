@@ -24,17 +24,19 @@ use temporalio_common::protos::{
     },
     temporal::api::{
         command::v1::{
-            Command, LocalExecutionActivityCompletedCommandAttributes,
+            Command, LocalExecutionActivityHandoff,
+            LocalExecutionActivityResolvedCommandAttributes,
             LocalExecutionActivityScheduledCommandAttributes,
-            LocalExecutionTimerFiredCommandAttributes, command::Attributes as Cmd,
+            LocalExecutionTimerFiredCommandAttributes, LocalExecutionTimerStartedCommandAttributes,
+            command::Attributes as Cmd, local_execution_activity_handoff,
+            local_execution_activity_resolved_command_attributes as resolved,
         },
         common::v1::{WorkflowExecution, WorkflowType},
         enums::v1::{CommandType, EventType},
         history::v1::{HistoryEvent, history_event::Attributes as Hist},
         sdk::v1::workflow_task_completed_metadata::LocalExecutionActivation,
         workflowservice::v1::{
-            LocalExecutionActivityHandoff, PollActivityTaskQueueResponse,
-            local_execution_activity_handoff,
+            PollActivityTaskQueueResponse,
             respond_workflow_task_completed_response::AdoptedActivityTask,
         },
     },
@@ -83,11 +85,15 @@ impl Drop for LocalExecutionTask {
 
 #[derive(Default)]
 pub(crate) struct LocalExecutionReport {
-    pub(crate) handoffs: Vec<LocalExecutionActivityHandoff>,
     adoptions: Vec<(String, Arc<LocalExecutionAttempt>)>,
 }
 
 impl LocalExecutionReport {
+    /// Whether the completion hands off any running attempts that the server should adopt.
+    pub(crate) fn has_adoptions(&self) -> bool {
+        !self.adoptions.is_empty()
+    }
+
     pub(crate) fn finish(&self, tasks: Vec<AdoptedActivityTask>) {
         for (id, attempt) in &self.adoptions {
             if let Some(token) = tasks
@@ -105,7 +111,7 @@ impl LocalExecutionReport {
 impl std::fmt::Debug for LocalExecutionReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LocalExecutionReport")
-            .field("handoffs", &self.handoffs.len())
+            .field("adoptions", &self.adoptions.len())
             .finish()
     }
 }
@@ -124,6 +130,8 @@ pub(super) struct LocalExecution {
     task: Option<LocalExecutionTask>,
     replay: VecDeque<ReplayBatch>,
     replay_cancels: HashSet<String>,
+    /// Timers which the replaying task both started and canceled
+    replay_timer_cancels: HashSet<u32>,
     delivered: HashSet<MachineKey>,
     inherited_dispatch_options: bool,
 }
@@ -194,7 +202,7 @@ impl WorkflowMachines {
             .iter()
             .chain(&self.current_wf_task_commands)
             .map(|c| match c.command.command_type() {
-                CommandType::LocalExecutionActivityCompleted => 2, // ActivityTaskStarted and terminal event
+                CommandType::LocalExecutionActivityResolved => 2, // ActivityTaskStarted and terminal event
                 _ => 1,
             })
             .sum()
@@ -220,11 +228,14 @@ impl WorkflowMachines {
             return;
         }
         let task = self.local_execution.task.as_mut().expect("checked");
-        let Some(Cmd::StartTimerCommandAttributes(attrs)) = self
+        let Some(command) = self
             .current_wf_task_commands
             .back_mut()
-            .and_then(|c| c.command.attributes.as_mut())
+            .map(|c| &mut c.command)
         else {
+            return;
+        };
+        let Some(Cmd::StartTimerCommandAttributes(attrs)) = &command.attributes else {
             return;
         };
         let Some(timeout) = attrs
@@ -237,7 +248,13 @@ impl WorkflowMachines {
         let Some(at) = now.checked_add(timeout) else {
             return;
         };
-        attrs.local_execution_start_time_offset = now.duration_since(task.earliest).try_into().ok();
+        command.command_type = CommandType::LocalExecutionTimerStarted.into();
+        command.attributes = Some(Cmd::LocalExecutionTimerStartedCommandAttributes(
+            LocalExecutionTimerStartedCommandAttributes {
+                timer: Some(attrs.clone()),
+                start_time_offset: now.duration_since(task.earliest).try_into().ok(),
+            },
+        ));
         let wake = task.wake.clone();
         let timer = tokio::spawn(async move {
             tokio::time::sleep_until(at.into()).await;
@@ -320,7 +337,12 @@ impl WorkflowMachines {
         }
     }
 
-    pub(super) fn cancel_local_execution_timer(&mut self, seq: u32) -> bool {
+    /// Returns true if nothing further needs to be done to cancel the timer.
+    pub(super) fn cancel_local_execution_timer(
+        &mut self,
+        seq: u32,
+        annotations: CommandAnnotations,
+    ) -> Result<bool> {
         if let Some(task) = &mut self.local_execution.task
             && let Some(ix) = task
                 .pending
@@ -330,11 +352,26 @@ impl WorkflowMachines {
         {
             wake.abort();
         }
-        self.local_execution.delivered.contains(
-            &self
-                .get_machine_key(CommandID::Timer(seq))
-                .unwrap_or_default(),
-        )
+        let key = self.get_machine_key(CommandID::Timer(seq))?;
+        if self.local_execution.delivered.contains(&key) {
+            return Ok(true);
+        }
+        // A start which an earlier activation of this task already reported as armed must be
+        // followed by a cancel, rather than removed as a never-sent command would be. Replay does
+        // not arm timers, so it learns of this from history.
+        let reported = self.commands.iter().any(|c| {
+            c.machine == key && c.command.command_type() == CommandType::LocalExecutionTimerStarted
+        });
+        let replay_cancelling =
+            self.replaying && self.local_execution.replay_timer_cancels.contains(&seq);
+        if (reported || replay_cancelling)
+            && let super::Machines::TimerMachine(machine) = self.machine_mut(key)
+            && let Some(responses) = machine.cancel_before_start_recorded(annotations)?
+        {
+            self.process_machine_responses(key, responses)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub(super) fn cancel_local_execution_activity(
@@ -420,16 +457,15 @@ impl WorkflowMachines {
             }
             !task.policy.disable_command_buffering
                 || self.commands.iter().all(|c| match &c.command.attributes {
-                    Some(Cmd::StartTimerCommandAttributes(attrs)) => {
-                        attrs.local_execution_start_time_offset.is_some()
-                    }
                     Some(Cmd::ScheduleActivityTaskCommandAttributes(_)) => task
                         .pending
                         .iter()
                         .any(|p| matches!(p, Pending::Activity { key, .. } if *key == c.machine)),
                     Some(
                         Cmd::LocalExecutionActivityScheduledCommandAttributes(_)
-                        | Cmd::LocalExecutionActivityCompletedCommandAttributes(_)
+                        | Cmd::LocalExecutionActivityResolvedCommandAttributes(_)
+                        | Cmd::LocalExecutionTimerStartedCommandAttributes(_)
+                        | Cmd::LocalExecutionTimerCanceledCommandAttributes(_)
                         | Cmd::LocalExecutionTimerFiredCommandAttributes(_),
                     ) => true,
                     _ => false,
@@ -501,11 +537,11 @@ impl WorkflowMachines {
         for (key, seq, result) in ready {
             self.local_execution.delivered.insert(key);
             if let Some((id, offset, success)) = result {
-                self.make_local_schedule(key, offset, omit_inputs);
+                self.make_local_schedule(key, offset, omit_inputs, None);
                 let result = success.result.clone();
                 self.commands.push_back(CommandAndMachine {
                     machine: key,
-                    command: activity_completed(id, success, origin, activation_index),
+                    command: activity_resolved(id, success, origin, activation_index),
                 });
                 self.drive_me.send_job(activity_result(seq, result).into());
             } else {
@@ -526,7 +562,13 @@ impl WorkflowMachines {
         }
     }
 
-    fn make_local_schedule(&mut self, key: MachineKey, offset: prost_types::Duration, omit: bool) {
+    fn make_local_schedule(
+        &mut self,
+        key: MachineKey,
+        offset: prost_types::Duration,
+        omit: bool,
+        handoff: Option<LocalExecutionActivityHandoff>,
+    ) {
         let command = &mut self
             .commands
             .iter_mut()
@@ -546,6 +588,7 @@ impl WorkflowMachines {
             LocalExecutionActivityScheduledCommandAttributes {
                 activity: Some(attrs),
                 schedule_time_offset: Some(offset),
+                handoff,
             },
         ));
     }
@@ -572,8 +615,9 @@ impl WorkflowMachines {
                             key,
                             attempt.schedule_offset(),
                             task.policy.omit_completed_activity_inputs,
+                            None,
                         );
-                        let command = activity_completed(id, completed, task.earliest, 0);
+                        let command = activity_resolved(id, completed, task.earliest, 0);
                         let at = if terminating {
                             self.commands
                                 .iter()
@@ -599,11 +643,15 @@ impl WorkflowMachines {
                         );
                     }
                     AttemptCheckpoint::Running(snapshot) => {
-                        self.make_local_schedule(key, attempt.schedule_offset(), false);
-                        report.handoffs.push(LocalExecutionActivityHandoff {
-                            activity_id: id.clone(),
+                        let handoff = LocalExecutionActivityHandoff {
                             state: Some(local_execution_activity_handoff::State::Running(snapshot)),
-                        });
+                        };
+                        self.make_local_schedule(
+                            key,
+                            attempt.schedule_offset(),
+                            false,
+                            Some(handoff),
+                        );
                         report.adoptions.push((id, attempt));
                     }
                 },
@@ -686,6 +734,7 @@ impl LocalExecution {
     pub(super) fn load_replay(&mut self, next: &[HistoryEvent], started_id: i64) -> Result<()> {
         self.replay = replay_batches(next, started_id)?;
         self.replay_cancels.clear();
+        self.replay_timer_cancels.clear();
         let Some(completed_id) = next.iter().find_map(|e| match &e.attributes {
             Some(Hist::WorkflowTaskCompletedEventAttributes(a))
                 if a.started_event_id == started_id =>
@@ -705,6 +754,20 @@ impl LocalExecution {
                 && let Some(Hist::ActivityTaskScheduledEventAttributes(a)) = &schedule.attributes
             {
                 self.replay_cancels.insert(a.activity_id.clone());
+            }
+            if let Some(Hist::TimerCanceledEventAttributes(canceled)) = &e.attributes
+                && canceled.workflow_task_completed_event_id == completed_id
+                && next.iter().any(|started| {
+                    started.event_id == canceled.started_event_id
+                        && matches!(
+                            &started.attributes,
+                            Some(Hist::TimerStartedEventAttributes(a))
+                                if a.workflow_task_completed_event_id == completed_id
+                        )
+                })
+                && let Ok(seq) = canceled.timer_id.parse()
+            {
+                self.replay_timer_cancels.insert(seq);
             }
         }
         Ok(())
@@ -778,22 +841,24 @@ impl WorkflowMachines {
 pub(super) fn local_execution_report_only(command: CommandType) -> bool {
     matches!(
         command,
-        CommandType::LocalExecutionActivityCompleted | CommandType::LocalExecutionTimerFired
+        CommandType::LocalExecutionActivityResolved | CommandType::LocalExecutionTimerFired
     )
 }
 
-fn activity_completed(
+fn activity_resolved(
     id: String,
     completed: CompletedAttempt,
     origin: Instant,
     index: i32,
 ) -> Command {
-    let mut command: Command = Cmd::LocalExecutionActivityCompletedCommandAttributes(
-        LocalExecutionActivityCompletedCommandAttributes {
+    let mut command: Command = Cmd::LocalExecutionActivityResolvedCommandAttributes(
+        LocalExecutionActivityResolvedCommandAttributes {
             activity_id: id,
             last_attempt: Some(completed.attempt),
-            completion_time_offset: completed.finished.duration_since(origin).try_into().ok(),
-            result: completed.result.map(Into::into),
+            resolution_time_offset: completed.finished.duration_since(origin).try_into().ok(),
+            outcome: Some(resolved::Outcome::Completed(resolved::Completed {
+                result: completed.result.map(Into::into),
+            })),
         },
     )
     .into();

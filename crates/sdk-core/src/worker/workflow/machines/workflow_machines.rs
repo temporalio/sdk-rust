@@ -1593,7 +1593,7 @@ impl WorkflowMachines {
                     );
                 }
                 WFCommandVariant::CancelTimer(attrs) => {
-                    if self.cancel_local_execution_timer(attrs.seq) {
+                    if self.cancel_local_execution_timer(attrs.seq, annotations.clone())? {
                         continue;
                     }
                     cancel_machine!(

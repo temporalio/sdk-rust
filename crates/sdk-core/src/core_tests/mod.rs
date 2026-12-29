@@ -3,6 +3,7 @@ mod child_workflows;
 mod event_groups;
 mod local_activity_eviction;
 mod local_activity_workflow_task;
+mod local_execution;
 mod nexus_operations;
 mod queries;
 mod query_eviction;

@@ -426,7 +426,7 @@ impl Workflows {
                         query_responses,
                         force_new_wft,
                         sdk_metadata,
-                        mut local_execution,
+                        local_execution,
                         mut versioning_behavior,
                         attempt,
                     },
@@ -452,10 +452,6 @@ impl Workflows {
                 let mut completion = WorkflowTaskCompletion {
                     task_token: task_token.clone(),
                     commands,
-                    local_execution_activity_handoffs: local_execution
-                        .as_mut()
-                        .map(|r| std::mem::take(&mut r.handoffs))
-                        .unwrap_or_default(),
                     messages,
                     query_responses,
                     sticky_attributes: None,

@@ -439,11 +439,7 @@ message PollWorkflowTaskQueueResponse {
 message RespondWorkflowTaskCompletedRequest {
     // The task token as received in `PollWorkflowTaskQueueResponse`
     bytes task_token = 1;
-    // A list of commands generated when driving the workflow code in response to the new task.
-    // Local execution commands are ordered with ordinary commands and take effect only if this
-    // completion commits. The worker may use them only if this task advertised
-    // local_workflow_execution. Time offsets on these commands are non-negative
-    // and relative to the started_time of the Workflow Task, not to when the server processes them.
+    // A list of commands generated when driving the workflow code in response to the new task
     repeated temporal.api.command.v1.Command commands = 2;
     // The identity of the worker/client
     string identity = 3;
@@ -512,12 +508,6 @@ message RespondWorkflowTaskCompletedRequest {
     // Workflow Heartbeat Notification, rather than the SDK's normal heartbeat timer.
     bool notification_triggered_heartbeat = 23;
 
-    // Pending locally executed Activities that the server takes over if this completion commits.
-    // Each refers to a local schedule in this completion and must not also have a terminal outcome
-    // command. In a paginated completion, each handoff must be on the same page as its schedule
-    // command. No handoff takes effect until the final page commits.
-    repeated LocalExecutionActivityHandoff local_execution_activity_handoffs = 24;
-
     // SDK capability details.
     message Capabilities {
         // True if the SDK can handle speculative workflow task with command events. If true, the
@@ -532,29 +522,6 @@ message RespondWorkflowTaskCompletedRequest {
         // (-- api-linter: core::0140::prepositions=disabled
         //     aip.dev/not-precedent: Uses the name of the operation. --)
         bool activity_completion_with_start = 2;
-    }
-}
-
-message LocalExecutionActivityHandoff {
-    // ID from the LocalExecutionActivityScheduled command for this Activity.
-    string activity_id = 1;
-
-    oneof state {
-        // An attempt the worker already started. The server registers it without dispatching again.
-        temporal.api.command.v1.LocalExecutionActivityAttempt running = 2;
-        // The worker has not started another attempt. The server computes when to dispatch it.
-        RetryBackoff retry_backoff = 3;
-    }
-
-    message RetryBackoff {
-        // Number of the last attempt completed on the worker, starting at 1.
-        int32 last_attempt = 1;
-        // Time that attempt failed, measured from the current Workflow Task's start.
-        google.protobuf.Duration failure_time_offset = 2;
-        // Failure of that attempt, used by the server to apply the retry policy.
-        temporal.api.failure.v1.Failure failure = 3;
-        // Latest heartbeat details from local execution, if any.
-        temporal.api.common.v1.Payloads last_heartbeat_details = 4;
     }
 }
 

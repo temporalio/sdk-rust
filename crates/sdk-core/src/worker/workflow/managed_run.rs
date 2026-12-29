@@ -1488,7 +1488,8 @@ impl ManagedRun {
                     messages,
                     query_responses,
                     sdk_metadata,
-                    local_execution: (!local_execution.handoffs.is_empty())
+                    local_execution: local_execution
+                        .has_adoptions()
                         .then(|| Box::new(local_execution)),
                     versioning_behavior: data.versioning_behavior,
                     attempt,

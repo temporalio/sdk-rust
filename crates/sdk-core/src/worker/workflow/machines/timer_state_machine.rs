@@ -16,7 +16,7 @@ use temporalio_common::protos::{
         workflow_commands::{CancelTimer, StartTimer},
     },
     temporal::api::{
-        command::v1::{Command, command},
+        command::v1::{Command, LocalExecutionTimerCanceledCommandAttributes, command},
         enums::v1::{CommandType, EventType},
         history::v1::{TimerFiredEventAttributes, history_event},
     },
@@ -33,6 +33,12 @@ fsm! {
     StartCommandCreated --(CommandStartTimer) --> StartCommandCreated;
     StartCommandCreated --(TimerStarted(HistoryEventId), on_timer_started) --> StartCommandRecorded;
     StartCommandCreated --(Cancel, shared on_cancel) --> Canceled;
+    // A local execution timer canceled after its start was reported, within the same task
+    StartCommandCreated --(CancelReportedStart, on_cancel_reported_start) --> LocalCancelCreated;
+    LocalCancelCreated --(Cancel) --> LocalCancelCreated;
+    LocalCancelCreated --(CommandCancelTimer) --> LocalCancelSent;
+    LocalCancelSent --(Cancel) --> LocalCancelSent;
+    LocalCancelSent --(TimerStarted(HistoryEventId), on_timer_started) --> CancelTimerCommandSent;
 
     StartCommandRecorded --(TimerFired(TimerFiredEventAttributes), shared on_timer_fired) --> Fired;
     StartCommandRecorded --(Cancel, shared on_cancel) --> CancelTimerCommandCreated;
@@ -119,6 +125,28 @@ impl TimerMachine {
         )
     }
 
+    /// Cancel a timer whose start must still be sent, or has been. Returns `None` if the start is
+    /// already recorded, or the timer is otherwise not awaiting that.
+    pub(super) fn cancel_before_start_recorded(
+        &mut self,
+        annotations: CommandAnnotations,
+    ) -> Result<Option<Vec<MachineResponse>>, MachineError<WFMachinesError>> {
+        if !matches!(self.state(), TimerMachineState::StartCommandCreated(_)) {
+            return Ok(None);
+        }
+        self.shared_state.annotations.override_with(annotations);
+        OnEventWrapper::on_event_mut(self, TimerMachineEvents::CancelReportedStart)?;
+        let cancel = command::Attributes::LocalExecutionTimerCanceledCommandAttributes(
+            LocalExecutionTimerCanceledCommandAttributes {
+                timer_id: self.shared_state.attrs.seq.to_string(),
+            },
+        );
+        Ok(Some(vec![MachineResponse::IssueNewCommand(Command::new(
+            cancel,
+            self.shared_state.annotations.clone(),
+        ))]))
+    }
+
     pub(super) fn was_cancelled_before_sent_to_server(&self) -> bool {
         self.shared_state().cancelled_before_sent
     }
@@ -155,8 +183,12 @@ impl TryFrom<CommandType> for TimerMachineEvents {
 
     fn try_from(c: CommandType) -> Result<Self, Self::Error> {
         Ok(match c {
-            CommandType::StartTimer => Self::CommandStartTimer,
-            CommandType::CancelTimer => Self::CommandCancelTimer,
+            CommandType::StartTimer | CommandType::LocalExecutionTimerStarted => {
+                Self::CommandStartTimer
+            }
+            CommandType::CancelTimer | CommandType::LocalExecutionTimerCanceled => {
+                Self::CommandCancelTimer
+            }
             _ => return Err(()),
         })
     }
@@ -167,6 +199,27 @@ pub(super) struct Created {}
 
 impl Created {
     pub(super) fn on_schedule(self) -> TimerMachineTransition<StartCommandCreated> {
+        TransitionResult::default()
+    }
+}
+
+#[derive(Default, Clone)]
+pub(super) struct LocalCancelCreated {}
+
+#[derive(Default, Clone)]
+pub(super) struct LocalCancelSent {}
+
+impl From<LocalCancelCreated> for LocalCancelSent {
+    fn from(_: LocalCancelCreated) -> Self {
+        Self::default()
+    }
+}
+
+impl LocalCancelSent {
+    pub(super) fn on_timer_started(
+        self,
+        _id: HistoryEventId,
+    ) -> TimerMachineTransition<CancelTimerCommandSent> {
         TransitionResult::default()
     }
 }
@@ -203,6 +256,10 @@ impl StartCommandCreated {
         self,
         _id: HistoryEventId,
     ) -> TimerMachineTransition<StartCommandRecorded> {
+        TransitionResult::default()
+    }
+
+    pub(super) fn on_cancel_reported_start(self) -> TimerMachineTransition<LocalCancelCreated> {
         TransitionResult::default()
     }
 
