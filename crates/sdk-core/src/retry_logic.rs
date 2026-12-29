@@ -70,22 +70,23 @@ impl ValidatedRetryPolicy {
         attempt_number: NonZero<u32>,
         application_failure: Option<&ApplicationFailureInfo>,
     ) -> Option<Duration> {
+        if application_failure.is_some_and(|f| f.non_retryable)
+            || self.non_retryable_error_types.iter().any(|kind| {
+                application_failure.map_or("", |f| &f.r#type).to_lowercase() == kind.to_lowercase()
+            })
+        {
+            return None;
+        }
+        self.next_retry_delay(attempt_number, application_failure)
+    }
+
+    pub(crate) fn next_retry_delay(
+        &self,
+        attempt_number: NonZero<u32>,
+        application_failure: Option<&ApplicationFailureInfo>,
+    ) -> Option<Duration> {
         if self.maximum_attempts > 0 && attempt_number.get() >= self.maximum_attempts {
             return None;
-        }
-
-        let non_retryable = application_failure
-            .map(|f| f.non_retryable)
-            .unwrap_or_default();
-        if non_retryable {
-            return None;
-        }
-
-        let err_type_str = application_failure.map_or("", |f| &f.r#type);
-        for pat in &self.non_retryable_error_types {
-            if err_type_str.to_lowercase() == pat.to_lowercase() {
-                return None;
-            }
         }
 
         if let Some(explicit_delay) = application_failure.and_then(|af| af.next_retry_delay) {
@@ -112,6 +113,12 @@ impl ValidatedRetryPolicy {
             .unwrap_or(self.maximum_interval);
 
         Some(delay)
+    }
+
+    pub(crate) fn is_non_retryable_type(&self, error_type: &str) -> bool {
+        self.non_retryable_error_types
+            .iter()
+            .any(|kind| kind == error_type)
     }
 }
 

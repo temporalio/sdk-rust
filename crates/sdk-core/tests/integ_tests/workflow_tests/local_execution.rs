@@ -1,4 +1,5 @@
 use crate::common::{CoreWfStarter, eventually};
+use assert_matches::assert_matches;
 use parking_lot::Mutex;
 use std::{
     sync::{
@@ -479,6 +480,7 @@ struct GatedActivity {
     started: Arc<Notify>,
     release: Arc<Notify>,
     calls: Arc<AtomicUsize>,
+    fail_first: bool,
 }
 
 #[activities]
@@ -489,8 +491,10 @@ impl GatedActivity {
         ctx: ActivityContext,
         value: u32,
     ) -> Result<u32, ActivityError> {
-        assert_eq!(ctx.info().attempt, 1);
         self.calls.fetch_add(1, Ordering::Relaxed);
+        if self.fail_first && ctx.info().attempt == 1 {
+            return Err(anyhow::anyhow!("retry before handoff").into());
+        }
         self.started.notify_one();
         self.release.notified().await;
         Ok(value)
@@ -510,6 +514,11 @@ impl LocalExecutionHandoffWorkflow {
             42_u32,
             ActivityOptions::with_start_to_close_timeout(Duration::from_secs(15))
                 .allow_local_execution(true)
+                .retry_policy(RetryPolicy {
+                    initial_interval: Some(Duration::from_millis(10).try_into().unwrap()),
+                    maximum_attempts: 2,
+                    ..Default::default()
+                })
                 .build(),
         );
         let timer = ctx.timer(
@@ -522,12 +531,21 @@ impl LocalExecutionHandoffWorkflow {
     }
 }
 
+#[rstest::rstest]
+#[case::first_attempt(false, 1)]
+#[case::retry(true, 2)]
 #[tokio::test]
 #[ignore = "Requires a server with history.enableLocalTimersAndActivities enabled"]
-async fn local_execution_hands_off_running_activity_and_armed_timer() {
+async fn local_execution_hands_off_running_activity_and_armed_timer(
+    #[case] fail_first: bool,
+    #[case] attempt: i32,
+) {
     let mut starter =
         CoreWfStarter::new("local_execution_hands_off_running_activity_and_armed_timer");
-    let activity = GatedActivity::default();
+    let activity = GatedActivity {
+        fail_first,
+        ..Default::default()
+    };
     starter
         .sdk_config
         .register_activities(activity.clone())
@@ -560,7 +578,7 @@ async fn local_execution_hands_off_running_activity_and_armed_timer() {
                 || async {
                     let desc = handle.describe(Default::default()).await?;
                     anyhow::ensure!(desc.raw_description.pending_activities.iter().any(|p| {
-                        p.state == PendingActivityState::Started as i32 && p.attempt == 1
+                        p.state == PendingActivityState::Started as i32 && p.attempt == attempt
                     }));
                     Ok::<_, anyhow::Error>(())
                 },
@@ -575,7 +593,7 @@ async fn local_execution_hands_off_running_activity_and_armed_timer() {
     .expect("local execution handoff did not finish")
     .unwrap();
     assert_eq!(handle.get_result(Default::default()).await.unwrap(), 42);
-    assert_eq!(activity.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(activity.calls.load(Ordering::Relaxed), attempt as usize);
     let history = handle
         .fetch_history(Default::default())
         .into_events()
@@ -589,6 +607,10 @@ async fn local_execution_hands_off_running_activity_and_armed_timer() {
         .iter()
         .find(|e| e.event_type() == EventType::ActivityTaskStarted)
         .unwrap();
+    assert_matches!(
+        &started_activity.attributes,
+        Some(Attributes::ActivityTaskStartedEventAttributes(a)) if a.attempt == attempt
+    );
     let (started_timer, timer_attrs) = history
         .iter()
         .find_map(|e| match &e.attributes {
@@ -781,8 +803,10 @@ const FIRST_ATTEMPT_FAILURE: &str = "retry after first attempt ran through Local
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 enum LocalExecutionFailure {
     Application,
+    PersistentApplication,
     OversizedResult,
     OversizedHeartbeat,
+    StartToClose,
 }
 
 #[derive(Default)]
@@ -802,9 +826,10 @@ impl RetryingActivity {
         self.calls
             .lock()
             .push((info.attempt, info.started_time.unwrap()));
-        if info.attempt == 1 {
+        if info.attempt == 1 || matches!(failure, LocalExecutionFailure::PersistentApplication) {
             match failure {
-                LocalExecutionFailure::Application => {
+                LocalExecutionFailure::Application
+                | LocalExecutionFailure::PersistentApplication => {
                     return Err(anyhow::anyhow!(FIRST_ATTEMPT_FAILURE).into());
                 }
                 LocalExecutionFailure::OversizedResult => return Ok("x".repeat(3 * 1024 * 1024)),
@@ -812,6 +837,7 @@ impl RetryingActivity {
                     ctx.record_heartbeat("x".repeat(3 * 1024 * 1024)).await?;
                     ctx.cancelled().await;
                 }
+                LocalExecutionFailure::StartToClose => ctx.cancelled().await,
             }
         }
         Ok(info.attempt.to_string())
@@ -827,17 +853,24 @@ impl LocalExecutionRetryWorkflow {
     #[run]
     async fn run(
         ctx: &mut WorkflowContext<Self>,
-        failure: LocalExecutionFailure,
+        (failure, retry_delay_ms, maximum_attempts): (LocalExecutionFailure, u64, i32),
     ) -> WorkflowResult<String> {
+        let attempt_timeout = if matches!(failure, LocalExecutionFailure::StartToClose) {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_secs(5)
+        };
         Ok(ctx
             .execute_activity(
                 RetryingActivity::succeed_on_retry,
                 failure,
-                ActivityOptions::with_start_to_close_timeout(Duration::from_secs(5))
+                ActivityOptions::with_start_to_close_timeout(attempt_timeout)
                     .allow_local_execution(true)
                     .retry_policy(RetryPolicy {
-                        initial_interval: Some(Duration::from_millis(100).try_into().unwrap()),
-                        maximum_attempts: 2,
+                        initial_interval: Some(
+                            Duration::from_millis(retry_delay_ms).try_into().unwrap(),
+                        ),
+                        maximum_attempts,
                         ..Default::default()
                     })
                     .build(),
@@ -847,18 +880,27 @@ impl LocalExecutionRetryWorkflow {
 }
 
 #[rstest::rstest]
-#[case::application(LocalExecutionFailure::Application)]
-#[case::oversized_result(LocalExecutionFailure::OversizedResult)]
-#[case::oversized_heartbeat(LocalExecutionFailure::OversizedHeartbeat)]
+#[case::exhausted_attempts(
+    LocalExecutionFailure::PersistentApplication,
+    2,
+    EventType::ActivityTaskFailed
+)]
+#[case::timed_out(
+    LocalExecutionFailure::StartToClose,
+    1,
+    EventType::ActivityTaskTimedOut
+)]
 #[tokio::test]
-#[ignore = "Requires a server with history.enableLocalTimersAndActivities enabled"]
-async fn local_execution_retries_after_first_attempt_fails(#[case] failure: LocalExecutionFailure) {
-    let mut starter = CoreWfStarter::new("local_execution_retries_after_first_attempt_fails");
-    let activity = RetryingActivity::default();
-    let calls = activity.calls.clone();
+#[ignore = "Requires a server with history.enableLocalWorkflowExecution enabled"]
+async fn local_execution_reports_terminal_outcome_and_replays(
+    #[case] failure: LocalExecutionFailure,
+    #[case] maximum_attempts: i32,
+    #[case] event_type: EventType,
+) {
+    let mut starter = CoreWfStarter::new("local_execution_reports_terminal_outcome_and_replays");
     starter
         .sdk_config
-        .register_activities(activity)
+        .register_activities(RetryingActivity::default())
         .register_workflow_with_options::<LocalExecutionRetryWorkflow>(
             WorkflowRegistrationOptions::builder()
                 .local_execution(LocalExecutionOptions::builder().build())
@@ -869,7 +911,93 @@ async fn local_execution_retries_after_first_attempt_fails(#[case] failure: Loca
     let handle = worker
         .submit_workflow(
             LocalExecutionRetryWorkflow::run,
-            failure,
+            (failure, 100, maximum_attempts),
+            starter.workflow_options.clone(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), worker.run_until_done())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(handle.get_result(Default::default()).await.is_err());
+
+    let history = handle
+        .fetch_history(Default::default())
+        .to_json()
+        .await
+        .unwrap();
+    let events = WorkflowHistory::from_json(&history)
+        .unwrap()
+        .into_events()
+        .await
+        .unwrap();
+    let outcome = events
+        .iter()
+        .find(|event| event.event_type() == event_type)
+        .unwrap();
+    assert_eq!(outcome.activation_index, Some(0));
+    assert!(events.iter().any(|event| matches!(
+        &event.attributes,
+        Some(Attributes::ActivityTaskStartedEventAttributes(a)) if a.attempt == maximum_attempts
+    )));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.event_type() == EventType::WorkflowTaskCompleted)
+            .count(),
+        1
+    );
+    let replayer = WorkflowReplayer::new(
+        WorkflowReplayerOptions::new()
+            .register_workflow::<LocalExecutionRetryWorkflow>()
+            .unwrap()
+            .build(),
+    )
+    .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        replayer.replay_workflow(WorkflowHistory::from_json(&history).unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+}
+
+#[rstest::rstest]
+#[case::application(LocalExecutionFailure::Application, 100, true)]
+#[case::oversized_result(LocalExecutionFailure::OversizedResult, 100, true)]
+#[case::oversized_heartbeat(LocalExecutionFailure::OversizedHeartbeat, 100, true)]
+#[case::start_to_close_timeout(LocalExecutionFailure::StartToClose, 100, true)]
+#[case::checkpoint_during_backoff(LocalExecutionFailure::Application, 1500, false)]
+#[tokio::test]
+#[ignore = "Requires a server with history.enableLocalTimersAndActivities enabled"]
+async fn local_execution_retries_after_first_attempt_fails(
+    #[case] failure: LocalExecutionFailure,
+    #[case] retry_delay_ms: u64,
+    #[case] retry_locally: bool,
+) {
+    let mut starter = CoreWfStarter::new("local_execution_retries_after_first_attempt_fails");
+    let activity = RetryingActivity::default();
+    let calls = activity.calls.clone();
+    starter
+        .sdk_config
+        .register_activities(activity)
+        .register_workflow_with_options::<LocalExecutionRetryWorkflow>(
+            WorkflowRegistrationOptions::builder()
+                .local_execution(
+                    LocalExecutionOptions::builder()
+                        .max_local_execution_time(Duration::from_secs(1))
+                        .build(),
+                )
+                .build(),
+        )
+        .unwrap();
+    let mut worker = starter.worker().await;
+    let handle = worker
+        .submit_workflow(
+            LocalExecutionRetryWorkflow::run,
+            (failure, retry_delay_ms, 2),
             starter.workflow_options.clone(),
         )
         .await
@@ -893,7 +1021,7 @@ async fn local_execution_retries_after_first_attempt_fails(#[case] failure: Loca
                 schedules.push((event.event_id, attrs.workflow_task_completed_event_id));
             }
             Some(Attributes::ActivityTaskCompletedEventAttributes(attrs)) => {
-                completions.push(attrs);
+                completions.push((event, attrs));
             }
             _ => {}
         }
@@ -909,16 +1037,19 @@ async fn local_execution_retries_after_first_attempt_fails(#[case] failure: Loca
 
     // The first start can be transient, so use the start time the Activity itself observed.
     let calls = calls.lock();
-    let [(1, first_start), (2, _)] = calls.as_slice() else {
+    let [(1, first_start), (2, retry_start)] = calls.as_slice() else {
         panic!("expected Activity calls for attempts [1, 2], got {calls:?}");
     };
+    let checkpoint_time = SystemTime::try_from(checkpoint.event_time.unwrap()).unwrap();
     assert!(
-        *first_start < SystemTime::try_from(checkpoint.event_time.unwrap()).unwrap(),
+        *first_start < checkpoint_time,
         "attempt 1 must start before its scheduling Workflow Task completes"
     );
-    let [completed] = completions.as_slice() else {
+    assert_eq!(*retry_start < checkpoint_time, retry_locally);
+    let [(event, completed)] = completions.as_slice() else {
         panic!("expected one successful Activity completion, got {completions:?}");
     };
+    assert_eq!(event.activation_index, retry_locally.then_some(0));
     assert_eq!(completed.scheduled_event_id, *scheduled_id);
     let started = history
         .iter()
@@ -930,13 +1061,21 @@ async fn local_execution_retries_after_first_attempt_fails(#[case] failure: Loca
     assert_eq!(started.scheduled_event_id, *scheduled_id);
     assert_eq!(started.attempt, 2);
     let last_failure = started.last_failure.as_ref().unwrap();
-    if matches!(failure, LocalExecutionFailure::Application) {
-        assert_eq!(last_failure.message, FIRST_ATTEMPT_FAILURE);
-    } else {
-        assert!(matches!(
-            last_failure.failure_info.as_ref(),
-            Some(FailureInfo::ApplicationFailureInfo(info)) if info.r#type == "PayloadsTooLarge"
-        ));
+    match failure {
+        LocalExecutionFailure::Application | LocalExecutionFailure::PersistentApplication => {
+            assert_eq!(last_failure.message, FIRST_ATTEMPT_FAILURE);
+        }
+        LocalExecutionFailure::StartToClose => assert_matches!(
+            &last_failure.failure_info,
+            Some(FailureInfo::TimeoutFailureInfo(info))
+                if info.timeout_type() == temporalio_common::protos::temporal::api::enums::v1::TimeoutType::StartToClose
+        ),
+        LocalExecutionFailure::OversizedResult | LocalExecutionFailure::OversizedHeartbeat => {
+            assert!(matches!(
+                last_failure.failure_info.as_ref(),
+                Some(FailureInfo::ApplicationFailureInfo(info)) if info.r#type == "PayloadsTooLarge"
+            ))
+        }
     }
 }
 

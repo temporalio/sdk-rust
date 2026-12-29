@@ -113,11 +113,11 @@ the same boundary.
 
 Core starts an opted-in Activity only when it can reserve a regular Activity slot through the
 eager-dispatch slot supplier. Priority and fairness require ordinary dispatch, as do Activities
-using abandon cancellation. The first Rust implementation hands unsuccessful attempts to the
-server for failure reporting and retries so it doesn't guess the effective retry policy.
-An Activity attempt started through Local Execution sees only the policy requested by the
-Workflow in `ActivityInfo.retry_policy`. The server still applies namespace defaults to retry
-decisions after handoff.
+using abandon cancellation. Core retries an Activity using the Workflow's retry policy while
+the task can still hold local work. At checkpoint, Core reports terminal outcomes, hands off
+running attempts, and gives the server the last failure for any retry that has not started.
+`ActivityInfo.retry_policy` for a locally started attempt reflects the Workflow's requested
+policy, not namespace configuration.
 
 An oversized result or heartbeat detected by the SDK goes through ordinary Activity failure
 handling after handoff. If the server rejects an oversized result after workflow code has

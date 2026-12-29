@@ -41,7 +41,8 @@ relevant information.
 * When a Child Workflow completes as cancelled with details, the parent's cancellation error now
   carries them.
 * Core supports per-call opt-in to Local Execution for timers and regular Activities when the
-  server offers it, including handing off unfinished work when the Workflow Task checkpoints.
+  server offers it. Activity retries can run locally while the Workflow Task stays open; the
+  server takes over unfinished work when the task checkpoints.
 * Core supports worker-level opt-in to Activity CompletionWithStart. Eligible Activity successes
   can advance a cached Workflow and commit its commands in the same request.
 

@@ -5,7 +5,8 @@ use crate::{
         activities::{
             ActivitiesFromWFTsHandle,
             local_execution::{
-                AttemptCheckpoint, CompletedAttempt, LocalExecutionAttempt, WakeWorkflow,
+                ActivityOutcome, AttemptCheckpoint, LocalExecutionAttempt, ResolvedAttempt,
+                WakeWorkflow,
             },
         },
         workflow::{CommandAnnotations, CommandID, WFMachinesError, nondeterminism},
@@ -19,7 +20,7 @@ use std::{
 use temporalio_common::protos::{
     TaskToken,
     coresdk::{
-        activity_result::{ActivityResolution, Success, activity_resolution},
+        activity_result::{self as ar, ActivityResolution, Success, activity_resolution},
         workflow_activation::{FireTimer, ResolveActivity},
     },
     temporal::api::{
@@ -33,6 +34,7 @@ use temporalio_common::protos::{
         },
         common::v1::{WorkflowExecution, WorkflowType},
         enums::v1::{CommandType, EventType},
+        failure::v1::{Failure, failure::FailureInfo},
         history::v1::{HistoryEvent, history_event::Attributes as Hist},
         sdk::v1::workflow_task_completed_metadata::LocalExecutionActivation,
         workflowservice::v1::{
@@ -68,6 +70,7 @@ enum Pending {
         seq: u32,
         id: String,
         attempt: Arc<LocalExecutionAttempt>,
+        poll: Box<PollActivityTaskQueueResponse>,
     },
 }
 
@@ -145,7 +148,8 @@ enum ReplayOutcome {
     Timer(u32),
     Activity {
         id: String,
-        result: Option<temporalio_common::protos::temporal::api::common::v1::Payloads>,
+        activity_type: String,
+        outcome: ActivityOutcome,
     },
 }
 
@@ -305,7 +309,7 @@ impl WorkflowMachines {
         ));
         let schedule_offset = Duration::try_from(attempt.schedule_offset()).expect("valid offset");
         let scheduled_time = Some((task.server_start + schedule_offset).into());
-        let poll = PollActivityTaskQueueResponse {
+        let mut poll = PollActivityTaskQueueResponse {
             workflow_namespace: self.worker_config.namespace.clone(),
             workflow_type: Some(WorkflowType {
                 name: self.workflow_type.clone(),
@@ -319,20 +323,20 @@ impl WorkflowMachines {
             header: attrs.header.clone(),
             input: attrs.input.clone(),
             scheduled_time,
-            current_attempt_scheduled_time: scheduled_time,
             schedule_to_close_timeout: attrs.schedule_to_close_timeout,
             start_to_close_timeout: attrs.start_to_close_timeout,
             heartbeat_timeout: attrs.heartbeat_timeout,
-            attempt: 1,
             retry_policy: attrs.retry_policy.clone(),
             ..Default::default()
         };
-        if activities.start_local_execution(poll, attempt.clone()) {
+        attempt.fill_poll(&mut poll, task.server_start);
+        if activities.start_local_execution(poll.clone(), attempt.clone()) {
             task.pending.push(Pending::Activity {
                 key,
                 seq,
                 id: attrs.activity_id.clone(),
                 attempt,
+                poll: Box::new(poll),
             });
         }
     }
@@ -492,6 +496,24 @@ impl WorkflowMachines {
         }
         let task = self.local_execution.task.as_mut().expect("checked");
         let now = Instant::now();
+        for entry in &mut task.pending {
+            if let Pending::Activity { attempt, poll, .. } = entry
+                && let Some(next) = attempt.next_attempt(now)
+            {
+                let next = Arc::new(next);
+                next.fill_poll(poll, task.server_start);
+                if !task
+                    .activities
+                    .as_ref()
+                    .expect("local Activity dispatch")
+                    .start_local_execution(poll.as_ref().clone(), next.clone())
+                {
+                    task.checkpoint_requested = true;
+                    return;
+                }
+                *attempt = next;
+            }
+        }
         let mut ready = Vec::new();
         task.pending.retain(|entry| match entry {
             Pending::Timer { key, seq, at, .. } if now >= *at => {
@@ -503,12 +525,23 @@ impl WorkflowMachines {
                 seq,
                 id,
                 attempt,
+                poll,
             } => {
-                if let Some(success) = attempt.take_success() {
+                if let Some(resolved) = attempt.take_outcome() {
+                    let activity_type = poll
+                        .activity_type
+                        .as_ref()
+                        .map(|t| t.name.clone())
+                        .unwrap_or_default();
                     ready.push((
                         *key,
                         *seq,
-                        Some((id.clone(), attempt.schedule_offset(), success)),
+                        Some((
+                            id.clone(),
+                            activity_type,
+                            attempt.schedule_offset(),
+                            resolved,
+                        )),
                     ));
                     false
                 } else {
@@ -535,14 +568,15 @@ impl WorkflowMachines {
             });
         for (key, seq, result) in ready {
             self.local_execution.delivered.insert(key);
-            if let Some((id, offset, success)) = result {
-                self.make_local_schedule(key, offset, omit_inputs, None);
-                let result = success.result.clone();
+            if let Some((id, activity_type, offset, resolved)) = result {
+                let omit = omit_inputs && matches!(resolved.outcome, ActivityOutcome::Completed(_));
+                self.make_local_schedule(key, offset, omit, None);
+                let status = activity_status(activity_type, id.clone(), resolved.outcome.clone());
                 self.commands.push_back(CommandAndMachine {
                     machine: key,
-                    command: activity_resolved(id, success, origin, activation_index),
+                    command: activity_resolved(id, resolved, origin, activation_index),
                 });
-                self.drive_me.send_job(activity_result(seq, result).into());
+                self.drive_me.send_job(activity_result(seq, status).into());
             } else {
                 let command = Command {
                     activation_index,
@@ -611,14 +645,15 @@ impl WorkflowMachines {
                     key, id, attempt, ..
                 } => match attempt.checkpoint() {
                     AttemptCheckpoint::NotStarted => {}
-                    AttemptCheckpoint::Completed(completed) => {
+                    AttemptCheckpoint::Resolved(resolved) => {
                         self.make_local_schedule(
                             key,
                             attempt.schedule_offset(),
-                            task.policy.omit_completed_activity_inputs,
+                            task.policy.omit_completed_activity_inputs
+                                && matches!(resolved.outcome, ActivityOutcome::Completed(_)),
                             None,
                         );
-                        let command = activity_resolved(id, completed, task.earliest, None);
+                        let command = activity_resolved(id, resolved, task.earliest, None);
                         let at = if terminating {
                             self.commands
                                 .iter()
@@ -654,6 +689,18 @@ impl WorkflowMachines {
                             Some(handoff),
                         );
                         report.adoptions.push((id, attempt));
+                    }
+                    AttemptCheckpoint::Backoff(backoff) => {
+                        self.make_local_schedule(
+                            key,
+                            attempt.schedule_offset(),
+                            false,
+                            Some(LocalExecutionActivityHandoff {
+                                state: Some(local_execution_activity_handoff::State::RetryBackoff(
+                                    backoff,
+                                )),
+                            }),
+                        );
                     }
                 },
             }
@@ -699,21 +746,52 @@ fn replay_batches(
                         nondeterminism!("Recorded local timer has invalid timer ID {}", e.timer_id)
                     })?)
                 }
-                Some(Hist::ActivityTaskCompletedEventAttributes(a)) => {
-                    let schedule = schedules.get(&a.scheduled_event_id).ok_or_else(|| {
+                attrs => {
+                    let (scheduled_id, outcome) = match attrs {
+                        Some(Hist::ActivityTaskCompletedEventAttributes(a)) => {
+                            let result = a.result.clone().map(TryInto::try_into).transpose().map_err(|_| {
+                                nondeterminism!("Local Activity result {event_id} has invalid result payloads")
+                            })?;
+                            (a.scheduled_event_id, ActivityOutcome::Completed(result))
+                        }
+                        Some(Hist::ActivityTaskFailedEventAttributes(a)) => (
+                            a.scheduled_event_id,
+                            ActivityOutcome::Failed(
+                                Box::new(a.failure.clone().unwrap_or_default()),
+                                a.retry_state(),
+                            ),
+                        ),
+                        Some(Hist::ActivityTaskTimedOutEventAttributes(a)) => (
+                            a.scheduled_event_id,
+                            ActivityOutcome::Failed(
+                                Box::new(a.failure.clone().unwrap_or_default()),
+                                a.retry_state(),
+                            ),
+                        ),
+                        Some(Hist::ActivityTaskCanceledEventAttributes(a)) => (
+                            a.scheduled_event_id,
+                            ActivityOutcome::cancelled(a.details.clone()),
+                        ),
+                        _ => {
+                            return Err(nondeterminism!(
+                                "Local execution activation refers to an unsupported outcome event {event_id}"
+                            ));
+                        }
+                    };
+                    let schedule = schedules.get(&scheduled_id).ok_or_else(|| {
                         nondeterminism!(
                             "Local Activity result {event_id} has no schedule in the same task"
                         )
                     })?;
                     ReplayOutcome::Activity {
                         id: schedule.activity_id.clone(),
-                        result: a.result.clone(),
+                        activity_type: schedule
+                            .activity_type
+                            .as_ref()
+                            .map(|t| t.name.clone())
+                            .unwrap_or_default(),
+                        outcome,
                     }
-                }
-                _ => {
-                    return Err(nondeterminism!(
-                        "Local execution activation refers to an unsupported outcome event {event_id}"
-                    ));
                 }
             };
             outcomes.push(outcome);
@@ -820,7 +898,11 @@ impl WorkflowMachines {
                     self.drive_me.send_job(FireTimer { seq }.into());
                     key
                 }
-                ReplayOutcome::Activity { id, result } => {
+                ReplayOutcome::Activity {
+                    id,
+                    activity_type,
+                    outcome,
+                } => {
                     let key = self
                         .commands
                         .iter()
@@ -844,10 +926,9 @@ impl WorkflowMachines {
                             ));
                         }
                     };
-                    let result = result.map(TryInto::try_into).transpose().map_err(|_| {
-                        nondeterminism!("Recorded local Activity {id} has invalid result payloads")
-                    })?;
-                    self.drive_me.send_job(activity_result(seq, result).into());
+                    self.drive_me.send_job(
+                        activity_result(seq, activity_status(activity_type, id, outcome)).into(),
+                    );
                     key
                 }
             };
@@ -863,7 +944,11 @@ impl WorkflowMachines {
     ) -> bool {
         matches!(
             event,
-            EventType::ActivityTaskCompleted | EventType::TimerFired
+            EventType::ActivityTaskCompleted
+                | EventType::ActivityTaskFailed
+                | EventType::ActivityTaskTimedOut
+                | EventType::ActivityTaskCanceled
+                | EventType::TimerFired
         ) && self.local_execution.delivered.remove(&key)
     }
 }
@@ -877,7 +962,7 @@ pub(super) fn local_execution_report_only(command: CommandType) -> bool {
 
 fn activity_resolved(
     id: String,
-    completed: CompletedAttempt,
+    resolved: ResolvedAttempt,
     origin: Instant,
     activation_index: Option<i32>,
 ) -> Command {
@@ -886,26 +971,76 @@ fn activity_resolved(
         ..Cmd::LocalExecutionActivityResolvedCommandAttributes(
             LocalExecutionActivityResolvedCommandAttributes {
                 activity_id: id,
-                last_attempt: Some(completed.attempt),
-                resolution_time_offset: completed.finished.duration_since(origin).try_into().ok(),
-                outcome: Some(resolved::Outcome::Completed(resolved::Completed {
-                    result: completed.result.map(Into::into),
-                })),
+                last_attempt: Some(resolved.attempt),
+                resolution_time_offset: resolved.finished.duration_since(origin).try_into().ok(),
+                outcome: Some(match resolved.outcome {
+                    ActivityOutcome::Completed(result) => {
+                        resolved::Outcome::Completed(resolved::Completed {
+                            result: result.map(Into::into),
+                        })
+                    }
+                    ActivityOutcome::Failed(failure, retry_state) => {
+                        resolved::Outcome::Failed(resolved::Failed {
+                            failure: Some(*failure),
+                            retry_state: retry_state as i32,
+                        })
+                    }
+                }),
             },
         )
         .into()
     }
 }
 
-fn activity_result(
-    seq: u32,
-    result: Option<temporalio_common::protos::temporal::api::common::v1::Payload>,
-) -> ResolveActivity {
+fn activity_status(
+    activity_type: String,
+    id: String,
+    outcome: ActivityOutcome,
+) -> activity_resolution::Status {
+    match outcome {
+        ActivityOutcome::Completed(result) => {
+            activity_resolution::Status::Completed(Success { result })
+        }
+        ActivityOutcome::Failed(cause, retry_state) => {
+            let (message, cancelled) = match cause.failure_info {
+                Some(FailureInfo::CanceledFailureInfo(_)) => ("Activity cancelled", true),
+                Some(FailureInfo::TimeoutFailureInfo(_)) => ("Activity task timed out", false),
+                _ => ("Activity task failed", false),
+            };
+            let failure = Failure {
+                message: message.to_owned(),
+                cause: Some(cause),
+                // Event IDs and the server's identity aren't available on the live activation.
+                failure_info: Some(super::super::activity_state_machine::activity_fail_info(
+                    activity_type,
+                    id,
+                    None,
+                    retry_state,
+                    0,
+                    0,
+                )),
+                ..Default::default()
+            };
+            if cancelled {
+                activity_resolution::Status::Cancelled(ar::Cancellation {
+                    failure: Some(failure),
+                })
+            } else {
+                activity_resolution::Status::Failed(ar::Failure {
+                    failure: Some(failure),
+                    ..Default::default()
+                })
+            }
+        }
+    }
+}
+
+fn activity_result(seq: u32, status: activity_resolution::Status) -> ResolveActivity {
     ResolveActivity {
         seq,
         is_local: false,
         result: Some(ActivityResolution {
-            status: Some(activity_resolution::Status::Completed(Success { result })),
+            status: Some(status),
         }),
     }
 }

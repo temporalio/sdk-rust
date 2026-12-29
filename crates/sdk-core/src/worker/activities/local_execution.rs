@@ -1,20 +1,28 @@
+use crate::retry_logic::ValidatedRetryPolicy;
 use parking_lot::Mutex;
 use std::{
+    future,
+    num::NonZeroU32,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use temporalio_common::protos::{
     TaskToken,
     coresdk::activity_result::{self as ar, activity_execution_result::Status},
     temporal::api::{
-        command::v1::LocalExecutionActivityAttempt,
+        command::v1::{
+            LocalExecutionActivityAttempt, local_execution_activity_handoff::RetryBackoff,
+        },
         common::v1::{Payload, Payloads},
+        enums::v1::{RetryState, TimeoutType},
+        failure::v1::{CanceledFailureInfo, Failure, TimeoutFailureInfo, failure::FailureInfo},
+        workflowservice::v1::PollActivityTaskQueueResponse,
     },
 };
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) type WakeWorkflow = Arc<dyn Fn() + Send + Sync>;
@@ -28,11 +36,14 @@ pub(crate) struct LocalExecutionAttempt {
     origin: Instant,
     deadline: Instant,
     scheduled: Instant,
+    previous: Option<RetryAttempt>,
+    retry_policy: ValidatedRetryPolicy,
     schedule_to_start: Option<Duration>,
     schedule_to_close: Option<Duration>,
     start_to_close: Option<Duration>,
     heartbeat_timeout: Option<Duration>,
     rejected_heartbeat: AtomicBool,
+    heartbeat_changed: Notify,
     pub(super) cancelled: CancellationToken,
     pub(super) cancel_requested: CancellationToken,
 }
@@ -40,27 +51,57 @@ pub(crate) struct LocalExecutionAttempt {
 enum AttemptState {
     Queued,
     Running(Attempt),
+    Resolved(Box<ResolvedAttempt>),
+    Backoff(Box<RetryAttempt>),
     Sealed,
 }
 
 struct Attempt {
     start: Instant,
     heartbeat: Option<(Instant, Vec<Payload>)>,
-    completed: Option<Box<CompletedAttempt>>,
-    returned_unsuccessfully: bool,
 }
 
 #[derive(Clone)]
-pub(crate) struct CompletedAttempt {
+pub(crate) struct ResolvedAttempt {
     pub(crate) attempt: LocalExecutionActivityAttempt,
     pub(crate) finished: Instant,
-    pub(crate) result: Option<Payload>,
+    pub(crate) outcome: ActivityOutcome,
+}
+
+#[derive(Clone)]
+pub(crate) enum ActivityOutcome {
+    Completed(Option<Payload>),
+    Failed(Box<Failure>, RetryState),
+}
+
+impl ActivityOutcome {
+    pub(crate) fn cancelled(details: Option<Payloads>) -> Self {
+        Self::Failed(
+            Box::new(Failure {
+                failure_info: Some(FailureInfo::CanceledFailureInfo(CanceledFailureInfo {
+                    details,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }),
+            RetryState::CancelRequested,
+        )
+    }
+}
+
+#[derive(Clone)]
+struct RetryAttempt {
+    attempt: LocalExecutionActivityAttempt,
+    finished: Instant,
+    ready_at: Instant,
+    failure: Failure,
 }
 
 pub(crate) enum AttemptCheckpoint {
     NotStarted,
-    Completed(CompletedAttempt),
+    Resolved(ResolvedAttempt),
     Running(LocalExecutionActivityAttempt),
+    Backoff(RetryBackoff),
 }
 
 #[derive(Clone)]
@@ -73,6 +114,7 @@ enum Adoption {
 pub(super) enum LocalExecutionHeartbeat {
     Buffered,
     Forward(TaskToken),
+    FailedLocally,
     FailAfterAdoption,
 }
 
@@ -94,11 +136,16 @@ impl LocalExecutionAttempt {
             origin,
             deadline,
             scheduled: Instant::now(),
+            previous: None,
+            retry_policy: ValidatedRetryPolicy::from_proto_with_defaults(
+                schedule.retry_policy.clone().unwrap_or_default(),
+            ),
             schedule_to_start: duration(schedule.schedule_to_start_timeout),
             schedule_to_close: duration(schedule.schedule_to_close_timeout),
             start_to_close: duration(schedule.start_to_close_timeout),
             heartbeat_timeout: duration(schedule.heartbeat_timeout),
             rejected_heartbeat: AtomicBool::new(false),
+            heartbeat_changed: Notify::new(),
             cancelled: CancellationToken::new(),
             cancel_requested: CancellationToken::new(),
         }
@@ -116,18 +163,18 @@ impl LocalExecutionAttempt {
         let mut state = self.state.lock();
         if !matches!(*state, AttemptState::Queued)
             || now >= self.deadline
-            || [self.schedule_to_start, self.schedule_to_close]
-                .into_iter()
-                .flatten()
-                .any(|d| self.scheduled.elapsed() >= d)
+            || self
+                .schedule_to_start
+                .is_some_and(|d| now.duration_since(self.attempt_scheduled_at()) >= d)
+            || self
+                .schedule_to_close
+                .is_some_and(|d| now.duration_since(self.scheduled) >= d)
         {
             return None;
         }
         *state = AttemptState::Running(Attempt {
             start: now,
             heartbeat: None,
-            completed: None,
-            returned_unsuccessfully: false,
         });
         Some(now.duration_since(self.scheduled))
     }
@@ -135,52 +182,332 @@ impl LocalExecutionAttempt {
     fn snapshot(&self, attempt: &Attempt) -> LocalExecutionActivityAttempt {
         let offset = |t: Instant| t.duration_since(self.origin).try_into().ok();
         LocalExecutionActivityAttempt {
-            attempt: 1,
+            attempt: self.number(),
             start_time_offset: offset(attempt.start),
             last_heartbeat_time_offset: attempt.heartbeat.as_ref().and_then(|(t, _)| offset(*t)),
-            last_heartbeat_details: attempt.heartbeat.as_ref().map(|(_, details)| Payloads {
-                payloads: details.clone(),
-            }),
-            previous_attempt_failure: None,
+            last_heartbeat_details: attempt
+                .heartbeat
+                .as_ref()
+                .map(|(_, details)| Payloads {
+                    payloads: details.clone(),
+                })
+                .or_else(|| {
+                    self.previous
+                        .as_ref()?
+                        .attempt
+                        .last_heartbeat_details
+                        .clone()
+                }),
+            previous_attempt_failure: self.previous.as_ref().map(|p| p.failure.clone()),
         }
     }
 
-    /// A completion at or after a deadline must go through ordinary Activity completion so the
-    /// server can settle races with its timeout and choose the effective retry policy.
-    pub(super) fn record_completion(&self, status: &Status, expired: bool) -> bool {
+    fn number(&self) -> i32 {
+        self.previous.as_ref().map_or(1, |p| p.attempt.attempt + 1)
+    }
+
+    fn attempt_scheduled_at(&self) -> Instant {
+        self.previous
+            .as_ref()
+            .map_or(self.scheduled, |p| p.ready_at)
+    }
+
+    pub(crate) fn next_attempt(&self, now: Instant) -> Option<Self> {
+        let mut state = self.state.lock();
+        self.expire_waiting_retry(&mut state, now);
+        let AttemptState::Backoff(previous) = &*state else {
+            return None;
+        };
+        if now < previous.ready_at || now >= self.deadline {
+            return None;
+        }
+        Some(Self {
+            state: Mutex::new(AttemptState::Queued),
+            token: watch::Sender::new(Adoption::Pending),
+            wake: self.wake.clone(),
+            origin: self.origin,
+            deadline: self.deadline,
+            scheduled: self.scheduled,
+            previous: Some((**previous).clone()),
+            retry_policy: self.retry_policy.clone(),
+            schedule_to_start: self.schedule_to_start,
+            schedule_to_close: self.schedule_to_close,
+            start_to_close: self.start_to_close,
+            heartbeat_timeout: self.heartbeat_timeout,
+            rejected_heartbeat: AtomicBool::new(false),
+            heartbeat_changed: Notify::new(),
+            cancelled: CancellationToken::new(),
+            cancel_requested: CancellationToken::new(),
+        })
+    }
+
+    pub(crate) fn fill_poll(
+        &self,
+        poll: &mut PollActivityTaskQueueResponse,
+        server_start: SystemTime,
+    ) {
+        poll.attempt = self.number();
+        poll.current_attempt_scheduled_time =
+            Some((server_start + self.attempt_scheduled_at().duration_since(self.origin)).into());
+        poll.heartbeat_details = self
+            .previous
+            .as_ref()
+            .and_then(|p| p.attempt.last_heartbeat_details.clone());
+    }
+
+    fn next_timeout(&self, attempt: &Attempt) -> Option<(Instant, TimeoutType)> {
+        [
+            (
+                self.schedule_to_close,
+                self.scheduled,
+                TimeoutType::ScheduleToClose,
+            ),
+            (
+                self.start_to_close,
+                attempt.start,
+                TimeoutType::StartToClose,
+            ),
+            (
+                self.heartbeat_timeout,
+                attempt
+                    .heartbeat
+                    .as_ref()
+                    .map_or(attempt.start, |(t, _)| *t),
+                TimeoutType::Heartbeat,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(duration, start, kind)| Some((start.checked_add(duration?)?, kind)))
+        .min_by_key(|(at, _)| *at)
+    }
+
+    fn timeout_failure(kind: TimeoutType, attempt: &LocalExecutionActivityAttempt) -> Failure {
+        Failure {
+            message: "Activity attempt timed out".to_owned(),
+            failure_info: Some(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo {
+                timeout_type: kind as i32,
+                last_heartbeat_details: attempt.last_heartbeat_details.clone(),
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn waiting_retry<'a>(&'a self, state: &'a AttemptState) -> Option<&'a RetryAttempt> {
+        match state {
+            AttemptState::Queued => self.previous.as_ref(),
+            AttemptState::Backoff(retry) => Some(retry.as_ref()),
+            _ => None,
+        }
+    }
+
+    fn expire_waiting_retry(&self, state: &mut AttemptState, now: Instant) {
+        let Some(retry) = self.waiting_retry(state) else {
+            return;
+        };
+        let next = [
+            (
+                self.schedule_to_close,
+                self.scheduled,
+                TimeoutType::ScheduleToClose,
+            ),
+            (
+                self.schedule_to_start,
+                retry.ready_at,
+                TimeoutType::ScheduleToStart,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(duration, start, kind)| Some((start.checked_add(duration?)?, kind)))
+        .min_by_key(|(at, _)| *at);
+        if let Some((at, kind)) = next.filter(|(at, _)| *at <= now) {
+            let snapshot = retry.attempt.clone();
+            let failure = Self::timeout_failure(kind, &snapshot);
+            self.settle(
+                state,
+                snapshot,
+                at,
+                ActivityOutcome::Failed(Box::new(failure), RetryState::Timeout),
+            );
+        }
+    }
+
+    fn settle(
+        &self,
+        state: &mut AttemptState,
+        attempt: LocalExecutionActivityAttempt,
+        finished: Instant,
+        outcome: ActivityOutcome,
+    ) {
+        if let ActivityOutcome::Failed(failure, RetryState::InProgress) = outcome {
+            let application = match &failure.failure_info {
+                Some(FailureInfo::ApplicationFailureInfo(info)) => Some(info),
+                _ => None,
+            };
+            let schedule_deadline = self
+                .schedule_to_close
+                .and_then(|d| self.scheduled.checked_add(d));
+            let delay = self.retry_policy.next_retry_delay(
+                NonZeroU32::new(self.number() as u32).expect("attempts start at one"),
+                application,
+            );
+            let non_retryable = match &failure.failure_info {
+                Some(FailureInfo::ApplicationFailureInfo(info)) => {
+                    info.non_retryable || self.retry_policy.is_non_retryable_type(&info.r#type)
+                }
+                Some(FailureInfo::TimeoutFailureInfo(info)) => {
+                    let kind = info.timeout_type();
+                    !matches!(kind, TimeoutType::StartToClose | TimeoutType::Heartbeat)
+                        || self.retry_policy.is_non_retryable_type(&format!(
+                            "TemporalTimeout:{}",
+                            kind.as_str_name()
+                        ))
+                }
+                Some(FailureInfo::ServerFailureInfo(info)) => info.non_retryable,
+                Some(
+                    FailureInfo::TerminatedFailureInfo(_) | FailureInfo::CanceledFailureInfo(_),
+                ) => true,
+                _ => false,
+            };
+            let reason = if non_retryable {
+                RetryState::NonRetryableFailure
+            } else if self.cancel_requested.is_cancelled() {
+                RetryState::CancelRequested
+            } else if delay.is_none() || self.number() >= i32::MAX - 1 {
+                RetryState::MaximumAttemptsReached
+            } else if let Some(ready_at) = delay.and_then(|d| finished.checked_add(d))
+                && schedule_deadline.is_none_or(|deadline| ready_at < deadline)
+            {
+                if ready_at < self.deadline && ready_at > Instant::now() {
+                    let wake = self.wake.clone();
+                    let stop = self.cancelled.clone();
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            () = tokio::time::sleep_until(ready_at.into()) => wake(),
+                            () = stop.cancelled() => {},
+                        }
+                    });
+                }
+                *state = AttemptState::Backoff(Box::new(RetryAttempt {
+                    attempt,
+                    finished,
+                    ready_at,
+                    failure: *failure,
+                }));
+                self.finish_adoption(None);
+                return;
+            } else {
+                RetryState::Timeout
+            };
+            *state = AttemptState::Resolved(Box::new(ResolvedAttempt {
+                attempt,
+                finished,
+                outcome: ActivityOutcome::Failed(failure, reason),
+            }));
+        } else {
+            *state = AttemptState::Resolved(Box::new(ResolvedAttempt {
+                attempt,
+                finished,
+                outcome,
+            }));
+        }
+        self.finish_adoption(None);
+    }
+
+    pub(super) fn record_completion(&self, status: &Status) -> bool {
         let mut state = self.state.lock();
         let now = Instant::now();
-        if let AttemptState::Running(attempt) = &mut *state {
-            let within_timeouts = [
-                (self.schedule_to_close, self.scheduled),
-                (self.start_to_close, attempt.start),
-                (
-                    self.heartbeat_timeout,
-                    attempt
-                        .heartbeat
-                        .as_ref()
-                        .map_or(attempt.start, |(t, _)| *t),
-                ),
-            ]
-            .into_iter()
-            .all(|(timeout, since)| timeout.is_none_or(|d| now.duration_since(since) < d));
-            if let Status::Completed(ar::Success { result }) = status
-                && within_timeouts
-                && !expired
-            {
-                attempt.completed = Some(Box::new(CompletedAttempt {
-                    attempt: self.snapshot(attempt),
-                    finished: now,
-                    result: result.clone(),
-                }));
-                true
+        let AttemptState::Running(attempt) = &*state else {
+            return false;
+        };
+        let snapshot = self.snapshot(attempt);
+        let outcome =
+            if let Some((at, kind)) = self.next_timeout(attempt).filter(|(at, _)| *at <= now) {
+                self.settle_timeout(&mut state, snapshot, at, kind);
+                return true;
             } else {
-                attempt.returned_unsuccessfully = true;
-                false
-            }
+                match status {
+                    Status::Completed(ar::Success { result }) => {
+                        ActivityOutcome::Completed(result.clone())
+                    }
+                    Status::Failed(failure) => ActivityOutcome::Failed(
+                        Box::new(failure.failure.clone().unwrap_or_default()),
+                        RetryState::InProgress,
+                    ),
+                    Status::Cancelled(cancellation) if self.cancel_requested.is_cancelled() => {
+                        let details =
+                            cancellation
+                                .failure
+                                .as_ref()
+                                .and_then(|f| match &f.failure_info {
+                                    Some(FailureInfo::CanceledFailureInfo(info)) => {
+                                        info.details.clone()
+                                    }
+                                    _ => None,
+                                });
+                        ActivityOutcome::cancelled(details)
+                    }
+                    Status::Cancelled(_) => ActivityOutcome::Failed(
+                        Box::new(Failure::application_failure(
+                            "Activity worker cancelled the attempt".into(),
+                            false,
+                        )),
+                        RetryState::InProgress,
+                    ),
+                    Status::WillCompleteAsync(_) => {
+                        unreachable!("asynchronous completion rejected before recording")
+                    }
+                }
+            };
+        self.settle(&mut state, snapshot, now, outcome);
+        true
+    }
+
+    fn settle_timeout(
+        &self,
+        state: &mut AttemptState,
+        snapshot: LocalExecutionActivityAttempt,
+        at: Instant,
+        kind: TimeoutType,
+    ) {
+        let failure = Self::timeout_failure(kind, &snapshot);
+        let reason = if kind == TimeoutType::ScheduleToClose {
+            RetryState::Timeout
         } else {
-            false
+            RetryState::InProgress
+        };
+        self.settle(
+            state,
+            snapshot,
+            at,
+            ActivityOutcome::Failed(Box::new(failure), reason),
+        );
+    }
+
+    pub(super) async fn wait_for_local_timeout(&self) {
+        loop {
+            let next = {
+                let mut state = self.state.lock();
+                if let AttemptState::Running(attempt) = &*state {
+                    let next = self.next_timeout(attempt);
+                    if let Some((at, kind)) = next.filter(|(at, _)| *at <= Instant::now()) {
+                        let snapshot = self.snapshot(attempt);
+                        self.settle_timeout(&mut state, snapshot, at, kind);
+                        break;
+                    }
+                    next
+                } else {
+                    None
+                }
+            };
+            let Some((deadline, _)) = next else {
+                return future::pending().await;
+            };
+            tokio::select! {
+                () = tokio::time::sleep_until(deadline.into()) => {},
+                () = self.heartbeat_changed.notified() => {},
+            }
         }
+        self.wake_workflow();
     }
 
     pub(super) fn wake_workflow(&self) {
@@ -202,7 +529,7 @@ impl LocalExecutionAttempt {
     pub(super) fn heartbeat(
         &self,
         details: &[Payload],
-        oversized: bool,
+        oversized: Option<Failure>,
     ) -> LocalExecutionHeartbeat {
         let mut state = self.state.lock();
         if self.has_rejected_heartbeat() {
@@ -211,15 +538,32 @@ impl LocalExecutionAttempt {
         if let Some(token) = self.adopted_token() {
             return LocalExecutionHeartbeat::Forward(token);
         }
-        if oversized {
+        if let AttemptState::Running(attempt) = &*state
+            && let Some((at, kind)) = self
+                .next_timeout(attempt)
+                .filter(|(at, _)| *at <= Instant::now())
+        {
+            let snapshot = self.snapshot(attempt);
+            self.settle_timeout(&mut state, snapshot, at, kind);
+            return LocalExecutionHeartbeat::FailedLocally;
+        }
+        if let Some(failure) = oversized {
             self.rejected_heartbeat.store(true, Ordering::Release);
-            if let AttemptState::Running(attempt) = &mut *state {
-                attempt.returned_unsuccessfully = true;
+            if let AttemptState::Running(attempt) = &*state {
+                let snapshot = self.snapshot(attempt);
+                self.settle(
+                    &mut state,
+                    snapshot,
+                    Instant::now(),
+                    ActivityOutcome::Failed(Box::new(failure), RetryState::InProgress),
+                );
+                return LocalExecutionHeartbeat::FailedLocally;
             }
             return LocalExecutionHeartbeat::FailAfterAdoption;
         }
         if let AttemptState::Running(attempt) = &mut *state {
             attempt.heartbeat = Some((Instant::now(), details.to_vec()));
+            self.heartbeat_changed.notify_one();
         }
         LocalExecutionHeartbeat::Buffered
     }
@@ -235,49 +579,74 @@ impl LocalExecutionAttempt {
         }
     }
 
-    pub(crate) fn take_success(&self) -> Option<CompletedAttempt> {
+    pub(crate) fn take_outcome(&self) -> Option<ResolvedAttempt> {
         let mut state = self.state.lock();
-        let AttemptState::Running(attempt) = &mut *state else {
+        self.expire_waiting_retry(&mut state, Instant::now());
+        if !matches!(&*state, AttemptState::Resolved(_)) {
             return None;
-        };
-        let complete = attempt.completed.take()?;
-        *state = AttemptState::Sealed;
-        self.finish_adoption(None);
-        Some(*complete)
+        }
+        match std::mem::replace(&mut *state, AttemptState::Sealed) {
+            AttemptState::Resolved(resolved) => Some(*resolved),
+            _ => unreachable!(),
+        }
     }
 
     pub(crate) fn requires_checkpoint(&self) -> bool {
-        matches!(&*self.state.lock(), AttemptState::Running(a) if a.returned_unsuccessfully)
+        matches!(&*self.state.lock(), AttemptState::Backoff(retry) if retry.ready_at >= self.deadline)
     }
 
     /// If polling has not started the task, nothing has to be recorded for this invocation.
     pub(crate) fn request_cancel(&self) -> bool {
         let mut state = self.state.lock();
-        if matches!(*state, AttemptState::Queued) {
+        if matches!(*state, AttemptState::Queued) && self.previous.is_none() {
             *state = AttemptState::Sealed;
             self.finish_adoption(None);
             false
         } else {
             self.cancel_requested.cancel();
+            if let Some(previous) = self.waiting_retry(&state) {
+                let mut snapshot = previous.attempt.clone();
+                snapshot.start_time_offset = None;
+                snapshot.last_heartbeat_time_offset = None;
+                let outcome = ActivityOutcome::cancelled(snapshot.last_heartbeat_details.clone());
+                self.settle(&mut state, snapshot, Instant::now(), outcome);
+            }
             true
         }
     }
 
     pub(crate) fn checkpoint(&self) -> AttemptCheckpoint {
-        match std::mem::replace(&mut *self.state.lock(), AttemptState::Sealed) {
-            AttemptState::Running(mut attempt) => {
-                if let Some(completed) = attempt.completed.take() {
-                    self.finish_adoption(None);
-                    AttemptCheckpoint::Completed(*completed)
-                } else {
-                    AttemptCheckpoint::Running(self.snapshot(&attempt))
-                }
-            }
-            _ => {
-                self.finish_adoption(None);
-                AttemptCheckpoint::NotStarted
-            }
+        let mut state = self.state.lock();
+        let now = Instant::now();
+        self.expire_waiting_retry(&mut state, now);
+        if let AttemptState::Running(attempt) = &*state
+            && let Some((at, kind)) = self.next_timeout(attempt).filter(|(at, _)| *at <= now)
+        {
+            let snapshot = self.snapshot(attempt);
+            self.settle_timeout(&mut state, snapshot, at, kind);
+            self.cancelled.cancel();
         }
+        let retry = match std::mem::replace(&mut *state, AttemptState::Sealed) {
+            AttemptState::Running(attempt) => {
+                return AttemptCheckpoint::Running(self.snapshot(&attempt));
+            }
+            AttemptState::Resolved(completed) => return AttemptCheckpoint::Resolved(*completed),
+            AttemptState::Backoff(retry) => *retry,
+            AttemptState::Queued | AttemptState::Sealed => {
+                self.finish_adoption(None);
+                let Some(retry) = &self.previous else {
+                    return AttemptCheckpoint::NotStarted;
+                };
+                retry.clone()
+            }
+        };
+        self.cancelled.cancel();
+        AttemptCheckpoint::Backoff(RetryBackoff {
+            last_attempt: retry.attempt.attempt,
+            failure_time_offset: retry.finished.duration_since(self.origin).try_into().ok(),
+            failure: Some(retry.failure),
+            last_heartbeat_details: retry.attempt.last_heartbeat_details,
+        })
     }
 
     pub(crate) fn finish_adoption(&self, token: Option<TaskToken>) {
@@ -306,7 +675,61 @@ impl LocalExecutionAttempt {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use temporalio_common::protos::temporal::api::command::v1::ScheduleActivityTaskCommandAttributes;
+    use temporalio_common::protos::temporal::api::{
+        command::v1::ScheduleActivityTaskCommandAttributes, common::v1::RetryPolicy,
+        failure::v1::ApplicationFailureInfo,
+    };
+
+    #[rstest::rstest]
+    #[case::retry_still_queued(false)]
+    #[case::retry_already_running(true)]
+    #[tokio::test]
+    async fn checkpoint_never_dispatches_a_queued_retry(#[case] started: bool) {
+        let origin = Instant::now();
+        let first = LocalExecutionAttempt::new(
+            origin,
+            origin + Duration::from_secs(5),
+            &ScheduleActivityTaskCommandAttributes {
+                retry_policy: Some(RetryPolicy {
+                    maximum_attempts: 2,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Arc::new(|| {}),
+        );
+        assert!(first.start().is_some());
+        let failure = Failure {
+            message: "first attempt failed".into(),
+            failure_info: Some(FailureInfo::ApplicationFailureInfo(
+                ApplicationFailureInfo {
+                    next_retry_delay: Some(prost_types::Duration::default()),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        assert!(first.record_completion(&Status::Failed(ar::Failure {
+            failure: Some(failure.clone()),
+            ..Default::default()
+        })));
+        let retry = first.next_attempt(Instant::now()).unwrap();
+        if started {
+            assert!(retry.start().is_some());
+            let AttemptCheckpoint::Running(snapshot) = retry.checkpoint() else {
+                panic!("a started retry must be adopted, not rescheduled");
+            };
+            assert_eq!(snapshot.attempt, 2);
+            assert_eq!(snapshot.previous_attempt_failure, Some(failure));
+        } else {
+            let AttemptCheckpoint::Backoff(backoff) = retry.checkpoint() else {
+                panic!("a queued retry must be handed off in backoff");
+            };
+            assert_eq!(backoff.last_attempt, 1);
+            assert_eq!(backoff.failure, Some(failure));
+            assert!(retry.start().is_none());
+        }
+    }
 
     #[tokio::test]
     async fn checkpoint_seals_activity_poll_and_completion_races() {
@@ -333,17 +756,17 @@ mod tests {
             running.checkpoint(),
             AttemptCheckpoint::Running(_)
         ));
-        assert!(!running.record_completion(&Status::Completed(ar::Success::default()), false));
+        assert!(!running.record_completion(&Status::Completed(ar::Success::default())));
         let server_token = TaskToken::from(vec![1, 2, 3]);
         running.finish_adoption(Some(server_token.clone()));
         assert_eq!(running.wait_for_adoption().await, Some(server_token));
 
         let completed = make_attempt();
         assert!(completed.start().is_some());
-        assert!(completed.record_completion(&Status::Completed(ar::Success::default()), false));
+        assert!(completed.record_completion(&Status::Completed(ar::Success::default())));
         assert!(matches!(
             completed.checkpoint(),
-            AttemptCheckpoint::Completed(_)
+            AttemptCheckpoint::Resolved(_)
         ));
         assert!(completed.wait_for_adoption().await.is_none());
     }

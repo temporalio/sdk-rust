@@ -412,8 +412,7 @@ impl WorkerActivityTasks {
                         ..Default::default()
                     });
                 }
-                // Oversized results must go through ordinary Activity completion under the
-                // adopted token, before workflow code can act on the apparent success.
+                // Reject oversized results before workflow code can act on the apparent success.
                 let oversized_result = if let aer::Status::Completed(ar::Success {
                     result: Some(result),
                 }) = &status
@@ -430,12 +429,16 @@ impl WorkerActivityTasks {
                             ..Default::default()
                         },
                     )
-                    .is_some()
                 } else {
-                    false
+                    None
                 };
-                if attempt.record_completion(&status, act_info.known_not_found || oversized_result)
-                {
+                let local_failure = oversized_result.as_ref().map(|violation| {
+                    aer::Status::Failed(ar::Failure {
+                        failure: Some(make_payloads_too_large_failure(violation)),
+                        ..Default::default()
+                    })
+                });
+                if attempt.record_completion(local_failure.as_ref().unwrap_or(&status)) {
                     if let Some(timeout) = act_info.local_timeouts_task {
                         timeout.abort();
                     }
@@ -727,7 +730,10 @@ impl WorkerActivityTasks {
                         Some(limits),
                     )
                 });
-                match attempt.heartbeat(&details.details, violation.is_some()) {
+                match attempt.heartbeat(
+                    &details.details,
+                    violation.as_ref().map(make_payloads_too_large_failure),
+                ) {
                     LocalExecutionHeartbeat::Forward(server_token) => {
                         details.task_token = server_token.into_inner();
                     }
@@ -767,6 +773,18 @@ impl WorkerActivityTasks {
                                 .await;
                             }
                         });
+                        return Ok(());
+                    }
+                    LocalExecutionHeartbeat::FailedLocally => {
+                        let _ = self.cancels_tx.send(PendingActivityCancel::new(
+                            task_token,
+                            ActivityCancelReason::Cancelled,
+                            ActivityCancellationDetails {
+                                is_cancelled: true,
+                                ..Default::default()
+                            },
+                        ));
+                        attempt.wake_workflow();
                         return Ok(());
                     }
                 }
@@ -909,6 +927,8 @@ where
                             let local_execution = self.local_execution_starts.lock().remove(&tt);
                             if let Some(attempt) = &local_execution {
                                 let Some(since_scheduled) = attempt.start() else {
+                                    drop(task.permit);
+                                    attempt.wake_workflow();
                                     break 'start None;
                                 };
                                 task.resp.started_time = task.resp.scheduled_time
@@ -986,6 +1006,12 @@ where
                                                         "Timing out activity due to elapsed local {timeout_type} timer");
                                                     ActivityCancelReason::TimedOut
                                                 },
+                                                () = async {
+                                                    match &local_execution {
+                                                        Some(attempt) => attempt.wait_for_local_timeout().await,
+                                                        None => future::pending().await,
+                                                    }
+                                                } => ActivityCancelReason::TimedOut,
                                                 () = async {
                                                     match &local_execution {
                                                         Some(attempt) => attempt.cancelled.cancelled().await,
