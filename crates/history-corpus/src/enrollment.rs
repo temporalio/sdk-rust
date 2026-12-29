@@ -36,6 +36,8 @@ pub(crate) struct SourceDependency {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub if_present: bool,
 }
 
 impl SourceDependency {

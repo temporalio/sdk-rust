@@ -833,7 +833,7 @@ async fn custom_failure_converter_fallback_applied_to_update_handler_failures() 
 #[tokio::test]
 async fn data_converter_tracks_serialization_points() {
     let history_case = crate::common::HistoryCase::new(
-        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_tracked_converter","id":"converter.tracked_points","initial_roots":1,"instances":1,"workflows":["DataConverterTestWorkflow"],"source_dependencies":[{"name":"TrackedWrapper"},{"name":"TrackedValue"},{"name":"TestActivities"}]}"###,
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_tracked_converter","id":"converter.tracked_points","initial_roots":1,"instances":1,"workflows":["DataConverterTestWorkflow"],"source_dependencies":[{"name":"TrackedWrapper"},{"name":"TrackedValue"},{"name":"TransferTracked","if_present":true},{"name":"TestActivities"}]}"###,
     );
     let wf_name = DataConverterTestWorkflow::name();
     let mut starter = CoreWfStarter::new(wf_name);
@@ -1292,7 +1292,7 @@ async fn codec_errors_fail_tasks_and_retry(#[case] failure_point: CodecFailurePo
 #[tokio::test]
 async fn codec_encodes_and_decodes_payloads() {
     let history_case = crate::common::HistoryCase::new(
-        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_tracked_xor_converter","id":"converter.xor_payloads","initial_roots":1,"instances":1,"workflows":["DataConverterTestWorkflow"],"source_dependencies":[{"name":"TrackedWrapper"},{"name":"TrackedValue"},{"name":"TestActivities"},{"name":"XorCodec"}]}"###,
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_tracked_xor_converter","id":"converter.xor_payloads","initial_roots":1,"instances":1,"workflows":["DataConverterTestWorkflow"],"source_dependencies":[{"name":"TrackedWrapper"},{"name":"TrackedValue"},{"name":"TransferTracked","if_present":true},{"name":"TestActivities"},{"name":"XorCodec"}]}"###,
     );
     let wf_name = DataConverterTestWorkflow::name();
     let codec = Arc::new(XorCodec::new(0x42));
@@ -1358,7 +1358,7 @@ async fn codec_encodes_and_decodes_payloads() {
 #[tokio::test]
 async fn describe_decodes_workflow_payload_fields() {
     let history_case = crate::common::HistoryCase::new(
-        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_describe_xor_converter","id":"converter.describe_fields","initial_roots":1,"instances":1,"workflows":["DescribeDataConverterWorkflow"],"source_dependencies":[{"name":"TrackedWrapper"},{"name":"TrackedValue"},{"name":"TestActivities"},{"name":"XorCodec"}]}"###,
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_describe_xor_converter","id":"converter.describe_fields","initial_roots":1,"instances":1,"workflows":["DescribeDataConverterWorkflow"],"source_dependencies":[{"name":"TrackedWrapper"},{"name":"TrackedValue"},{"name":"TransferTracked","if_present":true},{"name":"TestActivities"},{"name":"XorCodec"}]}"###,
     );
     let wf_name = DescribeDataConverterWorkflow::name();
     let codec = Arc::new(XorCodec::new(0x42));
@@ -1443,7 +1443,7 @@ async fn describe_decodes_workflow_payload_fields() {
 #[tokio::test]
 async fn describe_decodes_user_metadata_with_ungated_xor_codec() {
     let history_case = crate::common::HistoryCase::new(
-        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_describe_ungated_xor_converter","id":"converter.describe_ungated","initial_roots":1,"instances":1,"workflows":["DescribeDataConverterWorkflow"],"source_dependencies":[{"name":"TrackedWrapper"},{"name":"TrackedValue"},{"name":"TestActivities"},{"name":"XorCodec"}]}"###,
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_describe_ungated_xor_converter","id":"converter.describe_ungated","initial_roots":1,"instances":1,"workflows":["DescribeDataConverterWorkflow"],"source_dependencies":[{"name":"TrackedWrapper"},{"name":"TrackedValue"},{"name":"TransferTracked","if_present":true},{"name":"TestActivities"},{"name":"XorCodec"}]}"###,
     );
     let wf_name = DescribeDataConverterWorkflow::name();
     let codec = Arc::new(XorCodec::new_with_metadata_gate(0x42, false));
@@ -1515,7 +1515,7 @@ async fn describe_decodes_user_metadata_with_ungated_xor_codec() {
 #[tokio::test]
 async fn codec_roundtrips_activity_cancellation_details() {
     let history_case = crate::common::HistoryCase::new(
-        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_cancellation_xor_converter","id":"converter.cancellation_details","initial_roots":1,"instances":1,"workflows":["CancellationDetailsWorkflow"],"source_dependencies":[{"name":"TrackedWrapper"},{"name":"TrackedValue"},{"name":"FailurePayloadActivities"},{"name":"XorCodec"}]}"###,
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_cancellation_xor_converter","id":"converter.cancellation_details","initial_roots":1,"instances":1,"workflows":["CancellationDetailsWorkflow"],"source_dependencies":[{"name":"TrackedWrapper"},{"name":"TrackedValue"},{"name":"TransferTracked","if_present":true},{"name":"FailurePayloadActivities"},{"name":"XorCodec"}]}"###,
     );
     let wf_name = CancellationDetailsWorkflow::name();
     let codec = Arc::new(XorCodec::new(0x42));
@@ -1571,7 +1571,7 @@ async fn codec_roundtrips_activity_cancellation_details() {
 #[tokio::test]
 async fn codec_roundtrips_activity_heartbeat_timeout_details() {
     let history_case = crate::common::HistoryCase::new(
-        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_heartbeat_xor_converter","id":"converter.heartbeat_details","initial_roots":1,"instances":1,"workflows":["HeartbeatDetailsWorkflow"],"source_dependencies":[{"name":"TrackedWrapper"},{"name":"TrackedValue"},{"name":"FailurePayloadActivities"},{"name":"XorCodec"}]}"###,
+        r###"{"capture":{"kind":"handle","handle":"handle"},"factory":"factory_heartbeat_xor_converter","id":"converter.heartbeat_details","initial_roots":1,"instances":1,"workflows":["HeartbeatDetailsWorkflow"],"source_dependencies":[{"name":"TrackedWrapper"},{"name":"TrackedValue"},{"name":"TransferTracked","if_present":true},{"name":"FailurePayloadActivities"},{"name":"XorCodec"}]}"###,
     );
     let wf_name = HeartbeatDetailsWorkflow::name();
     let codec = Arc::new(XorCodec::new(0x42));

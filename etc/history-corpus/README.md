@@ -154,6 +154,11 @@ selects a unique containing fixture function when needed. The launcher copies
 the exact pinned source bytes, not replacement implementations, into the checked
 replay bundle. Dependencies and their provenance remain in the test-local
 declaration and manifest; there is no separate editable dependency registry.
+An explicitly declared supporting item can use `"if_present": true` when it was
+introduced after older supported source revisions. Only absence of that named
+declaration is allowed: missing files, malformed source, orphan implementations
+and ambiguous definitions still fail. Existing workflow implementations are
+never substituted, and compilation remains mandatory.
 
 `capture` describes plumbing backported onto the unchanged release test: named
 handles, a submitted handle, explicit execution IDs, or a root loop with precise

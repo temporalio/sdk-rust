@@ -995,6 +995,10 @@ impl Corpus {
                 // Original worker-interceptor dependencies retain this module-level type import.
                 generated.insert_str(0, "use temporalio_common::protos::coresdk::workflow_activation::WorkflowActivation;\n");
             }
+            if source.contains("TemporalTransfer") && !template.contains("TemporalTransfer") {
+                // This derive exists only in newer original source trees.
+                generated.insert_str(0, "use temporalio_macros::TemporalTransfer;\n");
+            }
             fs::write(
                 directory.join("crates/sdk-core/tests/history_corpus_replay.rs"),
                 generated,

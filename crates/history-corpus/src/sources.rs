@@ -84,7 +84,12 @@ pub(crate) fn bundle_with_dependencies(
             "Duplicate supporting dependency"
         );
         let original = String::from_utf8(read(&dependency.path)?)?;
-        let items = named_items(&original, &dependency.name, dependency.scope.as_deref())?;
+        let items = named_items_with_presence(
+            &original,
+            &dependency.name,
+            dependency.scope.as_deref(),
+            dependency.if_present,
+        )?;
         if let Ok(existing) = named_items(&source, &dependency.name, None) {
             ensure!(
                 existing == items,
@@ -244,6 +249,15 @@ pub(crate) fn named_items<'a>(
     name: &str,
     test: Option<&str>,
 ) -> Result<Vec<&'a str>> {
+    named_items_with_presence(source, name, test, false)
+}
+
+fn named_items_with_presence<'a>(
+    source: &'a str,
+    name: &str,
+    test: Option<&str>,
+    allow_absent: bool,
+) -> Result<Vec<&'a str>> {
     struct Finder<'a> {
         name: &'a str,
         test: Option<&'a str>,
@@ -304,6 +318,13 @@ pub(crate) fn named_items<'a>(
         implementations: Vec::new(),
     };
     finder.visit_file(&ast);
+    if allow_absent && finder.declarations.is_empty() {
+        ensure!(
+            finder.implementations.is_empty(),
+            "Supporting item {name} has implementations but no declaration"
+        );
+        return Ok(Vec::new());
+    }
     ensure!(
         finder.declarations.len() == 1,
         "Ambiguous or missing original item {name} in {test:?}"
@@ -727,6 +748,27 @@ pub(crate) fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_supporting_items_allow_only_a_genuinely_absent_declaration() {
+        let original = "#[derive(Clone)]\nstruct Supporting(u32);\nimpl Supporting { fn original(&self) -> u32 { self.0 } }\n";
+        let items = named_items_with_presence(original, "Supporting", None, true).unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|item| original.contains(*item)));
+        assert!(
+            named_items_with_presence("struct Older;", "Supporting", None, true)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(named_items("struct Older;", "Supporting", None).is_err());
+        for invalid in [
+            format!("{original}{original}"),
+            "impl Supporting { fn orphan() {} }".to_owned(),
+            "struct Supporting {".to_owned(),
+        ] {
+            assert!(named_items_with_presence(&invalid, "Supporting", None, true).is_err());
+        }
+    }
 
     #[test]
     fn unique_nested_workflows_keep_the_original_body_and_reject_name_collisions() {
