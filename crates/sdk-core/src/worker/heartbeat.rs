@@ -6,7 +6,7 @@ use crate::{
     },
 };
 use parking_lot::RwLock;
-use prost::Message;
+use prost::{Message, Name};
 use std::{
     collections::HashMap,
     sync::{
@@ -21,7 +21,7 @@ use temporalio_client::{
 };
 use temporalio_common::{
     protos::{
-        TaskToken,
+        ENCODING_PAYLOAD_KEY, TaskToken,
         coresdk::nexus::{NexusTask, NexusTaskCompletion, nexus_task, nexus_task_completion},
         temporal::api::{
             common::v1::Payload,
@@ -339,7 +339,18 @@ async fn handle_worker_command_task(
     }
 
     let response = ExecuteCommandsResponse { results };
-    let response_bytes = response.encode_to_vec();
+    let response_payload = Payload {
+        metadata: HashMap::from([
+            (ENCODING_PAYLOAD_KEY.to_owned(), b"binary/protobuf".to_vec()),
+            (
+                "messageType".to_owned(),
+                ExecuteCommandsResponse::full_name().into_bytes(),
+            ),
+            ("__temporal_system_payload".to_owned(), b"true".to_vec()),
+        ]),
+        data: response.encode_to_vec(),
+        ..Default::default()
+    };
 
     let completion = NexusTaskCompletion {
         task_token,
@@ -349,10 +360,7 @@ async fn handle_worker_command_task(
                     nexus::v1::StartOperationResponse {
                         variant: Some(nexus::v1::start_operation_response::Variant::SyncSuccess(
                             nexus::v1::start_operation_response::Sync {
-                                payload: Some(Payload {
-                                    data: response_bytes,
-                                    ..Default::default()
-                                }),
+                                payload: Some(response_payload),
                                 links: vec![],
                             },
                         )),
@@ -837,7 +845,14 @@ mod tests {
             Some(start_operation_response::Variant::SyncSuccess(s)) => s,
             other => panic!("Expected SyncSuccess, got {:?}", other),
         };
-        let payload_data = sync_resp.payload.expect("Should have payload").data;
+        let payload = sync_resp.payload.expect("Should have payload");
+        assert_eq!(payload.metadata["encoding"], b"binary/protobuf");
+        assert_eq!(
+            payload.metadata["messageType"],
+            b"temporal.api.nexusservices.workerservice.v1.ExecuteCommandsResponse"
+        );
+        assert_eq!(payload.metadata["__temporal_system_payload"], b"true");
+        let payload_data = payload.data;
         let exec_resp = ExecuteCommandsResponse::decode(payload_data.as_slice())
             .expect("Should decode ExecuteCommandsResponse");
         assert_eq!(exec_resp.results.len(), 1, "Should have one result");
