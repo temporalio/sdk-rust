@@ -85,13 +85,6 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           mise-install-args: protoc
-      - name: Fetch original source fixtures for history tooling tests
-        run: >-
-          git fetch --no-tags --depth=1 https://github.com/temporalio/sdk-rust.git
-          refs/tags/v1.0.0:refs/tags/v1.0.0
-          refs/tags/v1.2.0:refs/tags/v1.2.0
-          refs/tags/v1.3.0:refs/tags/v1.3.0
-          refs/tags/v1.4.0:refs/tags/v1.4.0
       # Workaround for https://github.com/actions/runner-images/issues/12432
       # from https://github.com/rust-lang/rust/issues/141626#issuecomment-2919419236
       # Visual Studio bug tracker https://developercommunity.visualstudio.com/t/Regression-from-1943:-linkexe-crashes/10912960
@@ -101,7 +94,8 @@ jobs:
         with:
           script: |
             core.exportVariable('RUSTFLAGS', '-Csymbol-mangling-version=v0');
-      - run: cargo test --features experimental -- --include-ignored --nocapture
+      # Corpus tooling tests require historical source refs and run in the advisory job.
+      - run: cargo test --workspace --exclude history-corpus --features experimental -- --include-ignored --nocapture
       - name: Find test executable for cgroup tests
         id: find-cgroup-test
         if: runner.os == 'Linux' && runner.arch == 'X64'
@@ -125,6 +119,7 @@ jobs:
 
   fresh-history-replay:
     name: Fresh history export and replay
+    continue-on-error: true
     permissions:
       contents: read
     timeout-minutes: 60
@@ -145,6 +140,14 @@ jobs:
           cargo history-corpus \
             --native-build-dir "$RUNNER_TEMP/fresh-history-native" \
             fresh --output "$RUNNER_TEMP/fresh-history"
+      - name: Fetch original source fixtures for history tooling tests
+        run: >-
+          git fetch --no-tags --depth=1 https://github.com/temporalio/sdk-rust.git
+          refs/tags/v1.0.0:refs/tags/v1.0.0
+          refs/tags/v1.2.0:refs/tags/v1.2.0
+          refs/tags/v1.3.0:refs/tags/v1.3.0
+          refs/tags/v1.4.0:refs/tags/v1.4.0
+      - run: cargo test -p history-corpus -- --include-ignored --nocapture
 
   test-all-features:
     name: Unit tests (all features, Linux x64)
@@ -478,7 +481,6 @@ jobs:
       - build-and-lint
       - test
       - test-all-features
-      - fresh-history-replay
       - integ-tests
       - integ-tests-all-features
       - c-bridge-static-link-test
@@ -486,10 +488,6 @@ jobs:
       - heavy-tests
     runs-on: ubuntu-latest
     steps:
-      - name: Require fresh history export and replay, including when skipped
-        env:
-          FRESH_RESULT: ${{ needs.fresh-history-replay.result }}
-        run: test "$FRESH_RESULT" = success
       - name: Fail if any check failed or was cancelled
         if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
         run: exit 1

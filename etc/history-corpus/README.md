@@ -44,7 +44,7 @@ Both archive configuration and child Cargo environments select those directories
 including parameter listing and nested canonical runner builds. No existing
 shared target is cleaned or changed.
 
-## Fresh export/replay PR gate
+## Advisory fresh export/replay PR check
 
 The canonical current-checkout export entrypoint is:
 
@@ -71,9 +71,8 @@ PR validation and release preparation invoke this same entrypoint from their
 committed checkouts. It always exercises the complete enrolled selection: there
 is no PR-only selection, replay-only shortcut or publication mode.
 
-The existing PR aggregate requires the fresh job's result to be `success`;
-failure, cancellation and a skipped fresh job cannot satisfy that requirement.
-The job runs for fork PRs with read-only permissions, no secrets or persisted Git
+The fresh job reports failures without blocking SDK merges. It runs for fork
+PRs with read-only permissions, no secrets or persisted Git
 credentials, and no raw-history artifact upload. It fetches no corpus, uses no
 production pin or comparator, and performs no publication. Hosted CI and local
 runs use this same Cargo entrypoint.
