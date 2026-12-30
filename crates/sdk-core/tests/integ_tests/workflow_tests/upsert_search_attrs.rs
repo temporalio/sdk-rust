@@ -110,6 +110,65 @@ async fn sends_upsert() {
 
 #[workflow]
 #[derive(Default)]
+struct SearchAttrUnsetter;
+
+#[workflow_methods]
+impl SearchAttrUnsetter {
+    #[run]
+    async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
+        ctx.upsert_search_attributes([SA_TXT.value_unset()]);
+        Ok(())
+    }
+}
+
+#[temporalio_macros::cloud_test_exclusion(
+    crate::CloudTestExclusionReason::RequiresCloudProvisioning,
+    "Uses custom search attributes that isolated Cloud CI does not provision."
+)]
+#[tokio::test]
+async fn unsets_search_attr() {
+    let wf_id = Uuid::new_v4().to_string();
+    let mut starter = CoreWfStarter::new("unsets_search_attr");
+    starter
+        .sdk_config
+        .register_workflow::<SearchAttrUnsetter>()
+        .unwrap();
+    let mut worker = starter.worker().await;
+    worker
+        .submit_wf(
+            "SearchAttrUnsetter",
+            vec![],
+            WorkflowStartOptions::new(starter.get_task_queue().to_owned(), wf_id.clone())
+                .search_attributes(SearchAttributes::new([SA_TXT.value_set("hello".into())]))
+                .execution_timeout(Duration::from_secs(4))
+                .build(),
+        )
+        .await
+        .unwrap();
+    worker.run_until_done().await.unwrap();
+
+    let client = starter.get_core_client().await;
+    let handle = client.get_workflow_handle::<UntypedWorkflow>(wf_id);
+    handle
+        .get_result(WorkflowGetResultOptions::default())
+        .await
+        .unwrap();
+    let info = handle
+        .describe(WorkflowDescribeOptions::default())
+        .await
+        .unwrap()
+        .raw_description
+        .workflow_execution_info
+        .unwrap();
+    assert!(
+        !info
+            .search_attributes
+            .is_some_and(|attrs| attrs.indexed_fields.contains_key(SEARCH_ATTR_TXT))
+    );
+}
+
+#[workflow]
+#[derive(Default)]
 struct UpsertTestWf;
 
 #[workflow_methods]

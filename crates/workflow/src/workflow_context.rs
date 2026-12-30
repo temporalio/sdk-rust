@@ -2285,7 +2285,7 @@ impl<W> SyncWorkflowContext<W> {
         let updates: Vec<SearchAttributeUpdate> = updates.into_iter().collect();
 
         // Update local state using the typed API, which correctly removes keys
-        // on unset (rather than inserting empty payloads like the wire format).
+        // on unset (rather than inserting null payloads like the wire format).
         {
             let mut shared = self.base.inner.shared.borrow_mut();
             let mut attrs = SearchAttributes::from_proto(&shared.search_attributes);
