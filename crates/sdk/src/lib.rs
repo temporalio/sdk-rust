@@ -137,7 +137,7 @@ use futures_util::{FutureExt, StreamExt, TryStreamExt, future::LocalBoxFuture};
 use parking_lot::Mutex;
 use std::{
     any::{Any, TypeId},
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     collections::{HashMap, HashSet},
     fmt::{Debug, Display, Formatter},
     future::Future,
@@ -885,6 +885,27 @@ struct CommonWorker {
     data_converter: DataConverter,
 }
 
+/// The first fatal error any of the polling loops encountered.
+///
+/// Failing a loop would drop the others along with it, but Core only delivers cancellations and
+/// finishes shutting down while all of them keep polling. So they record the error here, and end
+/// upon [`PollError::ShutDown`] as usual.
+#[derive(Default)]
+struct FatalPollError(OnceCell<WorkerRunError>);
+
+impl FatalPollError {
+    fn record(&self, worker: &CoreWorker, message: &str, source: PollError) {
+        // Shutting down can take a while, so don't leave it to the caller to report this
+        error!(error = %source, "{message}, shutting down worker");
+        let _ = self.0.set(WorkerRunError::Fatal {
+            message: message.to_owned(),
+            source: Box::new(source),
+        });
+        // Core doesn't do this itself when polling for Nexus tasks fails
+        worker.initiate_shutdown();
+    }
+}
+
 #[derive(derive_more::Debug)]
 struct WorkflowHalf {
     /// Maps run id to cached workflow state
@@ -1444,6 +1465,10 @@ impl Worker {
     /// Runs the worker. Eventually resolves after the worker has been explicitly shut down,
     /// or encounters some unresolvable problem. Waits for activity tasks to finish before
     /// returning, including when running fails.
+    ///
+    /// If polling for tasks fails for good, this shuts down the worker like an explicit shutdown
+    /// does, and then returns the first such error. As usual, that waits for tasks in progress and
+    /// for open polls to end.
     pub async fn run(&mut self) -> Result<(), WorkerRunError> {
         let interceptors = self.common.worker_interceptors.clone();
         let result = interceptors::call_run_worker(
@@ -1514,6 +1539,7 @@ impl Worker {
         let mut nexus_half = nexus::NexusHalf {
             services: self.nexus_half.services.clone(),
         };
+        let fatal_poll_error = FatalPollError::default();
         let (common, wf_half, act_half) = self.split_apart();
         let (wf_future_tx, wf_future_rx) =
             unbounded_channel::<WorkflowFutureHandle<TaskHandle<WorkflowResult<Payload>>>>();
@@ -1595,7 +1621,7 @@ impl Worker {
                     source: Box::new(source),
                 })
         };
-        tokio::try_join!(
+        let loops_result = tokio::try_join!(
             // Workflow-related tasks run inside LocalSet (allows !Send futures)
             async {
                 workflow_local_set.run_until(async {
@@ -1605,13 +1631,18 @@ impl Worker {
                             loop {
                             let mut activation =
                                 match common.worker.poll_workflow_activation().await {
+                                    Ok(activation) => activation,
                                     Err(PollError::ShutDown) => {
                                         break;
                                     }
-                                    o => o.map_err(|source| WorkerRunError::Fatal {
-                                        message: "workflow polling failed".to_owned(),
-                                        source: Box::new(source),
-                                    })?,
+                                    Err(source) => {
+                                        fatal_poll_error.record(
+                                            &common.worker,
+                                            "workflow polling failed",
+                                            source,
+                                        );
+                                        continue;
+                                    }
                                 };
                             let mut download = None;
                             let context = SerializationContextData::Workflow(
@@ -1711,14 +1742,18 @@ impl Worker {
             async {
                 if !act_half.activities.is_empty() {
                     loop {
-                        let activity = common.worker.poll_activity_task().await;
-                        if matches!(activity, Err(PollError::ShutDown)) {
-                            break;
-                        }
-                        let mut activity = activity.map_err(|source| WorkerRunError::Fatal {
-                            message: "activity polling failed".to_owned(),
-                            source: Box::new(source),
-                        })?;
+                        let mut activity = match common.worker.poll_activity_task().await {
+                            Ok(activity) => activity,
+                            Err(PollError::ShutDown) => break,
+                            Err(source) => {
+                                fatal_poll_error.record(
+                                    &common.worker,
+                                    "activity polling failed",
+                                    source,
+                                );
+                                continue;
+                            }
+                        };
                         let (heartbeat_store_target, result_store_target) = match &activity.variant
                         {
                             Some(activity_task::Variant::Start(start)) => {
@@ -1830,16 +1865,26 @@ impl Worker {
             wf_completion_processor,
             async {
                 #[cfg(feature = "experimental")]
-                nexus_half.run(common).await?;
+                nexus_half.run(common, &fatal_poll_error).await?;
                 Result::<_, WorkerRunError>::Ok(())
             },
-        )?;
+        );
+        let fatal_poll_error = fatal_poll_error.0.into_inner();
+        if let Err(error) = loops_result {
+            return Err(match fatal_poll_error {
+                Some(poll_error) => {
+                    error!(error = %error, "Worker failed while shutting down");
+                    poll_error
+                }
+                None => error,
+            });
+        }
 
         for i in &self.common.worker_interceptors {
             i.on_shutdown(self);
         }
         self.common.worker.shutdown().await;
-        Ok(())
+        fatal_poll_error.map_or(Ok(()), Err)
     }
 
     pub(crate) fn worker_interceptors(&self) -> Vec<Arc<dyn WorkerInterceptor>> {

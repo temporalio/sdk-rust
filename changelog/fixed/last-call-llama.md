@@ -1,0 +1,1 @@
+When polling for tasks fails with an unrecoverable error, `Worker::run` and `Worker::run_until` now shut down gracefully before returning it, instead of getting stuck or abandoning in-flight activities, local activities, and Nexus operation handlers. Returning the error can take longer, as it waits for these and for open polls.
