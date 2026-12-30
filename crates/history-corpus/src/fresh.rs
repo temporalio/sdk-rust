@@ -101,18 +101,8 @@ pub(crate) fn validate(
             recipe.id
         );
     }
-    let mut passing = BTreeSet::new();
-    for value in array(capture, "passing_test_instances")? {
-        ensure!(
-            passing.insert(value.as_str().context("Invalid passing instance")?),
-            "Duplicate passing test outcome"
-        );
-    }
-    ensure!(
-        passing == instances.keys().copied().collect(),
-        "Fresh capture has missing or unexpected passing test outcomes"
-    );
-
+    // Capture stops at the first unsuccessful invocation. Reconcile its successful
+    // selection once, against the case files and explicit exclusions.
     let mut observed = BTreeSet::new();
     let mut roots = BTreeMap::<&str, BTreeSet<(String, String, String)>>::new();
     let mut account = |metadata: &Value| -> Result<()> {
@@ -266,7 +256,6 @@ mod tests {
                 "passed":true,"producing_release":false,"runtime_revision":REVISION,
                 "factory_source_revision":REVISION,"histories":1,"exclusions":[],
                 "parameter_instances":[{"test_id":instance,"replay_factory":"fixture","expected_initial_roots":1}],
-                "passing_test_instances":[instance],
             });
             let replay = json!({
                 "passed":true,"runtime_revision":REVISION,"sessions":[{"failure_phase":null}],
@@ -304,10 +293,6 @@ mod tests {
             .push(json!({
                 "test_id":second,"replay_factory":"fixture","expected_initial_roots":1,
             }));
-        fixture.capture["passing_test_instances"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!(second));
         assert!(fixture.validate().is_err());
         fixture.capture["exclusions"] = json!([{
             "parameter_instance":second,"replay_factory":"fixture","namespace":"default",
@@ -373,7 +358,7 @@ mod tests {
     fn capture_receipt_and_export_bytes_fail_closed() {
         for fault in [
             "count",
-            "passing",
+            "failed",
             "duplicate",
             "roots",
             "empty",
@@ -384,7 +369,7 @@ mod tests {
             let mut fixture = Fixture::new();
             match fault {
                 "count" => fixture.capture["histories"] = json!(2),
-                "passing" => fixture.capture["passing_test_instances"] = json!([]),
+                "failed" => fixture.capture["passed"] = json!(false),
                 "duplicate" => {
                     let row = fixture.capture["parameter_instances"][0].clone();
                     fixture.capture["parameter_instances"]
@@ -393,7 +378,11 @@ mod tests {
                         .push(row);
                 }
                 "roots" => fixture.recipe.initial_roots = 2,
-                "empty" => fs::remove_dir_all(&fixture.path).unwrap(),
+                "empty" => {
+                    fs::remove_dir_all(&fixture.path).unwrap();
+                    fixture.capture["histories"] = json!(0);
+                    fixture.replay["cases"] = json!([]);
+                }
                 "orphan" => {
                     let path = fixture.area.path().join("orphan");
                     fs::create_dir(&path).unwrap();

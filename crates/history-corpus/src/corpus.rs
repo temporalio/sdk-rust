@@ -467,7 +467,7 @@ impl Corpus {
                 "definitions": sources::items(&self.recipes).into_iter().map(|(name, path)| {
                     json!({"name": name, "source_path": path})
                 }).collect::<Vec<_>>(),
-                "parameter_instances": [], "passing_test_instances": [],
+                "parameter_instances": [],
                 "histories": 0, "exclusions": [], "workspace": directory, "passed": false,
                 "timeout_mechanism": "rust-process-group-watchdog",
             })
@@ -590,13 +590,14 @@ impl Corpus {
                     write_json(&report_path, &report)?;
                     return Ok(false);
                 }
-                report["passing_test_instances"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(json!(instance));
-                write_json(&report_path, &report)?;
             }
         }
+        report["failure_phase"] = json!("export");
+        report
+            .as_object_mut()
+            .unwrap()
+            .remove("failed_test_instance");
+        write_json(&report_path, &report)?;
         let selection: Vec<_> = sources::items(&self.recipes)
             .into_iter()
             .map(|(name, _)| name.to_owned())
@@ -615,28 +616,11 @@ impl Corpus {
         )?;
         let template = self.blob(revision, TEMPLATE)?;
         let capture_plumbing_hash = digest(&self.blob(revision, HELPER)?);
-        let mut observed = BTreeSet::new();
-        let mut observed_instances = BTreeSet::new();
-        let mut initial_roots = BTreeMap::<String, BTreeSet<(String, String, String)>>::new();
         let mut count = 0;
         let mut entries = fs::read_dir(&staging)?.collect::<std::io::Result<Vec<_>>>()?;
         entries.sort_by_key(|entry| entry.path());
         for entry in entries {
             let metadata = read_json(&entry.path().join("capture.json"))?;
-            observed.insert(field(&metadata, "replay_factory")?.to_owned());
-            if let Some(instance) = metadata["parameter_instance"].as_str() {
-                observed_instances.insert(instance.to_owned());
-                if metadata["initial_root"] == true {
-                    initial_roots
-                        .entry(instance.to_owned())
-                        .or_default()
-                        .insert((
-                            field(&metadata, "namespace")?.to_owned(),
-                            field(&metadata, "workflow_id")?.to_owned(),
-                            field(&metadata, "run_id")?.to_owned(),
-                        ));
-                }
-            }
             let recipe = self
                 .recipes
                 .iter()
@@ -707,45 +691,7 @@ impl Corpus {
             }
             count += 1;
         }
-        let accounting = (|| -> Result<()> {
-            let missing_instances: Vec<_> = report["parameter_instances"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|instance| instance["test_id"].as_str())
-                .filter(|instance| !observed_instances.contains(*instance))
-                .collect();
-            ensure!(
-                missing_instances.is_empty(),
-                "Successful test instances produced neither history nor an explicit exclusion: {missing_instances:?}"
-            );
-            ensure!(
-                observed
-                    == self
-                        .recipes
-                        .iter()
-                        .map(|recipe| recipe.id.to_owned())
-                        .collect()
-                    && count > 0,
-                "Selected tests produced no capture for every factory"
-            );
-            for instance in report["parameter_instances"].as_array().unwrap() {
-                let id = field(instance, "test_id")?;
-                ensure!(
-                    initial_roots.get(id).map_or(0, BTreeSet::len)
-                        == instance["expected_initial_roots"].as_u64().unwrap() as usize,
-                    "Initial-root count mismatch for {id}"
-                );
-            }
-            Ok(())
-        })();
-        if let Err(error) = accounting {
-            report["failure_phase"] = json!("capture-accounting");
-            report["retained_capture_records"] = json!(count);
-            report["error"] = json!(format!("{error:#}"));
-            write_json(&report_path, &report)?;
-            return Err(error);
-        }
+        ensure!(count > 0, "Fresh capture exported no histories");
         ensure!(
             fs::read(&lock_path)? == lock,
             "Fresh capture changed the committed dependency lockfile"
