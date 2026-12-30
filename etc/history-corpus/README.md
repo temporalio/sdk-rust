@@ -77,47 +77,10 @@ credentials, and no raw-history artifact upload. It fetches no corpus, uses no
 production pin or comparator, and performs no publication. Hosted CI and local
 runs use this same Cargo entrypoint.
 
-## Release accounting
-
-Generate a release ledger to account for every definition in a pinned release
-inventory. Inventory classifications are audit priorities, not exclusions.
-Rows remain `unreviewed` until a source-anchored review records `no-producer`,
-`scope-excluded` or a specific `blocked` disposition, or every compiled
-applicable instance has exact producing/current replay receipts.
-
-```sh
-cargo history-corpus release-ledger \
-  --inventory build/history-corpus/breadth/inventory-v1.4.0-source.json \
-  --harness-list build/history-corpus/checks/ledger-v1.4.0-harness-list.log \
-  --validation-sets build/history-corpus/release-ledger/validation-sets.json \
-  --output build/history-corpus/release-ledger/v1.4.0.json
-```
-
-Validation sets are an array of objects with `corpus`, `producing` and `current`
-paths. They identify immutable cases and replay receipts, not test enrollment.
-Reconciliation checks history and combined manifest/history hashes, the producing
-release revision, original test identity and concrete parameter-instance names.
-Source ranges and hashes anchor each row and preserve previous reviews.
-Do not use a listing from another target, revision or feature configuration.
-Keep supplemental prebuilt-binary listings distinguished from fresh builds.
-
-Record a reviewed disposition using exact ledger keys and original source ranges:
-
-```sh
-cargo history-corpus review-release --ledger build/history-corpus/release-ledger/v1.4.0.json \
-  --test 'SOURCE_PATH:ORIGINAL_TEST_ID' --status blocked \
-  --reason 'Specific unresolved fixture or replay requirement' \
-  --evidence 'SOURCE_PATH:START_LINE:END_LINE'
-```
-
-Review applies to the source-defined variants covered by its evidence; absence
-of a listed instance or a bounded root-call heuristic is not proof of
-nonproduction. Keep unresolved cases visible and continue independent batches.
-
 ## Enroll a test once, capture explicitly
 
 The test-local `HistoryCase::new` literal is the only enrollment source. The
-launcher and inventory discover it from Rust syntax. There is no editable
+launcher discovers it from Rust syntax. There is no editable
 selection registry or separate recipe-ID-to-factory map.
 
 ```rust
@@ -431,32 +394,3 @@ cargo history-corpus --help
 cargo +nightly fmt
 cargo lint
 ```
-
-## Inventory and capture gaps
-
-Inventory source definitions independently of the opt-in registry. Enumerate the
-main harness without starting a server or running workflows:
-
-```sh
-cargo integ-test --just-build -c=--jobs=2
-cargo integ-test -s external -c=--jobs=2 -- --list > build/history-corpus/harness-list.log
-cargo history-corpus inventory \
-  --harness-list build/history-corpus/harness-list.log \
-  --receipts build/history-corpus/current \
-  --output build/history-corpus/inventory.json
-```
-
-The native inventory scans Rust ASTs under `crates` and `contrib`, including
-alternate harnesses and unit modules. Rows identify source lines, declared
-parameter cases, compiled instance IDs where listed, root-producing APIs,
-bounded named-helper evidence, registered workflows and fields, configuration
-sites, export factories, and concrete captured executions. Core-only/manual
-command drivers, synthetic histories, cloud/time-skipping, heavy/load, and
-unmapped items remain separately visible. Do not execute `heavy_tests` to
-generate this inventory.
-
-Source candidates are not execution proof. Dynamic dispatch, macros and
-conditional helper paths can require review; absence of a discovered root does
-not prove a test cannot produce history. Missing factories and state/configuration
-requirements are reported as capture gaps, never counted as replay coverage.
-Re-run the inventory with the final receipts after adding opt-ins.

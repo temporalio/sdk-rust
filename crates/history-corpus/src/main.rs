@@ -2,8 +2,6 @@ mod corpus;
 mod enrollment;
 mod fingerprints;
 mod fresh;
-mod inventory;
-mod ledger;
 mod process;
 mod replay_environment;
 mod sources;
@@ -29,32 +27,6 @@ enum Action {
         #[arg(long)]
         output: PathBuf,
     },
-    /// Reconcile every pinned release definition with source, instances, reviews and exact receipts.
-    ReleaseLedger {
-        #[arg(long)]
-        inventory: PathBuf,
-        #[arg(long)]
-        output: PathBuf,
-        #[arg(long)]
-        harness_list: Option<PathBuf>,
-        /// JSON array of corpus/producing/current report paths; never an enrollment list.
-        #[arg(long)]
-        validation_sets: PathBuf,
-    },
-    /// Record a source-anchored disposition for exact original release definition keys.
-    ReviewRelease {
-        #[arg(long)]
-        ledger: PathBuf,
-        #[arg(long = "test", required = true)]
-        tests: Vec<String>,
-        #[arg(long)]
-        status: String,
-        #[arg(long)]
-        reason: String,
-        /// Source path:start-line:end-line at the ledger's immutable release revision.
-        #[arg(long = "evidence", required = true)]
-        evidence: Vec<String>,
-    },
     /// Verify immutable cases and reconstruct their original sources without an SDK build.
     Verify {
         corpus: PathBuf,
@@ -68,18 +40,6 @@ enum Action {
     },
     /// Fetch immutable SDK source commits named by an already trusted corpus.
     FetchSources { corpus: PathBuf },
-    /// Inventory test definitions, source root evidence, parameter instances, and capture gaps.
-    Inventory {
-        #[arg(long)]
-        output: PathBuf,
-        #[arg(long)]
-        harness_list: Option<PathBuf>,
-        #[arg(long = "receipts")]
-        receipts: Vec<PathBuf>,
-        /// Inspect the exact committed release tree rather than the current checkout.
-        #[arg(long)]
-        revision: Option<String>,
-    },
     /// Run the original opted-in tests against a real local CLI server.
     Capture {
         #[arg(
@@ -132,55 +92,17 @@ enum Action {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    // Release reviews must remain usable while unrelated enrollment edits are in progress.
-    let command = match cli.command {
-        Action::ReleaseLedger {
-            inventory,
-            output,
-            harness_list,
-            validation_sets,
-        } => {
-            return ledger::reconcile(
-                &env::current_dir()?,
-                &inventory,
-                &output,
-                harness_list.as_deref(),
-                &validation_sets,
-            );
-        }
-        Action::ReviewRelease {
-            ledger,
-            tests,
-            status,
-            reason,
-            evidence,
-        } => {
-            return ledger::review(
-                &env::current_dir()?,
-                &ledger,
-                &tests,
-                &status,
-                &reason,
-                &evidence,
-            );
-        }
-        command => command,
-    };
     let load_enrollments = matches!(
-        &command,
-        Action::Capture { .. }
-            | Action::Fresh { .. }
-            | Action::Enrollments { .. }
-            | Action::Inventory { .. }
+        &cli.command,
+        Action::Capture { .. } | Action::Fresh { .. } | Action::Enrollments { .. }
     );
     let mut app = corpus::Corpus::from_current_directory(load_enrollments)?;
     app.native_build_dir = cli.native_build_dir;
-    let passed = match command {
+    let passed = match cli.command {
         Action::Fresh { output } => {
             app.fresh(&output).await?;
             true
         }
-        Action::ReleaseLedger { .. } | Action::ReviewRelease { .. } => unreachable!(),
         Action::Verify { corpus, report } => {
             app.verify_sources(&corpus, &report)?;
             true
@@ -191,28 +113,6 @@ async fn main() -> Result<()> {
         }
         Action::FetchSources { corpus } => {
             app.fetch_sources(&corpus)?;
-            true
-        }
-        Action::Inventory {
-            output,
-            harness_list,
-            receipts,
-            revision,
-        } => {
-            let snapshot = revision
-                .as_deref()
-                .map(|revision| app.inventory_snapshot(revision))
-                .transpose()?;
-            inventory::run(
-                snapshot
-                    .as_ref()
-                    .map_or(app.root.as_path(), |(path, _)| path.as_path()),
-                &output,
-                harness_list.as_deref(),
-                &receipts,
-                snapshot.as_ref().map(|(_, revision)| revision.as_str()),
-                &app.recipes,
-            )?;
             true
         }
         Action::Capture {

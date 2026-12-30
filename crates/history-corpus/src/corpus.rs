@@ -250,11 +250,6 @@ impl Corpus {
             }),
         )
     }
-    pub(crate) fn inventory_snapshot(&self, reference: &str) -> Result<(PathBuf, String)> {
-        let revision = self.revision(reference)?;
-        Ok((self.archive(&revision, "inventory-")?, revision))
-    }
-
     pub(crate) fn fetch_sources(&self, directory: &Path) -> Result<()> {
         let mut revisions = BTreeSet::new();
         for path in cases(&fs::canonicalize(directory)?)? {
