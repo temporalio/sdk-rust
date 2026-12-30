@@ -7,25 +7,21 @@ Normal `cargo integ-test` runs do not export histories.
 
 ## Replay a reviewed published corpus
 
-The reviewed corpus snapshot is pinned in `.github/history-corpus-revision`.
-The following commands replay it locally; the fresh-history CI job does not
-read this pin.
+The following commands check out the latest merged corpus and replay that
+snapshot locally. The fresh-history CI job does not read the published corpus.
 
 ```sh
 SDK_REVISION=$(git rev-parse HEAD)
-CORPUS_REVISION=$(cargo history-corpus approved-ref --trusted-revision "$SDK_REVISION")
-git clone https://github.com/temporalio/sdk-history-corpus.git history-corpus
-git -C history-corpus checkout --detach "$CORPUS_REVISION"
+git clone --branch main https://github.com/temporalio/sdk-history-corpus.git history-corpus
+git -C history-corpus log -1 --format='Corpus revision: %H'
 cargo history-corpus fetch-sources history-corpus/rust
 cargo history-corpus replay history-corpus/rust --runtime "$SDK_REVISION" \
   --report build/history-corpus/ci-replay.json
 ```
 
-Only select an approved corpus commit after it is available from that repository.
-Recorded workflow and factory commits must first be reachable from durable SDK
-refs. Integrate any CI corpus pin separately from collection; do not substitute
-working-tree sources when a recorded source commit is unavailable. A local
-stand-in is not a published corpus and must not be used by remote CI.
+To reproduce a run, check out the recorded corpus commit before replaying.
+Recorded workflow and factory commits must be reachable from durable SDK refs;
+do not substitute working-tree sources when a recorded commit is unavailable.
 
 ## Requirements and scope
 

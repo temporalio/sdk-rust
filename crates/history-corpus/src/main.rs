@@ -66,11 +66,6 @@ enum Action {
         #[arg(long)]
         output: PathBuf,
     },
-    /// Read the corpus pin from a committed SDK revision, not working-tree files.
-    ApprovedRef {
-        #[arg(long)]
-        trusted_revision: String,
-    },
     /// Fetch immutable SDK source commits named by an already trusted corpus.
     FetchSources { corpus: PathBuf },
     /// Inventory test definitions, source root evidence, parameter instances, and capture gaps.
@@ -192,10 +187,6 @@ async fn main() -> Result<()> {
         }
         Action::Enrollments { output } => {
             app.write_enrollments(&output)?;
-            true
-        }
-        Action::ApprovedRef { trusted_revision } => {
-            println!("{}", app.approved_ref(&trusted_revision)?);
             true
         }
         Action::FetchSources { corpus } => {

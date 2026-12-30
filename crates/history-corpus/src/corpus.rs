@@ -255,13 +255,6 @@ impl Corpus {
         Ok((self.archive(&revision, "inventory-")?, revision))
     }
 
-    pub(crate) fn approved_ref(&self, trusted_revision: &str) -> Result<String> {
-        commit_sha(trusted_revision)?;
-        let pin =
-            String::from_utf8(self.blob(trusted_revision, ".github/history-corpus-revision")?)?;
-        Ok(commit_sha(pin.trim())?.to_owned())
-    }
-
     pub(crate) fn fetch_sources(&self, directory: &Path) -> Result<()> {
         let mut revisions = BTreeSet::new();
         for path in cases(&fs::canonicalize(directory)?)? {
@@ -1336,35 +1329,14 @@ mod tests {
     }
 
     #[test]
-    fn corpus_pin_comes_from_trusted_commit_not_working_tree() {
-        let directory = tempfile::tempdir().unwrap();
-        let app = Corpus {
-            root: directory.path().to_owned(),
-            recipes: Vec::new(),
-            native_build_dir: None,
-        };
-        app.git(&["init", "--quiet"]).unwrap();
-        fs::create_dir(directory.path().join(".github")).unwrap();
-        let pin = directory.path().join(".github/history-corpus-revision");
-        fs::write(&pin, format!("{}\n", "a".repeat(40))).unwrap();
-        app.git(&["add", ".github/history-corpus-revision"])
-            .unwrap();
-        app.git(&[
-            "-c",
-            "user.name=Corpus tests",
-            "-c",
-            "user.email=corpus@example.invalid",
-            "commit",
-            "--quiet",
-            "-m",
-            "Trusted pin",
-        ])
-        .unwrap();
-        let trusted = app.revision("HEAD").unwrap();
-        fs::write(&pin, format!("{}\n", "b".repeat(40))).unwrap();
-        assert_eq!(app.approved_ref(&trusted).unwrap(), "a".repeat(40));
-        assert!(app.approved_ref("HEAD").is_err());
-        for invalid in ["--upload-pack=unsafe", "../private", "abc", &"0".repeat(40)] {
+    fn rejects_untrusted_commit_arguments() {
+        for invalid in [
+            "HEAD",
+            "--upload-pack=unsafe",
+            "../private",
+            "abc",
+            &"0".repeat(40),
+        ] {
             assert!(commit_sha(invalid).is_err(), "accepted {invalid}");
         }
     }
