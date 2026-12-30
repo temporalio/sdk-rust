@@ -27,7 +27,7 @@ use tracing::warn;
 use crate::{
     data_converters::{
         GenericPayloadConverter, PayloadConversionError, PayloadConverter, SerializationContext,
-        SerializationContextData,
+        SerializationContextData, binary_null_payload,
     },
     protos::temporal::api::{
         common::v1::{Payload, SearchAttributes as ProtoSearchAttributes},
@@ -539,8 +539,8 @@ impl SearchAttributeKey<Vec<String>> {
 ///
 /// - [`SearchAttributes::new`] / [`SearchAttributes::apply`]: a `None` payload
 ///   removes the key from the in-memory collection (the key is simply absent).
-/// - [`SearchAttributes::updates_to_proto`]: a `None` payload produces an
-///   empty [`Payload`] in the proto map, signaling the server to clear that
+/// - [`SearchAttributes::updates_to_proto`]: a `None` payload produces a
+///   `binary/null` payload in the proto map, signaling the server to clear that
 ///   attribute.
 #[derive(Debug, Clone)]
 pub struct SearchAttributeUpdate {
@@ -695,7 +695,7 @@ impl From<ProtoSearchAttributes> for SearchAttributes {
 }
 
 impl SearchAttributes {
-    /// Convert to the proto representation, producing empty-data payloads for
+    /// Convert to the proto representation, producing `binary/null` payloads for
     /// entries that were unset. This is used when building an upsert command
     /// that needs to explicitly clear attributes on the server.
     pub fn updates_to_proto(
@@ -703,7 +703,7 @@ impl SearchAttributes {
     ) -> ProtoSearchAttributes {
         let mut indexed_fields = HashMap::new();
         for update in updates {
-            let payload = update.payload.unwrap_or_default();
+            let payload = update.payload.unwrap_or_else(binary_null_payload);
             indexed_fields.insert(update.name, payload);
         }
         ProtoSearchAttributes { indexed_fields }
@@ -917,7 +917,7 @@ mod tests {
     }
 
     #[test]
-    fn updates_to_proto_includes_empty_payload_for_unset() {
+    fn updates_to_proto_includes_binary_null_payload_for_unset() {
         let proto =
             SearchAttributes::updates_to_proto([BOOL_KEY.value_set(true), INT_KEY.value_unset()]);
 
@@ -926,7 +926,10 @@ mod tests {
 
         let int_payload = proto.indexed_fields.get("my_int").unwrap();
         assert!(int_payload.data.is_empty());
-        assert!(int_payload.metadata.is_empty());
+        assert_eq!(
+            int_payload.metadata,
+            HashMap::from([("encoding".to_string(), b"binary/null".to_vec())])
+        );
     }
 
     #[test]

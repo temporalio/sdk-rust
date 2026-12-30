@@ -103,7 +103,7 @@ fn is_binary_plain_payload(payload: &Payload) -> bool {
         .is_some_and(|encoding| encoding == BINARY_PLAIN_ENCODING_VAL.as_bytes())
 }
 
-pub(super) fn binary_null_payload() -> Payload {
+pub(crate) fn binary_null_payload() -> Payload {
     Payload {
         metadata: HashMap::from([(
             ENCODING_PAYLOAD_KEY.to_string(),

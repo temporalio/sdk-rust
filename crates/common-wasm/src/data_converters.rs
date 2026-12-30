@@ -30,7 +30,8 @@ pub use failure_converter::{
 // client, never from workflow code.
 #[cfg(feature = "experimental")]
 pub use crate::external_storage::*;
-use well_known::{BINARY_NULL_ENCODING_VAL, WellKnownType, binary_null_payload};
+pub(crate) use well_known::binary_null_payload;
+use well_known::{BINARY_NULL_ENCODING_VAL, WellKnownType};
 
 use crate::protos::{ENCODING_PAYLOAD_KEY, JSON_ENCODING_VAL, temporal::api::common::v1::Payload};
 use futures::{FutureExt, future::BoxFuture};
