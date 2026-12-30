@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -47,8 +47,7 @@ pub(crate) fn normalize_cargo_aliases(source: &str) -> Result<String> {
     })
 }
 
-use crate::enrollment::SourceDependency;
-pub(crate) use crate::enrollment::{Capture, Recipe};
+use crate::enrollment::{Recipe, SourceDependency};
 
 pub(crate) fn dependencies(recipes: &[Recipe]) -> Result<Vec<SourceDependency>> {
     let mut items = BTreeMap::new();
@@ -521,92 +520,6 @@ pub(crate) fn bundle(
     Ok(blocks.join("\n"))
 }
 
-pub(crate) fn plumbing(recipe: &Recipe) -> (Vec<(String, String)>, String) {
-    let mut edits = Vec::new();
-    let mut handles = Vec::new();
-    let mut roots = Vec::new();
-    let mut loop_root = None;
-    match &recipe.capture {
-        Capture::Inline {
-            edits: declarations,
-        } => {
-            edits.extend(declarations.iter().cloned());
-        }
-        Capture::DefaultRoot => handles.push(None),
-        Capture::Handle { handle } => handles.push(Some(handle.as_str())),
-        Capture::Handles {
-            handles: names,
-            edits: bindings,
-        } => {
-            edits.extend(bindings.iter().cloned());
-            handles.extend(names.iter().map(|name| Some(name.as_str())))
-        }
-        Capture::Submitted { additional } => {
-            edits.push((
-                "\n    worker\n".to_owned(),
-                "\n    let capture_handle = worker\n".to_owned(),
-            ));
-            handles.push(Some("capture_handle"));
-            handles.extend(additional.iter().map(|handle| Some(handle.as_str())));
-        }
-        Capture::Executions {
-            edits: declarations,
-            roots: executions,
-        } => {
-            edits.extend(
-                declarations
-                    .iter()
-                    .map(|(from, to)| (from.clone(), to.clone())),
-            );
-            roots.extend(
-                executions
-                    .iter()
-                    .map(|(id, run)| (id.as_str(), run.as_str())),
-            );
-        }
-        Capture::ExecutionLoop {
-            edits: declarations,
-            iterator,
-            binding,
-            workflow_id,
-            run_id,
-        } => {
-            edits.extend(
-                declarations
-                    .iter()
-                    .map(|(from, to)| (from.clone(), to.clone())),
-            );
-            loop_root = Some((
-                iterator.as_str(),
-                binding.as_str(),
-                workflow_id.as_str(),
-                run_id.as_str(),
-            ));
-        }
-    }
-    let mut hook = String::new();
-    for handle in handles {
-        let root = handle.map_or_else(
-            || "None".to_owned(),
-            |handle| format!("Some({handle}.info())"),
-        );
-        hook.push_str(&format!(
-            "\n    history_case.export(&starter, {root}).await.unwrap();",
-        ));
-    }
-    for (workflow_id, run_id) in roots {
-        hook.push_str(&format!(
-            "\n    history_case.export_for_id(&starter, &({workflow_id}), &({run_id})).await.unwrap();",
-        ));
-    }
-    if let Some((iterator, binding, workflow_id, run_id)) = loop_root {
-        hook.push_str(&format!(
-            "\n    for {binding} in {iterator} {{ history_case.export_for_id(&starter, &({workflow_id}), &({run_id})).await.unwrap(); }}",
-        ));
-    }
-    (edits, hook)
-}
-
 pub(crate) fn has_parameters(directory: &Path, recipe: &Recipe) -> Result<bool> {
     struct Finder<'a> {
         name: &'a str,
@@ -631,103 +544,7 @@ pub(crate) fn has_parameters(directory: &Path, recipe: &Recipe) -> Result<bool> 
         .context("Missing original test definition")
 }
 
-pub(crate) fn declaration_statement(recipe: &Recipe) -> String {
-    format!(
-        "\n    let history_case = crate::common::HistoryCase::new(r###\"{}\"###);",
-        recipe.declaration
-    )
-}
-
-pub(crate) fn install(
-    directory: &Path,
-    helper: &[u8],
-    recipes: &[&Recipe],
-    all: &[Recipe],
-) -> Result<()> {
-    let common = directory.join("crates/sdk-core/tests/common/mod.rs");
-    let source = fs::read_to_string(&common)?;
-    if !source.contains("mod history_corpus;") {
-        let declaration = "pub(crate) mod activity_functions;";
-        ensure!(
-            source.matches(declaration).count() == 1,
-            "Unsupported common module layout"
-        );
-        fs::write(
-            common,
-            source.replacen(
-                declaration,
-                &format!("mod history_corpus;\npub(crate) type HistoryCase = history_corpus::Case;\n{declaration}"),
-                1,
-            ),
-        )?;
-    }
-    fs::write(directory.join(HELPER), helper)?;
-    let selection: Vec<_> = items(all)
-        .into_iter()
-        .map(|(name, _)| name.to_owned())
-        .collect();
-    let paths: Vec<_> = items(all).into_iter().map(|(_, path)| path).collect();
-    let dependencies = dependencies(all)?;
-    let original = bundle_with_dependencies(
-        |path| Ok(fs::read(directory.join(path))?),
-        Some(&selection),
-        &paths,
-        &dependencies,
-    )?;
-    for recipe in recipes {
-        let path = directory.join(recipe.source_path());
-        let source = fs::read_to_string(&path)?;
-        ensure!(
-            source
-                .matches(&format!("async fn {}(", recipe.test))
-                .count()
-                == 1,
-            "Missing or ambiguous original test identity: {}",
-            recipe.test_id()
-        );
-        let start = source
-            .find(&format!("async fn {}(", recipe.test))
-            .with_context(|| format!("Missing original test: {}", recipe.test))?;
-        let end = source[start..]
-            .find("\n}\n")
-            .context("Missing test boundary")?
-            + start;
-        let mut body = source[start..end].to_owned();
-        if body.contains("HistoryCase::new") {
-            let existing = crate::enrollment::parse_source(&source, &recipe.source_path())?;
-            ensure!(
-                existing
-                    .iter()
-                    .any(|found| found.id == recipe.id && found.declaration == recipe.declaration),
-                "Existing test declaration differs from the selected enrollment"
-            );
-            continue;
-        }
-        let declaration_at = body.find('{').context("Missing original test body")? + 1;
-        body.insert_str(declaration_at, &declaration_statement(recipe));
-        let (edits, hook) = plumbing(recipe);
-        for (from, to) in edits {
-            ensure!(
-                body.matches(&from).count() == 1,
-                "Unsupported start plumbing for {}",
-                recipe.id
-            );
-            body = body.replacen(&from, &to, 1);
-        }
-        fs::write(
-            path,
-            format!("{}{body}{hook}{}", &source[..start], &source[end..]),
-        )?;
-    }
-    let actual = bundle_with_dependencies(
-        |path| Ok(fs::read(directory.join(path))?),
-        Some(&selection),
-        &paths,
-        &dependencies,
-    )?;
-    if actual != original {
-        bail!("Capture plumbing changed original workflow/dependency source");
-    }
+pub(crate) fn configure_capture_runner(directory: &Path) -> Result<()> {
     let runner = directory.join("crates/sdk-core/tests/runner.rs");
     let source = fs::read_to_string(&runner)?;
     let fixed_http =
@@ -736,7 +553,7 @@ pub(crate) fn install(
         source.matches(fixed_http).count() == 1,
         "Unsupported capture runner port configuration"
     );
-    // The CLI's default HTTP port is random; the release runner's fixed port
+    // The CLI's default HTTP port is random; the runner's fixed port
     // otherwise conflicts with independent SDK jobs on the same host.
     fs::write(
         runner,

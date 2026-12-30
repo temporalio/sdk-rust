@@ -1,9 +1,10 @@
 # Rust SDK test history corpus
 
-This opt-in tooling captures original workflow histories from released Rust SDK
-tests against a real local Temporal CLI server, then compiles the original
-workflow implementations against a selected Rust SDK/Core runtime for replay.
-Normal `cargo integ-test` runs do not export histories.
+This opt-in tooling exports workflow histories from the committed Rust SDK
+integration tests against a real local Temporal CLI server. It can also replay
+published histories with their original workflow implementations against a
+selected Rust SDK/Core runtime. Normal `cargo integ-test` runs do not export
+histories.
 
 ## Replay a reviewed published corpus
 
@@ -35,7 +36,7 @@ Source archives share the workspace's ignored `target` directory to reuse
 dependency builds; capture and replay source artifacts remain under
 `build/history-corpus`.
 
-For isolated native validation, pass `--native-build-dir PATH` to capture or
+For isolated native validation, pass `--native-build-dir PATH` to `fresh` or
 replay. The directory owns both `isolated-target` and `isolated-build`, disables
 compiler wrappers/caches, and records its exact runtime Git revision. Reuse it
 only for that revision; use a different directory for the current runtime.
@@ -52,9 +53,9 @@ cargo history-corpus --native-build-dir "$PWD/build/history-corpus/fresh-native"
   fresh --output build/history-corpus/fresh-check
 ```
 
-Commit the checkout first and choose a new output directory. This runs the same
-test-local selection as release capture, including every declared parameter
-instance and root, against the committed checkout's real local CLI server.
+Commit the checkout first and choose a new output directory. This runs every
+enrolled integration test, including every declared parameter instance and
+root, against a real local CLI server using the checkout's committed lockfile.
 It then strictly replays **every exported case** against a build of that same
 checkout, before any comparison or deduplication. Development exports remain
 identified as development exports, not as histories from a published release.
@@ -120,14 +121,11 @@ declaration is allowed: missing files, malformed source, orphan implementations
 and ambiguous definitions still fail. Existing workflow implementations are
 never substituted, and compilation remains mandatory.
 
-`capture` describes plumbing backported onto the unchanged release test: named
-handles, a submitted handle, explicit execution IDs, or a root loop with precise
-binding edits. Keep capture calls at the point where original handles/run IDs
-are available, before consuming identities or shutting down a test-owned server.
-Use the `inline` capture kind with exact plumbing edits when an original fixture
-takes an open or failed-task snapshot before terminating the execution. Its
-explicit capture call stays at that point; the launcher must not append a second
-post-termination capture.
+`capture` describes how the test identifies its roots. Fresh capture runs the
+committed export calls as written; it does not generate or backport them.
+Keep those calls where the original handles or run IDs are available, before
+consuming identities or shutting down a test-owned server. For an open or
+failed-task snapshot, export before terminating the execution.
 Tests that own a local client without `CoreWfStarter` can call
 `history_case.export_client(&client, handle.info())`. This requires the original
 concrete run ID and uses the same local-server guard, child/successor traversal,
@@ -154,33 +152,6 @@ table:
 cargo history-corpus enrollments --output build/history-corpus/enrollments.json
 ```
 
-Use repeated `--recipe` options to run bounded batches without limiting the
-overall corpus:
-
-```sh
-CARGO_BUILD_JOBS=2 cargo history-corpus capture --release v1.4.0 \
-  --recipe activities.async_completion \
-  --recipe continue_as_new.chain \
-  --output build/history-corpus/batches/async-and-continuation
-```
-
-Each selected definition runs all parameter instances discovered from that
-release's compiled harness. Unknown recipe IDs fail before capture. Reports
-separate selected workflow definitions from concrete test instances; source
-bundles can contain additional factory dependencies without claiming those were
-executed by a batch.
-
-The suggested historical matrix is Rust SDK `1.0.0` / Core `0.9.0`, Rust SDK
-`1.2.0` / Core `0.11.0`, and Rust SDK `1.3.0` / Core `0.12.0`. Names beginning
-with `core-v` are not Rust language SDK release identities.
-
-The `1.0.0` tag currently has a dependency-resolution blocker: its pinned
-Rust 1.94 compiler cannot build `parking_lot` 0.13 / `lock_api` 0.5 selected
-through newer compatible-range dependencies. Cargo's MSRV fallback may still
-select this graph. Keep the failed snapshot and report the version as excluded
-unless an approved, compatible snapshot is available; do not silently upgrade
-the compiler or add dependency pins.
-
 Core-only activation/command drivers, synthetic histories, mocks, heavy tests,
 time-skipping, cloud targets, and external storage are outside this capture
 scope. Deliberate workflow-version mismatches or mutable fixture state require
@@ -189,79 +160,6 @@ excluding them by test name or whitelisting replay failures.
 The selected recipes use fixed, non-secret test payloads.
 No time-skipping or in-memory server is substituted. Broader workflow coverage
 requires explicit committed recipes, dependencies, and compatible factories.
-
-## Capture
-
-Commit the capture and replay tooling before capture; factories must be
-resolvable from immutable Git objects. All commands run from the repository root:
-
-```sh
-cargo history-corpus capture \
-  --release v1.0.0 --resolve-dependencies --msrv-fallback \
-  --output build/history-corpus/fresh
-
-# The environment variable is an alternative to --output:
-TEMPORAL_TEST_HISTORY_DIR="$PWD/build/history-corpus/fresh" \
-  cargo history-corpus capture --release v1.2.0 --resolve-dependencies
-cargo history-corpus capture \
-  --release v1.3.0 --output build/history-corpus/fresh
-```
-
-To capture the committed SDK under development, use
-`cargo history-corpus capture --revision HEAD --output build/history-corpus/current`.
-These cases explicitly record `producing_release: false`, the actual package
-versions, and the immutable source revision; they are not historical release
-cases. Keep their destination separate from release captures.
-
-The launcher extracts the exact release's sources into an ignored directory
-under `build/history-corpus`. It backports only the capture helper, its module
-declaration, calls at the ends of the selected original tests, and retention of
-original start handles. Workflow
-source blocks are checked byte-for-byte before and after adding plumbing.
-Original workflows and SDK implementation code are never replaced with current
-implementations.
-
-Historical Cargo alias arrays are converted to equivalent argument strings so
-Cargo can merge the archive's configuration with its enclosing workspace.
-Original argument tokens and feature flags are preserved; aliases requiring
-nontrivial quoting fail for review rather than being guessed.
-
-Each selected test runs through `cargo integ-test`, which starts and shuts down
-its local CLI server. The launcher uses `rustup run <pinned-toolchain> cargo`
-so its own compiler cannot override the release's toolchain. A separate
-`--just-build` step precedes watchdog-bounded execution. Connection, cloud,
-telemetry, and capture environment overrides are removed from subprocesses.
-When the source revision commits a dependency lockfile, that exact file is used.
-Rust SDK `1.0.0` and `1.2.0` did not commit one: `--resolve-dependencies`
-explicitly allows the pinned compiler's Cargo to generate a snapshot from the
-unchanged original manifests. No dependency declarations are changed and no
-current-runtime lockfile is substituted. These cases and reports are labeled
-`dependency_policy: resolved-from-original-manifests`; the generated snapshot is
-not represented as an original release lock.
-
-Both policies retain `Cargo-<release>.lock` beside the capture report and record
-its checksum in new manifests. All subsequent test builds use
-`-c=--locked -c=--jobs=2`; lockfile changes are rejected. A resolution/build
-failure requiring different dependency declarations or a different toolchain
-must be reviewed rather than repaired by silently changing release code.
-If the source constraints admit newer packages requiring a newer compiler,
-`--msrv-fallback` explicitly enables Cargo's
-`resolver.incompatible-rust-versions="fallback"` during snapshot generation.
-The resolver policy and actual pinned compiler version are recorded. This does
-not change manifest constraints, add precise pins, or upgrade the compiler.
-Retain failed and successful snapshot files separately when comparing policies.
-
-Test hooks stage complete paginated histories. The launcher publishes staged
-cases only if all selected test harness invocations succeed. Failed builds,
-failed tests, missing captures, and export errors fail the command. They do not
-produce an apparently successful empty corpus.
-
-Capture uses the original start handle's concrete run ID where available,
-including the first run of the continuation chain. The two timer recipes use
-their unique workflow IDs for root discovery and then fetch by concrete run ID.
-The helper follows recorded child starts and successor run IDs recursively.
-Histories without a completed workflow task are reported as exclusions.
-Open prefixes are not forced to close.
 
 ## Format and provenance
 
@@ -287,20 +185,14 @@ and exclusions. Logs, source archives, and intermediate files remain under
 
 ## Replay
 
-Replay each version's cases with its producing runtime, then the whole corpus
-with the current committed runtime:
+To replay a published release with its producing runtime, use the release and
+source revisions recorded in that corpus (see its README). For example, after
+`fetch-sources`, replay the published Rust 1.4.0 cases against their producer:
 
 ```sh
-cargo history-corpus replay build/history-corpus/fresh/1.0.0 \
-  --runtime v1.0.0 --dependency-lockfile build/history-corpus/fresh/Cargo-v1.0.0.lock \
-  --report build/history-corpus/replay-1.0.0.json
-cargo history-corpus replay build/history-corpus/fresh/1.2.0 \
-  --runtime v1.2.0 --dependency-lockfile build/history-corpus/fresh/Cargo-v1.2.0.lock \
-  --report build/history-corpus/replay-1.2.0.json
-cargo history-corpus replay build/history-corpus/fresh/1.3.0 \
-  --runtime v1.3.0 --report build/history-corpus/replay-1.3.0.json
-cargo history-corpus replay build/history-corpus/fresh \
-  --runtime HEAD --report build/history-corpus/replay-current.json
+cargo history-corpus replay history-corpus/rust/1.4.0 \
+  --runtime 7b3b3f47bfa49240a5bb07ed328ab277860ad3f6 \
+  --report build/history-corpus/replay-1.4.0.json
 ```
 
 Replay loads original workflow items and their factory template from the
@@ -354,8 +246,8 @@ Keep all fresh cases through producing/current replay. After successful replay,
 write a non-destructive plan:
 
 ```sh
-cargo history-corpus dedup build/history-corpus/fresh \
-  --validation build/history-corpus/replay-current.json \
+cargo history-corpus dedup build/history-corpus/fresh-check/exports \
+  --validation build/history-corpus/fresh-check/replay.json \
   --core-history /path/to/prebuilt/core-history \
   --output build/history-corpus/publication-plan.json
 # Optionally add --against /path/to/approved/rust for a read-only baseline.
@@ -388,7 +280,7 @@ a shared corpus is a separate operation.
 
 ```sh
 cargo test -p history-corpus
-# Also validate backports when the three historical release tags are available:
+# Also check historical replay sources when the release tags are available:
 cargo test -p history-corpus -- --include-ignored
 cargo history-corpus --help
 cargo +nightly fmt

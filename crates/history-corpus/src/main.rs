@@ -8,10 +8,10 @@ mod sources;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
-use std::{env, path::PathBuf};
+use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(about = "Capture released Rust SDK histories and replay their original sources")]
+#[command(about = "Export Rust SDK test histories and replay their original sources")]
 struct Cli {
     /// Explicit per-runtime native target/build cache; never share between Git revisions.
     #[arg(long, global = true)]
@@ -40,29 +40,6 @@ enum Action {
     },
     /// Fetch immutable SDK source commits named by an already trusted corpus.
     FetchSources { corpus: PathBuf },
-    /// Run the original opted-in tests against a real local CLI server.
-    Capture {
-        #[arg(
-            long,
-            conflicts_with = "revision",
-            required_unless_present = "revision"
-        )]
-        release: Option<String>,
-        /// Capture committed development sources without claiming a released producer.
-        #[arg(long, conflicts_with = "release", required_unless_present = "release")]
-        revision: Option<String>,
-        #[arg(long)]
-        output: Option<PathBuf>,
-        /// Resolve a missing lockfile from unchanged source manifests with the pinned compiler.
-        #[arg(long)]
-        resolve_dependencies: bool,
-        /// Prefer compiler-compatible packages while resolving unchanged original constraints.
-        #[arg(long, requires = "resolve_dependencies")]
-        msrv_fallback: bool,
-        /// Run only these exact recipe IDs; repeat for a bounded capture batch.
-        #[arg(long = "recipe")]
-        recipes: Vec<String>,
-    },
     /// Compile the committed original workflows against the selected SDK/Core.
     Replay {
         corpus: PathBuf,
@@ -94,7 +71,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let load_enrollments = matches!(
         &cli.command,
-        Action::Capture { .. } | Action::Fresh { .. } | Action::Enrollments { .. }
+        Action::Fresh { .. } | Action::Enrollments { .. }
     );
     let mut app = corpus::Corpus::from_current_directory(load_enrollments)?;
     app.native_build_dir = cli.native_build_dir;
@@ -114,33 +91,6 @@ async fn main() -> Result<()> {
         Action::FetchSources { corpus } => {
             app.fetch_sources(&corpus)?;
             true
-        }
-        Action::Capture {
-            release,
-            revision,
-            output,
-            resolve_dependencies,
-            msrv_fallback,
-            recipes,
-        } => {
-            let output = output
-                .or_else(|| env::var_os("TEMPORAL_TEST_HISTORY_DIR").map(PathBuf::from))
-                .ok_or_else(|| {
-                    anyhow::anyhow!("Capture requires --output or TEMPORAL_TEST_HISTORY_DIR")
-                })?;
-            let released = release.is_some();
-            let reference = release
-                .or(revision)
-                .expect("Clap requires a source reference");
-            app.capture(
-                &reference,
-                released,
-                &output,
-                resolve_dependencies,
-                msrv_fallback,
-                &recipes,
-            )
-            .await?
         }
         Action::Replay {
             corpus,

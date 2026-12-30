@@ -634,22 +634,6 @@ mod tests {
     }
 
     #[test]
-    fn retained_untyped_handles_do_not_require_a_pinned_run_id_in_the_handle() {
-        let mut metadata: serde_json::Value = serde_json::from_str(&declaration()).unwrap();
-        metadata["initial_roots"] = serde_json::json!(2);
-        metadata["capture"] = serde_json::json!({
-            "kind":"handles","handles":["first","second"],
-            "edits":[["let _ = starter","let first = starter"]]
-        });
-        let recipes = parse_source(&test_source(&metadata.to_string()), SOURCE).unwrap();
-        let (_, hook) = crate::sources::plumbing(&recipes[0]);
-        assert_eq!(hook.matches(".export(").count(), 2);
-        assert!(hook.contains("Some(first.info())"));
-        assert!(hook.contains("Some(second.info())"));
-        assert!(!hook.contains("run_id"));
-    }
-
-    #[test]
     fn schema_one_factory_support_comes_from_the_recorded_template() {
         let original = r#"fn replay_factory(id:&str){match id {"one"|"two"=>make(),_=>fail()}}"#;
         validate_legacy_factory(original, "one").unwrap();

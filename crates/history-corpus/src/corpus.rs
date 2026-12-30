@@ -149,8 +149,7 @@ impl Corpus {
         write_json(&report_path, &status)?;
         let result = async {
             ensure!(
-                self.capture(&revision, false, &exports, false, false, &[])
-                    .await?,
+                self.capture_fresh(&revision, &exports).await?,
                 "Fresh export failed; no cases may be deduplicated or accepted"
             );
             status["phase"] = json!("replay");
@@ -422,43 +421,9 @@ impl Corpus {
         Ok(directory)
     }
 
-    pub(crate) async fn capture(
-        &self,
-        reference: &str,
-        released: bool,
-        output: &Path,
-        resolve_dependencies: bool,
-        msrv_fallback: bool,
-        requested_recipes: &[String],
-    ) -> Result<bool> {
-        let selected_recipes: Vec<_> = self
-            .recipes
-            .iter()
-            .filter(|recipe| {
-                requested_recipes.is_empty() || requested_recipes.iter().any(|id| id == &recipe.id)
-            })
-            .collect();
-        ensure!(
-            !selected_recipes.is_empty()
-                && requested_recipes
-                    .iter()
-                    .all(|id| selected_recipes.iter().any(|recipe| &recipe.id == id)),
-            "Capture batch contains an unknown recipe ID"
-        );
-        let producing = self.identity(reference)?;
-        if released {
-            ensure!(
-                reference == format!("v{}", field(&producing, "sdk_version")?),
-                "--release must name the producing Rust SDK's exact release tag"
-            );
-        }
-        let release = released.then_some(reference);
-        let label = if released {
-            reference.to_owned()
-        } else {
-            format!("revision-{}", &field(&producing, "runtime_revision")?[..12])
-        };
-        let tooling = self.revision("HEAD")?;
+    async fn capture_fresh(&self, revision: &str, output: &Path) -> Result<bool> {
+        let producing = self.identity(revision)?;
+        let label = format!("revision-{}", &revision[..12]);
         let mut paths = vec![
             TEMPLATE.to_owned(),
             "crates/history-corpus".to_owned(),
@@ -485,13 +450,8 @@ impl Corpus {
             self.git(&status)?.is_empty(),
             "Commit capture/replay plumbing before capture"
         );
-        let directory = self.archive(field(&producing, "runtime_revision")?, "capture-")?;
-        sources::install(
-            &directory,
-            &self.blob(&tooling, HELPER)?,
-            &selected_recipes,
-            &self.recipes,
-        )?;
+        let directory = self.archive(revision, "capture-")?;
+        sources::configure_capture_runner(&directory)?;
         let staging = directory.join("history-staging");
         fs::create_dir(&staging)?;
         let environment = BTreeMap::from([(
@@ -503,8 +463,8 @@ impl Corpus {
         let mut report = producing.clone();
         report.as_object_mut().unwrap().extend(
             json!({
-                "release": release, "producing_release": released, "factory_source_revision": tooling,
-                "definitions": sources::items(&self.recipes).into_iter().filter(|(name, _)| selected_recipes.iter().any(|recipe| recipe.workflows.contains(name))).map(|(name, path)| {
+                "release": null, "producing_release": false, "factory_source_revision": revision,
+                "definitions": sources::items(&self.recipes).into_iter().map(|(name, path)| {
                     json!({"name": name, "source_path": path})
                 }).collect::<Vec<_>>(),
                 "parameter_instances": [], "passing_test_instances": [],
@@ -521,56 +481,15 @@ impl Corpus {
         let compiler_version = process::compiler_version(&directory)?;
         report["producing_compiler"] = json!(compiler_version);
         let lock_path = directory.join("Cargo.lock");
-        let resolver_policy = if lock_path.exists() {
-            "committed-lock"
-        } else if msrv_fallback {
-            "incompatible-rust-versions=fallback"
-        } else {
-            "original-cargo-default"
-        };
+        let resolver_policy = "committed-lock";
+        let dependency_policy = "committed-source-lock";
         report["dependency_resolver"] = json!(resolver_policy);
-        let dependency_policy = if lock_path.exists() {
-            "committed-source-lock"
-        } else {
-            if !resolve_dependencies {
-                report["failure_phase"] = json!("dependency-policy");
-                report["error"] = json!(
-                    "This source revision did not commit Cargo.lock; explicitly use --resolve-dependencies or supply an authenticated original lock"
-                );
-                write_json(&report_path, &report)?;
-                anyhow::bail!(
-                    "Missing committed Cargo.lock; dependency resolution requires explicit approval"
-                );
-            }
-            let mut command = process::cargo_command(&directory)?;
-            command.push("generate-lockfile".to_owned());
-            if msrv_fallback {
-                command.extend([
-                    "--config".to_owned(),
-                    "resolver.incompatible-rust-versions=\"fallback\"".to_owned(),
-                ]);
-            }
-            report["dependency_policy"] = json!("resolved-from-original-manifests");
-            if !process::run(
-                &directory,
-                &command,
-                &BTreeMap::new(),
-                &directory.join("resolve-dependencies.log"),
-                None,
-            )
-            .await?
-            {
-                report["failure_phase"] = json!("dependency-resolution");
-                write_json(&report_path, &report)?;
-                return Ok(false);
-            }
-            "resolved-from-original-manifests"
-        };
-        let dependency_hash = digest(&fs::read(&lock_path)?);
+        let lock = fs::read(&lock_path).context("Fresh export requires a committed Cargo.lock")?;
+        let dependency_hash = digest(&lock);
         report["dependency_policy"] = json!(dependency_policy);
         report["cargo_lock_sha256"] = json!(dependency_hash);
-        fs::copy(&lock_path, output.join(format!("Cargo-{label}.lock")))?;
-        for recipe in &selected_recipes {
+        fs::write(output.join(format!("Cargo-{label}.lock")), &lock)?;
+        for recipe in &self.recipes {
             let base = recipe.test_id();
             let instances = if sources::has_parameters(&directory, recipe)? {
                 let mut command = process::cargo_command(&directory)?;
@@ -682,7 +601,6 @@ impl Corpus {
             .into_iter()
             .map(|(name, _)| name.to_owned())
             .collect();
-        let source_revision = field(&producing, "runtime_revision")?;
         let dependencies = sources::dependencies(&self.recipes)?;
         let source_paths: Vec<_> = sources::items(&self.recipes)
             .into_iter()
@@ -690,12 +608,13 @@ impl Corpus {
             .chain(dependencies.iter().map(|item| item.path.clone()))
             .collect();
         let source = sources::bundle_with_dependencies(
-            |path| self.blob(source_revision, path),
+            |path| self.blob(revision, path),
             Some(&selection),
             &source_paths,
             &dependencies,
         )?;
-        let template = self.blob(&tooling, TEMPLATE)?;
+        let template = self.blob(revision, TEMPLATE)?;
+        let capture_plumbing_hash = digest(&self.blob(revision, HELPER)?);
         let mut observed = BTreeSet::new();
         let mut observed_instances = BTreeSet::new();
         let mut initial_roots = BTreeMap::<String, BTreeSet<(String, String, String)>>::new();
@@ -718,7 +637,8 @@ impl Corpus {
                         ));
                 }
             }
-            let recipe = selected_recipes
+            let recipe = self
+                .recipes
                 .iter()
                 .find(|recipe| metadata["replay_factory"] == recipe.id)
                 .context("Staging contains a case from an undeclared recipe")?;
@@ -743,14 +663,14 @@ impl Corpus {
             source_paths.insert(ACTIVITIES.to_owned());
             manifest.as_object_mut().unwrap().extend(
                 json!({
-                    "schema_version": 2, "release_tag": release, "producing_release": released,
-                    "source_revision": source_revision, "workflow_items": selection,
+                    "schema_version": 2, "release_tag": null, "producing_release": false,
+                    "source_revision": revision, "workflow_items": selection,
                     "workflow_dependencies":dependencies,
                     "workflow_source_paths": source_paths,
                     "workflow_source_sha256": digest(source.as_bytes()),
-                    "factory_source_revision": tooling, "factory_source_path": TEMPLATE,
+                    "factory_source_revision": revision, "factory_source_path": TEMPLATE,
                     "factory_source_sha256": digest(&template),
-                    "capture_plumbing_sha256": digest(&self.blob(&tooling, HELPER)?),
+                    "capture_plumbing_sha256": capture_plumbing_hash,
                     "enrollment_source_path":recipe.source_path(),
                     "enrollment_sha256":digest(recipe.declaration.as_bytes()),
                     "enrollment_test_id":recipe.test_id(),
@@ -801,7 +721,8 @@ impl Corpus {
             );
             ensure!(
                 observed
-                    == selected_recipes
+                    == self
+                        .recipes
                         .iter()
                         .map(|recipe| recipe.id.to_owned())
                         .collect()
@@ -825,9 +746,10 @@ impl Corpus {
             write_json(&report_path, &report)?;
             return Err(error);
         }
-        let lock = fs::read(directory.join("Cargo.lock"))?;
-        fs::write(output.join(format!("Cargo-{label}.lock")), &lock)?;
-        report["cargo_lock_sha256"] = json!(digest(&lock));
+        ensure!(
+            fs::read(&lock_path)? == lock,
+            "Fresh capture changed the committed dependency lockfile"
+        );
         report["histories"] = json!(count);
         report["passed"] = json!(true);
         for key in ["failure_phase", "failed_test_instance", "error"] {
@@ -1359,7 +1281,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires historical release Git objects; run explicitly with --include-ignored"]
-    fn released_sources_survive_capture_backports_byte_for_byte() {
+    fn historical_replay_source_bundles_match_recorded_bytes() {
         let app = app();
         for (tag, sdk, core) in [
             ("v1.0.0", "1.0.0", "0.9.0"),
@@ -1396,87 +1318,6 @@ mod tests {
                 "791e7880e97ea3261e19b50f8b642cb2dca8810cfd2646b548355303e3a12689"
             };
             assert_eq!(digest(baseline_source.as_bytes()), expected, "{tag}");
-            let area = tempfile::tempdir().unwrap();
-            let mut originals = BTreeMap::new();
-            for path in sources::items(&app.recipes)
-                .into_iter()
-                .map(|(_, path)| path)
-                .chain(app.recipes.iter().map(|recipe| recipe.source_path()))
-                .chain([
-                    ACTIVITIES.to_owned(),
-                    "crates/sdk-core/tests/common/mod.rs".to_owned(),
-                    "crates/sdk-core/tests/runner.rs".to_owned(),
-                ])
-                .collect::<BTreeSet<_>>()
-            {
-                let source = app.blob(tag, &path).unwrap();
-                let destination = area.path().join(&path);
-                fs::create_dir_all(destination.parent().unwrap()).unwrap();
-                fs::write(destination, &source).unwrap();
-                originals.insert(path, source);
-            }
-            sources::install(
-                area.path(),
-                &fs::read(app.root.join(HELPER)).unwrap(),
-                &app.recipes.iter().collect::<Vec<_>>(),
-                &app.recipes,
-            )
-            .unwrap();
-            for (path, original) in originals {
-                if path.ends_with("/tests/runner.rs") {
-                    let installed = fs::read_to_string(area.path().join(&path)).unwrap();
-                    assert_eq!(
-                        installed.replace(
-                            "integ_dev_server_config(vec![], true)",
-                            r#"integ_dev_server_config(vec!["--http-port".to_string(), "7243".to_string()], true)"#
-                        ).as_bytes(),
-                        original,
-                        "Only the fixed HTTP argument may change in the canonical runner"
-                    );
-                    continue;
-                }
-                if path.ends_with("/common/mod.rs") {
-                    let installed = fs::read_to_string(area.path().join(&path)).unwrap();
-                    assert!(
-                        installed.starts_with("//!"),
-                        "The capture declaration must not precede the module's inner docs"
-                    );
-                    assert_eq!(
-                        installed
-                            .replacen("mod history_corpus;\n", "", 1)
-                            .replacen(
-                                "pub(crate) type HistoryCase = history_corpus::Case;\n",
-                                "",
-                                1
-                            )
-                            .as_bytes(),
-                        original,
-                    );
-                    continue;
-                }
-                let mut actual = fs::read_to_string(area.path().join(&path)).unwrap();
-                for recipe in app
-                    .recipes
-                    .iter()
-                    .filter(|recipe| path == recipe.source_path())
-                {
-                    let start = actual.find(&format!("async fn {}(", recipe.test)).unwrap();
-                    let end = actual[start..].find("\n}\n").unwrap() + start;
-                    let mut body = actual[start..end].to_owned();
-                    let (edits, hook) = sources::plumbing(recipe);
-                    if !hook.is_empty() {
-                        assert_eq!(body.matches(&hook).count(), 1);
-                        body = body.replace(&hook, "");
-                    }
-                    body = body.replacen(&sources::declaration_statement(recipe), "", 1);
-                    for (from, to) in edits.into_iter().rev() {
-                        assert_eq!(body.matches(&to).count(), 1);
-                        body = body.replacen(&to, &from, 1);
-                    }
-                    actual = format!("{}{body}{}", &actual[..start], &actual[end..]);
-                }
-                assert_eq!(actual.as_bytes(), original, "{tag}:{path}");
-            }
         }
     }
 
