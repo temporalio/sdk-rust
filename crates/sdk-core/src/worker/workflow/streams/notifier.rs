@@ -242,6 +242,7 @@ impl ActivityNotifier {
     /// runs that parked before a deploy could stay parked. An application that only appends has no
     /// such Activity, and this doesn't start one. A Worker that gets an attempt of the Activity
     /// also starts it again from then on, because the Worker that started it first can be gone.
+    /// Until one of these happens, a Worker looks for the Activity on the server once a minute.
     async fn keep_started(&self) {
         let known = async {
             loop {
@@ -258,9 +259,8 @@ impl ActivityNotifier {
                 };
                 match described.await {
                     Ok(_) => return,
-                    Err(status) if status.code() == Code::NotFound || stays(&status) => {
-                        std::future::pending::<()>().await
-                    }
+                    Err(status) if stays(&status) => std::future::pending::<()>().await,
+                    // Another Worker can still start the Activity after a `NotFound`.
                     Err(_) => tokio::time::sleep(RESTART_INTERVAL).await,
                 }
             }
@@ -980,6 +980,34 @@ mod tests {
         // Each internal Worker makes two polls here, and a new one comes after 10 seconds.
         let polls = polls.load(Ordering::Relaxed);
         assert!((5..20).contains(&polls), "{polls} polls");
+    }
+
+    // Checks that a Worker looks for the Activity again if the server doesn't know it yet. Another
+    // Worker can start the Activity for the first read and then stop. If this Worker looked only
+    // once, nothing would start the Activity again after it ended.
+    //
+    // An integration test would have to wait for the minute. This test has no server. Its `NotFound`
+    // comes from the lookup of the Namespace, which the Worker needs for the id of the Activity.
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_looks_again_for_an_unknown_activity() {
+        let store = MemoryStore::with_streams(&[]).await;
+        let mut client = mock_manual_worker_client();
+        let (call, mut calls) = mpsc::unbounded_channel();
+        client.expect_describe_namespace().returning(move || {
+            call.send(Instant::now()).unwrap();
+            async { Err(Status::not_found("Unknown Namespace")) }.boxed()
+        });
+        let notifier = notifier_with(&store, client);
+        let looks_again = async {
+            let first = calls.recv().await.unwrap();
+            calls.recv().await.unwrap() - first
+        };
+        let after = tokio::select! {
+            () = notifier.keep_started() => unreachable!(),
+            after = tokio::time::timeout(2 * MINUTE, looks_again) => after,
+        };
+        let after = after.expect("The Worker has to look for the Activity again");
+        assert!(after >= RESTART_INTERVAL, "{after:?}");
     }
 
     // A Worker that ran the Activity starts it again after it ended, even if another Worker started
