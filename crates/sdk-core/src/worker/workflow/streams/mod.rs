@@ -1,12 +1,11 @@
 //! Handles the `AppendToStream` and `FlushStream` commands of Workflow code.
 //!
-//! - For an `AppendToStream`, Core queues the append, and Workflow code doesn't wait for the
-//!   result. The Store writes the appends of a run to a Stream in order (see "Order and refusals"
-//!   below). The append has no separate History event, but a `core_stream_flush` marker counts it
-//!   (see "Markers" below).
-//! - A `FlushStream` waits until the Store wrote the appends before it to its Stream. It fails if
-//!   the Store refuses the oldest pending one, or doesn't respond to it in time. Its state machine,
-//!   `StreamFlushMachine`, works like the one of a Local Activity.
+//! - `AppendToStream` queues Records for a Stream, and Workflow code doesn't wait for a result. The
+//!   Store writes the appends of a run to a Stream in order. An append has no separate event in
+//!   History, but a `core_stream_flush` marker counts it.
+//! - `FlushStream` waits until the Store has written the run's appends to the Stream so far. It
+//!   fails if the Store refuses the oldest pending append or doesn't respond to it in time. Its
+//!   state machine, `StreamFlushMachine`, works like the one of a Local Activity.
 //!
 //! Lang can send both commands before it completes the activation, with
 //! `Worker::submit_stream_commands`.
@@ -29,13 +28,13 @@
 //!
 //! # Workflow Task
 //!
-//! Core completes a Workflow Task without waiting for the results of its appends. If the Store
-//! refuses an append, Core doesn't fail the Workflow Task. If an append isn't valid, for example
-//! it has no Record or it is over the `StoreLimits` of its Store, Core fails the Workflow Task
-//! and doesn't call the Store.
+//! Core completes a Workflow Task without waiting for the Store calls of its appends, unless new
+//! appends don't fit under `max_pending_append_bytes` (see "Pending append limit" below).
 //!
-//! If Core rejects a Stream command, it fails the Workflow Task with the cause `StreamFailure`.
-//! The failure message gives the reason.
+//! If the Store refuses an append, the Workflow Task doesn't fail. If a Stream command isn't valid,
+//! Core fails the Workflow Task with the cause `StreamFailure`, and the failure message has the
+//! reason. For example, an append with no Record or over the `StoreLimits` of its Store isn't
+//! valid, and Core doesn't call the Store for it.
 //!
 //! A pending `FlushStream` keeps the Workflow Task open, like a running Local Activity. At the
 //! Workflow Task heartbeat, Core completes the Workflow Task and forces a new one.
@@ -54,32 +53,29 @@
 //! # Order and refusals
 //!
 //! The `sequence` of an append is the position of its first Record among the Records that its
-//! Workflow Task attempt appends to the Stream. For example, a Workflow Task appends 2 Records, and
-//! then 1 Record. The two appends have the `sequence` 1 and 3.
+//! Workflow Task attempt appends to the Stream. For example, if an attempt appends 2 Records and
+//! then 1 more, the two appends have `sequence` 1 and 3.
 //!
-//! The appends of a run to a Stream have one order, also across Workflow Tasks. The Store writes an
-//! append only after the ones before it:
+//! The Store writes the appends of a run to a Stream in order, also across Workflow Tasks:
 //!
 //! 1. Core makes one call at a time for the appends of a run to a Stream. A call has the Records of
 //!    one or more appends of one Workflow Task attempt. Core makes the next call after the Store
 //!    wrote those Records. If the Store recognizes a Record as a repeat, the Record counts as
 //!    written.
 //! 2. If the Store refuses a call with one append, the append stays pending, and the appends after
-//!    it to the Stream wait. Each `FlushStream` that waits for the append fails immediately with
-//!    the refusal. Core makes the same call again after a backoff, and immediately when a new
-//!    `FlushStream` of the Stream starts to wait. The backoff is 1 second at first, and doubles up
-//!    to 1 minute. If a `FlushStream` starts to wait during the call, Core makes the call again
-//!    immediately, and no `FlushStream` fails with the first refusal.
+//!    it to the Stream wait. Each waiting `FlushStream` fails immediately with the refusal. Core
+//!    retries the append after a backoff, which starts at 1 second and doubles up to 1 minute. A
+//!    new `FlushStream` of the Stream ends the backoff. If a `FlushStream` starts to wait during
+//!    the call, Core retries immediately and doesn't report the refusal.
 //! 3. If the Store refuses a call with several appends, Core immediately makes a call with the
 //!    oldest one alone. No `FlushStream` fails with this refusal. After the Store wrote the oldest
 //!    append, a call can have several appends again.
 //!
-//! If the cause of a refusal stays, the Store writes no append of the run to the Stream after the
-//! refused one. Core logs a warning for the refused append, one time for each load of the run in
-//! the Worker.
+//! If the cause of a refusal stays, the Stream is blocked for the run. Core logs one warning for
+//! the refused append each time the Worker loads the run.
 //!
 //! When a Workflow Task fails, Core drops the run's pending appends, also a refused one. The retry
-//! makes the appends of the Workflow Task again, as a later attempt.
+//! issues the appends of the Workflow Task again, as a new attempt.
 //!
 //! # Pending append limit
 //!
@@ -95,7 +91,7 @@
 //! 3. If the run still holds the calls at the Workflow Task heartbeat, Core fails the Workflow
 //!    Task with `StreamFailure`.
 //!
-//! The retry of the failed Workflow Task issues its appends again, as a later attempt of the same
+//! The retry of the failed Workflow Task issues its appends again, as a new attempt of the same
 //! Producer:
 //!
 //! - Core sent none of the held appends, so the retry writes their Records for the first time.
@@ -123,24 +119,25 @@
 //!   `seq` up to which the Store wrote every append.
 //!
 //! Each marker also counts the appends to its Stream since the previous marker, and hashes the
-//! `seq` and the number of Records of each. With the count and the hash, replay fails as
-//! nondeterministic in these cases:
+//! `seq` and the number of Records of each one, in order. Replay fails as nondeterministic if the
+//! count or the hash differs.
 //!
-//! - Workflow code added, removed or moved an append.
-//! - Workflow code changed the number of Records of an append. That would change the `sequence` of
-//!   the appends after it, so the Store could skip a new Record or write a Record twice.
-//!
-//! Replay doesn't compare the bodies of the Records.
+//! This detects Workflow code that adds, removes or moves an append, or changes its number of
+//! Records. A different number of Records would change the `sequence` of the appends after it, so
+//! the Store could skip a new Record or write a Record twice. Replay doesn't compare the bodies of
+//! the Records.
 //!
 //! # `FlushStream` results
 //!
-//! A `FlushStream` waits for the pending appends before it to its Stream:
+//! A `FlushStream` waits for the run's pending appends to the Stream before it:
 //!
-//! - If the Store refuses the oldest one, the `FlushStream` fails with the refusal. The appends
-//!   stay pending, and the next `FlushStream` waits for them again.
-//! - Once the Store wrote them, the `FlushStream` returns the last offset that the Store returned
-//!   for the run's appends to the Stream before the `FlushStream`. A reader that starts after this
-//!   offset gets every Record of the appends after the `FlushStream`. The offset can be empty.
+//! - If the Store refuses the oldest one, the `FlushStream` fails with the refusal (see "Order and
+//!   refusals" for the exceptions). The appends stay pending, and the next `FlushStream` waits for
+//!   them again.
+//! - Once the Store has written them, the `FlushStream` returns the last offset that the Store
+//!   returned for the run's appends before it. The offset is empty if the Store returned none. A
+//!   reader that starts after this offset receives every Record that the run appends after the
+//!   `FlushStream`.
 //!
 //! # Outages
 //!
@@ -162,10 +159,9 @@
 //! 4. When replay ends, the run queues a call for each remaining append, in command order, and
 //!    then for each `FlushStream` that still waits.
 //!
-//! An append that the run sends after replay keeps the Producer attempt of the Workflow Task that
-//! issued it. Its `sequence` is also the same as in the first run, because the run counts the
-//! Records that it doesn't send. The run can group the appends in other calls than the first run
-//! did, because the Store recognizes each Record that it already wrote by its position.
+//! Appends sent after replay retain the Producer attempt of the Workflow Task that issued them.
+//! Core counts Records even in skipped appends to preserve each `sequence`. The Store recognizes
+//! Records by position even if Core groups them into different batches.
 
 pub(super) mod manager;
 pub(super) mod marker;
@@ -255,9 +251,9 @@ struct StreamProgress {
     /// The highest watermark in the run's markers, including those that the server hasn't recorded
     /// yet.
     recorded: u32,
-    /// The last offset that the Store returned for the run's appends, with the `seq` of its
-    /// append. An offset from History has the watermark of its marker instead, because the marker
-    /// doesn't record the append.
+    /// The last offset that the Store returned for the run's appends, with the `seq` of its append.
+    /// For an offset from History, the `seq` is the watermark of its marker, because the marker
+    /// doesn't record which append the offset is from.
     last_offset: Option<(u32, Vec<u8>)>,
     /// The `seq` and the number of Records of each append that no marker counts yet, in order.
     uncounted: VecDeque<(u32, u32)>,
@@ -522,8 +518,8 @@ impl WorkflowStreamState {
     }
 
     /// Handles a report from the run's tokio task about the appends to one Stream. Returns that
-    /// Stream. If the report is a failure, also returns the failure and the `seq` of the last
-    /// `FlushStream` that it fails.
+    /// Stream. For a failure, also returns the failure and the highest flush `seq` that it applies
+    /// to.
     pub(crate) fn resolved(
         &mut self,
         resolution: StreamResolution,
@@ -570,8 +566,8 @@ impl WorkflowStreamState {
         let oldest = progress.pending.front();
         let waits = oldest.is_some_and(|(oldest, _)| *oldest <= through);
         let result = match (waits, failure) {
-            // Return before the hash, which reads every append before the flush. Each Store result
-            // runs this for every waiting flush.
+            // Avoid scanning all appends for the hash while the flush is pending. Each Store
+            // response checks every waiting flush.
             (true, None) => return Appends::Pending,
             (true, Some(failure)) => stream_flush_marker_data::Result::Failure(failure.clone()),
             (false, _) => {
@@ -671,7 +667,7 @@ impl WorkflowStreamState {
             }
         }
         let recorded = progress.recorded;
-        // Replay doesn't send these appends, so drop their bodies now.
+        // History has the results of these appends, so the run doesn't need their bodies.
         self.waiting.retain(|Waiting { seq, stream, .. }| {
             *seq > recorded || stream.store != data.store || stream.id != data.stream_id
         });
@@ -900,15 +896,16 @@ impl WorkflowStreamState {
         Ok(())
     }
 
-    /// Takes the calls to send to the run's tokio task now, in command order.
+    /// Takes the calls that the run can send to its tokio task, in command order.
     ///
-    /// While a Store is over its `max_pending_append_bytes`, the run holds every call that replay
-    /// didn't queue, also an append that fits or goes to another Store. If the run sent it and the
-    /// Workflow Task failed at its heartbeat, the retry would write its Records a second time.
+    /// While a Store is over its `max_pending_append_bytes`, the run keeps all its unsent appends,
+    /// including those to other Stores. If it sent one of them and the Workflow Task then failed at
+    /// its heartbeat, the retry would write its Records a second time. The limit doesn't apply to
+    /// the calls that replay queued.
     ///
-    /// If the task already has the oldest pending append of a Stream, the run doesn't hold a
-    /// `FlushWaits` of the Stream. If the Store refuses that append, the Store can stay over its
-    /// limit, and the failed `FlushStream` tells Workflow code about the refusal.
+    /// The run still sends a `FlushWaits` if the task already has the oldest pending append of its
+    /// Stream. If the Store refuses that append, the Store can stay over its limit, and the failed
+    /// `FlushStream` tells Workflow code about the refusal.
     pub(crate) fn take_calls(&mut self) -> Vec<StreamCall> {
         let mut calls: Vec<_> = self.calls.drain(..self.replayed).collect();
         calls.append(&mut self.read_calls);
@@ -1002,8 +999,8 @@ impl WorkflowStreamState {
             WFMachinesError::Stream(format!("Stream append {seq} is invalid: {}", error.message))
         })?;
         let stream = key(&stream);
-        // Count the whole request, because a pending append keeps all of it in memory. In a small
-        // append, the Producer is larger than the Records.
+        // Count the full request because it stays in memory while pending. For a small append, the
+        // Producer can be larger than the Records.
         let bytes = request.encoded_len();
         let progress = self.streams.entry(stream.clone()).or_default();
         progress.pending.push_back((seq, bytes));
@@ -1135,9 +1132,8 @@ impl WorkflowTask {
     /// `previous_started_event_id` is the started event of the last completed Workflow Task before
     /// it.
     ///
-    /// The other values come from the scheduled and started events of the attempt. The poll of the
-    /// attempt and a later replay have these events with the same values, so an append has the
-    /// same Producer in a replay as in the first run.
+    /// The other values come from the scheduled and started events of the attempt. The poll and
+    /// History have the same values, so an append has the same Producer in a replay.
     pub(crate) fn from_history(
         previous_started_event_id: i64,
         started_event_id: i64,

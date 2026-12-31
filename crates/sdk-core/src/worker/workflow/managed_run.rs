@@ -209,8 +209,8 @@ impl ManagedRun {
     /// Called whenever a new workflow task is obtained for this run
     pub(super) fn incoming_wft(&mut self, pwft: PermittedWFT) -> RunUpdateAct {
         if self.missed_a_task_with_stream_work(&pwft.work.update) {
-            // The run could deliver Stream results in other activations than History has. A replay
-            // for the same Workflow Task corrects that, so the Workflow Task doesn't have to fail.
+            // This run could deliver Stream results in other activations than the ones in History.
+            // Evict it and replay for the same Workflow Task, so the Workflow Task doesn't fail.
             self.task_buffer.buffer(pwft);
             let evicted = self.request_eviction(RequestEvictMsg {
                 run_id: self.run_id().to_string(),
@@ -230,7 +230,7 @@ impl ManagedRun {
     /// `update`.
     fn missed_a_task_with_stream_work(&self, update: &HistoryUpdate) -> bool {
         let handled = self.wfm.machines.get_last_wft_started_id();
-        // `_incoming_wft` fails a query that's older than the run.
+        // `_incoming_wft` rejects a Query older than the cached run.
         let expired_query = update.wft_started_id == 0 && update.previous_wft_started_id < handled;
         self.wfm.machines.has_stream_work()
             && update.previous_wft_started_id != handled
@@ -359,9 +359,9 @@ impl ManagedRun {
                     return Ok(None);
                 }
             }
-            // Autocomplete fetches missing replay history or dispatches enqueued Local Activities
-            // that could not start during query replay, and starts the heartbeat timer for them and
-            // for any pending Stream flushes.
+            // Autocomplete fetches missing History, or dispatches Local Activities that couldn't
+            // start during Query replay. It also starts the heartbeat timer for them and for
+            // pending Stream flushes.
             return Ok(Some(ActivationOrAuto::Autocomplete {
                 run_id: self.wfm.machines.run_id.clone(),
             }));
@@ -807,8 +807,9 @@ impl ManagedRun {
         let rur = if is_no_report_query_fail && !self.am_broken {
             None
         } else {
-            // Stop the Store calls now, because the eviction waits for the failure report. The
-            // Records that the Store already wrote stay, and the retry appends as a newer attempt.
+            // Stop the Store calls before the failure report, because the eviction waits for the
+            // report. The retry appends the same Records as a new attempt, so a Record that the
+            // Store wrote for this attempt is in the Stream twice.
             self.stop_stream_work();
             // Blow up any cached data associated with the workflow
             self.request_eviction(RequestEvictMsg {
@@ -917,12 +918,12 @@ impl ManagedRun {
         (evict, buffered)
     }
 
-    /// Applies the Stream commands that lang sends before it completes the activation that issued
-    /// them, so the Store receives their appends while Workflow code runs.
+    /// Applies the Stream commands that lang sends before it completes the activation, so the Store
+    /// can write the appends while Workflow code runs.
     ///
-    /// The run takes the commands also while it holds appends for `max_pending_append_bytes`,
-    /// because Workflow code can't wait for room in a sync `append`. Core fails a Workflow Task
-    /// that still holds appends at its heartbeat, and that ends the hold.
+    /// A sync `append` can't wait for room, so the run accepts commands even while appends wait for
+    /// room under `max_pending_append_bytes`. If they still don't fit at the heartbeat, Core fails
+    /// the Workflow Task and drops them.
     pub(super) fn stream_commands(&mut self, commands: Vec<WorkflowCommand>) -> RunUpdateAct {
         if !matches!(self.activation, Some(OutstandingActivation::Normal)) {
             warn!(
@@ -947,8 +948,8 @@ impl ManagedRun {
                     self.wfm.machines.handle_driven_results(vec![command])
                 } else {
                     // The run can't call the Store during replay, or in a Workflow Task with only
-                    // an Update before Workflow code accepts the Update. The completion applies
-                    // these commands before its own.
+                    // an Update until Workflow code accepts the Update. Buffer the commands, and
+                    // the completion applies them before its own.
                     self.early_stream_commands.held.push(command);
                     Ok(())
                 }
@@ -1032,8 +1033,8 @@ impl ManagedRun {
             let mut new_local_acts = self.wfm.drain_queued_local_activities();
             self.stamp_dispatching_task(&mut new_local_acts);
             self.sink_la_requests(new_local_acts)?;
-            // If the tokio task that calls the Store ended, no `FlushStream` can resolve. Failing
-            // the Workflow Task evicts the run, and the retry starts a new tokio task.
+            // Without the tokio task that calls the Store, a pending `FlushStream` can't resolve.
+            // Failing the Workflow Task evicts the run, and the retry starts a new tokio task.
             if completing_la_heartbeat && self.run_streams.task_ended() {
                 return Err(fatal!(
                     "The task that calls the Store for the Stream appends of this run ended"
@@ -1087,9 +1088,8 @@ impl ManagedRun {
                     wola.hb_timeout_handle.abort();
                 }
                 if completing_la_heartbeat || !data.query_responses.is_empty() {
-                    // Reporting a query while an LA or a Stream flush is still running must request
-                    // another WFT; otherwise the LA or the flush could resolve without a task on
-                    // which to deliver its job.
+                    // A Local Activity or a Stream flush is still pending, and this completion ends
+                    // the Workflow Task. Request another Workflow Task that can deliver the result.
                     let hb_timeout_handle = sink_heartbeat_timeout_start(
                         self.run_id().to_string(),
                         self.local_activity_request_sink.as_deref(),
@@ -1159,8 +1159,8 @@ impl ManagedRun {
             // The resolved attempt leaving the LA manager may be what lets the eviction go out
             return self._check_more_activations();
         }
-        // A result from a tokio task that the run stopped is for a call that the run already
-        // dropped.
+        // Ignore a late result of a tokio task that the run stopped, because the run already
+        // dropped its calls.
         if let LocalResolution::Stream(resolution) = &res
             && !self.run_streams.is_current(resolution)
         {
@@ -1557,8 +1557,8 @@ impl ManagedRun {
         }
 
         let mut evict_after_report = false;
-        // Broken evictions should never pass `should_respond` or have query responses. Don't
-        // commit buffered output even if those invariants regress.
+        // A broken eviction can't pass `should_respond` or have Query responses. If a bug breaks
+        // that, discard the buffered output.
         let outcome = if broken_eviction {
             if should_respond || has_query_responses {
                 dbg_panic!("Attempted to report a successful completion for a broken evicted run");
@@ -1684,12 +1684,11 @@ impl ManagedRun {
         Ok(())
     }
 
-    /// Stops the run's Stream work and its tokio task, for a run that is broken or about to be
-    /// evicted.
+    /// Stops the run's Stream work and its tokio task, for a run that is broken or whose Workflow
+    /// Task failed.
     ///
-    /// Without this, the Store could still write a pending append until Core drops the run. The
-    /// retry of the Workflow Task sends the same appends as a new attempt, so the Stream would
-    /// have their Records twice.
+    /// The retry of the Workflow Task sends the same appends as a new attempt. If this run could
+    /// still write them, the Stream would have their Records twice.
     fn stop_stream_work(&mut self) {
         self.wfm.machines.abandon_stream_work();
         self.run_streams.close();

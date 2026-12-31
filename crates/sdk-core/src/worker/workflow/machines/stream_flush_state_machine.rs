@@ -1,8 +1,9 @@
 //! The state machine of one `FlushStream` command, from the command to the event of its marker.
 //!
-//! A flush succeeds once the Store wrote the appends before it to its Stream. It fails if the Store
-//! refuses the oldest pending one, or doesn't respond to it in time. The machine then sends the
-//! result to Workflow code and issues the marker command, like the machine of a Local Activity.
+//! A flush waits until the Store has written the run's appends to the Stream before the flush. It
+//! fails if the Store refuses the oldest pending append or doesn't respond to it in time. The
+//! machine then delivers the result to Workflow code and issues a marker command, like the machine
+//! of a Local Activity.
 //!
 //! In a replay, the flush takes its result from the marker that lookahead found:
 //!
@@ -55,8 +56,7 @@ fsm! {
       --> WaitingForAppends;
 }
 
-/// The result of a flush in History, with the number and the hash of the replayed appends
-/// that its marker counts. The machine checks the two values against the marker.
+/// Recorded flush result, plus the count and hash of replayed appends to compare with the marker.
 pub(super) struct KnownFlush {
     pub(super) data: StreamFlushMarkerData,
     pub(super) count: u32,
@@ -188,9 +188,9 @@ pub(super) struct SharedState {
 }
 
 impl SharedState {
-    /// Returns the marker data of a live flush that resolves with `result` in the activation with
-    /// index `activation_index`. `count` and `append_hash` are of the appends that the marker
-    /// counts.
+    /// Returns the marker data of a live flush whose `result` arrives in the activation with index
+    /// `activation_index`. Replay compares the appends of Workflow code with `count` and
+    /// `append_hash`.
     fn marker_data(
         &self,
         result: stream_flush_marker_data::Result,

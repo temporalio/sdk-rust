@@ -1,9 +1,9 @@
 //! Calls the Store for the Stream appends and reads of a Worker's runs.
 //!
 //! Each run that appends or reads has a tokio task, so a slow Store doesn't block the thread that
-//! drives the runs. The task has a queue for each Stream, with the appends that the Store hasn't
-//! written yet. It calls [`StreamRuntime::append_records`] for the front of each queue, and tells
-//! the run which appends the Store wrote.
+//! drives the runs. The task queues the pending appends of each Stream and calls
+//! [`StreamRuntime::append_records`] for the front of each queue. It tells the run which appends
+//! the Store wrote.
 //!
 //! # Reads
 //!
@@ -20,45 +20,36 @@
 //!
 //! # Appends
 //!
-//! The task makes one call at a time for each Stream. A call has the Records of the oldest append
-//! in the queue, and of each append after it up to the first one that doesn't fit. An append fits
-//! if all of these are true:
+//! For each Stream, the task sends one batch at a time. It starts with the oldest pending append
+//! and includes consecutive appends while all of these conditions hold:
 //!
-//! - It comes from the same Workflow Task attempt as the oldest one.
-//! - The call stays within the [`StoreLimits`](temporalio_streams::record::StoreLimits) of the
-//!   runtime.
-//! - No `FlushStream` waits for the append before it. This way, a `FlushStream` gets the offset of
-//!   the last append before it.
+//! - The appends belong to the same Workflow Task attempt.
+//! - The batch fits within the runtime's [`StoreLimits`](temporalio_streams::record::StoreLimits).
+//! - No `FlushStream` needs the preceding append's offset as its result.
 //!
-//! The run sends the commands of one completion or one `Worker::submit_stream_commands` in one
-//! message, so their appends can go in one call.
+//! The run submits commands from one completion or one `Worker::submit_stream_commands` call in a
+//! single message to allow batching.
 //!
 //! # Refused calls
 //!
-//! If the Store refuses a call with one append, that append and the ones after it stay in the
-//! queue. The task makes the call again after a backoff, which starts at 1 second and doubles up to
-//! 1 minute.
+//! A refused append stays at the front of its queue, and the appends after it wait. What the task
+//! does next depends on the call:
 //!
-//! The task fails each `FlushStream` that waits for the refused append. A new `FlushStream` that
-//! waits for it ends the backoff.
-//!
-//! If a `FlushStream` starts to wait during the call, the refusal can be older than the
-//! `FlushStream`, and its cause can be gone. The task then doesn't report the refusal to the run,
-//! and immediately makes the call again.
-//!
-//! If the Store refuses a call with several appends, the task doesn't know which append is the
-//! cause. It reports nothing, and immediately makes a call with the oldest append alone. Each call
-//! has one append until the Store writes that append.
+//! - If the call had one append, the task fails the waiting flushes. It retries the append after a
+//!   backoff, which starts at 1 second and doubles up to 1 minute. A new flush that waits for the
+//!   append ends the backoff.
+//! - The exception is a flush that started to wait during the call. The refusal can be older than
+//!   the flush, and its cause can be gone, so the task retries immediately and doesn't report the
+//!   refusal to the run.
+//! - If the call had several appends, the task doesn't know which one the Store refused. It
+//!   immediately retries the oldest one alone and doesn't report the refusal. Once the Store writes
+//!   that append, a call can have several appends again.
 //!
 //! # Outages
 //!
-//! The task keeps each call until the Store responds. It reports an outage of a Stream when both
-//! of these are true:
-//!
-//! - A `FlushStream` waits for an append of the call.
-//! - The call has had no response for `outage_deadline`.
-//!
-//! The run then fails each `FlushStream` that waits. An outage drops no call.
+//! If a call remains unanswered for `outage_deadline` and a flush waits on its appends, the task
+//! reports an outage for that Stream. The run fails the waiting flushes. The task keeps the call
+//! until the Store responds.
 
 use super::{
     StreamKey, StreamRuntimes,
@@ -327,8 +318,8 @@ struct Line {
     backoff: Duration,
     /// The task logged a refusal of the head.
     warned: bool,
-    /// The `seq` of the last append that each waiting `FlushStream` waits for. Empty after the task
-    /// reports a refusal or an outage, so the next report needs a new `FlushStream`.
+    /// The `seq` of the last append before each waiting flush. The task clears them when it reports
+    /// a refusal or an outage, so it only reports again for a new flush.
     flush_points: BTreeSet<u32>,
     /// The `seq` of the last `FlushStream` that started to wait.
     last_flush: u32,
@@ -796,10 +787,10 @@ mod tests {
         }
     }
 
-    // Runs generated steps on Streams "s" and "t" of one Store. A step is a hand-over of appends
-    // and `FlushWaits`, the end of a backoff, an outage, or a Store response. A response is a
-    // success, a refusal, or an error after the Store wrote the Records. The test checks these
-    // rules after each step:
+    // Checks the order, the batches and the retries of the Store calls. Each seed runs generated
+    // steps on Streams `s` and `t` of one Store. A step hands over appends and `FlushWaits`, ends a
+    // backoff, reports an outage, or returns a Store response. A response is a success, a refusal,
+    // or an error after the Store wrote the Records. The test checks these rules after each step:
     //
     // - The Store gets one call at a time for each Stream, and gets it immediately. If the Store
     //   refused the last one, nothing calls it until the backoff ends or a `FlushWaits` comes. The
@@ -813,8 +804,8 @@ mod tests {
     // - The run receives an error only from a call with one append that the task made after the
     //   last `FlushWaits`. An outage drops no call. The outage deadline starts at the call.
     //
-    // The test runs outside tokio because it doesn't yield, and tokio's task budget would then
-    // delay the Store responses.
+    // The test polls without yielding. Running it under Tokio would exhaust the task budget and
+    // delay Store responses.
     #[test]
     fn the_store_gets_one_call_at_a_time_with_the_records_in_order() {
         let mut partial_writes = 0;

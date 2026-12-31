@@ -33,9 +33,9 @@ pub enum StreamRuntimesError {
          Store under one name."
     )]
     StoreUnderTwoNames {
-        /// The later of the two names, in sorted order.
+        /// The second Store name in sorted order.
         name: String,
-        /// The earlier name, quoted, or "the empty name".
+        /// The first Store name in sorted order, quoted, or "the empty name".
         first: String,
     },
     /// The settings are for a Store that has no runtime.
@@ -104,17 +104,17 @@ impl StreamRuntimes {
         })
     }
 
-    /// Sets the settings of every Store that has no separate settings.
+    /// Sets the default settings for all Stores. [`Self::with_store_settings`] overrides them for
+    /// one Store.
     pub fn with_settings(mut self, settings: StreamSettings) -> Self {
         self.settings = settings;
         self
     }
 
-    /// Sets all the settings of one Store.
+    /// Replaces all settings for one Store.
     ///
-    /// The Store then uses none of the settings from [`Self::with_settings`], not even for a field
-    /// that `settings` leaves at its default. To change one field, start from [`Self::settings`]
-    /// for the Store.
+    /// This overrides [`Self::with_settings`] even for fields left at their defaults. To change
+    /// one field, start from the Store's current [`Self::settings`].
     ///
     /// # Errors
     ///
@@ -199,16 +199,17 @@ pub struct StreamSettings {
     /// The maximum encoded size in bytes of a run's pending appends to the Store, with their
     /// Records, Stream ids and Producers. Defaults to 64 MiB.
     ///
-    /// If other appends to the Store are pending and new ones would exceed the limit, Core holds
-    /// the new ones and keeps the Workflow Task open until they fit. The other unsent appends of
-    /// the activation wait with them, also the ones to another Store. If Core still holds appends
-    /// at the Workflow Task heartbeat, it fails the Workflow Task with `StreamFailure`.
+    /// If the run already has pending appends to the Store, new appends that would exceed the limit
+    /// wait for room. Without other pending appends, new appends can exceed the limit, so the run
+    /// can make progress.
     ///
-    /// A `FlushStream` can still fail while Core holds appends. That happens if Core already sent
-    /// the oldest pending append of the Stream, and the Store refuses it or has no response for
-    /// it. Workflow code can then end the Workflow, and Core drops the appends that it holds.
+    /// The wait keeps the Workflow Task open. It also delays the other unsent appends of the
+    /// activation, including those to other Stores. If the appends still don't fit at the Workflow
+    /// Task heartbeat, Core fails the Workflow Task with `StreamFailure`.
     ///
-    /// A run with no other pending append to the Store can append past the limit.
+    /// A `FlushStream` can still fail during the wait, if Core already sent the oldest pending
+    /// append of its Stream and the Store refuses it or doesn't respond to it. Workflow code can
+    /// then end the Workflow, and Core drops the waiting appends.
     #[builder(default = 64 * 1024 * 1024)]
     pub max_pending_append_bytes: usize,
     /// How long Core keeps the Workflow Task open while Workflow code waits for a Record of a quiet

@@ -1,1 +1,1 @@
-A pause during a Workflow Task no longer loses its work when the Worker asks for a new Workflow Task, for example at the heartbeat of a Local Activity.
+Pausing a Workflow no longer loses the work of its open Workflow Task when the Worker requests another Workflow Task in the completion, for example at the heartbeat of a Local Activity.

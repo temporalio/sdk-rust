@@ -76,21 +76,22 @@ impl StreamRuntime {
         Ok(created)
     }
 
-    /// Appends one batch of at least one Record from one Producer. If this fails with
-    /// [`AnyReason::StoreCorrupt`], the batch may still be in the Stream, because the runtime can
-    /// only check the response after the write.
+    /// Appends a batch of at least one Record from one Producer.
+    ///
+    /// This method calls the Store before it returns the future, and not at the first poll. So
+    /// concurrent appends to one Stream stay in call order, even if the caller polls their futures
+    /// in another order.
     ///
     /// Give each batch a unique `request_id`, also across Producers and attempts, because a Store
-    /// compares only the id. A Store remembers the id only while it can send the request again
-    /// itself. If a caller appends a batch of a client or an Activity again, the Store can write it
-    /// twice. The Records of a Workflow Producer have positions from the `sequence`, so Core can
-    /// append them again.
+    /// compares only the id. The Store remembers the id only while it can still retry the request
+    /// itself. If a client or an Activity appends a batch again, the Store can write it twice. The
+    /// Records of a Workflow Producer have positions that start at `sequence`, so the Store
+    /// recognizes the ones that Core sends again.
     ///
-    /// A Store retries an append through an outage. If the Store returns `StoreUnavailable` for an
-    /// append instead, the runtime returns `StoreCorrupt`.
-    ///
-    /// This method calls the Store before it returns, not at the first poll, because the Store
-    /// writes concurrent appends to one Stream in the order of its calls.
+    /// A Store retries an append through an outage. If it returns `StoreUnavailable` instead, the
+    /// runtime returns [`AnyReason::StoreCorrupt`]. The runtime also returns `StoreCorrupt` for an
+    /// invalid response. The batch can be in the Stream then, because the runtime checks the
+    /// response after the write.
     pub fn append_records<'a>(
         &'a self,
         request: &'a AppendRecordsRequest,
@@ -463,8 +464,8 @@ mod tests {
         }
     }
 
-    // A Store writes concurrent appends to one Stream in the order of its calls, so the runtime
-    // calls it when the caller does, and not at the first poll.
+    // Checks that the runtime calls the Store before the first poll of the future. The Store writes
+    // concurrent appends to one Stream in call order, so that order can't depend on the polls.
     #[test]
     fn an_append_calls_the_store_before_its_first_poll() {
         let (store, runtime) = runtime();
@@ -800,8 +801,8 @@ mod tests {
         }
     }
 
-    // A Store retries an append through an outage, so an outage that it returns for an append
-    // breaks its contract. The runtime passes each other refusal through.
+    // Checks that the runtime turns `StoreUnavailable` for an append into `StoreCorrupt`, because a
+    // Store must retry an append through an outage. The runtime passes each other refusal through.
     #[tokio::test]
     async fn an_outage_that_the_store_returns_for_an_append_is_corrupt() {
         let (store, runtime) = runtime();

@@ -41,8 +41,8 @@ fn stream_ref(store: &str, id: &str) -> Option<StreamRef> {
     })
 }
 
-/// Returns the command for append `seq` to Stream `id` in Store `store`, with a single Record whose
-/// body is the seq. [`MemoryStore::bodies`] reads it back.
+/// Returns the command for append `seq` to Stream `id` in Store `store`. Its single Record stores
+/// `seq` in the body for [`MemoryStore::bodies`] to read.
 pub fn append_cmd(store: &str, seq: u32, id: &str) -> Variant {
     AppendToStream {
         seq,
@@ -176,13 +176,14 @@ struct State {
 
 /// In-memory Store that recognizes repeated Records and fences older attempts.
 ///
-/// - On each Stream, it keeps the first and the last position that the latest attempt of each
-///   Producer wrote. It writes only the Records of a call after the last position, and it refuses a
-///   call that is out of sequence. It never sends a request again itself, so it remembers no
-///   request id. It also remembers nothing about a refused call.
-/// - Once a later attempt of the Producer writes, the Store refuses any write from an earlier
-///   attempt as `FENCED`.
-/// - It performs the calls of each Stream one at a time, in the order of the calls.
+/// - For each Stream and Producer, it tracks the first and the last position that the latest
+///   attempt wrote. It only writes Records after the last position, and it refuses a call that
+///   leaves a gap or starts before the first position.
+/// - It doesn't retry a request itself, so it ignores the request id. A refused call changes no
+///   position.
+/// - After a newer attempt of the Producer writes, it refuses writes from older attempts with
+///   `FENCED`.
+/// - It processes the calls of each Stream one at a time, in call order.
 /// - It compares the offset of each watch with its Stream after each change, while a stream of due
 ///   watches is open.
 #[derive(Default)]
@@ -323,12 +324,12 @@ impl MemoryStore {
         self.wait_until(move |store| store.state.lock().answered >= count)
     }
 
-    /// The number of calls that haven't returned. A call that Core dropped doesn't count.
+    /// Counts outstanding calls, excluding calls dropped by Core.
     pub fn pending_calls(&self) -> usize {
         self.state.lock().lines.values().map(VecDeque::len).sum()
     }
 
-    /// The number of calls that Core dropped before they returned.
+    /// Counts calls that Core dropped before they returned.
     pub fn dropped_calls(&self) -> usize {
         self.state.lock().dropped
     }
@@ -497,7 +498,7 @@ impl MemoryStore {
     }
 }
 
-/// Takes a call out of the line of its Stream when the caller drops it.
+/// Removes the call from its Stream's queue when the caller drops it.
 struct Leave<'a> {
     store: &'a MemoryStore,
     stream_id: String,
@@ -737,7 +738,7 @@ impl StreamStore for MemoryStore {
         request: &'a AppendRecordsRequest,
         request_id: &'a str,
     ) -> BoxFuture<'a, Result<AppendRecordsResponse, AppendError>> {
-        // Queue the call now, so the Store writes the calls of a Stream in the order of the calls.
+        // Queue the call before returning its future to preserve invocation order.
         let ticket = {
             let mut state = self.state.lock();
             assert!(!mem::take(&mut state.panics), "The Store broke");

@@ -260,8 +260,8 @@ fn cancelled(seq: u32) -> [Command; 2] {
     [activity.into(), RequestCancelActivity { seq }.into()]
 }
 
-/// Generates Workflow code. Each step has the commands for one activation that has a job other than
-/// a query or an Update. The last step completes the Workflow.
+/// Generates Workflow code as a list of steps. Each step has the commands for one activation with a
+/// job other than a Query or an Update. The last step completes the Workflow.
 fn script(rng: &mut StdRng) -> Vec<Vec<Command>> {
     let (mut appends, mut flushes, mut locals, mut timers, mut activities) = (0, 0, 0, 0, 0);
     let steps = rng.random_range(3..=10);
@@ -332,8 +332,8 @@ struct Earlier {
     at: usize,
 }
 
-/// Returns the commands of `script` for `activation`. It answers each query, rejects each Update,
-/// and takes the next step for an activation with any other job.
+/// Returns the commands from `script` for `activation`. Answers Queries, rejects Updates and
+/// advances the script for an activation with any other job.
 ///
 /// The last step waits until every Local Activity has its result. See [`script`] for why.
 ///
@@ -401,8 +401,8 @@ fn scripted(
     commands
 }
 
-/// Returns the replay's commands for the next activation, which takes the `script` steps that the
-/// first run took in its activation `at` (`taken`).
+/// Returns the commands for the next activation of the replay. They come from the `script` steps in
+/// `taken` that activation `at` of the first run took.
 fn replayed(script: &[Vec<Command>], taken: &[Vec<usize>], at: &mut usize) -> Vec<Command> {
     let steps = &taken[*at];
     *at += 1;
@@ -412,10 +412,10 @@ fn replayed(script: &[Vec<Command>], taken: &[Vec<usize>], at: &mut usize) -> Ve
         .collect()
 }
 
-/// Summarizes a job as `flush 3`, `local 2`, `activity 1 cancelled`, or its variant name.
+/// Summarizes a job as `local 2`, `activity 1 cancelled`, a whole flush result or its variant name.
 fn summary(job: &Job) -> String {
     match job {
-        Job::ResolveStreamFlush(flush) => format!("flush {}", flush.seq),
+        Job::ResolveStreamFlush(flush) => format!("{flush:?}"),
         Job::ResolveActivity(local) if local.is_local => format!("local {}", local.seq),
         Job::ResolveActivity(activity) => format!("activity {} cancelled", activity.seq),
         other => format!("{other:?}")
@@ -426,8 +426,8 @@ fn summary(job: &Job) -> String {
     }
 }
 
-/// Returns the job summaries of each activation that leaves an event in History, leaving out
-/// queries and Updates.
+/// Returns the job summaries of each activation that leaves an event in History, without its
+/// Queries and Updates.
 fn with_events(jobs: &[Vec<Job>]) -> Vec<Vec<String>> {
     let kept = jobs.iter().map(|jobs| {
         jobs.iter()
@@ -478,8 +478,8 @@ struct Reached {
 // Runs generated Workflow code, and checks these rules:
 //
 // - A replay delivers the jobs of the first run in the same order, and doesn't call the Store.
-// - Each Stream has its Records in command order, each one time. A Stream can miss only the last
-//   appends.
+// - Each Stream has each Record once, in command order. Only the last appends of a Stream can be
+//   missing.
 // - If a delivered `FlushStream` succeeded, its Stream has the Records of all appends before it.
 // - The Records of a Workflow Task in a Stream have the positions 1, 2, 3 and so on. A Record that
 //   Core sends again keeps its position and its Producer attempt.
@@ -496,9 +496,8 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
         let script = script(&mut rng);
         let store = MemoryStore::with_streams(&ids).await;
         let refuses = seed % 2 == 1;
-        // Each Workflow Task has a Signal, and some have a query or an Update. A Workflow Task that
-        // a completion forces has no new event. Once per run, the next Workflow Task may go to a
-        // new Worker.
+        // Each Workflow Task has a Signal, and some have a Query or an Update. A Workflow Task that
+        // a completion forces has no new event. A new Worker can take over the run once.
         let (handover, handed_over) = (Arc::new(Notify::new()), Arc::new(Mutex::new(false)));
         let server = {
             let (handover, handed_over) = (handover.clone(), handed_over.clone());
@@ -620,7 +619,7 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
             store.release_stream(id);
         }
         let first = with_events(&live);
-        // Maps the seq of each delivered flush to whether it failed.
+        // Maps each delivered flush's `seq` to whether it failed.
         let mut delivered = HashMap::new();
         for job in live.iter().flatten() {
             if let Job::ResolveStreamFlush(flush) = job {
@@ -628,7 +627,7 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
                 delivered.insert(flush.seq, failed);
             }
         }
-        // Maps the seq of each append to the Producer attempt and the position of its Record.
+        // Maps each append's `seq` to its Producer attempt and Record position.
         let mut sent = HashMap::new();
         for (request, _) in store.requests() {
             let attempt = attempt_key(request.producer.unwrap().kind.as_ref());
@@ -643,7 +642,7 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
             }
         }
         for id in ids {
-            // Returns the seq of `command` if it's an append to the Stream.
+            // Returns the `seq` of `command` if it appends to this Stream.
             let append_seq = |command: &Command| match command {
                 Command::AppendToStream(append) if append.stream.as_ref().unwrap().id == id => {
                     Some(append.seq)
@@ -757,8 +756,9 @@ fn refusal_marker(activation_index: u64) -> RecordMarkerCommandAttributes {
     })
 }
 
-/// Returns the marker of a Workflow Task that had append 1 to Stream `s`, with one Record. If `seq`
-/// isn't 0, it's the marker of flush `seq`, which got its result in the activation with this index.
+/// Returns the marker of a Workflow Task that issued append 1 to Stream `s`, with one Record. If
+/// `seq` isn't 0, it's the marker of flush `seq`, which received its result in the activation with
+/// this index.
 fn append_marker(seq: u32, activation_index: u64) -> RecordMarkerCommandAttributes {
     record_marker(&StreamFlushMarkerData {
         seq,
@@ -774,23 +774,23 @@ fn append_marker(seq: u32, activation_index: u64) -> RecordMarkerCommandAttribut
     })
 }
 
-// Core evicts a run that used a Stream after a legacy query whose History ends in an open Workflow
-// Task. If the run stayed, it couldn't go on with the next task, because it already handled the
-// activations of that Workflow Task, without the Stream marker of another Worker.
+// Checks that Core evicts a run that used a Stream after a legacy Query whose History ends in an
+// open Workflow Task. The cached run already handled the activations of that Workflow Task, so it
+// can't apply the Stream marker that another Worker records for them.
 //
-// 1. Workflow Task 2 is open. Workflow code handles its Signal `go` for the query.
+// 1. Workflow Task 2 is open. Workflow code handles its Signal `go` for the Query.
 // 2. Another Worker completes Workflow Task 2 with a Stream marker.
-// 3. Workflow Task 3 comes to the first Worker, which has to replay Workflow Task 2.
+// 3. The first Worker receives Workflow Task 3 and must replay Workflow Task 2.
 //
-// In the cases, Workflow code does this for the Signal `go`:
+// The cases differ in how Workflow code handles `go`:
 //
 // - `read`: It goes on awaiting its subscription. On the other Worker, it then got a refusal.
 // - `cancel`: It cancels its only subscription. On the other Worker, the refusal came with `go`.
 // - `append`: It appends, and it has no subscription.
-// - `flush`: It appends and flushes. On the other Worker, it then got the result of the flush.
+// - `flush`: It appends and flushes. On the other Worker, it then receives the flush result.
 //
-// The server sends such a History if the Workflow Task starts after the dispatch of the query and
-// before the poll that takes it. A dev server test can't see when a query is between the two.
+// The server sends such a History if the Workflow Task starts after the server dispatches the Query
+// and before the poll that receives it. A dev server test can't observe that interval.
 #[rstest::rstest]
 #[case::read(vec![subscribe()], vec![], &[1], refusal_marker(1), &["go", "read"])]
 #[case::cancel(

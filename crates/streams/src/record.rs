@@ -142,8 +142,8 @@ impl StoreLimits {
         Ok(())
     }
 
-    /// Returns how many of the first `appends` fit together in one batch. The appends have the same
-    /// Producer, and each one passes [`Self::validate_append`].
+    /// Returns how many consecutive appends from the start of `appends` fit in one batch. All must
+    /// have the same Producer and pass [`Self::validate_append`].
     pub fn count_that_fit<'a>(
         &self,
         appends: impl Iterator<Item = &'a AppendRecordsRequest>,
