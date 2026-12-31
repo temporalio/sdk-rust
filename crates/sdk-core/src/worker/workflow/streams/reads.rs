@@ -56,12 +56,16 @@
 //! # Replay
 //!
 //! Core records one `core_stream_read` marker for each Workflow Task that delivered something. It
-//! has the activation of each delivery and a hash of the Records, but no Record.
+//! has the activation of each delivery and a hash of the Records, but no Record. The hash is over
+//! the offset and the body of each Record, and not over its Producer (see `RecordHash`).
 //!
 //! Before the run replays such a Workflow Task, Core reads the Records again and checks the hash.
 //! Workflow code then gets them in the same activations. If the Stream doesn't have the Records any
 //! more, Core fails the Workflow Task. A run whose code reads something else fails as
 //! nondeterministic.
+//!
+//! A replay keeps one page of up to 4 MiB in memory for each Stream that the run read, until the
+//! replay ends. The next markers often need Records of the same page.
 
 use super::{PeekedMarker, Work, WorkflowStreamState, checked, manager::StreamCall};
 use crate::worker::workflow::{WFMachinesError, WFT_HEARTBEAT_TIMEOUT_FRACTION, nondeterminism};

@@ -191,7 +191,8 @@ pub trait StreamStore: Send + Sync + 'static {
     /// return immediately.
     ///
     /// If no Record is ready and the request has a `watch`, keep the watch, set `watched` and
-    /// return immediately. See [`Self::due_watches`].
+    /// return immediately. Core ignores `watched` if the page has a Record. See
+    /// [`Self::due_watches`].
     fn read_records<'a>(
         &'a self,
         request: &'a ReadRecordsRequest,

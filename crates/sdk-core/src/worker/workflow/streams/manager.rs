@@ -15,8 +15,9 @@
 //! can't park without it. All runs of the Worker share the result.
 //!
 //! A replay reads the Records of each read marker again. The task keeps the last page of each
-//! Stream, because the Records of the next markers are often in it too. Only a few runs replay from
-//! a Store at the same time, so the first read of a replay waits for the turn of the run.
+//! Stream until the replay ends, because the Records of the next markers are often in it too. Only
+//! a few runs replay from a Store at the same time, so the first read of a replay waits for the
+//! turn of the run.
 //!
 //! # Appends
 //!

@@ -142,8 +142,8 @@ message StreamReadEntry {
   // it.
   bytes after_offset = 4;
   repeated StreamReadDelivery deliveries = 5;
-  // A hash of the Records of all deliveries, empty if there are none. The first byte is the version
-  // of the hash.
+  // A hash of the offset and the body of each Record of all deliveries, empty if there are none.
+  // The first byte is the version of the hash.
   //
   // In version 1, the 16 bytes after it are the start of a SHA-256 of these parts of each Record,
   // in Stream order:
