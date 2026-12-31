@@ -21,7 +21,7 @@ pub(super) struct LocalActivityData {
     executing: HashSet<u32>,
     /// Local activity resolutions in the order their markers were found while looking ahead at the
     /// next WFT.
-    preresolutions: VecDeque<CompleteLocalActivityData>,
+    preresolutions: VecDeque<(i64, CompleteLocalActivityData)>,
     /// Set true if the workflow is terminating
     am_terminating: bool,
 }
@@ -81,29 +81,31 @@ impl LocalActivityData {
         self.executing.len() + self.new_requests.len()
     }
 
-    pub(super) fn insert_peeked_marker(&mut self, dat: CompleteLocalActivityData) {
-        self.preresolutions.push_back(dat);
+    pub(super) fn insert_peeked_marker(&mut self, event_id: i64, dat: CompleteLocalActivityData) {
+        self.preresolutions.push_back((event_id, dat));
     }
 
     pub(super) fn take_preresolution(&mut self, seq: u32) -> Option<ResolveDat> {
         let idx = self
             .preresolutions
             .iter()
-            .position(|item| item.marker_dat.seq == seq)?;
-        let item = self
+            .position(|(_, item)| item.marker_dat.seq == seq)?;
+        let (_, item) = self
             .preresolutions
             .remove(idx)
             .expect("This index was just found to contain seq");
         Some(item.into())
     }
 
-    pub(super) fn next_resolution(&self) -> Option<&LocalActivityMarkerData> {
-        self.preresolutions.front().map(|item| &item.marker_dat)
+    pub(super) fn next_resolution(&self) -> Option<(i64, &LocalActivityMarkerData)> {
+        self.preresolutions
+            .front()
+            .map(|(event_id, item)| (*event_id, &item.marker_dat))
     }
 
     /// True if History has a result for `seq` that belongs to an activation after `activation`.
     pub(super) fn has_held_preresolution(&self, seq: u32, activation: u64) -> bool {
-        self.preresolutions.iter().any(|item| {
+        self.preresolutions.iter().any(|(_, item)| {
             let marker = &item.marker_dat;
             marker.seq == seq && marker.activation_index.is_some_and(|at| at > activation)
         })

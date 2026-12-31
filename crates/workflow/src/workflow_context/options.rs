@@ -288,14 +288,21 @@ pub struct ActivityOptions {
     /// If true, disable eager execution for this activity
     #[builder(default)]
     pub do_not_eagerly_execute: bool,
-    /// Allow this regular Activity to start before the server durably schedules it.
+    /// Opt this regular Activity into Local Execution. Defaults to `false`.
     ///
-    /// The Activity can run again if the Workflow Task does not commit. Combining Local Execution
-    /// with priority, fairness, or a different Activity Task Queue fails the Workflow Task.
+    /// When the server offers Local Execution, the worker can start the Activity before the server
+    /// records its schedule. If the result is ready in time, the workflow can continue in the
+    /// same Workflow Task instead of waiting for another task from the server.
     ///
-    /// Falls back to ordinary dispatch when the server doesn't offer Local Execution or
-    /// a compatible Activity slot isn't available. Activities that complete asynchronously
-    /// must not opt in.
+    /// If the Activity can't start locally, the server schedules it as usual. If it's still
+    /// running when the workflow task completes, the server can take over the same attempt.
+    ///
+    /// Use idempotent Activities: the Activity may run again if the Workflow Task doesn't
+    /// complete successfully. Activities that report `WillCompleteAsync` must not opt in.
+    ///
+    /// Explicit Activity priority or fairness, or an Activity Task Queue different from the
+    /// Workflow's Task Queue, fails the Workflow Task when this option is set. Priority and
+    /// fairness inherited from the Workflow do not apply to a locally started attempt.
     #[builder(default)]
     pub allow_local_execution: bool,
     /// Event Groups to attach to the resulting schedule-activity command, in addition to any
@@ -623,9 +630,15 @@ pub struct TimerOptions {
     pub cancellation_token: Option<WorkflowCancellationToken>,
     /// Summary of the timer
     pub summary: Option<String>,
-    /// Allow the timer to start and fire before the server records the Workflow Task completion.
+    /// Opt this timer into Local Execution. Defaults to `false`.
     ///
-    /// A pending timer keeps its original deadline when it is handed off at a checkpoint.
+    /// When the server offers Local Execution, the worker can start the timer during the current
+    /// Workflow Task. If it fires while the worker is still waiting for it, the workflow can
+    /// continue without waiting for another task from the server.
+    ///
+    /// If the timer can't start locally, the server starts it as usual. If it starts locally
+    /// but is still pending when the workflow task completes, the server takes over without
+    /// restarting the countdown.
     #[builder(default)]
     pub allow_local_execution: bool,
     /// Event Groups to attach to the resulting start-timer command, in addition to any groups from

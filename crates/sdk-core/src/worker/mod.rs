@@ -176,7 +176,7 @@ pub struct WorkerConfig {
     /// Local Execution checkpoint policies keyed by registered workflow type.
     #[builder(default)]
     pub workflow_types_to_local_execution_options: HashMap<String, LocalExecutionOptions>,
-    /// Try to commit a successful Activity and its cached Workflow's next commands together.
+    /// Try to record a successful Activity result and its cached Workflow's next commands together.
     #[builder(default)]
     pub activity_completion_with_start: bool,
     /// Set a [crate::WorkerTuner] for this worker. Either this or at least one of the

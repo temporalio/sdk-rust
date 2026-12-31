@@ -254,7 +254,7 @@ pub struct WorkerOptions {
     /// or failures.
     #[builder(default = 1000)]
     pub max_cached_workflows: usize,
-    /// Opt in to committing eligible Activity successes and the next Workflow commands together
+    /// Opt in to recording eligible Activity results and the next Workflow commands together
     /// when the server supports it. Requires a cached Workflow.
     #[builder(default)]
     pub activity_completion_with_start: bool,

@@ -27,4 +27,4 @@ not apply its result a second time.
 The fast path currently handles unversioned Workflows issuing Activity
 schedules, Timer starts, or successful Workflow completion. Local Execution can
 precede it in the same Workflow, but CompletionWithStart itself does
-not start Local Execution Activities or legacy Local Activities.
+not start Activities through Local Execution or start Local Activities.

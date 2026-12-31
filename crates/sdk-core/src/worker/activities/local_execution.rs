@@ -27,6 +27,7 @@ use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) type WakeWorkflow = Arc<dyn Fn() + Send + Sync>;
+pub(super) type PendingHeartbeat = Box<dyn FnOnce(&TaskToken) + Send>;
 
 /// Serializes the three actors that can win a race on an attempt: the activity poller,
 /// activity completion, and the Workflow Task checkpoint.
@@ -54,6 +55,7 @@ enum AttemptState {
     Running(Attempt),
     Resolved(Box<ResolvedAttempt>),
     Backoff(Box<RetryAttempt>),
+    AwaitingAdoption(Option<PendingHeartbeat>),
     Sealed,
 }
 
@@ -396,7 +398,7 @@ impl LocalExecutionAttempt {
                     ready_at,
                     failure: *failure,
                 }));
-                self.finish_adoption(None);
+                self.discard_adoption();
                 return;
             } else {
                 RetryState::Timeout
@@ -413,7 +415,7 @@ impl LocalExecutionAttempt {
                 outcome,
             }));
         }
-        self.finish_adoption(None);
+        self.discard_adoption();
     }
 
     pub(super) fn record_completion(&self, status: &Status) -> bool {
@@ -536,6 +538,7 @@ impl LocalExecutionAttempt {
         &self,
         details: &[Payload],
         oversized: Option<Failure>,
+        defer: impl FnOnce() -> PendingHeartbeat,
     ) -> LocalExecutionHeartbeat {
         let mut state = self.state.lock();
         if self.has_rejected_heartbeat() {
@@ -570,6 +573,8 @@ impl LocalExecutionAttempt {
         if let AttemptState::Running(attempt) = &mut *state {
             attempt.heartbeat = Some((Instant::now(), details.to_vec()));
             self.heartbeat_changed.notify_one();
+        } else if let AttemptState::AwaitingAdoption(heartbeat) = &mut *state {
+            *heartbeat = Some(defer());
         }
         LocalExecutionHeartbeat::Buffered
     }
@@ -606,7 +611,7 @@ impl LocalExecutionAttempt {
         let mut state = self.state.lock();
         if matches!(*state, AttemptState::Queued) && self.previous.is_none() {
             *state = AttemptState::Sealed;
-            self.finish_adoption(None);
+            self.discard_adoption();
             false
         } else {
             self.cancel_requested.cancel();
@@ -634,12 +639,13 @@ impl LocalExecutionAttempt {
         }
         let retry = match std::mem::replace(&mut *state, AttemptState::Sealed) {
             AttemptState::Running(attempt) => {
+                *state = AttemptState::AwaitingAdoption(None);
                 return AttemptCheckpoint::Running(self.snapshot(&attempt));
             }
             AttemptState::Resolved(completed) => return AttemptCheckpoint::Resolved(*completed),
             AttemptState::Backoff(retry) => *retry,
-            AttemptState::Queued | AttemptState::Sealed => {
-                self.finish_adoption(None);
+            AttemptState::Queued | AttemptState::Sealed | AttemptState::AwaitingAdoption(_) => {
+                self.discard_adoption();
                 let Some(retry) = &self.previous else {
                     return AttemptCheckpoint::NotStarted;
                 };
@@ -655,19 +661,32 @@ impl LocalExecutionAttempt {
         })
     }
 
-    pub(crate) fn finish_adoption(&self, token: Option<TaskToken>) {
+    pub(crate) fn finish_adoption(&self, token: TaskToken) {
+        let mut state = self.state.lock();
+        if let AttemptState::AwaitingAdoption(heartbeat) = &mut *state {
+            // Enqueue before publishing the token so a newer heartbeat or completion cannot
+            // overtake the buffered heartbeat.
+            if let Some(heartbeat) = heartbeat.take() {
+                heartbeat(&token);
+            }
+            *state = AttemptState::Sealed;
+            self.token.send_replace(Adoption::Adopted(token));
+        }
+    }
+
+    fn discard_adoption(&self) {
         self.token.send_if_modified(|state| {
             if !matches!(state, Adoption::Pending) {
                 return false;
             }
-            *state = token.map_or(Adoption::Discarded, Adoption::Adopted);
+            *state = Adoption::Discarded;
             true
         });
     }
 
     pub(crate) fn discard(&self) {
         *self.state.lock() = AttemptState::Sealed;
-        self.finish_adoption(None);
+        self.discard_adoption();
         self.cancelled.cancel();
     }
 
@@ -765,7 +784,7 @@ mod tests {
         ));
         assert!(!running.record_completion(&Status::Completed(ar::Success::default())));
         let server_token = TaskToken::from(vec![1, 2, 3]);
-        running.finish_adoption(Some(server_token.clone()));
+        running.finish_adoption(server_token.clone());
         assert_eq!(running.wait_for_adoption().await, Some(server_token));
 
         let completed = make_attempt();

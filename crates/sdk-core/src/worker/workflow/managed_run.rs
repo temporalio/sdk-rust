@@ -8,22 +8,21 @@ use crate::{
         workflow::{
             ActivationAction, ActivationCompleteOutcome, ActivationCompleteResult,
             ActivationOrAuto, BufferedTasks, EvictionRequestResult, FailedActivationWFTReport,
-            HeartbeatTimeoutMsg, HistoryUpdate, LocalActivityRequestSink, LocalExecutionContext,
-            LocalResolution, NextPageReq, OutstandingActivation, OutstandingTask, PermittedWFT,
-            RequestEvictMsg, RunBasics, ServerCommandsWithWorkflowInfo, TaskStorageMetrics,
-            WFCommand, WFCommandVariant, WFMachinesError, WFT_HEARTBEAT_TIMEOUT_FRACTION,
-            WFTReportStatus, WftFailureKind, WorkflowTaskInfo,
+            HistoryUpdate, LocalActivityRequestSink, LocalExecutionContext, LocalResolution,
+            NextPageReq, OutstandingActivation, OutstandingTask, PermittedWFT, RequestEvictMsg,
+            RunBasics, ServerCommandsWithWorkflowInfo, TaskStorageMetrics, WFCommand,
+            WFCommandVariant, WFMachinesError, WFT_HEARTBEAT_TIMEOUT_FRACTION, WFTReportStatus,
+            WftFailureKind, WorkflowTaskInfo,
             history_update::HistoryPaginator,
             machines::{MachinesWFTResponseContent, WorkflowMachines},
             workflow_stream::{LocalInput, LocalInputs},
         },
     },
 };
-use futures_util::future::AbortHandle;
 use std::{
     collections::HashSet,
     mem,
-    ops::{Add, Sub},
+    ops::Sub,
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -73,9 +72,7 @@ pub(super) struct ManagedRun {
     ///
     /// This field is `None` when `WorkerTaskTypes.enable_local_activities` is false.
     local_activity_request_sink: Option<Rc<dyn LocalActivityRequestSink>>,
-    /// Set if the run is currently waiting on the execution of some local activities.
-    waiting_on_la: Option<WaitingOnLAs>,
-    waiting_on_local_execution: bool,
+    local_work_wait: Option<LocalWorkWait>,
     local_execution_context: LocalExecutionContext,
     /// Is set to true if the machines encounter an error and the only subsequent thing we should
     /// do is be evicted.
@@ -122,8 +119,7 @@ impl ManagedRun {
         let mut me = Self {
             wfm,
             local_activity_request_sink,
-            waiting_on_la: None,
-            waiting_on_local_execution: false,
+            local_work_wait: None,
             local_execution_context,
             am_broken: false,
             wft: None,
@@ -151,8 +147,10 @@ impl ManagedRun {
         self.wft.is_some() && self.wfm.machines.activation_needed()
     }
 
-    pub(super) fn waiting_on_local_activities(&self) -> bool {
-        self.waiting_on_la.is_some() || self.waiting_on_local_execution
+    pub(super) fn has_pending_local_work(&self) -> bool {
+        self.local_work_wait.is_some()
+            || self.wfm.machines.outstanding_local_activity_count() > 0
+            || self.wfm.machines.has_local_execution_work()
     }
 
     pub(super) fn have_seen_terminal_event(&self) -> bool {
@@ -262,10 +260,6 @@ impl ManagedRun {
             start_time,
             permit: pwft.permit,
         });
-        if let Some(waiting) = self.waiting_on_la.as_mut() {
-            waiting.hb_timeout_handle.abort();
-            waiting.heartbeat_timeout_pending = false;
-        }
 
         if was_legacy_query
             && work.update.wft_started_id == 0
@@ -299,26 +293,8 @@ impl ManagedRun {
         };
 
         if activation.jobs.is_empty() {
-            if self.wfm.machines.outstanding_local_activity_count() > 0
-                && self.wfm.ready_to_apply_next_wft()
-            {
-                // If the activation has no jobs but there are outstanding LAs, we need to restart
-                // the WFT heartbeat.
-                if let Some(ref mut lawait) = self.waiting_on_la {
-                    lawait.hb_timeout_handle.abort();
-                    lawait.hb_timeout_handle = sink_heartbeat_timeout_start(
-                        self.wfm.machines.run_id.clone(),
-                        self.local_activity_request_sink.as_deref(),
-                        start_time,
-                        lawait.wft_timeout,
-                    );
-                    // No activation needs to be sent to lang. We just need to wait for another
-                    // heartbeat timeout or LAs to resolve
-                    return Ok(None);
-                }
-            }
-            // Autocomplete fetches missing replay history or dispatches enqueued LAs that could
-            // not start during query replay and establishes the normal LA heartbeat.
+            // Autocomplete can fetch more replay history or resume waiting for local work on
+            // the replacement task without an empty activation to lang.
             return Ok(Some(ActivationOrAuto::Autocomplete {
                 run_id: self.wfm.machines.run_id.clone(),
             }));
@@ -336,6 +312,7 @@ impl ManagedRun {
     ) -> Option<OutstandingTask> {
         debug!("Marking WFT completed");
         let retme = self.wft.take();
+        self.local_work_wait = None;
 
         if let Some(ot) = &retme
             && let Some(ct) = report_status.completion_time()
@@ -381,7 +358,7 @@ impl ManagedRun {
     }
 
     pub(super) fn local_execution_wake(&mut self, started_id: i64) -> RunUpdateAct {
-        if self.waiting_on_local_execution
+        if self.wfm.machines.has_local_execution_work()
             && self
                 .wft
                 .as_ref()
@@ -399,71 +376,61 @@ impl ManagedRun {
             return Ok(None);
         }
 
-        if self.wft.is_none() {
+        let Some(wft) = &self.wft else {
             // It doesn't make sense to do workflow work unless we have a WFT
             return Ok(None);
-        }
+        };
+        let has_pending_queries = !wft.pending_queries.is_empty();
 
-        if self.waiting_on_local_execution && !self.am_broken {
-            self.wfm.machines.make_ready_local_execution_activation();
-        }
         if self.wfm.machines.activation_needed() && !self.am_broken {
-            Ok(Some(ActivationOrAuto::LangActivation(
+            return Ok(Some(ActivationOrAuto::LangActivation(
                 self.wfm.get_next_activation()?,
-            )))
-        } else if !self.am_broken
-            && self.wfm.machines.replaying
-            && !self.wfm.ready_to_apply_next_wft()
-        {
+            )));
+        }
+        if !self.am_broken && self.wfm.machines.replaying && !self.wfm.ready_to_apply_next_wft() {
             // Replay can exhaust a page without producing jobs. Autocomplete reaches the same
             // fetch path as a language completion, without running workflow code again.
-            Ok(Some(ActivationOrAuto::Autocomplete {
+            return Ok(Some(ActivationOrAuto::Autocomplete {
                 run_id: self.run_id().to_string(),
-            }))
-        } else if self.waiting_on_local_execution {
-            if !self.am_broken && self.wfm.machines.should_hold_local_execution() {
-                Ok(None)
-            } else {
-                Ok(Some(ActivationOrAuto::Autocomplete {
-                    run_id: self.run_id().to_string(),
-                }))
-            }
-        } else if self.waiting_on_la.is_some()
-            && self.wfm.machines.outstanding_local_activity_count() == 0
+            }));
+        }
+        if self.am_broken {
+            return Ok(None);
+        }
+        if has_pending_queries {
+            return Ok(Some(ActivationOrAuto::ReadyForQueries(
+                self.wfm.machines.get_wf_activation(),
+            )));
+        }
+
+        let now = Instant::now();
+        let mut progress = self.local_work_progress(now)?;
+        if matches!(progress, LocalWorkProgress::Waiting(_))
+            && self.wfm.machines.has_local_execution_work()
         {
-            self.waiting_on_la
-                .take()
-                .expect("waiting_on_la was just checked")
-                .hb_timeout_handle
-                .abort();
-            Ok(Some(ActivationOrAuto::Autocomplete {
-                run_id: self.run_id().to_string(),
-            }))
-        } else {
-            if !self.am_broken {
-                let has_pending_queries = self
-                    .wft
-                    .as_ref()
-                    .map(|wft| !wft.pending_queries.is_empty())
-                    .unwrap_or_default();
-                if has_pending_queries {
-                    return Ok(Some(ActivationOrAuto::ReadyForQueries(
-                        self.wfm.machines.get_wf_activation(),
-                    )));
+            self.wfm.machines.apply_ready_local_execution_results(now);
+            if self.wfm.machines.activation_needed() {
+                return Ok(Some(ActivationOrAuto::LangActivation(
+                    self.wfm.get_next_activation()?,
+                )));
+            }
+            progress = self.local_work_progress(now)?;
+        }
+        match progress {
+            LocalWorkProgress::Waiting(deadline) => {
+                self.wait_for_local_work(deadline);
+                return Ok(None);
+            }
+            LocalWorkProgress::Checkpoint => self.request_local_work_checkpoint(),
+            LocalWorkProgress::Idle => {
+                if self.local_work_wait.take().is_none() {
+                    return Ok(None);
                 }
             }
-            if self
-                .waiting_on_la
-                .as_ref()
-                .is_some_and(|waiting| waiting.heartbeat_timeout_pending)
-            {
-                Ok(Some(ActivationOrAuto::Autocomplete {
-                    run_id: self.run_id().to_string(),
-                }))
-            } else {
-                Ok(None)
-            }
         }
+        Ok(Some(ActivationOrAuto::Autocomplete {
+            run_id: self.run_id().to_string(),
+        }))
     }
 
     /// Returns true while a cancellation for one of this run's in-flight local activities is
@@ -528,11 +495,10 @@ impl ManagedRun {
             dbg_panic!("Reply to an eviction included commands");
             commands.clear();
         }
-        let (task_token, has_pending_query, start_time) = if let Some(entry) = self.wft.as_ref() {
+        let (task_token, has_pending_query) = if let Some(entry) = self.wft.as_ref() {
             (
                 entry.info.task_token.clone(),
                 !entry.pending_queries.is_empty(),
-                entry.start_time,
             )
         } else {
             if !activation_was_only_eviction {
@@ -609,7 +575,6 @@ impl ManagedRun {
 
             let rac = RunActivationCompletion {
                 task_token,
-                start_time,
                 commands,
                 activation_was_eviction: self.activation_is_eviction(),
                 has_pending_query,
@@ -798,8 +763,8 @@ impl ManagedRun {
         }
 
         if kind == WftFailureKind::Task {
-            self.waiting_on_local_execution = false;
             self.wfm.machines.discard_local_execution_task();
+            self.local_work_wait = None;
         }
         self.reply_to_complete(
             ActivationCompleteOutcome::ReportWFTFail(Box::new(FailedActivationWFTReport::new(
@@ -875,14 +840,6 @@ impl ManagedRun {
         completion: RunActivationCompletion,
         update_from_new_page: Option<HistoryUpdate>,
     ) -> Result<Option<FulfillableActivationComplete>, RunUpdateErr> {
-        let completing_heartbeat_autocomplete =
-            matches!(self.activation, Some(OutstandingActivation::Autocomplete))
-                && self.waiting_on_la.is_some();
-        let completing_la_heartbeat = completing_heartbeat_autocomplete
-            || self
-                .waiting_on_la
-                .as_ref()
-                .is_some_and(|waiting| waiting.heartbeat_timeout_pending);
         let data = CompletionDataForWFT {
             task_token: completion.task_token,
             query_responses: completion.query_responses,
@@ -962,122 +919,55 @@ impl ManagedRun {
             let mut new_local_acts = self.wfm.drain_queued_local_activities();
             self.stamp_dispatching_task(&mut new_local_acts);
             self.sink_la_requests(new_local_acts)?;
-
-            if self.wfm.machines.outstanding_local_activity_count() == 0 {
-                Ok(None)
-            } else {
-                let wft_timeout: Duration = self
-                    .wfm
-                    .machines
-                    .get_started_info()
-                    .and_then(|attrs| attrs.workflow_task_timeout)
-                    .ok_or_else(|| {
-                        WFMachinesError::Fatal(
-                            "Workflow's start attribs were missing a well formed task timeout"
-                                .to_string(),
-                        )
-                    })?;
-                Ok(Some((completion.start_time, wft_timeout)))
+            if self.am_broken || data.is_forced_failure || self.trying_to_evict.is_some() {
+                self.wfm.machines.stop_waiting_for_local_execution();
             }
+            self.local_work_progress(Instant::now())
         })();
 
-        match outcome {
-            Ok(None) => {
-                if let Some(waiting) = self.waiting_on_la.take() {
-                    waiting.hb_timeout_handle.abort();
-                }
-                self.waiting_on_local_execution = !self.am_broken
-                    && !data.is_forced_failure
-                    && self.trying_to_evict.is_none()
-                    && !data.has_pending_query
-                    && self.wfm.machines.should_hold_local_execution();
-                if self.waiting_on_local_execution && !self.wfm.machines.activation_needed() {
-                    return Ok(Some(FulfillableActivationComplete {
-                        result: ActivationCompleteResult {
-                            activity_continuation: self
-                                .wft
-                                .as_ref()
-                                .and_then(|t| t.info.activity_continuation.clone()),
-                            outcome: ActivationCompleteOutcome::DoNothing,
-                            replaying: self.wfm.machines.replaying,
-                            task_token: self.wft.as_ref().map(|t| t.info.task_token.clone()),
-                        },
-                        resp_chan: completion.resp_chan,
-                    }));
-                }
-                Ok(Some(self.prepare_complete_resp(
-                    completion.resp_chan,
-                    data,
-                    completing_heartbeat_autocomplete,
-                )))
-            }
-            Ok(Some((start_t, wft_timeout))) => {
-                self.waiting_on_local_execution = false;
-                if let Some(wola) = self.waiting_on_la.as_mut() {
-                    wola.hb_timeout_handle.abort();
-                }
-                let checkpoint_local_execution = self.wfm.machines.has_local_execution_work();
-                if completing_la_heartbeat
-                    || checkpoint_local_execution
-                    || !data.query_responses.is_empty()
-                {
-                    // Reporting a query while an LA is still running must request another WFT;
-                    // otherwise the LA could resolve without a task on which to deliver its job.
-                    let hb_timeout_handle = sink_heartbeat_timeout_start(
-                        self.run_id().to_string(),
-                        self.local_activity_request_sink.as_deref(),
-                        start_t,
-                        wft_timeout,
-                    );
-                    hb_timeout_handle.abort();
-                    self.waiting_on_la = Some(WaitingOnLAs {
-                        wft_timeout,
-                        hb_timeout_handle,
-                        // Keep this set until the replacement WFT arrives. If pending workflow
-                        // jobs prevent this completion from being reported, the heartbeat still
-                        // needs to be honored after those jobs are processed.
-                        heartbeat_timeout_pending: completing_la_heartbeat
-                            || checkpoint_local_execution,
-                    });
-                    Ok(Some(self.prepare_complete_resp(
-                        completion.resp_chan,
-                        data,
-                        true,
-                    )))
-                } else {
-                    self.waiting_on_la = Some(WaitingOnLAs {
-                        wft_timeout,
-                        hb_timeout_handle: sink_heartbeat_timeout_start(
-                            self.run_id().to_string(),
-                            self.local_activity_request_sink.as_deref(),
-                            start_t,
-                            wft_timeout,
-                        ),
-                        heartbeat_timeout_pending: false,
-                    });
-                    Ok(Some(FulfillableActivationComplete {
-                        result: ActivationCompleteResult {
-                            activity_continuation: self
-                                .wft
-                                .as_ref()
-                                .and_then(|t| t.info.activity_continuation.clone()),
-                            outcome: ActivationCompleteOutcome::DoNothing,
-                            replaying: self.wfm.machines.replaying,
-                            task_token: self.wft.as_ref().map(|t| t.info.task_token.clone()),
-                        },
-                        resp_chan: completion.resp_chan,
-                    }))
-                }
-            }
+        let progress = match outcome {
+            Ok(progress) => progress,
             Err(e) => {
-                self.waiting_on_local_execution = false;
                 self.wfm.machines.discard_local_execution_task();
-                Err(RunUpdateErr {
+                self.local_work_wait = None;
+                return Err(RunUpdateErr {
                     source: e,
                     complete_resp_chan: completion.resp_chan,
-                })
+                });
             }
+        };
+        let outstanding_las = self.wfm.machines.outstanding_local_activity_count() > 0;
+        let answering_queries = !data.query_responses.is_empty();
+        if let LocalWorkProgress::Waiting(deadline) = progress
+            && !answering_queries
+            && (!data.has_pending_query || outstanding_las)
+        {
+            self.wait_for_local_work(deadline);
+            return Ok(Some(FulfillableActivationComplete {
+                result: ActivationCompleteResult {
+                    activity_continuation: self
+                        .wft
+                        .as_ref()
+                        .and_then(|t| t.info.activity_continuation.clone()),
+                    outcome: ActivationCompleteOutcome::DoNothing,
+                    replaying: self.wfm.machines.replaying,
+                    task_token: self.wft.as_ref().map(|t| t.info.task_token.clone()),
+                },
+                resp_chan: completion.resp_chan,
+            }));
         }
+        let checkpoint = matches!(progress, LocalWorkProgress::Checkpoint);
+        if checkpoint || (answering_queries && outstanding_las) {
+            self.request_local_work_checkpoint();
+        } else {
+            self.local_work_wait = None;
+        }
+        // Local Activity results need another task after a checkpoint or a query response.
+        Ok(Some(self.prepare_complete_resp(
+            completion.resp_chan,
+            data,
+            outstanding_las && (checkpoint || answering_queries),
+        )))
     }
 
     fn _local_resolution(
@@ -1106,24 +996,84 @@ impl ManagedRun {
         }
     }
 
-    pub(super) fn heartbeat_timeout(&mut self) -> RunUpdateAct {
-        let maybe_act = if self._heartbeat_timeout() {
-            Some(ActivationOrAuto::Autocomplete {
-                run_id: self.wfm.machines.run_id.clone(),
-            })
+    pub(super) fn heartbeat_timeout(&mut self, task_token: TaskToken, at: Instant) -> RunUpdateAct {
+        if self
+            .wft
+            .as_ref()
+            .is_some_and(|wft| wft.info.task_token == task_token)
+            && matches!(&self.local_work_wait, Some(LocalWorkWait::Until(wait)) if wait.at == at)
+        {
+            self.request_local_work_checkpoint();
+            self.check_more_activations()
+        } else {
+            None
+        }
+    }
+
+    fn local_work_progress(&self, now: Instant) -> Result<LocalWorkProgress, WFMachinesError> {
+        let Some(wft) = &self.wft else {
+            return Ok(LocalWorkProgress::Idle);
+        };
+        if matches!(self.local_work_wait, Some(LocalWorkWait::Checkpoint)) {
+            return Ok(LocalWorkProgress::Checkpoint);
+        }
+        let local_activity_deadline = if self.wfm.machines.outstanding_local_activity_count() > 0 {
+            let timeout = self
+                .wfm
+                .machines
+                .get_started_info()
+                .and_then(|attrs| attrs.workflow_task_timeout)
+                .ok_or_else(|| {
+                    WFMachinesError::fatal(
+                        "Workflow's start attribs were missing a well formed task timeout",
+                    )
+                })?;
+            Some(wft.start_time + timeout.mul_f32(WFT_HEARTBEAT_TIMEOUT_FRACTION))
         } else {
             None
         };
-        self.update_to_acts(Ok(maybe_act.into()))
+        let deadline = local_activity_deadline
+            .into_iter()
+            .chain(self.wfm.machines.local_execution_deadline(now))
+            .min();
+        Ok(match deadline {
+            Some(at) if at <= now => LocalWorkProgress::Checkpoint,
+            Some(at) => LocalWorkProgress::Waiting(at),
+            None => LocalWorkProgress::Idle,
+        })
     }
-    /// Returns `true` if autocompletion should be issued to report the heartbeat WFT completion.
-    fn _heartbeat_timeout(&mut self) -> bool {
-        if let Some(ref mut wait_dat) = self.waiting_on_la {
-            wait_dat.hb_timeout_handle.abort();
-            wait_dat.heartbeat_timeout_pending = true;
-            return self.activation.is_none();
+
+    fn wait_for_local_work(&mut self, at: Instant) {
+        if matches!(&self.local_work_wait, Some(LocalWorkWait::Until(wait)) if wait.at == at) {
+            return;
         }
-        false
+        let run_id = self.run_id().to_owned();
+        let task_token = self
+            .wft
+            .as_ref()
+            .expect("waiting on an open task")
+            .info
+            .task_token
+            .clone();
+        let notify = self.local_execution_context.notifications.clone();
+        let span = Span::current();
+        let wake = tokio::spawn(async move {
+            tokio::time::sleep_until(at.into()).await;
+            let _ = notify.send(LocalInput {
+                input: LocalInputs::HeartbeatTimeout {
+                    run_id,
+                    task_token,
+                    at,
+                },
+                span,
+            });
+        });
+        self.local_work_wait = Some(LocalWorkWait::Until(LocalWorkWake { at, wake }));
+    }
+
+    fn request_local_work_checkpoint(&mut self) {
+        self.local_work_wait = Some(LocalWorkWait::Checkpoint);
+        self.wfm.machines.stop_waiting_for_local_execution();
     }
 
     /// Returns true if the managed run has any form of pending work
@@ -1277,9 +1227,7 @@ impl ManagedRun {
                                 // Drain normal activations before cancellation so eviction-induced
                                 // results cannot be applied alongside legitimate workflow work.
                                 // Heartbeats must not reopen normal processing after this boundary.
-                                if let Some(waiting) = self.waiting_on_la.take() {
-                                    waiting.hb_timeout_handle.abort();
-                                }
+                                self.local_work_wait = None;
                                 if let Err(e) =
                                     self.sink_la_requests(vec![LocalActRequest::CancelAllInRun(
                                         self.run_id().to_string(),
@@ -1342,15 +1290,17 @@ impl ManagedRun {
 
                 if let Some(resp_chan) = fail.complete_resp_chan {
                     // Automatically fail the workflow task in the event we couldn't update machines
-                    let fail_cause = if matches!(&fail.source, WFMachinesError::Nondeterminism(_)) {
-                        WorkflowTaskFailedCause::NonDeterministicError
-                    } else {
-                        WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure
+                    let failure = fail.source.as_failure();
+                    let fail_cause = match failure.force_cause() {
+                        WorkflowTaskFailedCause::Unspecified => {
+                            WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure
+                        }
+                        cause => cause,
                     };
                     self.failed_completion(
                         fail_cause,
                         fail.source.evict_reason(),
-                        fail.source.as_failure(),
+                        failure,
                         true,
                         Some(resp_chan),
                     )
@@ -1458,7 +1408,6 @@ impl ManagedRun {
             // fallback to avoid sending buffered output if those invariants regress.
             let mut sdk_metadata = machines_wft_response.metadata_for_complete();
             let local_execution = machines_wft_response.seal_local_execution(&mut sdk_metadata);
-            self.waiting_on_local_execution = false;
             let (commands, messages) = if self.am_broken && data.activation_was_eviction {
                 dbg_panic!("Attempted to report a successful completion for a broken evicted run");
                 (vec![], vec![])
@@ -1715,36 +1664,27 @@ fn put_queries_in_act(act: &mut WorkflowActivation, wft: &mut OutstandingTask) {
         .map(|q| workflow_activation_job::Variant::QueryWorkflow(q).into());
     act.jobs.extend(query_jobs);
 }
-fn sink_heartbeat_timeout_start(
-    run_id: String,
-    sink: Option<&dyn LocalActivityRequestSink>,
-    wft_start_time: Instant,
-    wft_timeout: Duration,
-) -> AbortHandle {
-    // The heartbeat deadline is 80% of the WFT timeout
-    let deadline = wft_start_time.add(wft_timeout.mul_f32(WFT_HEARTBEAT_TIMEOUT_FRACTION));
-    let (abort_handle, abort_reg) = AbortHandle::new_pair();
-    if let Some(la_sink) = sink {
-        la_sink.sink_reqs(vec![LocalActRequest::StartHeartbeatTimeout {
-            send_on_elapse: HeartbeatTimeoutMsg {
-                run_id,
-                span: Span::current(),
-            },
-            deadline,
-            abort_reg,
-        }]);
-    }
-    abort_handle
+enum LocalWorkProgress {
+    Idle,
+    Waiting(Instant),
+    Checkpoint,
 }
 
-/// Tracks the heartbeat while a workflow task has outstanding local activities.
-struct WaitingOnLAs {
-    wft_timeout: Duration,
-    /// Can be used to abort heartbeat timeouts
-    hb_timeout_handle: AbortHandle,
-    /// Defers the heartbeat when lang must finish an outstanding activation before Core can safely
-    /// complete the workflow task.
-    heartbeat_timeout_pending: bool,
+enum LocalWorkWait {
+    Until(LocalWorkWake),
+    /// Retain the checkpoint while outstanding activations finish.
+    Checkpoint,
+}
+
+struct LocalWorkWake {
+    at: Instant,
+    wake: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for LocalWorkWake {
+    fn drop(&mut self) {
+        self.wake.abort();
+    }
 }
 #[derive(Debug)]
 struct CompletionDataForWFT {
@@ -1928,7 +1868,6 @@ impl FulfillableActivationComplete {
 #[derive(Debug)]
 struct RunActivationCompletion {
     task_token: TaskToken,
-    start_time: Instant,
     commands: Vec<WFCommand>,
     activation_was_eviction: bool,
     has_pending_query: bool,

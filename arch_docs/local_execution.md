@@ -1,93 +1,31 @@
-# Local Execution: Rust SDK API design
+# Local Execution in the Rust SDK
 
-**Status:** Draft for discussion. The Rust APIs shown here do not exist yet.
+Local Execution lets a worker run opted-in timers and regular Activities before the current
+Workflow Task commits. An eligible Activity → timer → Activity chain can finish in one Workflow
+Task instead of waiting for a server round trip between each step. The server still records
+ordinary timer and Activity history events when it accepts the Workflow Task completion.
 
-Local Execution lets a worker run short, opted-in timers and regular Activities during an open
-Workflow Task. The worker reports the outcomes in `RespondWorkflowTaskCompleted`. Completed work
-appears as ordinary history events without a Workflow Task between each step. Unfinished work can
-be handed off: a pending timer keeps its deadline, and a running Activity keeps its attempt,
-timeouts, and heartbeat progress. This is distinct from the existing `execute_local_activity` API.
+This is distinct from `execute_local_activity`, which runs a Local Activity. It is also
+distinct from [Activity CompletionWithStart](activity_completion_with_start.md), which starts
+from the result of an Activity the server has already scheduled.
 
-The server advertises `local_workflow_execution` on each Workflow Task. The SDK must check each
-task independently and use ordinary execution when the flag is absent or false. An Activity that
-runs before the server records it may run again if the worker dies or the completion is rejected.
+## Opt in at each call
 
-**Initial release requirement:** Support timers and Activities together. An eligible
-Activity → timer → Activity sequence that fits the budget should run without an intermediate
-Workflow Task completion. If the budget runs out, the same checkpoint hands off whichever
-operation is still pending. A timer-only release would not cover this use case.
+Set `.allow_local_execution(true)` on `TimerOptions` or `ActivityOptions`. The flag is permission
+to run locally, not a guarantee. Calls that do not set it use ordinary server execution.
 
-## API options
-
-The examples use [`patched()`](../crates/workflow/src/workflow_context.rs) to add a short
-timer before checking inventory. The patch can choose the branch immediately. If it emits a marker,
-the SDK buffers that marker while the timer and Activity can run locally. The marker does not
-force a checkpoint by itself.
-
-A *checkpoint* is a `RespondWorkflowTaskCompleted` request, not a partial save. It submits pending
-commands and outcomes for the whole task, including buffered patch markers, and hands off
-unfinished local work. Until the completion commits, a marker emitted by `patched()` is not durable.
-
-### Option A: Buffer by default and opt in at workflow registration
-
-Passing `local_execution` at [worker registration](../crates/sdk/src/lib.rs) enables it for that
-workflow type. The registration sets the time and command budgets for each Workflow Task. All
-eligible Activity and timer calls in that workflow can run locally without changing their call
-sites. Commands that cannot execute locally buffer by default.
+For example, a workflow can opt in a timer and an inventory check independently:
 
 ```rust
-worker.register_workflow_with_options::<InventoryWorkflow>(
-    WorkflowRegistrationOptions::builder()
-        .local_execution(
-            LocalExecutionBudget::builder()
-                .max_duration(Duration::from_millis(500))
-                .max_commands(12)
-                .build(),
-        )
+use std::time::Duration;
+use temporalio_sdk::{ActivityOptions, TimerOptions};
+
+ctx.timer(
+    TimerOptions::builder(Duration::from_millis(200))
+        .allow_local_execution(true)
         .build(),
-)?;
-```
-
-In `InventoryWorkflow`, ordinary workflow calls are enough:
-
-```rust
-if ctx.patched("inventory-settle-delay") { // Any new marker buffers.
-    ctx.timer(Duration::from_millis(200)).await; // May run locally.
-}
-let available = ctx.execute_activity(InventoryActivities::is_available, sku, activity_opts).await?;
-```
-
-This requires no edits to the workflow body, but the opt-in covers newly added eligible calls too.
-The workflow author must be comfortable with any eligible Activity in this type running before
-the server records it.
-
-### Option B: Set the budget at registration and opt in at each Activity or timer
-
-Registration sets the budget but does not opt any operation in. Each Activity invocation and timer
-uses a flag on its existing options. Unmarked Activities and timers use the ordinary server path.
-Their commands can buffer, just like the patch marker, while local work can make progress.
-
-```rust
-worker.register_workflow_with_options::<InventoryWorkflow>(
-    WorkflowRegistrationOptions::builder()
-        .local_execution(
-            LocalExecutionOptions::builder()
-                .max_local_execution_time(Duration::from_millis(500))
-                .max_buffered_events(12)
-                .build(),
-        )
-        .build(),
-)?;
-```
-
-```rust
-if ctx.patched("inventory-settle-delay") { // Any new marker buffers.
-    ctx.timer(
-        TimerOptions::builder(Duration::from_millis(200))
-            .allow_local_execution(true)
-            .build(),
-    ).await;
-}
+)
+.await;
 
 let available = ctx
     .execute_activity(
@@ -100,104 +38,103 @@ let available = ctx
     .await?;
 ```
 
-The opt-in is visible at the call site. The same Activity type can run locally for one invocation
-and use the server path for another. The tradeoff is changing every call that should opt in.
-
-The Rust registration policy can disable command buffering, cap the estimated number of new
-history events, shorten the Local Execution window, or omit inputs from Activities that are both
-scheduled and completed locally. None of these options opts in an operation. With buffering
-disabled, a server command requests a checkpoint **after the current activation settles**: all
-runnable workflow coroutines can yield or complete, but the SDK does not wait for blocked
-coroutines to receive new results. Budget expiry (by default 80% of Workflow Task timeout) uses
-the same boundary.
-
-Core starts an opted-in Activity only when it can reserve a regular Activity slot through the
-eager-dispatch slot supplier. Explicit priority, fairness, version routing, or a different Activity
-Task Queue conflicts with Local Execution and fails the Workflow Task. Activities using abandon
-cancellation fall back to ordinary dispatch. Core retries an Activity using the Workflow's retry
-policy while the task can still hold local work. At checkpoint, Core reports terminal outcomes, hands off
-running attempts, and gives the server the last failure for any retry that has not started.
-`ActivityInfo.retry_policy` for a locally started attempt reflects the Workflow's requested
-policy, not namespace configuration.
-
-An oversized result or heartbeat detected by the SDK goes through ordinary Activity failure
-handling after handoff. If the server rejects an oversized result after workflow code has
-observed it, only the Workflow Task fails: committing the other commands with a substituted
-Activity failure would make replay diverge.
-
-### Option C: Opt in and set a budget with a scope
-
-The workflow opts in by entering a local execution scope. The scope sets the time and command
-budgets. Eligible calls made through the scoped context can run locally, and **commands that
-cannot execute locally buffer by virtue of being in the scope**. Patch markers need no
-additional delivery option.
+Normal workflow registration is enough to use the default policy. To override it for a
+workflow type, use `register_workflow_with_options` on `WorkerOptions`:
 
 ```rust
-let available = ctx
-    .local_execution_scope(
-        LocalExecutionBudget::builder()
-            .max_duration(Duration::from_millis(500))
-            .max_commands(12)
-            .build(),
-        async |local| {
-            if local.patched("inventory-settle-delay") { // Any new marker buffers.
-                local.timer(Duration::from_millis(200)).await;
-            }
-            let available = local
-                .execute_activity(InventoryActivities::is_available, sku, activity_opts)
-                .await?;
-            Ok::<_, WorkflowTermination>(available)
-        },
-    )
-    .await?;
+use std::time::Duration;
+use temporalio_sdk::{LocalExecutionOptions, WorkflowRegistrationOptions};
+
+worker_options.register_workflow_with_options::<InventoryWorkflow>(
+    WorkflowRegistrationOptions::builder()
+        .local_execution(
+            LocalExecutionOptions::builder()
+                .max_local_execution_time(Duration::from_millis(500))
+                .max_buffered_events(12)
+                .build(),
+        )
+        .build(),
+)?;
 ```
 
-The patch marker buffers while the timer and Activity run locally. Calls through the outer
-context are not opted in by the scope. This makes the regions that opt in visible without a flag
-on every call. Parallel scopes still share one Workflow Task: if one reaches its budget and
-checkpoints, it flushes all pending commands, not just its own.
+Registration does not opt any operation in. There is no workflow-wide opt-in, scoped
+Local Execution API, or explicit checkpoint call.
 
-### Option D: Buffer by default and checkpoint explicitly in workflow code
+## When work runs locally
 
-Use Option A's registration to enable local execution and set the 500 ms / 12-command budget per
-Workflow Task. Commands still buffer by default. The workflow calls `ctx.checkpoint().await?` when
-it needs the current commands to be durable before continuing.
+The server must offer `local_workflow_execution` on the individual Workflow Task. Core starts
+local work only on the first attempt of a live, offered task with usable timing information and
+no pending query. A missing offer or exhausted budget leaves otherwise valid commands on their
+ordinary path.
 
-```rust
-if ctx.patched("inventory-settle-delay") {
-    ctx.checkpoint().await?; // Commit the patch marker before starting the timer.
-    ctx.timer(Duration::from_millis(200)).await;
-}
-let available = ctx.execute_activity(InventoryActivities::is_available, sku, activity_opts).await?;
-```
+An Activity also needs an available regular Activity slot through the eager-dispatch path.
+It falls back to server scheduling if it cannot reserve a slot, eager execution is disabled
+for the call, the worker has a Task Queue Activity rate limit configured, or the Activity uses
+abandon cancellation. Priority and fairness inherited from the Workflow do not prevent local
+execution. They apply only when the server dispatches the Activity, not when the worker runs it
+locally.
 
-The checkpoint submits the whole task, including other buffered commands, and hands off any
-unfinished local work. The calling branch resumes on a new Workflow Task after the commit. The
-timer can run locally if that task advertises support and has budget left. The checkpoint is not
-patch-specific: it ends the task when called even if `patched()` did not emit a new marker.
+Explicit Activity priority or fairness, or an Activity Task Queue different from the Workflow
+Task Queue, is invalid **with the opt-in set**. Core also rejects an explicit Activity versioning
+intent when supplied by a language SDK. Core checks the activation before starting new local work
+and fails the Workflow Task with `BAD_LOCAL_EXECUTION_ATTRIBUTES`; these combinations are not
+fallbacks. Activities that complete asynchronously must not opt in: an attempt started locally
+cannot report `WillCompleteAsync`.
 
-The same checkpoint API could be paired with Option B's per-call opt-ins or used inside Option C's
-scope. It does not change which operations are eligible for local execution.
+## Checkpoints and budgets
 
-## Budgets and replay
+A *checkpoint* is the completion of the entire Workflow Task through `RespondWorkflowTaskCompleted`,
+not a partial save. It submits commands and outcomes together and hands off unfinished work. While
+Core is waiting for local results, ordinary commands such as patch markers can buffer too. A
+buffered marker is not durable until the completion commits.
 
-- Parallel branches share the Workflow Task's time and event budgets. The event budget is a
-  checkpoint threshold on estimated new history events, including ordinary buffered commands.
-  It isn't a hard cap: one activation can exceed it before yielding. Normal request size limits
-  still apply.
-- Replay must use recorded local execution outcomes and activation boundaries, not re-evaluate
-  wall-clock budgets or assume the current worker has the same live policy. An awaited checkpoint
-  must replay its suspension without issuing an RPC. How to identify an explicit checkpoint on
-  replay remains open.
-- The server copies `activation_index` from each Activity resolution or timer firing command to
-  its outcome event. Replay groups those events in history order and looks up each batch's workflow
-  time by zero-based index in the Workflow Task's SDK metadata. An outcome without an index was
-  not delivered inside that task, even if the server recorded it as part of the checkpoint.
+All parallel workflow branches share the same task budget:
 
-## Open questions
+| Option | Behavior |
+| --- | --- |
+| `max_local_execution_time` | Sets a shorter time limit. The built-in window is at most 80% of the Workflow Task timeout, accounting for elapsed time. It is not an Activity timeout. |
+| `max_buffered_events` | Requests a checkpoint when the estimated count of new history events reaches the threshold, including ordinary buffered commands. The estimate is not a hard cap: one activation can emit more commands before yielding. |
+| `disable_command_buffering` | An ordinary command that needs the server requests a checkpoint instead of waiting for more local results. Buffering is enabled by default. |
+| `omit_completed_activity_inputs` | Omits the input from history for Activities that succeed locally in the same Workflow Task. The Activity still receives its input; failed Activities, handoffs, and ordinary schedules retain it. |
 
-- Beyond the awaited checkpoint in Option D, do users need to request an early checkpoint without
-  waiting for the commit?
+When the task stops waiting, Core lets the current workflow activation yield or complete before
+checkpointing. It does not wait for blocked branches to receive new results. Local Activities
+and Local Execution can run concurrently on the same Workflow Task and share its wait deadline.
 
-Defer failure-triggered checkpoint policies. When we add them, distinguish an attempt failure
-that may retry from a terminal Activity failure the workflow is about to observe.
+## Activity retries and handoff
+
+Core can retry an Activity locally while the task has time and a slot is available. A locally
+started attempt's `ActivityInfo.retry_policy` reflects the policy requested by the Workflow, not
+the server's namespace defaults. After handoff, the server applies the Activity's retry policy
+with its namespace defaults.
+
+At checkpoint:
+
+- A pending timer keeps its original deadline; the server does not restart its countdown.
+- A running Activity can be adopted without being dispatched again. The handoff includes its
+  attempt number, start time, and latest heartbeat progress. The worker uses the returned server
+  task token for further heartbeats and completion. If more heartbeats arrive between the handoff
+  snapshot and adoption, the worker keeps the latest and queues it once it has the token.
+- If an Activity has failed and the next retry has not started, Core reports the last failure and
+  heartbeat details so the server can decide whether and when to retry. If the initial attempt
+  never started, the server receives an ordinary Activity schedule.
+
+Use idempotent Activities. Local Execution can perform side effects before the server records
+anything, so work can run again if the worker dies or the checkpoint is rejected. If Core detects
+an oversized result or heartbeat while the attempt is still local, it treats it as an Activity
+failure and applies the retry policy. If a payload is rejected at checkpoint after workflow code
+has already observed the result, Core fails the Workflow Task rather than committing commands
+produced from a result the server did not record.
+
+## History and replay
+
+Core can deliver local outcomes to workflow code in several activations within a single Workflow
+Task. Each reported outcome that workflow code saw carries an `activation_index`, and the server
+copies it to the corresponding history event. The index is zero-based and points into
+`WorkflowTaskCompletedMetadata.local_execution_activations`, which records the workflow time for
+each batch. An outcome recorded at checkpoint without an index was not delivered inside that task.
+
+Replay uses those recorded batches and timestamps. It does not run the Activity again, wait on a
+wall-clock timer, or recalculate which outcomes would fit the current worker's live budget. The
+[integration tests](../crates/sdk-core/tests/integ_tests/workflow_tests/local_execution.rs)
+include a chain that uses both timers and Activities, then replays from the recorded history.

@@ -53,7 +53,6 @@ pub(crate) struct LocalExecutionTask {
     server_start: SystemTime,
     deadline: Instant,
     wake: WakeWorkflow,
-    deadline_wake: JoinHandle<()>,
     activities: Option<ActivitiesFromWFTsHandle>,
     pending: Vec<Pending>,
     activations: Vec<LocalExecutionActivation>,
@@ -78,7 +77,6 @@ enum Pending {
 
 impl Drop for LocalExecutionTask {
     fn drop(&mut self) {
-        self.deadline_wake.abort();
         for p in self.pending.drain(..) {
             match p {
                 Pending::Timer { wake, .. } => wake.abort(),
@@ -105,7 +103,7 @@ impl LocalExecutionReport {
                 .iter()
                 .find(|t| &t.activity_id == id && !t.task_token.is_empty())
             {
-                attempt.finish_adoption(Some(TaskToken::from(token.task_token.clone())));
+                attempt.finish_adoption(TaskToken::from(token.task_token.clone()));
             } else {
                 attempt.discard();
             }
@@ -138,10 +136,10 @@ pub(super) struct LocalExecution {
     /// Timers which the replaying task both started and canceled
     replay_timer_cancels: HashSet<u32>,
     delivered: HashSet<MachineKey>,
-    inherited_dispatch_options: bool,
 }
 
 struct ReplayBatch {
+    first_event_id: i64,
     time: SystemTime,
     outcomes: Vec<ReplayOutcome>,
 }
@@ -180,18 +178,12 @@ impl WorkflowMachines {
         if deadline <= Instant::now() {
             return;
         }
-        let notify = wake.clone();
-        let deadline_wake = tokio::spawn(async move {
-            tokio::time::sleep_until(deadline.into()).await;
-            notify();
-        });
         self.local_execution.task = Some(LocalExecutionTask {
             policy,
             earliest,
             server_start,
             deadline,
             wake,
-            deadline_wake,
             activities,
             pending: Vec::new(),
             activations: Vec::new(),
@@ -226,7 +218,6 @@ impl WorkflowMachines {
                 .policy
                 .max_buffered_events
                 .is_none_or(|max| self.local_execution_event_estimate() <= max)
-            && self.outstanding_local_activity_count() == 0
     }
 
     pub(super) fn arm_local_timer(&mut self, key: MachineKey, seq: u32) {
@@ -291,7 +282,7 @@ impl WorkflowMachines {
     }
 
     pub(super) fn start_local_execution_activity(&mut self, key: MachineKey, seq: u32) {
-        if !self.can_start_local_execution() || self.local_execution.inherited_dispatch_options {
+        if !self.can_start_local_execution() {
             return;
         }
         if matches!(self.machine(key), super::Machines::ActivityMachine(m) if m.uses_abandon_cancellation())
@@ -449,43 +440,36 @@ impl WorkflowMachines {
         Ok(true)
     }
 
-    pub(crate) fn should_hold_local_execution(&self) -> bool {
-        self.local_execution.task.as_ref().is_some_and(|task| {
-            if task.pending.is_empty()
-                || task.checkpoint_requested
-                || self.workflow_is_finished()
-                || Instant::now() >= task.deadline
-            {
-                return false;
-            }
-            if task.pending.iter().any(
+    pub(crate) fn local_execution_deadline(&self, now: Instant) -> Option<Instant> {
+        let task = self.local_execution.task.as_ref()?;
+        if task.pending.is_empty() {
+            return None;
+        }
+        let checkpoint = task.checkpoint_requested
+            || self.workflow_is_finished()
+            || task.pending.iter().any(
                 |p| matches!(p, Pending::Activity { attempt, .. } if attempt.requires_checkpoint()),
-            ) {
-                return false;
-            }
-            if task
+            )
+            || task
                 .policy
                 .max_buffered_events
                 .is_some_and(|max| self.local_execution_event_estimate() >= max)
-            {
-                return false;
-            }
-            !task.policy.disable_command_buffering
-                || self.commands.iter().all(|c| match &c.command.attributes {
+            || (task.policy.disable_command_buffering
+                && self.commands.iter().any(|c| match &c.command.attributes {
                     Some(Cmd::ScheduleActivityTaskCommandAttributes(_)) => task
                         .pending
                         .iter()
-                        .any(|p| matches!(p, Pending::Activity { key, .. } if *key == c.machine)),
+                        .all(|p| !matches!(p, Pending::Activity { key, .. } if *key == c.machine)),
                     Some(
                         Cmd::LocalExecutionActivityScheduledCommandAttributes(_)
                         | Cmd::LocalExecutionActivityResolvedCommandAttributes(_)
                         | Cmd::LocalExecutionTimerStartedCommandAttributes(_)
                         | Cmd::LocalExecutionTimerCanceledCommandAttributes(_)
                         | Cmd::LocalExecutionTimerFiredCommandAttributes(_),
-                    ) => true,
-                    _ => false,
-                })
-        })
+                    ) => false,
+                    _ => true,
+                }));
+        Some(if checkpoint { now } else { task.deadline })
     }
 
     pub(crate) fn stop_waiting_for_local_execution(&mut self) {
@@ -501,12 +485,10 @@ impl WorkflowMachines {
             .is_some_and(|t| !t.pending.is_empty() || !t.activations.is_empty())
     }
 
-    pub(crate) fn make_ready_local_execution_activation(&mut self) {
-        if self.activation_needed() || !self.should_hold_local_execution() {
+    pub(crate) fn apply_ready_local_execution_results(&mut self, now: Instant) {
+        let Some(task) = self.local_execution.task.as_mut() else {
             return;
-        }
-        let task = self.local_execution.task.as_mut().expect("checked");
-        let now = Instant::now();
+        };
         for entry in &mut task.pending {
             if let Pending::Activity { attempt, poll, .. } = entry
                 && let Some(next) = attempt.next_attempt(now)
@@ -749,6 +731,7 @@ fn replay_batches(
                 nondeterminism!("Local execution activation {index} is missing its workflow time")
             })?;
         let mut outcomes = Vec::new();
+        let first_event_id = tagged.peek().map(|(_, event)| event.event_id);
         while let Some((_, event)) = tagged.next_if(|(recorded, _)| *recorded == index) {
             let event_id = event.event_id;
             let outcome = match &event.attributes {
@@ -812,7 +795,11 @@ fn replay_batches(
                 "Local execution activation {index} has no outcomes in delivery order"
             ));
         }
-        batches.push_back(ReplayBatch { time, outcomes });
+        batches.push_back(ReplayBatch {
+            first_event_id: first_event_id.expect("activation has outcomes"),
+            time,
+            outcomes,
+        });
     }
     if let Some((index, event)) = tagged.next() {
         return Err(nondeterminism!(
@@ -824,13 +811,8 @@ fn replay_batches(
 }
 
 impl LocalExecution {
-    pub(super) fn update_workflow_priority(
-        &mut self,
-        priority: &temporalio_common::protos::temporal::api::common::v1::Priority,
-    ) {
-        self.inherited_dispatch_options = priority.priority_key != 0
-            || !priority.fairness_key.is_empty()
-            || priority.fairness_weight != 0.0;
+    pub(super) fn next_replay_event_id(&self) -> Option<i64> {
+        self.replay.front().map(|batch| batch.first_event_id)
     }
 
     pub(super) fn load_replay(&mut self, next: &[HistoryEvent], started_id: i64) -> Result<()> {
@@ -895,7 +877,7 @@ impl LocalExecution {
 
 impl WorkflowMachines {
     pub(super) fn apply_local_execution_replay_if_idle(&mut self) -> Result<()> {
-        if self.activation_needed() {
+        if self.activation_needed() || self.next_local_activity_replay_resolution().is_some() {
             return Ok(());
         }
         let Some(batch) = self.local_execution.replay.pop_front() else {

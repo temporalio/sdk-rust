@@ -64,7 +64,11 @@ pub(crate) fn payload_limit_violation_from(
 /// per-page cap is distinct from the server's namespace-wide limit on the recombined completion
 /// size.
 ///
-/// Leave headroom below the wire limit for the final page, which carries the unpaged metadata.
+/// Pages are packed by summing command body sizes only; the 512 KiB of headroom below 4 MiB absorbs
+/// everything that sum omits: the per-request overhead (task token, identity, namespace) and the
+/// per-command wire framing (a field tag plus a length varint, up to 6 bytes each). At the server's
+/// default per-workflow history-count limit (~51,200 events), worst-case framing is ~300 KiB, so
+/// this headroom covers even a page of many tiny commands and lets us skip per-command accounting.
 const MAX_WFT_COMPLETION_PAGE_SIZE: usize = 4 * 1024 * 1024 - 512 * 1024;
 // Conservative heuristic, not a tuned value: caps the client-side burst (concurrent request bodies
 // and streams); the cost is only extra serial rounds for completions over this many pages.
@@ -86,7 +90,8 @@ pub(crate) static REQUEST_TOO_LARGE_KEY: &str = "request-too-large";
 enum WftCompletionPages {
     /// Send as a single request: it fits within a page, or it cannot be split.
     Single(RespondWorkflowTaskCompletedRequest),
-    /// Messages and metadata ride on the final page.
+    /// The server buffers only the commands of intermediate pages, so all messages and metadata
+    /// ride on the final page.
     Paginated {
         intermediate_pages: Vec<RespondWorkflowTaskCompletedRequest>,
         final_page: RespondWorkflowTaskCompletedRequest,
@@ -94,16 +99,15 @@ enum WftCompletionPages {
 }
 
 /// Split a completion that may exceed `max_page_bytes` into pages that each stay under it, by
-/// distributing commands in order.
+/// distributing its commands across intermediate pages in order.
 ///
 /// Falls back to [WftCompletionPages::Single] when the request already fits, has no commands to
-/// distribute, or has a command that cannot fit on a page.
+/// distribute, or has a single command that alone exceeds a page (which the server then rejects).
 fn paginate_wft_completion(
     mut request: RespondWorkflowTaskCompletedRequest,
     max_page_bytes: usize,
 ) -> WftCompletionPages {
-    let request_len = request.encoded_len();
-    if request_len <= max_page_bytes {
+    if request.encoded_len() <= max_page_bytes {
         return WftCompletionPages::Single(request);
     }
 
@@ -116,47 +120,41 @@ fn paginate_wft_completion(
         ..Default::default()
     };
 
-    if request.commands.is_empty() {
+    // Pages are packed purely by command body size; MAX_WFT_COMPLETION_PAGE_SIZE reserves headroom
+    // for the per-request and per-command overhead this ignores. Only commands can be split across
+    // pages, so pagination cannot help when there are none, or when a single command alone exceeds
+    // a page.
+    if request.commands.is_empty()
+        || request
+            .commands
+            .iter()
+            .any(|c| c.encoded_len() > max_page_bytes)
+    {
         return WftCompletionPages::Single(request);
     }
 
-    let base_len = intermediate_template.encoded_len();
-    // Reserve the page number's wire overhead (two-byte tag and up to
-    // five bytes for a non-negative int32). This avoids quadratic encoded_len calls.
-    let body_capacity = max_page_bytes.saturating_sub(base_len + 7);
-    let mut command_items = Vec::with_capacity(request.commands.len());
-    let mut packed_len = 0;
-    for command in &request.commands {
-        let command_len = command.encoded_len();
-        let item_len = 1 + prost::length_delimiter_len(command_len) + command_len;
-        if item_len > body_capacity {
-            return WftCompletionPages::Single(request);
-        }
-        packed_len += item_len;
-        command_items.push(item_len);
-    }
-    if request_len - packed_len + 7 > max_page_bytes {
-        // Pagination cannot help if the final page's unsplittable fields are too large.
-        return WftCompletionPages::Single(request);
-    }
     let commands = std::mem::take(&mut request.commands);
     let mut intermediate = Vec::new();
-    let mut current = intermediate_template.clone();
+    let mut current = Vec::new();
     let mut current_len = 0;
-    for (command, item_len) in commands.into_iter().zip(command_items) {
-        if current_len + item_len > body_capacity {
-            current.page_number = intermediate.len() as i32;
-            intermediate.push(std::mem::replace(
-                &mut current,
-                intermediate_template.clone(),
-            ));
+    for command in commands {
+        let command_len = command.encoded_len();
+        if !current.is_empty() && current_len + command_len > max_page_bytes {
+            let mut page = intermediate_template.clone();
+            page.commands = std::mem::take(&mut current);
+            page.page_number = intermediate.len() as i32;
+            intermediate.push(page);
             current_len = 0;
         }
-        current_len += item_len;
-        current.commands.push(command);
+        current_len += command_len;
+        current.push(command);
     }
-    current.page_number = intermediate.len() as i32;
-    intermediate.push(current);
+    if !current.is_empty() {
+        let mut page = intermediate_template.clone();
+        page.commands = current;
+        page.page_number = intermediate.len() as i32;
+        intermediate.push(page);
+    }
 
     request.page_number = intermediate.len() as i32;
     request.intermediate_page = false;
@@ -335,7 +333,7 @@ pub trait WorkerClient: Sync + Send {
         task: TaskInfo,
         result: Option<Payloads>,
     ) -> Result<RespondActivityTaskCompletedResponse>;
-    /// Commit an Activity result and the resulting Workflow commands in one request.
+    /// Record an Activity result and the resulting Workflow commands in one request.
     async fn complete_activity_with_start(
         &self,
         _request: RespondActivityTaskCompletedWithStartRequest,
@@ -719,16 +717,13 @@ impl WorkerClient for WorkerClientBag {
 
         // The server rejects the completion with REQUEST_TOO_LARGE and terminates the workflow once
         // the buffered command bytes exceed the namespace limit, so fail here instead of sending
-        // doomed pages. Only commands count toward the buffer limit.
+        // doomed pages. Only buffered command bytes count toward that limit, not messages or
+        // metadata, which aren't buffered.
         if let Some(limit) = wft_completion_size_limit {
             let buffered_command_bytes: usize = intermediate_pages
                 .iter()
-                .map(|page| {
-                    page.commands
-                        .iter()
-                        .map(Message::encoded_len)
-                        .sum::<usize>()
-                })
+                .flat_map(|page| page.commands.iter())
+                .map(|command| command.encoded_len())
                 .sum();
             if buffered_command_bytes > limit {
                 let mut status = tonic::Status::resource_exhausted(
@@ -1578,9 +1573,13 @@ mod tests {
     mod pagination {
         use super::*;
         use temporalio_common::protos::temporal::api::{
-            command::v1::{CompleteWorkflowExecutionCommandAttributes, command},
+            command::v1::{
+                CompleteWorkflowExecutionCommandAttributes,
+                LocalExecutionTimerFiredCommandAttributes, command,
+            },
             common::v1::{Payload, Payloads},
             errordetails::v1::WorkflowExecutionAlreadyStartedFailure,
+            sdk::v1::workflow_task_completed_metadata::LocalExecutionActivation,
         };
 
         fn command_with_payload(data_size: usize) -> Command {
@@ -1627,11 +1626,31 @@ mod tests {
         #[test]
         fn large_completion_splits_commands_across_pages() {
             let max = 1024;
-            let command_count = 6;
-            let commands: Vec<_> = (0..command_count)
+            let timer_fired = Command {
+                activation_index: Some(0),
+                ..command::Attributes::LocalExecutionTimerFiredCommandAttributes(
+                    LocalExecutionTimerFiredCommandAttributes {
+                        timer_id: "timer".into(),
+                        ..Default::default()
+                    },
+                )
+                .into()
+            };
+            let commands: Vec<_> = (0..6)
                 .map(|_| command_with_payload(400))
+                .chain([timer_fired])
                 .collect();
-            let request = request_with(commands);
+            let sdk_metadata = WorkflowTaskCompletedMetadata {
+                local_execution_activations: vec![LocalExecutionActivation {
+                    workflow_time: Some(prost_types::Timestamp {
+                        seconds: 1,
+                        nanos: 0,
+                    }),
+                }],
+                ..Default::default()
+            };
+            let mut request = request_with(commands.clone());
+            request.sdk_metadata = Some(sdk_metadata.clone());
             assert!(request.encoded_len() > max);
 
             let WftCompletionPages::Paginated {
@@ -1648,10 +1667,11 @@ mod tests {
             assert!(final_page.encoded_len() <= max);
             assert_eq!(final_page.task_token, b"task-token");
             assert_eq!(final_page.resource_id, "workflow:wf-id");
+            assert_eq!(final_page.sdk_metadata, Some(sdk_metadata));
 
-            let mut total_commands = 0;
             for (idx, page) in intermediate.iter().enumerate() {
                 assert!(page.intermediate_page);
+                assert!(page.sdk_metadata.is_none());
                 assert_eq!(page.page_number as usize, idx);
                 assert_eq!(page.task_token, b"task-token");
                 assert_eq!(page.resource_id, "workflow:wf-id");
@@ -1659,10 +1679,13 @@ mod tests {
                     page.encoded_len() <= max,
                     "intermediate page {idx} over limit"
                 );
-                total_commands += page.commands.len();
             }
-            // Every command is preserved exactly once across the intermediate pages.
-            assert_eq!(total_commands, command_count);
+            assert!(
+                intermediate
+                    .iter()
+                    .flat_map(|page| &page.commands)
+                    .eq(&commands)
+            );
         }
 
         #[test]

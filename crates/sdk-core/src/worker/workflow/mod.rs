@@ -411,7 +411,7 @@ impl Workflows {
         &self,
         run_id: &str,
         wft_from_complete: &mut Option<ValidPollWFTQResponse>,
-        eager_activities: &mut Option<EagerActivityBatch>,
+        deferred_eager_activities: &mut Vec<TrackedPermittedTqResp<PollActivityTaskQueueResponse>>,
         completion_time: Instant,
         report: ServerCommandsWithWorkflowInfo,
     ) -> WFTReportStatus {
@@ -499,8 +499,12 @@ impl Workflows {
                             if let Some(wft) = response.workflow_task {
                                 *wft_from_complete = Some(validate_wft(wft)?);
                             }
-                            *eager_activities =
-                                Some((reserved_act_permits, response.activity_tasks));
+                            self.handle_eager_activities(
+                                reserved_act_permits,
+                                response.activity_tasks,
+                                self.activity_continuation_enabled()
+                                    .then_some(deferred_eager_activities),
+                            );
                         }
                         Err(e) => {
                             let cause_and_failure =
@@ -630,7 +634,7 @@ impl Workflows {
         &self,
         run_id: &str,
         wft_from_complete: &mut Option<ValidPollWFTQResponse>,
-        eager_activities: &mut Option<EagerActivityBatch>,
+        deferred_eager_activities: &mut Vec<TrackedPermittedTqResp<PollActivityTaskQueueResponse>>,
         completion_outcome: ActivationCompleteResult,
     ) -> WFTReportStatus {
         let completion_time = Instant::now();
@@ -640,7 +644,7 @@ impl Workflows {
                 self.handle_activation_completed_success(
                     run_id,
                     wft_from_complete,
-                    eager_activities,
+                    deferred_eager_activities,
                     completion_time,
                     report,
                 )
@@ -741,7 +745,8 @@ impl Workflows {
         let task_token = completion_outcome.task_token.take();
 
         let mut wft_from_complete = None;
-        let mut eager_activities = None;
+        let mut continuation_activities: Option<EagerActivityBatch> = None;
+        let mut deferred_eager_activities = Vec::new();
         let continuation = completion_outcome.activity_continuation.take();
         let (wft_report_status, continuation_result) = if let Some(continuation) = continuation {
             let (status, result) = self
@@ -749,7 +754,7 @@ impl Workflows {
                     &run_id,
                     continuation,
                     completion_outcome.outcome,
-                    &mut eager_activities,
+                    &mut continuation_activities,
                 )
                 .await;
             (status, result)
@@ -758,7 +763,7 @@ impl Workflows {
                 self.handle_activation_completed_result(
                     &run_id,
                     &mut wft_from_complete,
-                    &mut eager_activities,
+                    &mut deferred_eager_activities,
                     completion_outcome,
                 )
                 .await,
@@ -797,8 +802,11 @@ impl Workflows {
             is_autocomplete,
             task_storage_metrics,
         });
-        if let Some((permits, tasks)) = eager_activities {
-            self.handle_eager_activities(permits, tasks);
+        if let Some(at_handle) = self.activity_tasks_handle.as_ref() {
+            at_handle.add_tasks(deferred_eager_activities);
+        }
+        if let Some((permits, tasks)) = continuation_activities {
+            self.handle_eager_activities(permits, tasks, None);
         }
         if let Some((reply, committed)) = continuation_result {
             let _ = reply.send(committed);
@@ -952,11 +960,13 @@ impl Workflows {
         }
     }
 
-    /// Process eagerly returned activities from WFT completion
+    /// Dispatch eager Activities, holding only continuation offers that need the cached run to
+    /// finish applying its Workflow Task completion first.
     fn handle_eager_activities(
         &self,
         reserved_act_permits: Vec<TrackedOwnedMeteredSemPermit<ActivitySlotKind>>,
         eager_acts: Vec<PollActivityTaskQueueResponse>,
+        mut deferred: Option<&mut Vec<TrackedPermittedTqResp<PollActivityTaskQueueResponse>>>,
     ) {
         if let Some(at_handle) = self.activity_tasks_handle.as_ref() {
             let excess_reserved = reserved_act_permits.len().saturating_sub(eager_acts.len());
@@ -982,7 +992,16 @@ impl Workflows {
                     "Adding {} activity tasks received from WFT complete",
                     with_permits.len()
                 );
-                at_handle.add_tasks(with_permits);
+                at_handle.add_tasks(with_permits.filter_map(|task| {
+                    if task.resp.workflow_continuation.is_some()
+                        && let Some(deferred) = &mut deferred
+                    {
+                        deferred.push(task);
+                        None
+                    } else {
+                        Some(task)
+                    }
+                }));
             }
         } else if !eager_acts.is_empty() {
             panic!(
@@ -1453,21 +1472,12 @@ struct RequestEvictMsg {
     /// reply with a failure to server after the evict goes through.
     auto_reply_fail: Option<UnstoredWftFailInfo>,
 }
-#[derive(Debug)]
-pub(crate) struct HeartbeatTimeoutMsg {
-    pub(crate) run_id: String,
-    pub(crate) span: Span,
-}
 /// Messages the local activity manager pushes into the workflow stream. They need their own channel
 /// because lang's next workflow poll cannot be relied on to carry them.
 #[derive(Debug)]
 pub(crate) enum LocalActivityNotification {
-    HeartbeatTimeout(HeartbeatTimeoutMsg),
     /// A queued local activity cancel was handed to lang. Recheck whether the run can evict.
-    CancelProcessed {
-        run_id: String,
-        span: Span,
-    },
+    CancelProcessed { run_id: String, span: Span },
 }
 #[derive(Debug)]
 struct GetStateInfoMsg {
@@ -1925,6 +1935,8 @@ pub(crate) enum WFMachinesError {
     Nondeterminism(String),
     #[error("Fatal error in workflow machines: {0}")]
     Fatal(String),
+    #[error("Local Execution cannot be used with {0}")]
+    InvalidLocalExecutionOption(&'static str),
 }
 
 /// Helper macro to create Nondeterminism errors
@@ -1959,7 +1971,9 @@ impl WFMachinesError {
     fn evict_reason(&self) -> EvictionReason {
         match self {
             WFMachinesError::Nondeterminism(_) => EvictionReason::Nondeterminism,
-            WFMachinesError::Fatal(_) => EvictionReason::Fatal,
+            WFMachinesError::Fatal(_) | WFMachinesError::InvalidLocalExecutionOption(_) => {
+                EvictionReason::Fatal
+            }
         }
     }
 
@@ -1971,7 +1985,12 @@ impl WFMachinesError {
                     false,
                 ),
             ),
-            force_cause: WorkflowTaskFailedCause::from(self.evict_reason()) as i32,
+            force_cause: match self {
+                WFMachinesError::InvalidLocalExecutionOption(_) => {
+                    WorkflowTaskFailedCause::BadLocalExecutionAttributes
+                }
+                _ => self.evict_reason().into(),
+            } as i32,
         }
     }
 }

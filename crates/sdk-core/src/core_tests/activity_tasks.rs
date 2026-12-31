@@ -3,10 +3,10 @@ use crate::{
     prost_dur,
     replay::{TestHistoryBuilder, canned_histories},
     test_help::{
-        MockPollCfg, MockWorkerInputs, MocksHolder, QueueResponse, WorkerExt,
+        MockPollCfg, MockWorkerInputs, MocksHolder, QueueResponse, ResponseType, WorkerExt,
         WorkflowCachingPolicy, build_fake_worker, build_mock_pollers, fanout_tasks,
-        gen_assert_and_reply, mock_manual_poller, mock_poller, mock_worker, poll_and_reply,
-        single_hist_mock_sg, start_timer_cmd, test_worker_cfg,
+        gen_assert_and_reply, hist_to_poll_resp, mock_manual_poller, mock_poller, mock_worker,
+        poll_and_reply, single_hist_mock_sg, start_timer_cmd, test_worker_cfg,
     },
     worker::{
         PollerBehavior, WorkerVersioningStrategy,
@@ -16,7 +16,7 @@ use crate::{
         },
     },
 };
-use futures_util::FutureExt;
+use futures_util::{FutureExt, StreamExt, stream};
 use itertools::Itertools;
 use prost::Message;
 use rstest::rstest;
@@ -1544,6 +1544,95 @@ async fn no_eager_activities_requested_when_worker_options_disable_it(
     core.drain_pollers_and_shutdown().await;
 
     assert_eq!(num_eager_requested.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn eager_activity_from_completion_does_not_wait_for_history_pagination() {
+    let mut history = TestHistoryBuilder::default();
+    history.add_by_type(EventType::WorkflowExecutionStarted);
+    history.add_full_wf_task();
+    history.add_activity_task_scheduled("eager");
+    history.add_workflow_task_scheduled_and_started();
+    let initial = hist_to_poll_resp(&history, "wfid", ResponseType::ToTaskNum(1));
+    let mut next = hist_to_poll_resp(&history, "wfid", ResponseType::OneTask(2)).resp;
+    next.history.as_mut().unwrap().events.pop().unwrap();
+    next.next_page_token = vec![1];
+
+    let mut client = mock_manual_worker_client();
+    client
+        .expect_complete_workflow_task()
+        .once()
+        .return_once(move |_, _| {
+            async move {
+                Ok(RespondWorkflowTaskCompletedResponse {
+                    workflow_task: Some(next),
+                    activity_tasks: vec![PollActivityTaskQueueResponse {
+                        task_token: vec![42],
+                        activity_id: "eager".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })
+            }
+            .boxed()
+        });
+    let (release, pending_page) = oneshot::channel();
+    let fetch_started = Arc::new(Notify::new());
+    let started = fetch_started.clone();
+    client
+        .expect_get_workflow_execution_history()
+        .once()
+        .return_once(move |_, _, _| {
+            async move {
+                started.notify_one();
+                pending_page.await.unwrap();
+                Err(tonic::Status::not_found("history is no longer available"))
+            }
+            .boxed()
+        });
+    client
+        .expect_complete_activity_task()
+        .once()
+        .returning(|_, _| async { Ok(Default::default()) }.boxed());
+
+    let mut mocks = MocksHolder::from_wft_stream(
+        client,
+        stream::iter([initial.resp]).chain(stream::pending()),
+    );
+    mocks.set_act_poller_from_resps([]);
+    let worker = mock_worker(mocks);
+    let activation = worker.poll_workflow_activation().await.unwrap();
+    let completion = worker.complete_workflow_activation(WorkflowActivationCompletion::from_cmd(
+        activation.run_id,
+        ScheduleActivity {
+            seq: 1,
+            activity_id: "eager".into(),
+            activity_type: "eager".into(),
+            task_queue: worker.get_config().task_queue.clone(),
+            ..Default::default()
+        }
+        .into(),
+    ));
+
+    let (completion, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        join!(completion, async {
+            fetch_started.notified().await;
+            let task = worker.poll_activity_task().await.unwrap();
+            assert_eq!(task.task_token, [42]);
+            release.send(()).unwrap();
+            worker
+                .complete_activity_task(ActivityTaskCompletion {
+                    task_token: task.task_token,
+                    result: Some(ActivityExecutionResult::ok(vec![1].into())),
+                })
+                .await
+                .unwrap();
+        })
+    })
+    .await
+    .expect("the already-started eager Activity should be pollable while history is loading");
+    completion.unwrap();
+    worker.drain_pollers_and_shutdown().await;
 }
 
 /// This test verifies that activity tasks which come as replies to completing a WFT are properly

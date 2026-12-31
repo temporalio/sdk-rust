@@ -5,14 +5,9 @@ use crate::{
     telemetry::metrics::{
         FailureReason, activity_type, failure_reason, should_record_failure_metric, workflow_type,
     },
-    worker::{
-        LocalActivitySlotKind,
-        workflow::{HeartbeatTimeoutMsg, LocalActivityNotification},
-    },
+    worker::{LocalActivitySlotKind, workflow::LocalActivityNotification},
 };
-use futures_util::{
-    Stream, StreamExt, future, future::AbortRegistration, stream, stream::BoxStream,
-};
+use futures_util::{Stream, StreamExt, stream, stream::BoxStream};
 use parking_lot::{Mutex, MutexGuard};
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -167,11 +162,6 @@ pub(crate) enum LocalActRequest {
     CancelAllInRun(String),
     #[from(ignore)]
     InvalidateRun(String),
-    StartHeartbeatTimeout {
-        send_on_elapse: HeartbeatTimeoutMsg,
-        deadline: Instant,
-        abort_reg: AbortRegistration,
-    },
     /// Tell the LA manager that a workflow task was responded to (completed or failed) for a
     /// certain run id
     #[from(ignore)]
@@ -381,21 +371,6 @@ impl LocalActivityManager {
                             }
                         }
                     }
-                }
-                LocalActRequest::StartHeartbeatTimeout {
-                    send_on_elapse,
-                    deadline,
-                    abort_reg,
-                } => {
-                    let chan = self.workflow_notify_tx.clone();
-                    tokio::spawn(future::Abortable::new(
-                        async move {
-                            tokio::time::sleep_until(deadline.into()).await;
-                            let _ = chan
-                                .send(LocalActivityNotification::HeartbeatTimeout(send_on_elapse));
-                        },
-                        abort_reg,
-                    ));
                 }
                 LocalActRequest::Cancel(id) => {
                     debug!(id=?id, "Cancelling local activity");

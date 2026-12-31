@@ -62,6 +62,7 @@ use temporalio_common::{
         VERSION_SEARCH_ATTR_KEY,
         coresdk::{
             common::{LocalActivityOrigin, NamespacedWorkflowExecution, VersioningIntent},
+            external_data::LocalActivityMarkerData,
             workflow_activation::{
                 self, NotifyHasPatch, UpdateRandomSeed, WorkflowActivation, workflow_activation_job,
             },
@@ -965,7 +966,7 @@ impl WorkflowMachines {
         // Needed to delay mutation of self until after we've iterated over peeked events.
         #[allow(clippy::large_enum_variant)]
         enum DelayedAction {
-            LocalActivityMarker(Box<CompleteLocalActivityData>),
+            LocalActivityMarker(i64, Box<CompleteLocalActivityData>),
             ProtocolMessage(IncomingProtocolMessage),
         }
         let mut delayed_actions = vec![];
@@ -1002,7 +1003,10 @@ impl WorkflowMachines {
                 );
             } else if e.is_local_activity_marker() {
                 if let Some(la_dat) = e.clone().into_local_activity_marker_details() {
-                    delayed_actions.push(DelayedAction::LocalActivityMarker(Box::new(la_dat)));
+                    delayed_actions.push(DelayedAction::LocalActivityMarker(
+                        e.event_id,
+                        Box::new(la_dat),
+                    ));
                 } else {
                     return Err(fatal!("Local activity marker was unparsable: {e:?}"));
                 }
@@ -1025,7 +1029,7 @@ impl WorkflowMachines {
         }
         for action in delayed_actions {
             match action {
-                DelayedAction::LocalActivityMarker(la_dat) => {
+                DelayedAction::LocalActivityMarker(event_id, la_dat) => {
                     let seq = la_dat.marker_dat.seq;
                     let should_queue = self
                         .get_machine_key(CommandID::LocalActivity(seq))
@@ -1035,7 +1039,8 @@ impl WorkflowMachines {
                         })
                         .unwrap_or(true);
                     if should_queue {
-                        self.local_activity_data.insert_peeked_marker(*la_dat);
+                        self.local_activity_data
+                            .insert_peeked_marker(event_id, *la_dat);
                         self.apply_local_activity_peeked_resolutions(false)?;
                     }
                 }
@@ -1092,18 +1097,6 @@ impl WorkflowMachines {
         let event = &event_dat.event;
         if event.is_final_wf_execution_event() {
             self.have_seen_terminal_event = true;
-        }
-        let priority = match &event.attributes {
-            Some(history_event::Attributes::WorkflowExecutionStartedEventAttributes(attrs)) => {
-                attrs.priority.as_ref()
-            }
-            Some(history_event::Attributes::WorkflowExecutionOptionsUpdatedEventAttributes(
-                attrs,
-            )) => attrs.priority.as_ref(),
-            _ => None,
-        };
-        if let Some(priority) = priority {
-            self.local_execution.update_workflow_priority(priority);
         }
         if event.is_ignorable() {
             return Ok(EventHandlingOutcome::Normal);
@@ -1567,7 +1560,7 @@ impl WorkflowMachines {
                 && attrs.allow_local_execution
                 && let Some(option) = self.unsupported_local_execution_option(attrs)
             {
-                return Err(fatal!("Local Execution cannot be used with {option}"));
+                return Err(WFMachinesError::InvalidLocalExecutionOption(option));
             }
         }
         for cmd in results {
@@ -1635,7 +1628,6 @@ impl WorkflowMachines {
                     }
                 }
                 WFCommandVariant::AddLocalActivity(attrs) => {
-                    self.stop_waiting_for_local_execution();
                     let seq = attrs.seq;
                     let mut attrs: ValidScheduleLA = ValidScheduleLA::from_schedule_la(
                         attrs,
@@ -1982,7 +1974,7 @@ impl WorkflowMachines {
             if self.last_history_from_server.chunking_disabled {
                 // Advance to the next marker's activation index without sending an empty activation.
                 // Stop there so resolutions recorded in later activations remain separate.
-                if let Some(next) = self.local_activity_data.next_resolution()
+                if let Some(next) = self.next_local_activity_replay_resolution()
                     && self
                         .get_machine_key(CommandID::LocalActivity(next.seq))
                         .is_ok()
@@ -2004,7 +1996,7 @@ impl WorkflowMachines {
     /// batching behavior.
     fn apply_local_activity_peeked_resolutions(&mut self, include_held: bool) -> Result<()> {
         let activation = self.activation_order.current_index();
-        while let Some(marker) = self.local_activity_data.next_resolution() {
+        while let Some(marker) = self.next_local_activity_replay_resolution() {
             let held = marker
                 .activation_index
                 .is_some_and(|index| index > activation);
@@ -2030,6 +2022,16 @@ impl WorkflowMachines {
             }
         }
         Ok(())
+    }
+
+    fn next_local_activity_replay_resolution(&self) -> Option<&LocalActivityMarkerData> {
+        let (event_id, marker) = self.local_activity_data.next_resolution()?;
+        // Local Execution indexes group only their own outcomes. History order tells us
+        // whether a Local Activity marker or a Local Execution activation was delivered first.
+        self.local_execution
+            .next_replay_event_id()
+            .is_none_or(|local_id| event_id < local_id)
+            .then_some(marker)
     }
 }
 

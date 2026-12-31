@@ -40,13 +40,14 @@ relevant information.
 * [lang-internal] The `evict_cached_workflows_on_shutdown` worker option makes Core evict each cached workflow run after shutdown starts, when that run has no pending work. These evictions have the new `WORKER_SHUTDOWN` reason, and shutdown waits until lang completes them.
 * When a Child Workflow completes as cancelled with details, the parent's cancellation error now
   carries them.
-* Core supports per-call opt-in to Local Execution for timers and regular Activities when the
-  server offers it. Activity retries can run locally while the Workflow Task stays open; the
-  server takes over unfinished work when the task checkpoints.
-* Activities that opt into Local Execution and explicitly set priority, fairness, version routing,
-  or a different Task Queue fail the Workflow Task without being scheduled.
-* Core supports worker-level opt-in to Activity CompletionWithStart. Eligible Activity successes
-  can advance a cached Workflow and commit its commands in the same request.
+* Opted-in timers and regular Activities can run alongside Local Activities before the Workflow
+  Task completes, including Activity retries that fit within the task. The server takes over
+  unfinished Local Execution at the checkpoint. An opted-in Activity that explicitly sets
+  priority, fairness, version routing, or a different Task Queue fails the Workflow Task with
+  `BAD_LOCAL_EXECUTION_ATTRIBUTES` before the Activity is scheduled; inherited priority and
+  fairness do not block Local Execution.
+* With Activity CompletionWithStart enabled on the worker and server, an eligible Activity
+  success can advance a cached Workflow and commit its commands in the same request.
 
 ### Changed
 * [lang-internal] `StreamStore` methods borrow their request and request id, so a bridge's Store

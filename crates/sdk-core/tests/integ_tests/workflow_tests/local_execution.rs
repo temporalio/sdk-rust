@@ -16,7 +16,7 @@ use temporalio_common::{
         coresdk::{FromJsonPayloadExt, common::extract_local_activity_marker_details},
         temporal::api::{
             common::v1::RetryPolicy,
-            enums::v1::{EventType, PendingActivityState},
+            enums::v1::{EventType, PendingActivityState, WorkflowTaskFailedCause},
             failure::v1::failure::FailureInfo,
             history::v1::history_event::Attributes,
         },
@@ -93,7 +93,8 @@ async fn local_execution_rejects_priority_by_failing_the_workflow_task() {
                     anyhow::ensure!(events.iter().any(|e| matches!(
                         &e.attributes,
                         Some(Attributes::WorkflowTaskFailedEventAttributes(a))
-                            if a.failure.as_ref().is_some_and(|f|
+                            if a.cause() == WorkflowTaskFailedCause::BadLocalExecutionAttributes
+                                && a.failure.as_ref().is_some_and(|f|
                                 f.message.contains("Local Execution cannot be used with Activity priority or fairness"))
                     )));
                     Ok::<_, anyhow::Error>(())
@@ -403,12 +404,12 @@ impl MixedLocalExecution {
         let first = ctx
             .execute_activity(Arithmetic::increment, 10_u32, regular_options("regular-a"))
             .await?;
-        let legacy = ctx
+        let local = ctx
             .execute_local_activity(
                 Arithmetic::increment,
                 20_u32,
                 LocalActivityOptions::builder()
-                    .activity_id("legacy-local".to_owned())
+                    .activity_id("local".to_owned())
                     .start_to_close_timeout(Duration::from_secs(5))
                     .build(),
             )
@@ -416,14 +417,14 @@ impl MixedLocalExecution {
         let last = ctx
             .execute_activity(Arithmetic::increment, 30_u32, regular_options("regular-b"))
             .await?;
-        Ok((first, legacy, last))
+        Ok((first, local, last))
     }
 }
 
 #[tokio::test]
 #[ignore = "Requires a server with history.enableLocalTimersAndActivities enabled"]
-async fn local_execution_with_legacy_local_activity_replays() {
-    let mut starter = CoreWfStarter::new("local_execution_with_legacy_local_activity_replays");
+async fn local_execution_with_local_activity_replays() {
+    let mut starter = CoreWfStarter::new("local_execution_with_local_activity_replays");
     starter
         .sdk_config
         .register_activities(Arithmetic)
@@ -464,7 +465,7 @@ async fn local_execution_with_legacy_local_activity_replays() {
     let mut scheduled = Vec::new();
     let mut started = Vec::new();
     let mut completed = Vec::new();
-    let mut legacy_markers = Vec::new();
+    let mut local_activity_markers = Vec::new();
     let mut local_execution_results = Vec::new();
     let mut latest_completed_task = None;
     for event in &events {
@@ -484,7 +485,7 @@ async fn local_execution_with_legacy_local_activity_replays() {
             Some(Attributes::MarkerRecordedEventAttributes(attrs))
                 if attrs.marker_name == LOCAL_ACTIVITY_MARKER_NAME =>
             {
-                legacy_markers.push((event.event_id, attrs));
+                local_activity_markers.push((event.event_id, attrs));
             }
             Some(Attributes::WorkflowTaskCompletedEventAttributes(_)) => {
                 latest_completed_task = Some(event.event_id);
@@ -515,11 +516,11 @@ async fn local_execution_with_legacy_local_activity_replays() {
         assert_eq!(u32::from_json_payload(payload).unwrap(), expected);
     }
 
-    let [(marker_id, marker)] = legacy_markers.as_slice() else {
-        panic!("expected exactly one legacy Local Activity marker, got {legacy_markers:?}");
+    let [(marker_id, marker)] = local_activity_markers.as_slice() else {
+        panic!("expected one Local Activity marker, got {local_activity_markers:?}");
     };
     let (data, result) = extract_local_activity_marker_details(&mut marker.details.clone());
-    assert_eq!(data.unwrap().activity_id, "legacy-local");
+    assert_eq!(data.unwrap().activity_id, "local");
     assert!(marker.failure.is_none());
     assert_eq!(u32::from_json_payload(&result.unwrap()).unwrap(), 21);
     assert!(completed_a < marker_id && marker_id < schedule_b);
@@ -532,13 +533,13 @@ async fn local_execution_with_legacy_local_activity_replays() {
         local_execution_task(*completed_a).expect("A must complete through Local Execution");
     let task_b =
         local_execution_task(*completed_b).expect("B must complete through Local Execution");
-    assert!(
-        task_a < task_b,
-        "the legacy Local Activity must separate the Workflow Tasks that used Local Execution"
+    assert_eq!(
+        task_a, task_b,
+        "a Local Activity must not force a checkpoint"
     );
     assert!(
         local_execution_task(*marker_id).is_none(),
-        "L's legacy marker must not be a Local Execution result"
+        "the Local Activity marker must not be a Local Execution result"
     );
 
     let replayer = WorkflowReplayer::new(

@@ -10,7 +10,7 @@ pub(crate) use local_activities::{
 use crate::{
     TaskToken,
     abstractions::{
-        ActiveCounter, ClosableMeteredPermitDealer, MeteredPermitDealer,
+        ActiveCounter, ClosableMeteredPermitDealer, MeteredPermitDealer, OwnedMeteredSemPermit,
         TrackedOwnedMeteredSemPermit, UsedMeteredSemPermit,
     },
     pollers::{BoxedActPoller, PermittedTqResp, TrackedPermittedTqResp, new_activity_task_poller},
@@ -79,8 +79,6 @@ use tracing::Span;
 const SDK_FAILURE_SOURCE: &str = "SDK";
 
 type OutstandingActMap = Arc<parking_lot::Mutex<HashMap<TaskToken, RemoteInFlightActInfo>>>;
-type QueuedLocalExecutionAttempts =
-    Arc<parking_lot::Mutex<HashMap<TaskToken, Arc<LocalExecutionAttempt>>>>;
 
 #[derive(Debug)]
 struct PendingActivityCancel {
@@ -193,7 +191,7 @@ pub(crate) struct WorkerActivityTasks {
     /// Token which is cancelled once shutdown is beginning
     shutdown_initiated_token: CancellationToken,
     /// Centralizes management of heartbeat issuing / throttling
-    heartbeat_manager: ActivityHeartbeatManager,
+    heartbeat_manager: Arc<ActivityHeartbeatManager>,
     client: Arc<dyn WorkerClient>,
     /// Combined stream for any ActivityTask producing source (polls, eager activities,
     /// cancellations)
@@ -204,11 +202,8 @@ pub(crate) struct WorkerActivityTasks {
     /// semaphore is used to limit eager activities but shares the same underlying
     /// [MeteredPermitDealer] that is used to limit the concurrency for non-eager activities.
     eager_activities_semaphore: Arc<ClosableMeteredPermitDealer<ActivitySlotKind>>,
-    /// Holds activity tasks we have received in direct response to workflow task completion (a.k.a
-    /// eager activities). Tasks received in this stream hold a "tracked" permit that is issued by
-    /// the `eager_activities_semaphore`.
-    eager_activities_tx: UnboundedSender<TrackedPermittedTqResp<PollActivityTaskQueueResponse>>,
-    local_execution_starts: QueuedLocalExecutionAttempts,
+    /// Holds eager and locally started Activities using tracked permits from the eager semaphore.
+    eager_activities_tx: UnboundedSender<QueuedActivityStart>,
     /// Ensures that no activities are in the middle of flushing their results to server while we
     /// try to shut down.
     completers_lock: tokio::sync::RwLock<()>,
@@ -234,7 +229,22 @@ pub(crate) struct WorkerActivityTasks {
 #[derive(derive_more::From)]
 enum ActivityTaskSource {
     PendingCancel(PendingActivityCancel),
-    PendingStart(Box<Result<(PermittedTqResp<PollActivityTaskQueueResponse>, bool), PollError>>),
+    PendingStart(Box<Result<ReadyActivityStart, PollError>>),
+}
+
+type QueuedActivityStart = ActivityStart<TrackedOwnedMeteredSemPermit<ActivitySlotKind>>;
+type ReadyActivityStart = ActivityStart<OwnedMeteredSemPermit<ActivitySlotKind>>;
+
+struct ActivityStart<P> {
+    resp: PollActivityTaskQueueResponse,
+    permit: P,
+    source: ActivityStartSource,
+}
+
+enum ActivityStartSource {
+    Polled,
+    Eager,
+    Local(Arc<LocalExecutionAttempt>),
 }
 
 impl WorkerActivityTasks {
@@ -255,7 +265,6 @@ impl WorkerActivityTasks {
             new_activity_task_poller(poller, metrics.clone(), shutdown_initiated_token.clone());
         let (eager_activities_tx, eager_activities_rx) = unbounded_channel();
         let eager_activities_semaphore = ClosableMeteredPermitDealer::new_arc(Arc::new(semaphore));
-        let local_execution_starts = QueuedLocalExecutionAttempts::default();
 
         let start_tasks_stream_complete = CancellationToken::new();
         let starts_stream = Self::merge_start_task_sources(
@@ -266,7 +275,10 @@ impl WorkerActivityTasks {
         );
         let (cancels_tx, cancels_rx) = unbounded_channel();
         let external_cancels_tx = cancels_tx.clone();
-        let heartbeat_manager = ActivityHeartbeatManager::new(client.clone(), cancels_tx.clone());
+        let heartbeat_manager = Arc::new(ActivityHeartbeatManager::new(
+            client.clone(),
+            cancels_tx.clone(),
+        ));
         let (completions_in_flight, completions_in_flight_rx) = watch::channel(0);
         let source_stream = stream::select_with_strategy(
             UnboundedReceiverStream::new(cancels_rx).map(ActivityTaskSource::from),
@@ -277,7 +289,6 @@ impl WorkerActivityTasks {
         let activity_task_stream = ActivityTaskStream {
             source_stream,
             outstanding_tasks: outstanding_activity_tasks.clone(),
-            local_execution_starts: local_execution_starts.clone(),
             start_tasks_stream_complete,
             completions_in_flight: completions_in_flight_rx,
             grace_period: graceful_shutdown,
@@ -291,7 +302,6 @@ impl WorkerActivityTasks {
         Self {
             shutdown_initiated_token,
             eager_activities_tx,
-            local_execution_starts,
             heartbeat_manager,
             client,
             activity_task_stream: Mutex::new(activity_task_stream.boxed()),
@@ -307,16 +317,15 @@ impl WorkerActivityTasks {
         }
     }
 
-    /// Merges the server poll and eager [ActivityTask] sources
+    /// Merges server polls with eager and locally started Activities.
     fn merge_start_task_sources(
-        non_poll_tasks_rx: UnboundedReceiver<TrackedPermittedTqResp<PollActivityTaskQueueResponse>>,
+        non_poll_tasks_rx: UnboundedReceiver<QueuedActivityStart>,
         poller_stream: impl Stream<
             Item = Result<PermittedTqResp<PollActivityTaskQueueResponse>, tonic::Status>,
         >,
         eager_activities_semaphore: Arc<ClosableMeteredPermitDealer<ActivitySlotKind>>,
         on_complete_token: CancellationToken,
-    ) -> impl Stream<Item = Result<(PermittedTqResp<PollActivityTaskQueueResponse>, bool), PollError>>
-    {
+    ) -> impl Stream<Item = Result<ReadyActivityStart, PollError>> {
         let non_poll_stream = stream::unfold(
             (non_poll_tasks_rx, eager_activities_semaphore),
             |(mut non_poll_tasks_rx, eager_activities_semaphore)| async move {
@@ -325,10 +334,12 @@ impl WorkerActivityTasks {
                         biased;
 
                         task_opt = non_poll_tasks_rx.recv() => {
-                            // Add is_eager true and wrap in Result
                             return task_opt.map(|task| (
-                                Ok((PermittedTqResp{ permit: task.permit.into(), resp: task.resp },
-                                    true)),
+                                Ok(ActivityStart {
+                                    permit: task.permit.into(),
+                                    resp: task.resp,
+                                    source: task.source,
+                                }),
                                 (non_poll_tasks_rx, eager_activities_semaphore)));
                         }
                         _ = eager_activities_semaphore.close_complete() => {
@@ -340,8 +351,13 @@ impl WorkerActivityTasks {
                 }
             },
         );
-        // Add is_eager false
-        let poller_stream = poller_stream.map(|res| res.map(|task| (task, false)));
+        let poller_stream = poller_stream.map(|res| {
+            res.map(|task| ActivityStart {
+                permit: task.permit,
+                resp: task.resp,
+                source: ActivityStartSource::Polled,
+            })
+        });
 
         // Prefer eager activities over polling the server
         stream::select_with_strategy(non_poll_stream, poller_stream, |_: &mut ()| PollNext::Left)
@@ -720,12 +736,13 @@ impl WorkerActivityTasks {
         mut details: ActivityHeartbeat,
     ) -> Result<(), ActivityHeartbeatError> {
         // TODO: Propagate these back as cancels. Silent fails is too nonobvious
-        let (heartbeat_timeout, timeout_resetter, resource_id) = {
+        let (throttle_interval, timeout_resetter, resource_id) = {
             let mut outstanding_activity_tasks = self.outstanding_activity_tasks.lock();
             let task_token: TaskToken = details.task_token.clone().into();
             let at_info = outstanding_activity_tasks
                 .get_mut(&task_token)
                 .ok_or(ActivityHeartbeatError::UnknownActivity)?;
+            let throttle_interval = self.heartbeat_throttle_interval(at_info.heartbeat_timeout)?;
             if let Some(attempt) = &at_info.local_execution {
                 let violation = self.client.payload_error_limits().and_then(|limits| {
                     heartbeat_details_limit_violation(
@@ -738,6 +755,23 @@ impl WorkerActivityTasks {
                 match attempt.heartbeat(
                     &details.details,
                     violation.as_ref().map(make_payloads_too_large_failure),
+                    || {
+                        let manager = self.heartbeat_manager.clone();
+                        let resource_id = at_info.resource_id.clone();
+                        let timeout_resetter = at_info.timeout_resetter.clone();
+                        let details = details.details.clone();
+                        Box::new(move |token| {
+                            let _ = manager.record(
+                                ActivityHeartbeat {
+                                    task_token: token.clone().into_inner(),
+                                    details,
+                                },
+                                throttle_interval,
+                                timeout_resetter,
+                                resource_id,
+                            );
+                        })
+                    },
                 ) {
                     LocalExecutionHeartbeat::Forward(server_token) => {
                         details.task_token = server_token.into_inner();
@@ -796,11 +830,19 @@ impl WorkerActivityTasks {
             }
             at_info.last_heartbeat_details = Some(details.details.clone());
             (
-                at_info.heartbeat_timeout,
+                throttle_interval,
                 at_info.timeout_resetter.clone(),
                 at_info.resource_id.clone(),
             )
         };
+        self.heartbeat_manager
+            .record(details, throttle_interval, timeout_resetter, resource_id)
+    }
+
+    fn heartbeat_throttle_interval(
+        &self,
+        heartbeat_timeout: Option<prost_types::Duration>,
+    ) -> Result<Duration, ActivityHeartbeatError> {
         let heartbeat_timeout: Duration = heartbeat_timeout
             // We treat None as 0 (even though heartbeat_timeout is never set to None by the server)
             .unwrap_or_default()
@@ -817,10 +859,7 @@ impl WorkerActivityTasks {
         } else {
             heartbeat_timeout.mul_f64(0.8)
         };
-        let throttle_interval =
-            std::cmp::min(throttle_interval, self.max_heartbeat_throttle_interval);
-        self.heartbeat_manager
-            .record(details, throttle_interval, timeout_resetter, resource_id)
+        Ok(throttle_interval.min(self.max_heartbeat_throttle_interval))
     }
 
     /// Returns a handle that the workflows management side can use to interact with this manager
@@ -828,7 +867,6 @@ impl WorkerActivityTasks {
         ActivitiesFromWFTsHandle {
             sem: self.eager_activities_semaphore.clone(),
             tx: self.eager_activities_tx.clone(),
-            local_execution_starts: self.local_execution_starts.clone(),
         }
     }
 
@@ -862,7 +900,6 @@ impl WorkerActivityTasks {
 struct ActivityTaskStream<SrcStrm> {
     source_stream: SrcStrm,
     outstanding_tasks: OutstandingActMap,
-    local_execution_starts: QueuedLocalExecutionAttempts,
     start_tasks_stream_complete: CancellationToken,
     completions_in_flight: watch::Receiver<usize>,
     grace_period: Option<Duration>,
@@ -927,9 +964,13 @@ where
                     ActivityTaskSource::PendingStart(res) => {
                         match *res {
                         Err(error) => Some(Err(error)),
-                        Ok((mut task, is_eager)) => 'start: {
+                        Ok(mut task) => 'start: {
                             let tt: TaskToken = task.resp.task_token.clone().into();
-                            let local_execution = self.local_execution_starts.lock().remove(&tt);
+                            let is_eager = !matches!(task.source, ActivityStartSource::Polled);
+                            let local_execution = match task.source {
+                                ActivityStartSource::Local(attempt) => Some(attempt),
+                                ActivityStartSource::Polled | ActivityStartSource::Eager => None,
+                            };
                             if let Some(attempt) = &local_execution {
                                 let Some(since_scheduled) = attempt.start() else {
                                     drop(task.permit);
@@ -1116,8 +1157,7 @@ where
 #[derive(Clone)]
 pub(crate) struct ActivitiesFromWFTsHandle {
     sem: Arc<ClosableMeteredPermitDealer<ActivitySlotKind>>,
-    tx: UnboundedSender<TrackedPermittedTqResp<PollActivityTaskQueueResponse>>,
-    local_execution_starts: QueuedLocalExecutionAttempts,
+    tx: UnboundedSender<QueuedActivityStart>,
 }
 
 impl ActivitiesFromWFTsHandle {
@@ -1129,20 +1169,18 @@ impl ActivitiesFromWFTsHandle {
         let Some(permit) = self.reserve_slot() else {
             return false;
         };
-        // Unlike legacy Local Activity tokens, this token uses the regular Activity poll path.
+        // Unlike Local Activity tokens, this token uses the regular Activity poll path.
         // Zero is an invalid protobuf field tag, so this token cannot be decoded as a server token.
         resp.task_token = vec![0];
         resp.task_token
             .extend_from_slice(uuid::Uuid::new_v4().as_bytes());
-        let token = resp.task_token.clone().into();
-        self.local_execution_starts.lock().insert(token, attempt);
-        if let Err(err) = self.tx.send(TrackedPermittedTqResp { permit, resp }) {
-            self.local_execution_starts
-                .lock()
-                .remove(&*err.0.resp.task_token);
-            return false;
-        }
-        true
+        self.tx
+            .send(ActivityStart {
+                permit,
+                resp,
+                source: ActivityStartSource::Local(attempt),
+            })
+            .is_ok()
     }
 
     /// Returns a handle that can be used to reserve an activity slot. EX: When requesting eager
@@ -1158,10 +1196,19 @@ impl ActivitiesFromWFTsHandle {
         &self,
         tasks: impl IntoIterator<Item = TrackedPermittedTqResp<PollActivityTaskQueueResponse>>,
     ) {
-        for t in tasks.into_iter() {
+        for task in tasks {
             // Technically we should be reporting `activity_task_received` here, but for simplicity
             // and time insensitivity, that metric is tracked in `about_to_issue_task`.
-            self.tx.send(t).expect("Receive half cannot be dropped");
+            assert!(
+                self.tx
+                    .send(ActivityStart {
+                        permit: task.permit,
+                        resp: task.resp,
+                        source: ActivityStartSource::Eager,
+                    })
+                    .is_ok(),
+                "Receive half cannot be dropped"
+            );
         }
     }
 }
@@ -1398,6 +1445,122 @@ mod tests {
             None,
             local_timeout_buffer,
         )
+    }
+
+    #[tokio::test]
+    async fn local_execution_flushes_latest_heartbeat_on_adoption() {
+        let mut client = mock_worker_client();
+        let received = Arc::new(Notify::new());
+        let heartbeat_received = received.clone();
+        client
+            .expect_record_activity_heartbeat()
+            .once()
+            .returning(move |task, details| {
+                assert_eq!(task.task_token, TaskToken::from(vec![42]));
+                assert_eq!(details.unwrap().payloads[0].data, [2]);
+                heartbeat_received.notify_one();
+                Ok(Default::default())
+            });
+        client
+            .expect_complete_activity_task()
+            .once()
+            .returning(|task, _| {
+                assert_eq!(task.task_token, TaskToken::from(vec![42]));
+                Ok(Default::default())
+            });
+        let client = Arc::new(client);
+        let atm = build_local_timeout_test_atm(client.clone(), Duration::ZERO);
+        let origin = Instant::now();
+        let attempt = Arc::new(LocalExecutionAttempt::new(
+            origin,
+            origin + Duration::from_secs(5),
+            &Default::default(),
+            Arc::new(|| {}),
+        ));
+        assert!(
+            atm.get_handle_for_workflows()
+                .start_local_execution(PollActivityTaskQueueResponse::default(), attempt.clone())
+        );
+        let task = atm.poll().await.unwrap();
+        assert!(matches!(
+            attempt.checkpoint(),
+            local_execution::AttemptCheckpoint::Running(snapshot)
+                if snapshot.last_heartbeat_details.is_none()
+        ));
+
+        for detail in [1_u8, 2] {
+            atm.record_heartbeat(ActivityHeartbeat {
+                task_token: task.task_token.clone(),
+                details: vec![vec![detail].into()],
+            })
+            .unwrap();
+        }
+        attempt.finish_adoption(TaskToken::from(vec![42]));
+        tokio::time::timeout(Duration::from_secs(5), received.notified())
+            .await
+            .expect("adoption should send the buffered heartbeat without another heartbeat call");
+
+        atm.complete(
+            task.task_token.into(),
+            ActivityExecutionResult::ok(vec![1].into()).status.unwrap(),
+            client.as_ref(),
+            None,
+        )
+        .await;
+        atm.initiate_shutdown();
+        assert_matches!(atm.poll().await, Err(PollError::ShutDown));
+        atm.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn local_execution_checkpoint_skips_queued_start() {
+        let mut client = mock_worker_client();
+        client.expect_poll_activity_task().once().returning(|_, _| {
+            Ok(PollActivityTaskQueueResponse {
+                task_token: vec![42],
+                ..Default::default()
+            })
+        });
+        client
+            .expect_complete_activity_task()
+            .once()
+            .returning(|task, _| {
+                assert_eq!(task.task_token, TaskToken::from(vec![42]));
+                Ok(Default::default())
+            });
+        let client = Arc::new(client);
+        let atm = build_local_timeout_test_atm(client.clone(), Duration::ZERO);
+        let origin = Instant::now();
+        let attempt = Arc::new(LocalExecutionAttempt::new(
+            origin,
+            origin + Duration::from_secs(5),
+            &Default::default(),
+            Arc::new(|| {}),
+        ));
+        assert!(
+            atm.get_handle_for_workflows()
+                .start_local_execution(PollActivityTaskQueueResponse::default(), attempt.clone())
+        );
+        assert!(matches!(
+            attempt.checkpoint(),
+            local_execution::AttemptCheckpoint::NotStarted
+        ));
+
+        let task = tokio::time::timeout(Duration::from_secs(5), atm.poll())
+            .await
+            .expect("skipping the sealed attempt should free its slot for the server poll")
+            .unwrap();
+        assert_eq!(task.task_token, [42]);
+        atm.complete(
+            task.task_token.into(),
+            ActivityExecutionResult::ok(vec![1].into()).status.unwrap(),
+            client.as_ref(),
+            None,
+        )
+        .await;
+        atm.initiate_shutdown();
+        assert_matches!(atm.poll().await, Err(PollError::ShutDown));
+        atm.shutdown().await;
     }
 
     // Confirms that a repeatedly-resetting heartbeat timer does not

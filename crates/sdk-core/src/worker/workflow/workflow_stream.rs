@@ -172,9 +172,14 @@ impl WFStream {
                                 state.process_post_activation(*report)
                             }
                             LocalInputs::LocalResolution(res) => state.local_resolution(res),
-                            LocalInputs::HeartbeatTimeout(hbt) => {
-                                state.process_heartbeat_timeout(hbt)
-                            }
+                            LocalInputs::HeartbeatTimeout {
+                                run_id,
+                                task_token,
+                                at,
+                            } => state
+                                .runs
+                                .get_mut(&run_id)
+                                .and_then(|rh| rh.heartbeat_timeout(task_token, at)),
                             LocalInputs::LocalExecutionWake { run_id, started_id } => state
                                 .runs
                                 .get_mut(&run_id)
@@ -411,13 +416,9 @@ impl WFStream {
         }
         .into_iter()
         .collect();
-        // Keeping the run until its LAs resolve lets their incremental activations share the
-        // current WFT. The final completion will queue the zero-cache eviction as usual.
-        // Jobs still queued for this WFT (ex: resolutions for LAs that finished while an earlier
-        // one was being delivered) count as not-yet-resolved too: they can schedule further LAs,
-        // and the commands they produce are only flushed by the completion that finally answers
-        // the WFT. Evicting first would strand those commands in the discarded machines.
-        if has_zero_sized_cache && !rh.waiting_on_local_activities() && !rh.more_pending_work() {
+        // Evicting before local work and its remaining activations are reported can strand
+        // commands in the discarded machines. The final completion queues eviction as usual.
+        if has_zero_sized_cache && !rh.has_pending_local_work() && !rh.more_pending_work() {
             acts.extend(self.request_eviction_of_lru_run().into_run_update_resp())
         }
         acts
@@ -531,14 +532,6 @@ impl WFStream {
             // This can happen if an activity reports a timeout after we stopped caring about it.
             debug!(run_id = %run_id,
                    "Tried to resolve a local activity for a run we are no longer tracking");
-            None
-        }
-    }
-
-    fn process_heartbeat_timeout(&mut self, run_id: String) -> RunUpdateAct {
-        if let Some(rh) = self.runs.get_mut(&run_id) {
-            rh.heartbeat_timeout()
-        } else {
             None
         }
     }
@@ -756,10 +749,6 @@ pub(super) struct LocalInput {
 impl From<LocalActivityNotification> for LocalInput {
     fn from(notification: LocalActivityNotification) -> Self {
         match notification {
-            LocalActivityNotification::HeartbeatTimeout(hb) => Self {
-                input: LocalInputs::HeartbeatTimeout(hb.run_id),
-                span: hb.span,
-            },
             LocalActivityNotification::CancelProcessed { run_id, span } => Self {
                 input: LocalInputs::LocalActivityCancelProcessed(run_id),
                 span,
@@ -780,7 +769,11 @@ pub(super) enum LocalInputs {
     LocalResolution(LocalResolutionMsg),
     PostActivation(Box<PostActivationMsg>),
     RequestEviction(RequestEvictMsg),
-    HeartbeatTimeout(String),
+    HeartbeatTimeout {
+        run_id: String,
+        task_token: TaskToken,
+        at: Instant,
+    },
     LocalExecutionWake {
         run_id: String,
         started_id: i64,
@@ -800,7 +793,7 @@ impl LocalInputs {
             LocalInputs::LocalResolution(lr) => &lr.run_id,
             LocalInputs::PostActivation(pa) => &pa.run_id,
             LocalInputs::RequestEviction(re) => &re.run_id,
-            LocalInputs::HeartbeatTimeout(run_id)
+            LocalInputs::HeartbeatTimeout { run_id, .. }
             | LocalInputs::LocalExecutionWake { run_id, .. }
             | LocalInputs::LocalActivityCancelProcessed(run_id) => run_id,
             LocalInputs::GetStateInfo(_) | LocalInputs::BumpStream => return None,
