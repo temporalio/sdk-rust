@@ -403,7 +403,7 @@ fn replayed(script: &[Vec<Command>], taken: &[Vec<usize>], at: &mut usize) -> Ve
         .collect()
 }
 
-/// Summarizes a job as `local 2`, `activity 1 cancelled`, or its variant name.
+/// Summarizes a job as `local 2`, `activity 1 cancelled`, a whole flush result or its variant name.
 fn summary(job: &Job) -> String {
     match job {
         Job::ResolveStreamFlush(flush) => format!("{flush:?}"),
