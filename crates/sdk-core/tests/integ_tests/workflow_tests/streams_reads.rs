@@ -17,7 +17,7 @@ use std::{
     array,
     collections::{BTreeMap, HashMap},
     mem,
-    ops::Deref,
+    ops::{Deref, RangeInclusive},
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -139,6 +139,16 @@ fn start_timer(seq: u32, time: Duration) -> Command {
     StartTimer {
         seq,
         start_to_fire_timeout: Some(time.try_into().unwrap()),
+    }
+    .into()
+}
+
+/// Returns a command that Core sends to the server immediately.
+fn upsert_memo() -> Command {
+    ModifyWorkflowProperties {
+        upserted_memo: Some(Memo {
+            fields: HashMap::from([("read".to_string(), Payload::default())]),
+        }),
     }
     .into()
 }
@@ -627,16 +637,7 @@ async fn a_record_that_the_last_read_finds_keeps_the_workflow_task_open() {
 // A Timer often limits a read, so its command waits for the end of the read window. Core then makes
 // two reads, and the first one waits for a Record.
 #[rstest::rstest]
-#[case::command(
-    ModifyWorkflowProperties {
-        upserted_memo: Some(Memo {
-            fields: HashMap::from([("read".to_string(), Payload::default())]),
-        }),
-    }
-    .into(),
-    LONG_WINDOW,
-    1
-)]
+#[case::command(upsert_memo(), LONG_WINDOW, 1)]
 #[case::timer(start_timer(1, Duration::from_secs(3600)), SHORT_WINDOW, 2)]
 #[case::far_timer(start_timer(1, Duration::from_secs(i64::MAX.unsigned_abs())), SHORT_WINDOW, 2)]
 #[tokio::test]
@@ -656,6 +657,53 @@ async fn a_command_ends_the_wait_for_records_except_a_timer(
     assert!(watch.after_offset.is_empty());
     let history = run.history().await;
     assert_eq!(count_of(&history, EventType::WorkflowTaskScheduled), 1);
+}
+
+// Checks that Core keeps no page for a parked run if Workflow code doesn't await the subscription.
+// The next read starts from the same position, so Workflow code receives each Record once.
+//
+// 1. Workflow code receives Record 1 of Stream `s` and then awaits only Stream `quiet`. The page
+//    limit is one Record, and Core already reads the next page.
+// 2. The run parks.
+// 3. After a Signal, Workflow code awaits the first subscription again and receives Record 2.
+//
+// In the case `page`, Core has Record 2 when the run parks. In the case `read`, the read still waits
+// for it, because a command ends the Workflow Task.
+#[rstest::rstest]
+#[case::page(1..=2, vec![], SHORT_WINDOW)]
+#[case::read(1..=1, vec![upsert_memo()], LONG_WINDOW)]
+#[tokio::test]
+async fn a_parked_run_reads_an_unawaited_page_again(
+    #[case] first: RangeInclusive<u32>,
+    #[case] commands: Vec<Command>,
+    #[case] window: Duration,
+) {
+    let (store, run) =
+        start_with_window("read_unawaited", &["s", "quiet"], window, TASK_TIMEOUT).await;
+    store.append_from_client("s", first.clone());
+    let one_at_a_time = SubscribeStream {
+        max_records: 1,
+        ..subscribe_to(STORE, 1, "s")
+    };
+    let open = [one_at_a_time.into(), subscribe(2, "quiet")];
+    let mut workflow = |activation: &WorkflowActivation| match &summary(activation)[0][..] {
+        "init" => turn(open.clone(), [1]),
+        "signal go" => turn([], [1]),
+        _ if records([activation]) == [2] => turn([complete()], []),
+        _ => turn(commands.clone(), [2]),
+    };
+    let parked = steps_until_parked(&run, 2, 1, &mut workflow).await;
+    assert_eq!(records(&parked), [1]);
+
+    store.append_from_client("s", first.end() + 1..=2);
+    let reads = store.reads().len();
+    run.signal("go").await;
+    let last = drive(&run.lang, workflow).await;
+    assert_eq!(summaries(&last), [["signal go"], ["read 1"]]);
+    let reads = store.reads().split_off(reads);
+    let again = reads.iter().find(|read| read.stream_id == "s");
+    let again = again.expect("Core has to read the page again");
+    assert_eq!(again.after_offset, store.offset("s", 0));
 }
 
 /// How a run leaves its Worker.

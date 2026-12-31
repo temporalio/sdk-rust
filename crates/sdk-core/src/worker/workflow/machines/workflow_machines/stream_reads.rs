@@ -546,6 +546,20 @@ impl WorkflowMachines {
         subscriptions.any(|mkey| self.subscription(*mkey).has_marker_entry())
     }
 
+    /// Drops the page of each subscription that Workflow code doesn't await, and stops its read.
+    /// Call it when the Workflow Task completes, because a parked run can stay in the cache for a
+    /// long time and a page can have 4 MiB.
+    pub(super) fn drop_unawaited_reads(&mut self) -> Result<()> {
+        for mkey in self.stream_subscriptions.clone().into_values() {
+            let subscription = self.subscription(mkey);
+            if !subscription.is_awaited() && (subscription.has_page() || subscription.is_reading())
+            {
+                self.subscription_event(mkey, Event::Drop)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Takes the read marker of the completed Workflow Task, if it delivered something.
     pub(super) fn take_read_marker(&mut self) -> Option<NewMachineWithCommand> {
         let mut subscriptions = vec![];

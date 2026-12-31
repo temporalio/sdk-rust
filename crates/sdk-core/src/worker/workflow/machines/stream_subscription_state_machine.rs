@@ -5,7 +5,11 @@
 //! Task (see `stream_reads`). A subscription has at most one read call and one page at a time.
 //!
 //! Workflow code can stop awaiting a subscription while its read waits. The read continues, and
-//! Core uses its result the next time that Workflow code awaits the subscription.
+//! Core uses its result if Workflow code awaits the subscription again in the same Workflow Task.
+//!
+//! When the Workflow Task completes, Core drops the page of a subscription that Workflow code
+//! doesn't await, and stops its read. The cursor doesn't move, so the next read returns the same
+//! Records again.
 
 use super::{
     EventInfo, HistEventData, MachineError, OnEventWrapper, StateMachine, TransitionResult,
@@ -79,6 +83,10 @@ fsm! {
     // The Workflow Task ends before Core delivers the page. The next one reads again, so its page
     // also has the Records that came after this read.
     PageReady --(Drop) --> Idle;
+    // Workflow code doesn't await the subscription when the Workflow Task completes. If the read
+    // went on, its page could stay in memory for as long as the run is parked.
+    Reading --(Drop, on_drop) --> Idle;
+    ReadingLast --(Drop, on_drop) --> Idle;
 
     // The last read before the Workflow Task ends. It leaves a watch if it finds no Record.
     Idle --(ReadLast(ReadLimits), shared on_read_last) --> ReadingLast;
@@ -660,6 +668,10 @@ impl Reading {
         ReadingLast.on_back_off(shared, cause)
     }
 
+    fn on_drop(self) -> StreamSubscriptionMachineTransition<Idle> {
+        TransitionResult::commands([StreamSubscriptionCommand::StopRead])
+    }
+
     fn on_cancel(self) -> StreamSubscriptionMachineTransition<Ended> {
         TransitionResult::commands([StreamSubscriptionCommand::StopRead])
     }
@@ -695,6 +707,10 @@ impl ReadingLast {
     // The read can still leave a watch. Core can't tell if that watch is the reason for the new
     // Workflow Task, so it stops the call and reads again.
     fn on_new_task(self) -> StreamSubscriptionMachineTransition<Idle> {
+        TransitionResult::commands([StreamSubscriptionCommand::StopRead])
+    }
+
+    fn on_drop(self) -> StreamSubscriptionMachineTransition<Idle> {
         TransitionResult::commands([StreamSubscriptionCommand::StopRead])
     }
 

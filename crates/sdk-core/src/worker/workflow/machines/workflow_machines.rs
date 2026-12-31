@@ -2521,6 +2521,8 @@ impl WFTResponsePreview<'_> {
         if !self.needs_replacement_task {
             me.streams.reads.end_window();
         }
+        me.drop_unawaited_reads()
+            .expect("A subscription with a page or a read takes the event");
         me.shorten_held_timers();
         // `prepare_commands` runs after every activation, even when the Workflow Task stays open.
         // Only a completion that will be sent to the server needs these markers.
