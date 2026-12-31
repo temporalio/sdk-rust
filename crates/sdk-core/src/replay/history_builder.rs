@@ -590,9 +590,7 @@ impl TestHistoryBuilder {
 
     /// Return most recent wft start time or panic if unset
     pub fn wft_start_time(&self) -> Timestamp {
-        // Event ids start at 1, so the started event, one after the scheduled event, is at the
-        // index of the scheduled event's id.
-        self.events[self.workflow_task_scheduled_event_id as usize]
+        self.events[self.final_workflow_task_started_event_id as usize - 1]
             .event_time
             .unwrap()
     }
