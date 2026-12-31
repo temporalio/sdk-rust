@@ -35,7 +35,8 @@ message LocalActivityMarkerData {
   optional uint64 activation_index = 8;
   // Replay of a backoff must give the retry its original scheduling identity.
   coresdk.common.LocalActivityOrigin local_activity_origin = 9;
-  // Some Histories have markers with this field.
+  // Some Histories have Local Activity markers with this field, so don't reuse its number or its
+  // JSON key.
   reserved 10;
   reserved "activation_sub_index";
 }

@@ -3448,9 +3448,9 @@ mod tests {
             }
         }
 
-        // Core records the activation index of each Local Activity resolution, at each site that
-        // resolves one: a result, the cancel of a running Local Activity, and the cancel of a
-        // queued one. A replay gives the same activations as the first run.
+        // Checks that Core records the activation index of each Local Activity resolution, and that
+        // a replay delivers it in the same activation. The cases are a result, the cancellation of
+        // a running Local Activity, and the cancellation of a queued one.
         #[test]
         fn each_local_activity_marker_records_its_activation_index() {
             let schedule = |seq: u32, cancellation_type: ActivityCancellationType| {
