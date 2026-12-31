@@ -202,7 +202,7 @@ interface stream-service {
   }
 
   /// @nexus.doc
-  ///   "A flush waits for every append that this client or Workflow run has made to the Stream."
+  ///   "In Workflow code, a flush waits for every append that the run has made to the Stream. In client or Activity code, it waits for the appends of its Producer."
   /// @nexus.proto "temporal.api.sdk.v1.FlushStreamRequest"
   record flush-stream-request {
     stream-ref: stream-ref,
@@ -234,8 +234,8 @@ interface stream-service {
     max-records: option<s32>,
     /// @nexus.doc "Page byte target. A larger Record can exceed it within SDK hard limits."
     max-bytes: option<s64>,
-    // The SDK sets the wait of each page, so no `read` takes it.
-    /// @nexus.doc "Wait per page. Unset reads immediately."
+    // The SDK sets the wait of each page, so `read` has no `wait` parameter.
+    /// @nexus.doc "How long the read waits for a new Record. If unset, it returns immediately."
     /// @nexus.api-omit
     wait: option<duration>,
   }
@@ -290,7 +290,7 @@ interface stream-service {
     flush: func(producer: option<producer>);
 
     /// @nexus.doc
-    ///   "Read the Records after an offset, in order. The iterator waits for new Records."
+    ///   "Return an async iterator of the Records after an offset, in order. It waits for new Records."
     /// @nexus.operation "read-records"
     /// @nexus.impl targets="workflow" python="workflow_read_records" sync="true"
     ///   python-returns-items="records"
