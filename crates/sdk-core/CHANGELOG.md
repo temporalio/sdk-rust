@@ -39,20 +39,22 @@ relevant information.
 ### Added
 * [lang-internal] The new `AppendToStream` command appends Records to a Stream and has no result.
   Core sends the appends of a run to a Stream in order, one Store call at a time. A call can have
-  several appends of one Workflow Task. If the Store refuses an append, Core keeps it and sends it
-  again. A pending append doesn't keep the Workflow Task open or delay the end of the Workflow.
-* [lang-internal] The new `FlushStream` command waits for every append that the Workflow run has
-  made to the Stream. Lang receives its result in the new `ResolveStreamFlush` job, with the last
-  offset or the refusal of the oldest pending append. The appends stay pending after a failure. A
-  pending `FlushStream` keeps the Workflow Task open, like a running Local Activity.
+  several appends of one Workflow Task attempt. If the Store refuses an append, Core retries it. A
+  pending Store call doesn't keep the Workflow Task open or delay the end of the Workflow.
+* [lang-internal] The new `FlushStream` command waits for the appends that the run made to the
+  Stream so far. Like a running Local Activity, a pending `FlushStream` keeps the Workflow Task
+  open. Lang receives the result in the new `ResolveStreamFlush` job, which has the last offset, the
+  refusal of the oldest pending append, or `StoreUnavailable`. The appends stay pending after a
+  failure.
 * [lang-internal] `Worker::submit_stream_commands` sends Core the Stream commands of an activation
   before lang completes it, so the Store receives the appends while Workflow code runs. Lang sends
   each command once, either in that call or in the completion.
 * [lang-internal] The new `StreamSettings` has two fields. If the Store doesn't respond to an append
   for `outage_deadline`, each `FlushStream` that waits for the append fails with `StoreUnavailable`.
-  If new appends would exceed `max_pending_append_bytes`, Core holds them. If they still don't fit
-  at the Workflow Task heartbeat, Core fails the Workflow Task with `StreamFailure`. Set the fields
-  with `StreamRuntimes::with_settings` or `StreamRuntimes::with_store_settings`.
+  If new appends would take a run's pending appends to a Store past `max_pending_append_bytes`, they
+  wait for room and keep the Workflow Task open. If they still don't fit at the Workflow Task
+  heartbeat, Core fails the Workflow Task with `StreamFailure`. Set the fields with
+  `StreamRuntimes::with_settings` or `StreamRuntimes::with_store_settings`.
 * [lang-internal] Stream commands need a Workflow run with Workflow Task chunking off. That needs a
   Core built with the `disable_workflow_task_chunking` feature and a server that supports SDK
   metadata. If a run with chunking on issues a Stream command, Core fails the Workflow Task.
@@ -91,9 +93,10 @@ relevant information.
 * Worker shutdown now waits for Nexus task slots to be released, as it already did for workflow
   and activity slots. Before, shutdown could finish while a Nexus poll or task completion still
   held a slot, so a custom slot supplier could see that slot released after shutdown.
-* A pause during a Workflow Task no longer loses its work if Core asks for a new Workflow Task, for
-  example at the heartbeat of a Local Activity. The server refuses such a completion for a paused
-  Workflow, so Core sends it again without asking for one. The run stays in the cache.
+* Pausing a Workflow no longer loses the work of its open Workflow Task when Core requests another
+  Workflow Task in the completion, for example at the heartbeat of a Local Activity. The server
+  refuses such a completion for a paused Workflow, so Core sends it again without the request. The
+  run stays in the cache.
 * RPC calls with retries disabled no longer fail with `CANCELLED` ("operation was canceled") when
   they race the server closing a connection, for example at its maximum connection age. Core now
   sends a request again, up to 3 times, when the connection cancelled it before sending it.

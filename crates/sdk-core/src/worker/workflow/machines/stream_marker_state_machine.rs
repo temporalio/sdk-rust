@@ -86,19 +86,17 @@ pub(super) fn check_seq(sent: u32, recorded: u32) -> Result<(), WFMachinesError>
     if recorded == sent {
         return Ok(());
     }
-    // The Workflow code changed and issued a `FlushStream` in a different activation than
-    // History has.
+    // The Workflow code changed, and it issued a `FlushStream` in a different activation than the
+    // run in History did.
     Err(nondeterminism!(
         "History has the marker of Stream flush {recorded}, and this run sent the marker of \
          Stream flush {sent}"
     ))
 }
 
-/// Fails as nondeterministic if a marker in History counts other appends than the replayed
-/// Workflow code issued.
-///
-/// `count` and `append_hash` describe the replayed appends. The error message uses `marker` to say
-/// which marker doesn't match.
+/// Fails as nondeterministic if the count or the hash in `data` differs from `count` or
+/// `append_hash`, which describe the replayed appends. The error message says which `marker`
+/// doesn't match.
 pub(super) fn check_counted(
     data: &StreamFlushMarkerData,
     count: u32,

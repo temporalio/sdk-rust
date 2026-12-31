@@ -480,8 +480,9 @@ impl Workflows {
                             .complete_workflow_task(completion, self.shutdown_token.clone())
                     };
                     let mut completed = complete(completion).await;
-                    // The server schedules a Workflow Task at the unpause, so Core doesn't have to
-                    // ask for one. Without the second call, the work of this one is lost.
+                    // Send the completion again without the request for a new Workflow Task.
+                    // Otherwise the work of this Workflow Task is lost. The server schedules the
+                    // next one when the Workflow is unpaused.
                     if let Some(completion) = without_new_task
                         && completed.as_ref().is_err_and(is_paused)
                     {
@@ -2030,7 +2031,7 @@ impl LocalActivityRequestSink for LAReqSink {
 /// 4. signals/updates
 /// 5. all others
 /// 6. local activity resolutions
-/// 7. stream flush results
+/// 7. Stream flush results
 /// 8. queries
 /// 9. evictions
 ///
