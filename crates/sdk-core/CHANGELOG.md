@@ -49,12 +49,12 @@ relevant information.
 * [lang-internal] `Worker::submit_stream_commands` sends Core the Stream commands of an activation
   before lang completes it, so the Store receives the appends while Workflow code runs. Lang sends
   each command once, either in that call or in the completion.
-* [lang-internal] The new `StreamSettings` has two fields. If the Store doesn't respond to an append
-  for `outage_deadline`, each `FlushStream` that waits for the append fails with `StoreUnavailable`.
-  If new appends would take a run's pending appends to a Store past `max_pending_append_bytes`, they
-  wait for room and keep the Workflow Task open. If they still don't fit at the Workflow Task
-  heartbeat, Core fails the Workflow Task with `StreamFailure`. Set the fields with
-  `StreamRuntimes::with_settings` or `StreamRuntimes::with_store_settings`.
+* [lang-internal] The new `StreamSettings` has two fields for appends. If the Store doesn't respond
+  to an append for `outage_deadline`, each `FlushStream` that waits for the append fails with
+  `StoreUnavailable`. If new appends would take a run's pending appends to a Store past
+  `max_pending_append_bytes`, they wait for room and keep the Workflow Task open. If they still
+  don't fit at the Workflow Task heartbeat, Core fails the Workflow Task with `StreamFailure`. Set
+  the fields with `StreamRuntimes::with_settings` or `StreamRuntimes::with_store_settings`.
 * [lang-internal] The new `SubscribeStream` command opens a subscription to a Stream, and the new
   `CancelStreamSubscription` command ends it. In `awaited_subscriptions` of each completion that ran
   Workflow code, lang lists the subscriptions that Workflow code is waiting for. Each new
