@@ -289,17 +289,17 @@ pub struct WorkerConfig {
     /// matches, the Workflow Task fails.
     ///
     /// Register each Store under a single name. Core orders and counts the appends to a Stream per
-    /// Store name, so a Store under two names could receive two appends to one Stream out of order,
-    /// or take one of them for a repeat of the other and not write it. Core rejects two names for
-    /// one Store object, but it can't tell if two Store objects write to the same place.
+    /// Store name. If one Store has two names, two appends to a Stream could arrive out of order,
+    /// or the Store could take one for a repeat of the other and not write it. Core rejects two
+    /// names for one Store object, but it can't tell if two Store objects write to the same place.
     ///
     /// Experimental.
     #[builder(default)]
     pub stream_runtimes: StreamRuntimes,
 
-    /// True for a replay Worker, which starts no Local Activity and makes no Store call. The
-    /// History that it replays can end in a Workflow Task that doesn't complete, and a replay must
-    /// not run the local work of that Workflow Task.
+    /// True for a replay Worker, which doesn't start Local Activities or call a Store. Its History
+    /// can end in an open Workflow Task that Core treats as live, and a replay must not run the
+    /// local work of that Workflow Task.
     #[builder(skip)]
     pub(crate) replay_only: bool,
 
@@ -1630,8 +1630,8 @@ impl Worker {
     ///
     /// - If Core rejects a command, it drops that command and the commands of the activation after
     ///   it. When lang completes the activation, Core fails the Workflow Task.
-    /// - During replay, and in a Workflow Task with only an Update, Core holds the commands until
-    ///   the completion.
+    /// - During replay, and in a Workflow Task with only an Update, Core buffers the commands until
+    ///   lang completes the activation.
     /// - If the run has no outstanding activation that can issue Stream commands, Core ignores the
     ///   call.
     pub fn submit_stream_commands(&self, run_id: &str, commands: Vec<WorkflowCommand>) {

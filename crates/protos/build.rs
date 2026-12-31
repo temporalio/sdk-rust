@@ -186,8 +186,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for prefix in SERDE_DERIVE_PREFIXES {
         builder = builder.type_attribute(*prefix, SERDE_ATTR);
     }
-    // Stream markers encode `oneof` cases in snake case. This must come after the serde derive
-    // added by the loop above, or rustc warns.
+    // Stream markers encode `oneof` variants in snake case. Add this attribute after the loop
+    // above, because a `serde` attribute must come after the derive that declares it.
     builder = builder.type_attribute(
         "coresdk.external_data.StreamFlushMarkerData.result",
         "#[serde(rename_all = \"snake_case\")]",

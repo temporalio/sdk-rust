@@ -5,11 +5,8 @@
 //! - The result of one `FlushStream`.
 //! - With `seq` 0, the watermark of one Stream at a Workflow Task completion.
 //!
-//! History keeps each marker, so later Core versions must still decode the JSON that this version
-//! writes.
-//!
-//! A marker needs all the fields of this version. A field that a later version adds must be
-//! optional, because the markers of this version don't have it.
+//! History keeps marker JSON across Core upgrades. This version requires all current fields. A
+//! field that a newer version adds must be optional, because the existing markers don't have it.
 
 use crate::worker::workflow::WFMachinesError;
 use std::collections::HashMap;
@@ -30,7 +27,7 @@ use temporalio_common::protos::{
 };
 use temporalio_streams::proto::StreamErrorReason;
 
-/// Must not change, because History holds markers written by earlier releases.
+/// Detail key for the marker payload. Changing it would break replay of existing Histories.
 const MARKER_DATA_KEY: &str = "data";
 
 /// Builds the job that delivers the flush result of `data` to Workflow code. Live runs and replays
@@ -127,8 +124,8 @@ fn decode(
     if hash_size != 8 {
         return Err(bad(format!("has an `append_hash` of {hash_size} bytes")));
     }
-    // Core builds a failure from its reason, and a later Core version may record a reason that this
-    // one doesn't know.
+    // Core builds the failure from the recorded reason. A newer Core version can record a reason
+    // that this version doesn't know.
     let unknown =
         failed.filter(|failure| StreamErrorReason::from_str_name(&failure.reason).is_none());
     if let Some(failure) = unknown {
@@ -175,11 +172,11 @@ mod tests {
         String::from_utf8(data.data.clone()).unwrap()
     }
 
-    // Checks the exact JSON of a marker, its detail key and the append hash. History holds markers
-    // from earlier releases, so none of the three can change.
+    // Checks the stored JSON, detail key and append hash for compatibility with existing
+    // Histories.
     //
-    // An integration test can't catch such a change. It encodes and decodes a marker with the same
-    // type, so it still passes after a change of that type.
+    // A dev server test encodes and decodes the marker with the same type and can miss a format
+    // change.
     #[test]
     fn the_details_of_a_known_marker_never_change() {
         let flushed = stream_flush_marker_data::Result::Flushed(StreamFlushOffset {
@@ -238,11 +235,10 @@ mod tests {
         }
     }
 
-    // Checks that a marker with a failure reason this Core doesn't know fails the Workflow Task. A
-    // later Core version may record such a marker. It must not panic the Worker, and it isn't
-    // nondeterminism.
+    // Checks that an unknown failure reason fails the Workflow Task, without a panic of the Worker
+    // or a nondeterminism error.
     //
-    // No Core records such a marker yet, so an integration test can't have one in its History.
+    // A newer Core version can record such a marker, but a dev server test with this version can't.
     #[test]
     fn a_marker_that_this_core_cannot_deliver_fails_the_task() {
         let data = json!({
