@@ -1423,8 +1423,8 @@ async fn flushes_around_updates_replay_as_the_first_run() {
 }
 
 // If a Stream command isn't valid, Core fails its Workflow Task and doesn't call the Store. The
-// cases are a repeated `seq`, an append over the limits of its Store, a Store with no runtime and a
-// wait for a subscription that lang never opened.
+// cases are a repeated `seq`, an append over the limits of its Store, a Store without a runtime and
+// a wait for a subscription that lang didn't open.
 //
 // The `seq` of an append is part of its request id. If two appends had the same `seq`, a Store
 // would treat the second one as a retry of the first one, and wouldn't write it.

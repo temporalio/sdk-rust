@@ -469,15 +469,12 @@ message FlushStream {
     temporal.api.sdk.v1.StreamRef stream = 2;
 }
 
-// Opens a subscription to the Records of a Stream after an offset.
+// Opens a subscription to the Records of a Stream after an offset. It stays open across Workflow
+// Tasks until lang sends `CancelStreamSubscription`, the Store refuses a read or the Workflow ends.
 //
 // Lang receives the Records in `ResolveStreamRead` jobs, one page in each job. Core delivers a page
-// only while the subscription is in the `awaited_subscriptions` of the last completion. A
-// subscription lasts across Workflow Tasks, until a `CancelStreamSubscription`, a failed read or
-// the end of the Workflow.
-//
-// Core records what it delivered in the `core_stream_read` marker of the Workflow Task. A replay
-// reads the same Records from the Store again.
+// only while lang lists the subscription in `awaited_subscriptions`. On replay, Core reads the same
+// Records from the Store again.
 //
 // If the run has Workflow Task chunking on, or the Worker doesn't have the Store, Core fails the
 // Workflow Task for this command.
@@ -499,7 +496,7 @@ message SubscribeStream {
 
 // Ends a subscription. Core delivers no more pages to it.
 //
-// A cancel of a subscription that already ended does nothing. The Workflow Task fails if lang never
+// Cancelling a subscription that already ended does nothing. The Workflow Task fails if lang hasn't
 // opened a subscription with this `seq`.
 message CancelStreamSubscription {
     // The `seq` of the `SubscribeStream` command.

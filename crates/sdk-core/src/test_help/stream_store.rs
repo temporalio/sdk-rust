@@ -151,8 +151,7 @@ struct State {
     due_calls: Vec<String>,
     /// The number of open streams of due watches.
     open_streams: usize,
-    /// The number of times that the Store lost its connection. A stream that opened before the last
-    /// time fails.
+    /// The number of disconnects. Each disconnect fails all open streams of due watches.
     connection: u64,
     /// Maps a Stream to the error of each read from it.
     read_errors: HashMap<String, ReadError>,
@@ -160,9 +159,9 @@ struct State {
     held_reads: HashSet<String>,
     /// The Streams whose reads with a watch get no response.
     held_last_reads: HashSet<String>,
-    /// Whether a read returns immediately, also if it has a wait and there's no Record.
+    /// Whether a read returns immediately if there's no Record, even with a wait.
     ignores_waits: bool,
-    /// Whether the Store has no `due_watches` and no `remove_watches`.
+    /// Whether the Store refuses `due_watches` and `remove_watches` as unsupported.
     has_no_watches: bool,
     /// Whether the Store sends no due watch.
     holds_watches: bool,
@@ -384,7 +383,8 @@ impl MemoryStore {
         self.changed();
     }
 
-    /// Changes Stream `id` in a way that a Store never does. A replay has to find such a change.
+    /// Changes the Records of Stream `id`, which a real Store doesn't do. A replay has to detect
+    /// the change.
     pub fn tamper(&self, id: &str, change: impl FnOnce(&mut Vec<StreamRecord>)) {
         let mut state = self.state.lock();
         change(&mut state.streams.get_mut(id).unwrap().records);
@@ -465,7 +465,7 @@ impl MemoryStore {
         self.state.lock().reads.clone()
     }
 
-    /// The number of reads that haven't returned. A read that Core dropped doesn't count.
+    /// Counts outstanding reads, excluding calls that Core dropped.
     pub fn waiting_reads(&self) -> usize {
         self.state.lock().waiting_reads
     }
@@ -475,13 +475,12 @@ impl MemoryStore {
         self.state.lock().due_calls.clone()
     }
 
-    /// The number of streams of due watches that Core has open.
+    /// Counts open `due_watches` streams.
     pub fn open_streams(&self) -> usize {
         self.state.lock().open_streams
     }
 
-    /// Returns each watch that the Store sent, with the notifier that received it, oldest first. A
-    /// watch that it sent again is there again.
+    /// Returns watch deliveries and their notifiers, oldest first, including redeliveries.
     pub fn sent_watches(&self) -> Vec<(String, DueWatch)> {
         self.state.lock().sent.clone()
     }
@@ -674,10 +673,10 @@ impl State {
         Ok(Some(page))
     }
 
-    /// Returns the next due watch that `request` can get. If there is none, the error is the time
-    /// when the Store can send a watch again.
+    /// Returns the next watch that the Store can send for `request`. If there is none, the error is
+    /// the earliest time when the Store can send a watch again, if any.
     ///
-    /// The Streams don't take turns, because Core doesn't rely on it.
+    /// This Store doesn't take turns between the Streams, because Core doesn't rely on that.
     fn next_due(&mut self, request: &DueWatchesRequest) -> Result<DueWatch, Option<Instant>> {
         if self.holds_watches {
             return Err(None);

@@ -41,9 +41,9 @@ use futures_util::{
 /// may still take effect. Handle a resend even when the first try is still running. Reuse a
 /// connection only after consuming its pending response.
 ///
-/// If a retry may resolve an outage, return
-/// [`AnyReason::StoreUnavailable`](crate::AnyReason::StoreUnavailable), and the caller tries the
-/// call again. An append is different. The Store itself retries it through an outage (see
+/// During a temporary outage, return
+/// [`AnyReason::StoreUnavailable`](crate::AnyReason::StoreUnavailable), and the caller retries the
+/// call. An append is different. The Store itself retries it until the outage ends (see
 /// [`Self::append_records`]).
 ///
 /// # Runtime checks
@@ -205,38 +205,39 @@ pub trait StreamStore: Send + Sync + 'static {
         request: &'a DescribeStreamRequest,
     ) -> BoxFuture<'a, Result<DescribeStreamResponse, DescribeError>>;
 
-    /// Send the due watches of one notifier, until the caller drops the stream.
+    /// Return a stream that sends the due watches of one notifier until the caller drops it.
     ///
-    /// A watch says that a Workflow run waits for the next Record of a Stream. Core leaves one with
-    /// its last read before the run stops waiting in the Worker. A watch is due when its Stream has
-    /// a Record after the offset of that read. The notifier then wakes the run.
+    /// A watch tells the Store that a Workflow run is waiting for the next Record of a Stream. Core
+    /// leaves a watch with its last read before the run stops waiting in the Worker. The watch is
+    /// due when the Stream has a Record after the offset of that read. The notifier then wakes the
+    /// run.
     ///
-    /// Only a read in Workflow code needs this method and [`Self::remove_watches`]. The defaults
-    /// return [`Unsupported`](crate::AnyReason::Unsupported), and clients and Activities can still
-    /// use the Store.
+    /// Only reads in Workflow code need this method and [`Self::remove_watches`]. The defaults
+    /// return [`Unsupported`](crate::AnyReason::Unsupported). Clients and Activities can use the
+    /// Store without them.
     ///
     /// # No lost wake
     ///
-    /// A read that keeps a watch and an append can't miss each other. Either the read returns the
-    /// Record, or this method sends the watch. A Store has two ways to do that:
+    /// If a read with a watch and an append run at the same time, either the read returns the
+    /// Record, or this method sends the watch. A Store can do that in two ways:
     ///
-    /// - An append writes its Records and marks its Stream as due in one atomic step. The read also
-    ///   has to check for a Record and write the watch in one atomic step. So the append finds the
-    ///   watch, or the read finds the Record.
-    /// - An append leaves no mark. While a stream of watches is open, the Store compares the
-    ///   offsets of the watches with their Streams on a timer. The read can check for a Record and
+    /// - The read checks for a Record and writes the watch in one atomic step. The append writes
+    ///   its Records and marks the Stream as due in one atomic step too. Then either the append
+    ///   finds the watch, or the read finds the Record.
+    /// - The append writes only its Records. While a stream of watches is open, the Store compares
+    ///   the offset of each watch with its Stream on a timer. The read can check for a Record and
     ///   write the watch in two steps, in either order.
     ///
-    /// A watch can also become due while no stream is open. So a new stream first sends each watch
-    /// that is already due.
+    /// A new stream first sends the watches that are already due, including the ones that became
+    /// due while no stream was open.
     ///
     /// A read must find the Records of each append that returned before the read started.
     ///
     /// # How often a Store sends a watch
     ///
-    /// The `id`, the Stream and the offset together identify a watch. Keep the watch until a
-    /// [`Self::remove_watches`] request has it, because a notifier can crash after it received the
-    /// watch. Wait for `redeliver_after` before you send it again, also on another stream. If the
+    /// The `id`, the Stream and the offset together identify a watch. A notifier can crash after it
+    /// receives a watch, so keep the watch until a [`Self::remove_watches`] request has it. Wait
+    /// for `redeliver_after` before you send the watch again, even on another stream. If the
     /// request has no `redeliver_after`, wait for 10 seconds.
     ///
     /// For example, a run left a watch on Stream `orders` after offset 5:
@@ -249,12 +250,12 @@ pub trait StreamStore: Send + Sync + 'static {
     /// Two Workers can each have a stream of the same notifier for a short time. Send a watch on
     /// only one of them.
     ///
-    /// Two Workers can also have the same run for a short time. So if the run leaves a watch after
-    /// offset 6 before the notifier removes the one after offset 5, keep both.
+    /// A run can leave a watch after offset 6 before the notifier removes the one after offset 5,
+    /// for example when two Workers have the run for a short time. Keep both watches.
     ///
-    /// When a Stream expires, the Store can drop its watches that aren't due. An expiry makes no
-    /// watch due. So a run that waits for a Record of that Stream gets the refusal of its read only
-    /// in its next Workflow Task.
+    /// The expiry of a Stream doesn't make its watches due, and the Store can then drop the ones
+    /// that aren't due. A run that waits for a Record of that Stream receives the refusal in its
+    /// next Workflow Task.
     ///
     /// # Many watches and failures
     ///
@@ -273,10 +274,10 @@ pub trait StreamStore: Send + Sync + 'static {
 
     /// Remove the watches that a notifier handled. Ignore a watch that the Store doesn't have.
     ///
-    /// If the request has no watch, check that the Store responds, and that this process has what
-    /// [`Self::due_watches`] needs. In a Store on Redis, that's the right to subscribe to a
-    /// channel. Core makes this call before the first read of a Worker, and before a Worker runs
-    /// the notifier.
+    /// A request without a watch is a check. Check that the Store responds, and that this process
+    /// has the access that [`Self::due_watches`] needs, for example the permission to subscribe to
+    /// a Redis channel. Core makes this call before the first read of a Worker, and before a Worker
+    /// runs the notifier.
     fn remove_watches<'a>(
         &'a self,
         _request: &'a RemoveWatchesRequest,

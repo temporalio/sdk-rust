@@ -56,10 +56,10 @@ import "temporal/sdk/core/nexus/nexus.proto";
 //  one activation, they are in the order Core received them. The marker of each result records the
 //  index of the activation that delivers it, counted from 0 within the workflow task. Replay
 //  delivers the result in that activation, in the order of the markers.
-// * Stream read results go after the flush results, in the order of the `seq` of their
-//  subscriptions. The read marker of the workflow task records the index of the activation of each
-//  one. An activation with an update has no read result, because history doesn't have a rejected
-//  update.
+// * Stream read results go after the flush results, sorted by the `seq` of their subscriptions. The
+//  read marker of the Workflow Task records the activation index of each result. Core doesn't put a
+//  read result into an activation with an Update, because History doesn't contain an Update that
+//  Workflow code rejects.
 // * Queries always go last (and, in fact, always come in their own activation)
 // * Evictions also always come in their own activation
 //
@@ -102,8 +102,8 @@ message WorkflowActivation {
     repeated uint32 available_internal_flags = 6;
     // The history size in bytes as of the last WFT started event
     uint64 history_size_bytes = 7;
-    // Set true if the most recent WFT started event had this suggestion, or if the run already read
-    // so much from Streams that a replay takes long
+    // Set true if the most recent WFT started event had this suggestion, or if the run has read so
+    // much from Streams that a replay takes a long time
     bool continue_as_new_suggested = 8;
     // Set to the deployment version of the worker that processed this task,
     // which may be empty. During replay this version may not equal the version
@@ -509,11 +509,11 @@ message StreamRecords {
     repeated temporal.api.stream.v1.StreamRecord records = 1;
 }
 
-// Tells lang to wait before it awaits the subscription again.
+// A retry delay for a Stream subscription.
 //
-// Lang starts a timer with `backoff_duration`, and leaves the subscription out of
-// `awaited_subscriptions` until the timer fires. Workflow code doesn't get an error. A local
-// activity with a long retry interval works the same way (see `DoBackoff`).
+// Lang starts a Timer for `backoff_duration` and leaves the subscription out of
+// `awaited_subscriptions` until the Timer fires. Workflow code doesn't receive an error. A Local
+// Activity retry with `DoBackoff` works the same way.
 message StreamReadBackoff {
     google.protobuf.Duration backoff_duration = 1;
 }

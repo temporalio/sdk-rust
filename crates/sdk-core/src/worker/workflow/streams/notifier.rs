@@ -1,12 +1,12 @@
-//! Wakes the parked runs of a Task Queue.
+//! Wakes the runs of a Task Queue that wait for Stream Records.
 //!
-//! A run parks when Workflow code waits for a Record of a quiet Stream. Core then completes the
-//! Workflow Task and leaves a watch in the Store. Nothing in Temporal knows about the next Record,
-//! so the Store sends the due watches to a notifier, which wakes their runs.
+//! When Workflow code waits for a Record of a quiet Stream, Core parks the run. It leaves a watch
+//! in the Store and completes the Workflow Task. The server doesn't know about appends. So when the
+//! next Record arrives, the Store sends the watch to a notifier, which wakes the run.
 //!
-//! There's one notifier for each Task Queue and Store. The rest of Core uses it only through the
-//! [`Notifier`] trait. [`ActivityNotifier`] runs it in a Temporal Activity, so the server chooses
-//! one Worker for it, and another one when that Worker is gone.
+//! Each Task Queue has one notifier for each Store. The rest of Core uses it only through the
+//! [`Notifier`] trait. [`ActivityNotifier`] runs it in a standalone Activity, so the server chooses
+//! one Worker for it and can move it to another Worker.
 //!
 //! # Example
 //!
@@ -16,8 +16,9 @@
 //! 3. The Store sends the watch on the `due_watches` stream of the notifier.
 //! 4. The notifier sends an Update with the name [`WAKE_UPDATE`] to the run. The Update starts a
 //!    Workflow Task, and Core reads Stream `orders` in it.
-//! 5. Core rejects the Update when it completes the Workflow Task. A rejected Update leaves no
-//!    event in History, so a wake that finds no Record adds none.
+//! 5. Core rejects the Update when it completes the Workflow Task, so the Update adds no event to
+//!    History. If the wake finds no Record and the run doesn't have other work, the server can drop
+//!    the Workflow Task too.
 //! 6. The notifier removes the watch with `remove_watches`. If it crashes before that, the Store
 //!    sends the watch again after 10 seconds.
 
@@ -70,7 +71,7 @@ use tonic::{Code, IntoRequest, Status};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-/// The name of the Update that wakes a run. Core rejects it, and lang never sees it.
+/// The name of the Update that wakes a run. Core rejects the Update and doesn't send it to lang.
 pub(crate) const WAKE_UPDATE: &str = "__temporal_stream_wake";
 
 /// The type of the notifier's Activity.
@@ -112,9 +113,9 @@ const WAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How many times the notifier sends a wake if no Worker handles it. Without this limit, a run
 /// whose Workers are gone would keep one of the [`MAX_WAKES`] places.
 const MAX_WAKE_CALLS: usize = 2;
-/// When this many watches wait for their removal, the notifier takes no new one, and the runs of
-/// the other due watches wait for their wake. Otherwise the number would grow in the Worker and in
-/// each `remove_watches` request while the Store is slow or fails.
+/// Maximum number of watches that wait for their removal. At this number, the notifier doesn't take
+/// new watches, so their runs wake late. The limit keeps the memory of the Worker and the
+/// `remove_watches` requests small while the Store is slow or down.
 const MAX_HANDLED: usize = 1000;
 
 /// Wakes the parked runs of one Task Queue that wait on one Store.
@@ -122,11 +123,11 @@ pub(crate) trait Notifier: Send + Sync {
     /// Runs in each Worker with the Store, until the Worker shuts down.
     fn serve(self: Arc<Self>) -> BoxFuture<'static, ()>;
 
-    /// Starts the notifier if it doesn't run yet, and returns its id. Each watch needs the id, so
-    /// no run of the Worker reads a Stream before this succeeded once.
+    /// Starts the notifier if it isn't running, and returns its id. Each watch needs this id, so
+    /// the first read of the Worker from the Store waits until the notifier has started.
     ///
-    /// The error is `Unsupported` if the Store has no watches, or if the server refuses the call in
-    /// a way that a retry can't fix. It's `StoreUnavailable` if a later call can succeed.
+    /// Returns `Unsupported` if the Store doesn't support watches, or if the server refuses the
+    /// call permanently. Returns `StoreUnavailable` if a retry can succeed.
     fn start(&self) -> BoxFuture<'_, Result<String, AnyError>>;
 }
 
@@ -138,9 +139,10 @@ pub(super) fn watch_id(run_id: &str, workflow_id: &str) -> String {
 
 /// A notifier in a standalone Activity with a fixed id.
 ///
-/// Each Worker with the Store polls the Activity's Task Queue with an internal Worker, so lang
-/// never sees the Activity. If the Worker that runs the Activity shuts down, crashes, or can't
-/// reach the Store any more, the server gives the next attempt to another Worker.
+/// Each Worker with the Store has an internal Worker that polls the Task Queue of the Activity.
+/// Core handles the Activity itself and doesn't send it to lang. If the Worker that runs the
+/// Activity shuts down, crashes or loses access to the Store, another Worker can take the next
+/// attempt.
 pub(crate) struct ActivityNotifier {
     /// The client of the internal Worker.
     client: Arc<dyn WorkerClient>,
@@ -235,14 +237,13 @@ impl ActivityNotifier {
         connection.ok_or_else(|| Status::unimplemented("The Worker's client has no connection"))
     }
 
-    /// Starts the Activity once a minute, because it can end. For example, an operator can
-    /// terminate it.
+    /// Starts the Activity once a minute, in case it ended. For example, an operator can terminate
+    /// it. If the Activity is still running, the server keeps it.
     ///
-    /// A Worker that parked no run also does this if the server knows the Activity. Otherwise the
-    /// runs that parked before a deploy could stay parked. An application that only appends has no
-    /// such Activity, and this doesn't start one. A Worker that gets an attempt of the Activity
-    /// also starts it again from then on, because the Worker that started it first can be gone.
-    /// Until one of these happens, a Worker looks for the Activity on the server once a minute.
+    /// A Worker does this after it finds the Activity on the server, starts the Activity for a
+    /// read, or runs an attempt of it. Until then, it looks for the Activity once a minute. So
+    /// another Worker can take over after a deploy, and an application that only appends doesn't
+    /// start a notifier.
     async fn keep_started(&self) {
         let known = async {
             loop {
@@ -520,9 +521,9 @@ impl ActivityNotifier {
         let connection = self.connection();
         let (namespace, identity) = (self.namespace.clone(), self.client.identity());
         let id = watch.id.clone();
-        // The Store can send the watch again while the server still has the wake. The same id makes
-        // both one Update. The hash has the name of the Store, because a run can wait on two Stores
-        // for a Stream with the same id and offset, and each notifier needs its own wake.
+        // The Store can send a watch again while its wake is still open. With the same id, the
+        // server treats both as one Update. The hash includes the Store name, because two Stores
+        // can have a Stream with the same id and offset, and each one needs a separate wake.
         let update_id = hash([
             self.store.as_bytes(),
             id.as_bytes(),
@@ -847,11 +848,10 @@ mod tests {
         )
     }
 
-    // If the Store can't send a watch to a Worker, that Worker gives the notifier up after a
-    // minute. Without that, it would keep the Activity with its heartbeats, and no run of the Task
-    // Queue would wake.
+    // Checks that the Worker gives up the notifier after a minute without a healthy stream.
+    // Otherwise its heartbeats would keep the Activity running while no watch could reach it.
     //
-    // An integration test would have to wait for the minute.
+    // A dev server test would have to wait a minute.
     #[tokio::test(start_paused = true)]
     async fn the_notifier_gives_up_after_a_minute_without_the_store() {
         let store = MemoryStore::with_streams(&[]).await;
@@ -867,11 +867,11 @@ mod tests {
         assert!(calls < 20, "{calls} calls");
     }
 
-    // The Store sends a watch again until a call removes it. If each removal failed forever, the
-    // notifier would wake each due run every 10 seconds. So the Worker gives the notifier up after
-    // a minute of failed removals. One removal that succeeds starts the minute again.
+    // Checks that a minute of failed removals ends the attempt, and that a successful removal
+    // restarts the minute. Without this limit, the Store would send each due watch again every 10
+    // seconds, and the notifier would wake the run each time.
     //
-    // An integration test would have to wait for the minute.
+    // A dev server test would have to wait a minute.
     #[tokio::test(start_paused = true)]
     async fn the_notifier_gives_up_after_a_minute_of_failed_removals() {
         let store = MemoryStore::with_streams(&["s"]).await;
@@ -915,10 +915,10 @@ mod tests {
         );
     }
 
-    // While the Store removes no watch, the notifier takes a limited number of new ones. Once the
-    // Store removes them, the notifier goes on with the rest.
+    // Checks that the notifier stops taking watches when too many await removal and resumes once
+    // the Store removes them.
     //
-    // An integration test would need a run for each of these watches.
+    // A dev server test would need a Workflow run per watch.
     #[tokio::test(start_paused = true)]
     async fn the_notifier_takes_no_watch_while_too_many_wait_for_their_removal() {
         let store = MemoryStore::with_streams(&["s"]).await;
@@ -986,8 +986,8 @@ mod tests {
     // Worker can start the Activity for the first read and then stop. If this Worker looked only
     // once, nothing would start the Activity again after it ended.
     //
-    // An integration test would have to wait for the minute. This test has no server. Its `NotFound`
-    // comes from the lookup of the Namespace, which the Worker needs for the id of the Activity.
+    // A dev server test would have to wait a minute. This test has no server. Its `NotFound` comes
+    // from the lookup of the Namespace, which the Worker needs for the id of the Activity.
     #[tokio::test(start_paused = true)]
     async fn a_worker_looks_again_for_an_unknown_activity() {
         let store = MemoryStore::with_streams(&[]).await;
@@ -1010,11 +1010,11 @@ mod tests {
         assert!(after >= RESTART_INTERVAL, "{after:?}");
     }
 
-    // A Worker that ran the Activity starts it again after it ended, even if another Worker started
-    // it first. Otherwise nothing wakes the runs once that other Worker is gone.
+    // Checks that a Worker that ran the Activity starts it again, even if another Worker started it
+    // first. That other Worker can shut down while runs still need wakes.
     //
-    // An integration test would have to wait for the minute. The client of this test has no
-    // connection, so each call to the server only asks for one and fails.
+    // A dev server test would have to wait a minute. The mock client has no connection, so each
+    // call to the server fails after it asks for one.
     #[tokio::test(start_paused = true)]
     async fn a_worker_that_ran_the_activity_starts_it_again() {
         let store = MemoryStore::with_streams(&[]).await;

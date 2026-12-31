@@ -784,9 +784,9 @@ fn append_marker(seq: u32, activation_index: u64) -> RecordMarkerCommandAttribut
 //
 // The cases differ in how Workflow code handles `go`:
 //
-// - `read`: It goes on awaiting its subscription. On the other Worker, it then got a refusal.
-// - `cancel`: It cancels its only subscription. On the other Worker, the refusal came with `go`.
-// - `append`: It appends, and it has no subscription.
+// - `read`: It keeps waiting for its subscription. On the other Worker, it then receives a refusal.
+// - `cancel`: It cancels its only subscription. On the other Worker, the refusal comes with `go`.
+// - `append`: It appends, and it doesn't open a subscription.
 // - `flush`: It appends and flushes. On the other Worker, it then receives the flush result.
 //
 // The server sends such a History if the Workflow Task starts after the server dispatches the Query

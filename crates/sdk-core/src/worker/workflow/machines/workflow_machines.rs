@@ -698,9 +698,9 @@ impl WorkflowMachines {
     }
 
     pub(crate) fn preview_wft_response(&mut self) -> WFTResponsePreview<'_> {
-        // A Local Activity that waits since the replay can't start in a Workflow Task that the
-        // server can drop. If only a wake started the Workflow Task, maybe nothing else starts the
-        // next one, so Core has to ask for it.
+        // The server can drop a Workflow Task that only a wake started, so a Local Activity that is
+        // still waiting after a replay can't start in it. Core asks for another Workflow Task,
+        // because nothing else might start one.
         let local_activity_waits = self.update_only_task
             && !self.wake_rejections.is_empty()
             && self.all_machines.values().any(|machine| {
@@ -948,8 +948,7 @@ impl WorkflowMachines {
     /// more.
     fn update_only_task_goes_on(&mut self) -> Result<()> {
         self.update_only_task = false;
-        // Start the held Stream commands first, so a later command of the same Stream can't reach
-        // the Store before them.
+        // Start the held Stream commands first, so the appends to a Stream stay in order.
         if self.can_execute_local_work() {
             self.streams.start_unrecorded_operations()?;
             self.stream_flushes_go_live()?;
@@ -1272,7 +1271,8 @@ impl WorkflowMachines {
                     self.streams.peeked(event_id, data);
                 }
                 DelayedAction::StreamReadMarker(event_id, data) => {
-                    // A replay Worker has as much time as it needs, also if it shares its turns.
+                    // The Workflow Task of a replay Worker can't time out, so the replay can wait
+                    // for its permit without a limit.
                     let timeout = self
                         .workflow_task_timeout()
                         .filter(|_| !self.worker_config.replay_only);

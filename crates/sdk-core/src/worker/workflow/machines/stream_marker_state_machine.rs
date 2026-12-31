@@ -1,7 +1,8 @@
 //! The state machine of one Stream marker that Core records at a Workflow Task completion:
 //!
 //! - A `core_stream_flush` marker with `seq` 0, for each Stream with new appends or results.
-//! - The `core_stream_read` marker, if the Workflow Task delivered something to a subscription.
+//! - A `core_stream_read` marker for a Workflow Task that delivered Records, a backoff or a
+//!   refusal.
 //!
 //! The first run sends the marker with its completion. A replay creates the same command from the
 //! marker that lookahead found. At the event of a `core_stream_flush` marker, the replay checks the

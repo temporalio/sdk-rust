@@ -13,8 +13,8 @@ pub(crate) const DEFAULT_MAX_RECORD_BYTES: usize = 1536 * 1024;
 const DEFAULT_MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_MAX_BATCH_RECORDS: usize = 1000;
 
-/// The limits of a caller on the size of a batch and of each Record in it. A read has no limit for
-/// a Record, because a Record that the Store returned is already in memory.
+/// The limits of a caller on the size of an append batch and of each Record in it. They don't apply
+/// to a read, because a Record that the Store returned is already in memory.
 ///
 /// They're settings of the Stream config of an SDK, which builds the
 /// [`StreamRuntime`](crate::StreamRuntime) of each Store with them. A size is measured on the

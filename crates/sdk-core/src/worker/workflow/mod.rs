@@ -467,7 +467,8 @@ impl Workflows {
                         .workflow_task_completion_size_limit(),
                     resource_id: format!("workflow:{workflow_id}"),
                 };
-                // The sticky queue of a Worker that shuts down has no poller for the next WFT.
+                // When the Worker shuts down, its sticky Task Queue has no poller for the next
+                // Workflow Task.
                 let leaves = hands_over && self.shutdown_token.is_cancelled();
                 let sticky_attrs = self.sticky_attrs.clone().filter(|_| !leaves);
                 // Do not return new WFT if we would not cache, because returned new WFTs are
@@ -1333,8 +1334,8 @@ pub(crate) enum ActivationAction {
         sdk_metadata: WorkflowTaskCompletedMetadata,
         versioning_behavior: VersioningBehavior,
         attempt: u32,
-        /// Set if this Worker doesn't take the next WFT from the response, so that another run or
-        /// another Worker gets its turn.
+        /// Set if the next Workflow Task must not come in the response to this completion. Another
+        /// run can then use the slot, or another Worker can take the Workflow Task.
         hands_over: bool,
     },
     /// We should respond to a legacy query request
@@ -2055,7 +2056,7 @@ impl LocalActivityRequestSink for LAReqSink {
 /// 5. all others
 /// 6. local activity resolutions
 /// 7. Stream flush results
-/// 8. stream read results
+/// 8. Stream read results
 /// 9. queries
 /// 10. evictions
 ///
@@ -2086,8 +2087,8 @@ fn prepare_to_ship_activation(wfa: &mut WorkflowActivation) {
         // Unwrapping is fine here since we'll never issue empty variants
         let j1v = j1.variant.as_ref().unwrap();
         let j2v = j2.variant.as_ref().unwrap();
-        // Two reads can get their pages in either order, and only the `seq` is the same in a
-        // replay.
+        // The pages of two subscriptions can arrive in any order. Sort them by `seq`, so a replay
+        // delivers them in the same order.
         fn read_seq(v: &workflow_activation_job::Variant) -> u32 {
             match v {
                 workflow_activation_job::Variant::ResolveStreamRead(read) => read.seq,

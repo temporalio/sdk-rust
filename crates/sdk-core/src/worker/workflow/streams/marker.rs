@@ -218,10 +218,8 @@ fn data_of<T: FromJsonPayloadExt>(
     T::from_json_payload(payload).map_err(|error| bad(format!("doesn't decode: {error}")))
 }
 
-/// Fails if this Worker doesn't know the reason of `failure`.
-///
-/// Core builds a failure from its reason, and a later Core version may record a reason that this
-/// one doesn't know.
+/// Fails if this Core version doesn't know the reason of `failure`. A newer version can record a
+/// reason that this one can't convert back to an error.
 fn check_reason(failure: &StreamFailure) -> Result<(), WFMachinesError> {
     if StreamErrorReason::from_str_name(&failure.reason).is_none() {
         return Err(bad(format!(
@@ -246,8 +244,8 @@ fn decode_reads(
         for delivery in &entry.deliveries {
             match &delivery.result {
                 Some(stream_read_delivery::Result::Failure(failure)) => check_reason(failure)?,
-                // The replay reads no Records for an entry with no hash, so it would panic when it
-                // takes them.
+                // Replay skips reads for entries without a hash. Taking Records from such an entry
+                // would panic.
                 Some(stream_read_delivery::Result::Records(_)) if version.is_none() => {
                     return Err(bad("has Records with no hash".to_string()));
                 }

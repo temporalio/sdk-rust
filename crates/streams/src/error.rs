@@ -15,8 +15,8 @@ pub enum AnyReason {
     /// returns it for an answer that breaks the contract of [`StreamStore`](crate::StreamStore). An
     /// append or a create that fails this way may still have taken effect.
     StoreCorrupt,
-    /// The Store doesn't support something that the call needs. The runtime returns it for a read
-    /// with a watch if the Store returned no Record and didn't keep the watch.
+    /// The Store doesn't support a feature that the call needs. The runtime also returns this
+    /// reason for a read with a watch if the Store returns no Record and doesn't keep the watch.
     Unsupported,
     /// The Stream was written with a newer format version than this build understands.
     FormatTooNew,

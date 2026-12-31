@@ -13,8 +13,7 @@
 //! Both commands need a run with Workflow Task chunking off. If it's on, Core fails the Workflow
 //! Task (see `arch_docs/workflow_task_chunking.md`).
 //!
-//! The commands that read a Stream have their docs in `reads`. The rest of these docs is about
-//! appends.
+//! See `reads` for the commands that read a Stream. The sections below describe appends.
 //!
 //! The module has these parts:
 //!
@@ -1151,8 +1150,7 @@ impl WorkflowTask {
     }
 }
 
-/// Returns the `response` of a Store to `call`. If the Store panics, or doesn't respond within
-/// `timeout`, the result is an error too.
+/// Returns the Store's `response` to `call`, or an error if the Store panics or exceeds `timeout`.
 async fn store_response<T, R: From<AnyReason>>(
     call: &str,
     timeout: Option<Duration>,

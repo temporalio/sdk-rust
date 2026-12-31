@@ -1,8 +1,8 @@
 //! Reads the Records of a read marker again, for a replay.
 //!
-//! History has no Record data, so a replay needs the Store. Workflow code must not notice a problem
-//! there, because the first run had none. So a failure of these reads fails the Workflow Task, and
-//! a later attempt can succeed.
+//! History doesn't contain any Record data, so a replay needs the Store. If a read fails, Core
+//! fails the Workflow Task, and the server retries it. Workflow code doesn't receive the error,
+//! because it didn't receive one in the first run.
 
 use super::{RecordHash, store_response};
 use std::time::Duration;
@@ -27,12 +27,12 @@ const MAX_RETRY_PAUSE: Duration = Duration::from_secs(1);
 const MAX_REPLAY_PAGE_RECORDS: i32 = 1000;
 /// Maximum size of the Records that a replay asks for in one call.
 const MAX_REPLAY_PAGE_BYTES: i64 = 4 * 1024 * 1024;
-/// Maximum number of runs that replay from a Store at the same time, for all Workers that share a
-/// `StreamRuntimes`. After a deploy, every run replays. If they all did it together, each one would
-/// get a small share of the Store, and none would finish before its Workflow Task times out.
+/// The number of replay permits of a Store, for all Workers that share a `StreamRuntimes`. It
+/// limits how many runs replay from the Store at the same time. After a deploy, every run replays.
+/// Without a limit, each replay could be so slow that its Workflow Task times out.
 ///
-/// A run counts only at the Store of its first read of the replay. So a Store can also get the
-/// reads of runs that count at another Store.
+/// A run takes a permit only from the first Store that it reads from in the replay. So a Store can
+/// also receive reads from runs that hold a permit of another Store.
 pub(super) const MAX_REPLAYS: usize = 4;
 
 /// The last page of a Stream that the replay of a run read.

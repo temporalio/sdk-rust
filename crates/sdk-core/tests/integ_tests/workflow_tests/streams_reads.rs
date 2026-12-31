@@ -88,7 +88,7 @@ const SHORT_TASK_TIMEOUT: Duration = Duration::from_secs(2);
 /// A read window for the tests in which a run parks.
 pub(super) const SHORT_WINDOW: Duration = Duration::from_millis(200);
 
-/// A read window that never ends.
+/// A read window longer than the test.
 const LONG_WINDOW: Duration = Duration::MAX;
 
 /// What Workflow code does in one activation: the commands that it sends, and the subscriptions
@@ -168,7 +168,7 @@ fn reads_until(id: &str, last: u32) -> impl FnMut(&WorkflowActivation) -> Turn {
     }
 }
 
-/// Returns Workflow code that does the same as `workflow`, and also answers queries.
+/// Returns a wrapper around `workflow` that also answers Queries.
 fn answers_queries(
     mut workflow: impl FnMut(&WorkflowActivation) -> Turn,
 ) -> impl FnMut(&WorkflowActivation) -> Turn {
@@ -180,9 +180,9 @@ fn answers_queries(
     }
 }
 
-/// Takes the place of lang for one Worker. A task polls all the time, as the SDKs do.
+/// The lang side of one Worker. A background task polls continuously, as the SDKs do.
 ///
-/// Core completes a Workflow Task without lang only while lang polls. If a test dropped a poll, it
+/// Core completes a Workflow Task without lang only during a poll. If a test dropped a poll, it
 /// could lose that completion.
 struct Lang {
     worker: Arc<Worker>,
@@ -375,7 +375,7 @@ async fn workflow_code_gets_the_records_in_order_across_pages_and_workflow_tasks
         };
         Some(task.request_id == "request-from-RespondWorkflowTaskCompleted")
     });
-    // The first Workflow Task always comes from a poll.
+    // The first Workflow Task comes from a poll.
     let from_response = Vec::from_iter(started.skip(1));
     assert!(from_response.contains(&true), "{from_response:?}");
     assert!(from_response.contains(&false), "{from_response:?}");
@@ -494,12 +494,12 @@ async fn a_refused_read_ends_its_subscription() {
     );
 }
 
-// If the Store has no `due_watches`, Core fails the Workflow Task and Workflow code gets no error,
-// because a deploy can fix the Store. Core checks that before the first read, not only when the run
-// parks for the first time, which can be long after the deploy.
+// Checks that Core fails a Workflow Task if the Store doesn't support watches, and that Workflow
+// code doesn't receive an error. A deploy can fix the Store. Core checks this before the first
+// read, because the run can park for the first time long after the deploy.
 //
-// The Workflow Task also has an append. Core completes that Workflow Task and fails the next one,
-// so the retry doesn't append again.
+// The first Workflow Task also has an append. Core completes it and fails the next one, so the
+// retry doesn't append again.
 #[tokio::test]
 async fn a_store_without_watches_fails_a_workflow_task_after_its_appends() {
     let (store, run) = start("read_no_watches", &["s"]).await;
@@ -735,8 +735,8 @@ async fn a_run_that_leaves_its_worker_parks_with_a_watch(
     let mut workflow = reads_until("s", 2);
     step(&run.lang, &mut workflow).await;
     step(&run.lang, &mut workflow).await;
-    // The first read got Record 1. The second one waits for the next Record, and with the short
-    // window a last read follows it.
+    // The first read returned Record 1. The second one waits for the next Record. With the short
+    // window, a last read follows it.
     let last = leaves == Leaves::EvictedDuringLastRead;
     store
         .wait_until(|store| {
@@ -791,8 +791,9 @@ fn read_markers(history: &History) -> Vec<Vec<StreamReadMarkerData>> {
     tasks
 }
 
-// History has one marker for each Workflow Task that delivered something. The marker has the
-// activation of each delivery and a hash of the Records, but no Record.
+// Checks that History has a read marker for each Workflow Task that delivered a read result, and
+// none for the others. The marker has the activation index of each delivery and a hash of the
+// Records, but it doesn't contain any Record data.
 //
 // 1. The first Workflow Task delivers two pages of Stream `s`, in its second and third activation.
 // 2. The second one delivers the refusal of a read from a Stream that doesn't exist.
@@ -876,8 +877,8 @@ async fn history_has_a_marker_for_each_workflow_task_that_delivered() {
     assert_eq!(hashes, [17, 0, 17]);
 }
 
-/// What a replay has to repeat of an activation: its jobs, its reads, its flush results and its
-/// time.
+/// The parts of an activation that a replay has to repeat: its jobs, its reads, its flush results
+/// and its time.
 type Repeated = (
     Vec<String>,
     Vec<ResolveStreamRead>,
@@ -885,8 +886,8 @@ type Repeated = (
     Option<prost_types::Timestamp>,
 );
 
-/// Returns what a replay has to repeat of `activations`. A replay has no activation for a rejected
-/// Update, because History doesn't have the Update.
+/// Returns the parts of `activations` that a replay has to repeat. It leaves out a rejected Update,
+/// because History doesn't contain the Update.
 fn repeated(activations: &[WorkflowActivation]) -> Vec<Repeated> {
     let activations = activations.iter().map(|activation| {
         let mut jobs = summary(activation);
@@ -1310,9 +1311,9 @@ async fn start_for_replays(
     (store, run, handles)
 }
 
-// Core replays at most 4 runs from a Store at the same time. A run that gets no turn before its
-// Workflow Task times out gives the Workflow Task up, because the server already started another
-// attempt.
+// Checks that Core replays at most 4 runs from a Store at the same time. If a run doesn't receive a
+// replay permit before its Workflow Task times out, Core gives up the Workflow Task, because the
+// server can start another attempt.
 //
 // 1. Each run received Record 1 in its first Workflow Task, and left the cache.
 // 2. The Store holds its reads, and each run gets a Signal. Four replays wait for the Store, and
@@ -1370,8 +1371,8 @@ async fn a_store_gets_the_reads_of_four_replays_at_a_time() {
     }
 }
 
-// A run that replayed for a query gives its turn back, also if it stays in the cache. Otherwise a
-// few queries would stop every later replay of the Worker.
+// Checks that a run that replayed for a Query releases its replay permit, even if it stays in the
+// cache. Otherwise a few Queries could use up the replay permits of the Store.
 #[tokio::test]
 async fn a_replay_for_a_query_gives_its_turn_back() {
     let mut code = answers_queries(|activation| match &summary(activation)[0][..] {
@@ -1396,8 +1397,8 @@ async fn a_replay_for_a_query_gives_its_turn_back() {
     }
 }
 
-// If the replay takes most of a Workflow Task, Core still delivers a page in it. Otherwise a run
-// that replays in each Workflow Task would never get another Record.
+// Checks that Core still delivers a page if the replay takes most of the Workflow Task. Otherwise a
+// run that replays in each Workflow Task wouldn't receive another Record.
 //
 // The storage service is down at the start of the replay. The calls of the replay come after 0,
 // 0.1, 0.3, 0.7, 1.5 and 2.5 seconds. The sixth one succeeds, after 80% of the Workflow Task
@@ -1557,10 +1558,11 @@ async fn a_replay_without_the_subscription_of_a_wake_is_nondeterministic() {
     assert_eq!(reason, EvictionReason::Nondeterminism);
 }
 
-// A query doesn't change what a run reads, whether the run is in the cache or replays for it.
+// Checks that a Query doesn't change what a run reads, both for a cached run and for one that
+// replays.
 //
-// The run is parked. It answers a query, reads the next Record, leaves the cache, and answers
-// another query after a replay. Then it reads one more Record.
+// A parked run answers a Query, reads a Record and leaves the cache. After a replay it answers
+// another Query and reads the next Record.
 #[tokio::test]
 async fn a_query_does_not_disturb_the_reads_of_a_run() {
     let (store, run) = start_with_window("read_query", &["s"], SHORT_WINDOW, TASK_TIMEOUT).await;
@@ -1658,11 +1660,11 @@ async fn a_cached_run_that_missed_a_read_replays_for_the_same_workflow_task() {
     assert!(delivered >= started + wait, "{started:?}, {delivered:?}");
 }
 
-// A query can replay the first read of a run that is in the cache.
+// Checks that a Query can replay a read that the cached run missed.
 //
-// The first Worker has the run in its cache after Workflow Task 1, which opens no subscription.
-// Another Worker completes Workflow Task 2, in which Workflow code opens one and receives a Record.
-// The query then comes to the first Worker, with no Workflow Task.
+// The first Worker caches the run after Workflow Task 1, which doesn't open a subscription. Another
+// Worker completes Workflow Task 2, where Workflow code opens a subscription and receives a Record.
+// The first Worker then receives a Query without a Workflow Task.
 #[tokio::test]
 async fn a_query_replays_a_read_that_the_cached_run_missed() {
     let (store, run, slots, other) = start_with_two_workers("read_missed_query").await;
@@ -1696,8 +1698,8 @@ async fn a_query_replays_a_read_that_the_cached_run_missed() {
     assert_eq!(summaries(&last), [["signal end"]]);
 }
 
-// An append to the Stream of a parked run wakes the run. The wake leaves no event in History, and
-// the Store removes the watch.
+// Checks that an append wakes a parked run, and that the Store removes the watch. History has the
+// new Workflow Task and its read marker, but no event for the rejected Update.
 #[tokio::test]
 async fn an_append_wakes_a_parked_run() {
     let (store, run) = start_with_window("read_wake", &["s"], SHORT_WINDOW, TASK_TIMEOUT).await;
@@ -1735,8 +1737,8 @@ async fn an_append_wakes_a_parked_run() {
     assert_eq!(Vec::from_iter(events), expected.concat());
 }
 
-// A wake for a run whose Stream has no new Record costs no event, and lang doesn't see it. The run
-// then has a watch again.
+// Checks that a wake leaves History unchanged if the Stream has no new Record. Core leaves another
+// watch and doesn't send an activation to lang.
 #[tokio::test]
 async fn a_wake_for_nothing_leaves_no_event() {
     let (store, run) = start_with_window("read_no_wake", &["s"], SHORT_WINDOW, TASK_TIMEOUT).await;
@@ -1825,11 +1827,11 @@ async fn the_notifier_removes_the_watch_of_an_ended_run() {
     store.wait_until(|store| store.watches().is_empty()).await;
 }
 
-// A Record can come while the wake for the last one is still open. The run gets it with another
-// wake immediately after that one, and not when the Store sends the watch again.
+// Checks that a Record that arrives during a wake causes another wake immediately after the first
+// one. The run doesn't wait until the Store sends the watch again.
 //
-// A client appends each Record as soon as the run left a watch. The wake for the Record before it
-// ends a little later, after the server has the completion.
+// A client appends each Record as soon as Core leaves a watch. At that time, the wake for the
+// Record before it is still waiting for the server to handle the completion.
 #[tokio::test]
 async fn a_record_that_comes_during_a_wake_does_not_wait() {
     let (store, run) =
@@ -2077,9 +2079,9 @@ fn backoffs<'a>(activations: impl IntoIterator<Item = &'a WorkflowActivation>) -
         .collect()
 }
 
-// If the storage service is down, Workflow code gets no error. It gets a backoff, which doubles
-// until a read succeeds. The run parks with a Timer in the meantime, and the read goes on from its
-// cursor. A replay gives the same backoffs without an outage.
+// Checks that Workflow code receives a backoff and no error during an outage of the storage
+// service. The backoff doubles until a read succeeds. The run waits for a Timer in the meantime,
+// and the read then continues from its cursor. A replay gives the same backoffs without an outage.
 //
 // 1. The storage service is down from the start, and it's back after two backoffs.
 // 2. It's down again after Record 1, and back after one backoff.
@@ -2229,8 +2231,8 @@ async fn a_store_that_does_not_respond_gives_a_backoff(#[case] hold: fn(&MemoryS
     assert_eq!(records(&activations), [1]);
 }
 
-// If a Store doesn't wait for a Record, Core pauses between its reads. Without a pause, it would
-// call the Store as fast as it can for the whole read window.
+// Checks that Core pauses between its reads if a Store ignores the wait of a read. Without the
+// pause, Core would call the Store continuously during the read window.
 #[tokio::test]
 async fn a_store_that_ignores_the_wait_of_a_read_gets_pauses() {
     let window = Duration::from_millis(500);
@@ -2241,8 +2243,8 @@ async fn a_store_that_ignores_the_wait_of_a_read_gets_pauses() {
     assert!(calls <= 8, "{calls} calls");
 }
 
-// A Workflow Task delivers at most 16 MiB of Records, because a replay needs them all in memory.
-// The next Workflow Task delivers the rest.
+// Checks that a Workflow Task delivers at most 16 MiB of Records, and that the next one delivers
+// the rest. A replay needs all Records of a Workflow Task in memory.
 #[tokio::test]
 async fn a_workflow_task_delivers_a_limited_number_of_bytes() {
     let (store, run) = start("read_task_bytes", &["s"]).await;
@@ -2512,8 +2514,8 @@ async fn a_timer_is_on_time_after_the_store_made_room() {
 // A Timer is on time if Workflow code cancels its last subscription before the Workflow Task
 // completes. The subscription held the command of the Timer until then.
 //
-// A Local Activity keeps the Workflow Task open. It ends after the first read waited for the whole
-// read window, so the Timer waited for at least that time.
+// A Local Activity keeps the Workflow Task open until after the first read window. The Timer
+// command waits at least that long.
 #[tokio::test]
 async fn a_timer_is_on_time_after_a_cancelled_read() {
     let (store, run) =
@@ -2566,7 +2568,8 @@ async fn a_page_after_a_wake_sends_the_held_appends_first() {
     assert_eq!(store.bodies("out"), [1, 2]);
 }
 
-// A Local Activity that waits since a replay starts in a Workflow Task that has only a wake.
+// Checks that a Local Activity that is still waiting after a replay can start if only a wake
+// started the Workflow Task.
 //
 // 1. The run leaves the cache while the Local Activity runs, so Core completes Workflow Task 1 and
 //    asks for another one.

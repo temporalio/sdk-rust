@@ -56,7 +56,7 @@ pub struct StreamRuntimes {
     runtimes: Arc<HashMap<String, Arc<StreamRuntime>>>,
     settings: StreamSettings,
     store_settings: Arc<HashMap<String, StreamSettings>>,
-    /// The turns of the replays that read from each Store. See [`MAX_REPLAYS`].
+    /// Replay permits per Store. See [`MAX_REPLAYS`].
     replay_turns: Arc<HashMap<String, Arc<Semaphore>>>,
 }
 
@@ -146,7 +146,7 @@ impl StreamRuntimes {
         self.runtimes.get(store)
     }
 
-    /// Returns the turns of the replays that read from `store`, if it has a runtime.
+    /// Returns the replay semaphore for `store` if it has a runtime.
     pub(super) fn replay_turns(&self, store: &str) -> Option<&Arc<Semaphore>> {
         self.replay_turns.get(store)
     }
@@ -215,13 +215,13 @@ pub struct StreamSettings {
     /// How long Core keeps the Workflow Task open while Workflow code waits for a Record of a quiet
     /// Stream. Defaults to 2 seconds.
     ///
-    /// The time starts when Workflow code starts to wait, and again after each page. When it's
-    /// over, Core leaves a watch in the Store and completes the Workflow Task. The next Record then
-    /// wakes the run with a new Workflow Task.
+    /// The window starts when Workflow code starts to wait for a Record, and restarts after each
+    /// page. At its end, Core leaves a watch in the Store and completes the Workflow Task. The next
+    /// Record then wakes the run with a new Workflow Task.
     ///
-    /// While the Workflow Task is open, it holds a slot of the Worker, and the run handles no
-    /// Signal, Update, Activity result or Query. With a shorter time, the run parks more often, and
-    /// each Record that wakes it costs a Workflow Task.
+    /// The open Workflow Task occupies a slot of the Worker and delays the Signals, Updates,
+    /// Activity results and Queries of the run. With a shorter window, the run waits without a
+    /// Workflow Task more often, and each Record that wakes it costs a new Workflow Task.
     #[builder(default = Duration::from_secs(2))]
     pub read_window: Duration,
 }

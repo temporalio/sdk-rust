@@ -131,8 +131,8 @@ impl StreamRuntime {
     /// encodes it, with the tag and the length of its field. The runtime checks only the Records
     /// that it keeps.
     ///
-    /// If the request has a `watch`, the response has at least one Record, or the Store kept the
-    /// watch. A Store that does neither gives [`AnyReason::Unsupported`].
+    /// If the request has a `watch`, the Store must return at least one Record or confirm that it
+    /// keeps the watch. Otherwise the runtime returns [`AnyReason::Unsupported`].
     pub async fn read_records(
         &self,
         request: &ReadRecordsRequest,
@@ -271,9 +271,9 @@ impl StreamRuntime {
 pub struct ReadPage {
     /// The Store's answer, trimmed to the caps of the read and checked.
     pub response: ReadRecordsResponse,
-    /// True if the runtime trimmed at least one Record from the end of the page. If it's false,
-    /// the Stream can still have more Records. A Store leaves out a next Record that doesn't fit
-    /// the request, and a Record can be larger than `max_record_bytes`.
+    /// True if the runtime trimmed at least one Record from the end of the page. If it's false, the
+    /// Stream can still have more Records. The runtime asks the Store for one extra Record of up to
+    /// `max_record_bytes`, so the Store can leave out a larger one.
     pub more: bool,
 }
 

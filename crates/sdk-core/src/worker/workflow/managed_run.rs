@@ -108,8 +108,8 @@ pub(super) struct ManagedRun {
     /// its own (ex: WFT heartbeats while LAs run) have no behavior from lang, so they reuse this
     /// one rather than falling back to the worker's default.
     lang_versioning_behavior: VersioningBehavior,
-    /// When the run got its Workflow Task slot. The run keeps the slot if its next Workflow Task
-    /// comes in the response to a completion.
+    /// When the run acquired its Workflow Task slot. The run keeps the slot if its next Workflow
+    /// Task comes in the response to a completion.
     slot_since: Option<Instant>,
 }
 
@@ -341,7 +341,7 @@ impl ManagedRun {
         self.dispatch_store_requests();
 
         if self.wfm.machines.streams().waits_for_recorded_reads() {
-            // The activation comes once the Store returned the Records of the read marker.
+            // Core sends the activation after the Store returns the Records of the read marker.
             return Ok(None);
         }
         if activation.jobs.is_empty() {
@@ -379,7 +379,7 @@ impl ManagedRun {
     ) -> Option<OutstandingTask> {
         debug!("Marking WFT completed");
         let retme = self.wft.take();
-        // A replay for a legacy query never goes live, so its end is here.
+        // The replay for a legacy Query has no live Workflow Task after it, so it ends here.
         self.wfm.machines.streams_mut().end_read_replay();
         self.dispatch_store_requests();
 
@@ -444,7 +444,7 @@ impl ManagedRun {
         let has_pending_queries = !wft.pending_queries.is_empty();
 
         if self.wfm.machines.streams().waits_for_recorded_reads() {
-            // The replay goes on once the Store returned the Records.
+            // The replay continues when the Store returns the Records.
             return Ok(None);
         }
 
@@ -792,8 +792,9 @@ impl ManagedRun {
                 EvictionReason::Unspecified | EvictionReason::PaginationOrHistoryFetch
             );
 
-        // The Records of a replay arrive while lang has no activation, so a failure can come
-        // outside a completion. A replay Worker reports the result of its replay by this reason.
+        // During a replay, the Records arrive while lang has no outstanding activation, so a
+        // failure can happen outside a completion. A replay Worker reports its result through the
+        // eviction reason, so set the reason here.
         let reason = match cause {
             WorkflowTaskFailedCause::NonDeterministicError
                 if is_auto_fail && self.config.replay_only =>
@@ -1177,7 +1178,7 @@ impl ManagedRun {
         }
     }
 
-    /// Tells the Stream reads what else the run has to do in its Workflow Task.
+    /// Tells the Stream reads about other work of the run that can end the wait for Records.
     fn note_read_state(&mut self, query_waits: bool) {
         self.wfm.machines.streams_mut().reads.run = RunState {
             query_waits,
@@ -1186,8 +1187,8 @@ impl ManagedRun {
         };
     }
 
-    /// Returns true if an eviction of the run has to wait for a read. Without that, two runs that
-    /// share one place in the cache can evict each other before any of their reads returns.
+    /// Returns true if eviction must wait for a read. Two runs competing for a single cache slot
+    /// could otherwise evict each other before either read returns.
     fn eviction_waits_for_reads(&self) -> bool {
         let machines = &self.wfm.machines;
         self.wft.is_some()
@@ -1850,8 +1851,9 @@ fn sink_heartbeat_timeout_start(
     abort_handle
 }
 
-/// Returns when Core completes a Workflow Task that waits for local work. The time is the limit of
-/// the Stream reads if there is one, and 80% of the WFT timeout otherwise.
+/// Returns the time at which Core completes a Workflow Task that is still waiting for local work.
+/// This is the limit of the Stream reads if there is one, and 80% of the Workflow Task timeout
+/// otherwise.
 fn task_deadline(
     machines: &WorkflowMachines,
     wft_start_time: Instant,
@@ -1940,8 +1942,8 @@ impl WorkflowManager {
     /// Let this workflow know that something we've been waiting locally on has resolved, like a
     /// local activity or side effect
     fn notify_of_local_result(&mut self, resolved: LocalResolution) -> Result<()> {
-        // A replay waits for these Records with no activation. The replay for a legacy query also
-        // does that before the next WFT.
+        // Don't defer the Records of a replay. The replay waits for them without an outstanding
+        // activation, and for a legacy Query also before the next Workflow Task.
         let replays = matches!(&resolved, LocalResolution::Stream(resolution)
             if matches!(resolution.outcome, Outcome::ReadAgain { .. }));
         if !replays && (self.awaiting_activation_completion || self.awaiting_next_wft) {

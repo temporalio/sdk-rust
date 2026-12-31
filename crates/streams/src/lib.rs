@@ -22,9 +22,10 @@
 //! writes the calls for one Stream in call order, and it can send several waiting calls in one
 //! request.
 //!
-//! A **watch** says that a Workflow run waits for the next Record of a Stream. Core leaves it in
-//! the Store with a read. When the Record comes, the Store sends the watch to a **notifier**, which
-//! wakes the run. See [`StreamStore::due_watches`].
+//! A **watch** tells the Store that a Workflow run is waiting for the next Record of a Stream. Core
+//! sends it with a read, and the Store keeps it if there is no Record yet. When the next Record
+//! arrives, the Store sends the watch to a **notifier**, which wakes the run. See
+//! [`StreamStore::due_watches`].
 
 pub mod attempt;
 mod error;

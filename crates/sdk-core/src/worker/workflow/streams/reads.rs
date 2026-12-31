@@ -1,9 +1,9 @@
 //! Reads a Stream for Workflow code.
 //!
-//! A `SubscribeStream` command opens a subscription, which lasts across Workflow Tasks. In each
-//! completion, lang lists the subscriptions that Workflow code awaits. Core delivers the next
-//! Records of the Stream to an awaited subscription. The cursor of a subscription is the offset of
-//! the last Record that it received, or its `after_offset` before the first one.
+//! A `SubscribeStream` command opens a subscription, which lasts across Workflow Tasks. In its
+//! completions, lang lists the subscriptions that Workflow code awaits, and Core delivers Records
+//! only to these. The cursor of a subscription starts at its `after_offset` and moves to the offset
+//! of the last Record that Core delivered.
 //!
 //! These parts work together:
 //!
@@ -26,9 +26,9 @@
 //! 3. A client appends a Record after 1 second. Core delivers it, and the read window starts again.
 //! 4. The next read window ends without a Record. Core makes a last read, which leaves a watch in
 //!    the Store. Then it completes the Workflow Task with a `core_stream_read` marker. The run is
-//!    parked now, and it adds no event to History.
-//! 5. An hour later, a client appends a Record. The notifier wakes the run, and Core reads in the
-//!    new Workflow Task.
+//!    now parked, and it doesn't add any event to History while it waits.
+//! 5. After an hour, a client appends a Record. The notifier wakes the run, and Core reads the
+//!    Record in a new Workflow Task.
 //!
 //! # The end of a Workflow Task
 //!
@@ -36,8 +36,8 @@
 //! reasons in [`TaskEnd`]. In a read window, only these reasons end it:
 //!
 //! - The Workflow Task reached its limit, for example 8 seconds or 16 MiB of Records.
-//! - Workflow code issued a command or responded to an Update, and the server has to see that now.
-//!   A Timer waits until it's due.
+//! - Workflow code issued a command or responded to an Update, and Core has to send that to the
+//!   server. A Timer command can wait until the Timer is due.
 //! - The Worker shuts down, or the run has to leave the cache.
 //!
 //! A Local Activity or a `FlushStream` keeps the Workflow Task open too. Then only the limit ends
@@ -45,24 +45,25 @@
 //!
 //! # Failures
 //!
-//! - If the Store refuses a read, for example because the Stream expired, Workflow code gets the
-//!   error, and the subscription ends. An expiry wakes no run, so a parked run gets the error in
-//!   its next Workflow Task. Workflow code needs a Timer if it must not wait that long.
-//! - If the storage service is down, Workflow code gets a backoff. Lang starts a Timer for it and
-//!   awaits the subscription again after that.
-//! - If the setup is wrong, for example the Store has no watches, Core fails the Workflow Task. The
-//!   run goes on after a deploy fixes it.
+//! - If the Store refuses a read, for example because the Stream expired, Workflow code receives
+//!   the error and the subscription ends. An expiry doesn't wake a parked run, so the run receives
+//!   the error in its next Workflow Task. Workflow code can limit that wait with a Timer.
+//! - During an outage of the storage service, lang receives a backoff. It starts a Timer and awaits
+//!   the subscription again when the Timer fires. Workflow code doesn't receive an error.
+//! - If the setup is wrong, for example the Store doesn't support watches, Core fails the Workflow
+//!   Task. The run continues after a deploy fixes the setup.
 //!
 //! # Replay
 //!
-//! Core records one `core_stream_read` marker for each Workflow Task that delivered something. It
-//! has the activation of each delivery and a hash of the Records, but no Record. The hash is over
-//! the offset and the body of each Record, and not over its Producer (see `RecordHash`).
+//! Core records one `core_stream_read` marker for each Workflow Task that delivered Records, a
+//! refusal or a backoff. The marker has the activation index of each delivery and a hash of the
+//! Records, but it doesn't contain any Record data. The hash is over the offset and the body of
+//! each Record, and not over its Producer (see `RecordHash`).
 //!
-//! Before the run replays such a Workflow Task, Core reads the Records again and checks the hash.
-//! Workflow code then gets them in the same activations. If the Stream doesn't have the Records any
-//! more, Core fails the Workflow Task. A run whose code reads something else fails as
-//! nondeterministic.
+//! Before the run replays such a Workflow Task, Core reads the Records from the Store again and
+//! checks the hash. If a Record is missing or changed, Core fails the Workflow Task. Otherwise
+//! Workflow code receives the same results in the same activations. If it can't receive one of
+//! them, for example because it reads another Stream, the replay fails as nondeterministic.
 //!
 //! A replay keeps one page of up to 4 MiB in memory for each Stream that the run read, until the
 //! replay ends. The next markers often need Records of the same page.
@@ -113,8 +114,8 @@ const MAX_LIMIT_FRACTION: f64 = 0.9;
 const MAX_RETRY_TIME: Duration = Duration::from_secs(1);
 const MAX_RETRY_RECORDS: i32 = 16;
 
-/// How much the reads of a run can deliver before Core suggests Continue-As-New. A replay repeats
-/// all of these deliveries. After a cache miss, the next Record waits for the replay.
+/// How much a run can read before Core suggests Continue-As-New, in deliveries, Records and bytes.
+/// After a cache miss, a replay repeats all deliveries before the run receives the next Record.
 const SUGGESTED_DELIVERIES: usize = 4096;
 const SUGGESTED_RECORDS: usize = 100_000;
 const SUGGESTED_BYTES: usize = 64 * 1024 * 1024;
@@ -135,13 +136,13 @@ pub(in crate::worker::workflow) enum TaskEnd {
     /// The Workflow Task took too long, the next page doesn't fit into it, or Core can't read at
     /// all. Core makes no last read and asks for a new Workflow Task.
     Limit,
-    /// A Timer that waits for the completion is due. It fires immediately after the completion and
-    /// starts the next Workflow Task. So Core makes no last read and doesn't ask for a Workflow
-    /// Task.
+    /// A Timer whose command waits for the completion is due. It fires immediately after the
+    /// completion and starts the next Workflow Task. So Core skips the last read and doesn't ask
+    /// for another Workflow Task.
     DueTimer,
-    /// A command, a response to an Update, an eviction or the shutdown of the Worker waits for the
-    /// completion. Core makes the last reads now. If one finds a Record, Core asks for a new
-    /// Workflow Task and delivers it there.
+    /// A command, an Update response, an eviction or the shutdown of the Worker is waiting for the
+    /// completion. Core makes the last reads immediately. If one finds a Record, Core asks for a
+    /// new Workflow Task to deliver it.
     Hurry,
     /// The Streams are quiet, so Core makes the last reads. If one finds a Record, Core delivers it
     /// and the Workflow Task goes on.
@@ -151,8 +152,8 @@ pub(in crate::worker::workflow) enum TaskEnd {
 /// What else the run has to do in its Workflow Task. It can end the wait for Records.
 #[derive(Clone, Copy, Debug, Default)]
 pub(in crate::worker::workflow) struct RunState {
-    /// A query waits for lang. Its answer completes the Workflow Task, so Core delivers no page
-    /// before it.
+    /// A Query is waiting for lang. Its answer completes the Workflow Task, so Core doesn't deliver
+    /// a page before it.
     pub(in crate::worker::workflow) query_waits: bool,
     /// The run has to leave the cache.
     pub(in crate::worker::workflow) evicts: bool,
@@ -163,8 +164,8 @@ pub(in crate::worker::workflow) struct RunState {
 /// The values that all subscriptions of a run share.
 #[derive(Default)]
 pub(in crate::worker::workflow) struct Reads {
-    /// The `seq` of each subscription that Workflow code opened, also after its end. A new
-    /// subscription's `seq` must be greater than the last one.
+    /// The `seq` of each subscription that Workflow code opened, including the ones that ended.
+    /// Each new `seq` must be greater than the previous one.
     opened: BTreeSet<u32>,
     pub(in crate::worker::workflow) run: RunState,
     /// When Core received the last Workflow Task.
@@ -314,8 +315,7 @@ impl Reads {
         self.total.bytes += bytes;
     }
 
-    /// Returns true if a replay of the run already reads so much that Core suggests
-    /// Continue-As-New.
+    /// Returns true if the run has read so much that Core suggests Continue-As-New.
     pub(in crate::worker::workflow) fn reads_much(&self) -> bool {
         let ReadTotal {
             deliveries,
@@ -350,7 +350,7 @@ impl Reads {
         self.opened.last().copied().unwrap_or(0)
     }
 
-    /// Fails if Workflow code never opened subscription `seq`.
+    /// Fails if Workflow code hasn't opened subscription `seq`.
     pub(in crate::worker::workflow) fn check_opened(
         &self,
         seq: u32,
@@ -383,9 +383,9 @@ impl WorkflowStreamState {
                         store: entry.store.clone(),
                     })?;
                     let received_at = self.reads.received_at;
-                    // The server gives more time than `timeout` to a Workflow Task that failed
-                    // several times. Core doesn't know how much when the wait for a turn starts,
-                    // and the replay itself needs that time.
+                    // After several failures, the server gives the Workflow Task more time than
+                    // `timeout`. Core doesn't know how much when it starts to wait for a permit. So
+                    // it waits only until `timeout`, and leaves the extra time for the replay.
                     self.read_calls.push(StreamCall::ReadAgain {
                         entry: entry.clone(),
                         turn_by: received_at.zip(timeout).map(|(at, timeout)| at + timeout),
@@ -505,9 +505,9 @@ impl WorkflowStreamState {
     /// Returns a Store for which the run has more than half of `max_pending_append_bytes` pending,
     /// if there is one. Core then delivers no Records to the run.
     ///
-    /// Workflow code often appends something for each Record that it reads. If it got more Records
-    /// while the Store is slow, the run would reach the limit. An append that still has no room at
-    /// the Workflow Task heartbeat fails the Workflow Task.
+    /// Workflow code often appends something for each Record that it reads. If Core delivered more
+    /// Records while the Store is slow, the pending appends could reach the limit. If an append
+    /// still doesn't fit at the Workflow Task heartbeat, Core fails the Workflow Task.
     pub(in crate::worker::workflow) fn store_behind(&self) -> Option<&str> {
         let stores: BTreeSet<&str> = self.streams.keys().map(|(store, _)| &store[..]).collect();
         stores.into_iter().find(|store| {
@@ -569,11 +569,12 @@ impl WorkflowStreamState {
 mod tests {
     use super::*;
 
-    // The reads of a Workflow Task end early enough for its completion, also after a long replay.
-    // If Core went on until the timeout, the server would refuse the completion, and the next
-    // attempt would replay and read everything again.
+    // Checks that the reads leave enough time to complete a Workflow Task after a long replay. The
+    // server refuses a completion after the timeout, and the next attempt would have to replay and
+    // read everything again.
     //
-    // The timeout is 10 seconds. A dev server test can't end a replay at an exact time.
+    // The Workflow Task timeout in the test is 10 seconds. A dev server test can't control exactly
+    // when a replay ends.
     #[test]
     fn a_long_replay_leaves_time_for_the_completion() {
         let second = Duration::from_secs(1);

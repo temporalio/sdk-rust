@@ -19,8 +19,8 @@
 //! results of each kind keep the order that Core received them in. Core records their markers in
 //! that order, and a replay delivers the results in the order of the markers.
 //!
-//! The Stream read results come last, in the order of the `seq` of their subscriptions. An
-//! activation has at most one for each subscription, and none if it has an Update.
+//! The Stream read results come last, sorted by the `seq` of their subscriptions. An activation has
+//! at most one read result for each subscription. An activation with an Update doesn't have any.
 
 /// Counts the activations of the current Workflow Task. See the module docs.
 #[derive(Default)]

@@ -1,15 +1,15 @@
 //! The state machine of one Stream subscription, from its `SubscribeStream` command to its end.
 //!
-//! The states say what Core does for the subscription in the Store. The run decides when to read
-//! and when to deliver a page, because that depends on all its subscriptions and on the Workflow
-//! Task (see `stream_reads`). A subscription has at most one read call and one page at a time.
+//! It tracks at most one read call and one page at a time. The run decides when to read and when to
+//! deliver a page, because both depend on all of its subscriptions and on the Workflow Task (see
+//! `stream_reads`).
 //!
-//! Workflow code can stop awaiting a subscription while its read waits. The read continues, and
-//! Core uses its result if Workflow code awaits the subscription again in the same Workflow Task.
+//! If Workflow code stops waiting for the subscription during a read, the read continues. Core
+//! keeps the result until Workflow code waits for the subscription again or the Workflow Task
+//! completes.
 //!
-//! When the Workflow Task completes, Core drops the page of a subscription that Workflow code
-//! doesn't await, and stops its read. The cursor doesn't move, so the next read returns the same
-//! Records again.
+//! At the completion, Core drops the page of each subscription that Workflow code isn't waiting
+//! for, and stops its read. The cursor doesn't move, so the next read returns the same Records.
 
 use super::{
     EventInfo, HistEventData, MachineError, OnEventWrapper, StateMachine, TransitionResult,
@@ -80,11 +80,12 @@ fsm! {
     PageReady --(Deliver(Delivery), shared on_deliver) --> Idle;
     // A refusal ends the subscription.
     PageReady --(Deliver(Delivery), shared on_deliver) --> Ended;
-    // The Workflow Task ends before Core delivers the page. The next one reads again, so its page
-    // also has the Records that came after this read.
+    // The Workflow Task has to end before Core can deliver the page, or Workflow code isn't waiting
+    // for the subscription at the completion. The next read starts from the same cursor, so its
+    // page also has any Records that arrived in the meantime.
     PageReady --(Drop) --> Idle;
-    // Workflow code doesn't await the subscription when the Workflow Task completes. If the read
-    // went on, its page could stay in memory for as long as the run is parked.
+    // Workflow code isn't waiting for the subscription at the completion of the Workflow Task. If
+    // the read continued, its page could stay in memory for as long as the run is parked.
     Reading --(Drop, on_drop) --> Idle;
     ReadingLast --(Drop, on_drop) --> Idle;
 
@@ -202,8 +203,8 @@ impl StreamSubscriptionMachine {
         self.shared_state.awaited && !self.has_ended()
     }
 
-    /// Sets whether Workflow code awaits the subscription. Returns true if it starts to await the
-    /// subscription for the first time since the last page.
+    /// Sets whether Workflow code is waiting for the subscription. Returns true if this is its
+    /// first wait since the last page.
     pub(super) fn set_awaited(&mut self, awaited: bool) -> bool {
         let shared = &mut self.shared_state;
         shared.awaited = awaited;
@@ -212,8 +213,8 @@ impl StreamSubscriptionMachine {
         starts
     }
 
-    /// Returns true if the subscription received something since the last
-    /// [`Self::take_marker_entry`].
+    /// Returns true if Core delivered a result to the subscription since the last
+    /// [`Self::take_marker_entry`] call.
     pub(super) fn has_marker_entry(&self) -> bool {
         self.shared_state.delivered.is_some()
     }
@@ -378,12 +379,12 @@ pub(super) struct SharedState {
     failures: u32,
     /// The failure of the last one of those calls.
     outage: Option<StreamFailure>,
-    /// The number of backoffs in a row. A delivery of Records or a read that finds no Record resets
-    /// it.
+    /// The number of consecutive backoffs. It resets when Core delivers Records, or when a read
+    /// finds no Record.
     ///
-    /// History doesn't have such a read. So a replay counts from 0 again at a recorded backoff with
-    /// the first duration. It does the same when it ends, if Workflow code awaited the subscription
-    /// again and got no delivery.
+    /// History doesn't contain a read that finds no Record. So a replay infers the reset from a
+    /// recorded backoff with the initial duration, or from a wait that still has no delivery when
+    /// the replay ends.
     backoffs: u32,
     /// The entry of the subscription in the next read marker, with the hash of its Records so far.
     delivered: Option<(StreamReadEntry, RecordHash)>,
@@ -453,8 +454,8 @@ impl SharedState {
         self.not_before = Some(*now + pause.min(MAX_RETRY_PAUSE));
     }
 
-    /// Returns the next backoff. Its delivery counts it, because Core can drop the page before
-    /// that.
+    /// Returns the next backoff. Core counts it only when it delivers the backoff, because it can
+    /// drop the page before that.
     fn back_off(&mut self, cause: StreamFailure) -> Page {
         let duration = FIRST_BACKOFF * (1 << self.backoffs.min(5));
         self.failures = 0;
@@ -551,8 +552,7 @@ impl Replaying {
                 (records, Self.into())
             }
             stream_read_delivery::Result::Backoff(backoff) => {
-                // A backoff with the first duration was the first one after a reset in the first
-                // run.
+                // The initial duration means that the first run started to count from 0 here.
                 let duration = backoff.duration.and_then(|time| time.try_into().ok());
                 if duration <= Some(FIRST_BACKOFF) {
                     shared.backoffs = 0;
@@ -572,14 +572,12 @@ impl Replaying {
         TransitionResult::ok([deliver], next)
     }
 
-    // Workflow code awaited the subscription again, and History has no delivery after that. Most
-    // likely the read found no Record, so the next backoff is a first one.
+    // History doesn't contain a read that finds no Record. So if Workflow code waited and History
+    // has no delivery, assume that a read found no Record, and reset the backoff.
     //
-    // History has nothing for such a read, so this is a guess. It's wrong if that Workflow Task
-    // ended before a read returned, for example for a command during an outage. The next backoff
-    // is then shorter than in a run that stayed in the cache, which costs one more Workflow Task.
-    // Without the reset, one failed read after a long quiet time would delay a Record by the
-    // backoff of the last outage.
+    // The assumption is wrong if a command ended the Workflow Task during an outage, before the
+    // Store responded. The next backoff is then shorter than in a cached run, which can cost one
+    // more Workflow Task.
     fn on_new_task(self, shared: &mut SharedState) -> StreamSubscriptionMachineTransition<Idle> {
         if shared.waited {
             shared.backoffs = 0;
@@ -891,11 +889,11 @@ mod tests {
         proto::{StreamErrorReason, sdk::StreamRef},
     };
 
-    // Core never counts fewer bytes for the pages of a Workflow Task than their read marker has.
-    // The server refuses a completion that is too large, and the retry would deliver the same pages
-    // again. The JSON of a string can be much longer than the string.
+    // Checks that the counted size of the pages is at least the size of their read marker. The JSON
+    // of a string can be much longer than the string. If Core counted too few bytes, the server
+    // could refuse the completion as too large on every retry.
     //
-    // An integration test would have to compare the sizes too, and it can't try so many strings.
+    // A dev server test can't try this many strings.
     #[test]
     fn the_counted_size_covers_the_read_marker() {
         let limits = ReadLimits {

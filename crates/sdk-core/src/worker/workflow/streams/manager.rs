@@ -7,17 +7,17 @@
 //!
 //! # Reads
 //!
-//! The run decides each read call, and the task sends it the response. A subscription has one read
-//! call at a time. If the run starts another one or stops the call, the task drops the future of
-//! the call.
+//! The run decides when to read. The task calls the Store and sends the response to the run. A
+//! subscription has at most one read call at a time. If the run stops the call or starts another
+//! one, the task drops the future of the call.
 //!
-//! Before the first read from a Store, the task starts the notifier of the Store. A run with a read
-//! can't park without it. All runs of the Worker share the result.
+//! Before the first read from a Store, the task starts the notifier of the Store. The notifier
+//! wakes a run that waits for Records without a Workflow Task. All runs of the Worker share it.
 //!
-//! A replay reads the Records of each read marker again. The task keeps the last page of each
-//! Stream until the replay ends, because the Records of the next markers are often in it too. Only
-//! a few runs replay from a Store at the same time, so the first read of a replay waits for the
-//! turn of the run.
+//! During a replay, the task reads the Records of each read marker again. It keeps the last page of
+//! each Stream until the replay ends, because a page often has the Records of several markers. Only
+//! a few runs can replay from a Store at the same time, so the task waits for a permit before the
+//! first read of a replay (see `MAX_REPLAYS`).
 //!
 //! # Appends
 //!
@@ -126,8 +126,8 @@ pub(crate) enum Outcome {
     /// `FlushStream` with a higher `seq` started to wait after the failure, and it receives a
     /// separate result.
     Failed { flush: u32, error: AppendError },
-    /// The task read the Records of a read marker for subscription `seq` again. The error says why
-    /// it couldn't.
+    /// The Records of a read marker for subscription `seq`, which the task read from the Store
+    /// again for a replay. The error says why the task couldn't read them.
     ReadAgain {
         seq: u32,
         records: Result<Vec<StreamRecord>, String>,
@@ -177,13 +177,13 @@ pub(crate) enum StreamCall {
     Read(ReadCall),
     /// Drops the read call of subscription `seq`.
     StopRead { seq: u32 },
-    /// Reads the Records of this entry of a read marker again, for a replay. The read fails if the
-    /// run gets no turn to replay by `turn_by`.
+    /// Reads the Records of this read marker entry again for a replay. The read fails if the run is
+    /// still waiting for a replay permit at `turn_by`.
     ReadAgain {
         entry: StreamReadEntry,
         turn_by: Option<std::time::Instant>,
     },
-    /// Drops the pages that the task kept for a replay, and ends the turn of the run.
+    /// Drops cached replay pages and releases the replay permit.
     EndReplay,
 }
 
@@ -382,10 +382,10 @@ struct Task {
     read_calls: FuturesUnordered<BoxFuture<'static, Option<(StreamKey, Outcome)>>>,
     /// The last page of each Stream that a replay read.
     replay_pages: HashMap<StreamKey, Arc<Mutex<ReplayPage>>>,
-    /// The turn of the run to replay, from its first read of the replay.
+    /// The replay permit for the first Store that the run reads from in a replay.
     ///
-    /// A run takes only the turn at the Store of that read, also if it replays from several Stores.
-    /// Two runs that wait for a second turn could wait for each other.
+    /// A run that replays from several Stores acquires only this permit. Otherwise two runs that
+    /// read from the same Stores in opposite order could each wait for the permit of the other one.
     replay_turn: Arc<OnceCell<OwnedSemaphorePermit>>,
 }
 
@@ -468,8 +468,8 @@ impl Task {
         }
     }
 
-    /// Reads the Records of `entry` again. Entries of the same Stream take turns, so one Store call
-    /// can have the Records of several.
+    /// Reads the Records of `entry` again for a replay. The task handles the entries of a Stream
+    /// one at a time, so one page can have the Records of several entries.
     fn read_again(
         &mut self,
         entry: StreamReadEntry,
@@ -687,7 +687,7 @@ impl Task {
     }
 }
 
-/// Waits for one of the `turns` to replay from `store`, until `turn_by`.
+/// Waits until `turn_by` for a replay permit from `turns` for `store`.
 async fn replay_turn(
     turns: Arc<Semaphore>,
     store: &str,

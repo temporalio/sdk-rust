@@ -2109,8 +2109,8 @@ impl SlotSupplier for TicketedWftSlots {
 /// cached worker later receives the full history from the normal queue, it must replay that
 /// history the same way a cold replay does.
 ///
-/// Core rejects a wake for a Stream itself, so lang doesn't see that update. Any client can send
-/// one during the delay.
+/// In the `__temporal_stream_wake` case, Core rejects the Update itself and doesn't send it to
+/// lang. Any client can send this Update during the delay.
 #[rstest::rstest]
 #[tokio::test]
 async fn cached_run_replays_other_workers_first_task_after_discarded_first_task(

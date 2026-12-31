@@ -694,8 +694,8 @@ impl WFStream {
         acts
     }
 
-    /// Completes the Workflow Tasks that only wait for Stream Records, once the shutdown starts. A
-    /// run that has something outstanding ends its wait when that's done.
+    /// Completes Workflow Tasks waiting only for Stream Records when shutdown starts. If other work
+    /// is pending, Core ends the wait once that work finishes.
     fn end_stream_waits_on_shutdown(&mut self) -> Vec<ActivationOrAuto> {
         if self.ended_stream_waits || !self.shutdown_token.is_cancelled() {
             return vec![];

@@ -1,8 +1,8 @@
-//! Drives the Stream subscriptions of a run. It decides when Core reads, when Core delivers a page,
-//! and how long the reads keep the Workflow Task open.
+//! Schedules the reads and the page deliveries of all Stream subscriptions of a run, and decides
+//! how long they keep the Workflow Task open.
 //!
-//! The state machine of a subscription says what Core does for it in the Store. The decisions here
-//! depend on all subscriptions of the run and on its Workflow Task.
+//! `StreamSubscriptionMachine` tracks the read call and the page of one subscription. The decisions
+//! here depend on all subscriptions of the run and on its Workflow Task.
 
 use super::{MachineKey, Machines, ProtoCmdAttrs, Result, WFMachinesError, WorkflowMachines};
 use crate::worker::workflow::{
@@ -216,12 +216,12 @@ impl WorkflowMachines {
         self.subscription_event(mkey, Event::Returned(result))
     }
 
-    /// Does what the subscriptions need now. Call it when lang has no outstanding activation and
-    /// something changed, for example a read returned.
+    /// Queues the page of each awaited subscription for the next activation, and starts the next
+    /// reads. If there is no page and the Workflow Task has to end, makes the last reads as
+    /// [`TaskEnd`] describes.
     ///
-    /// It queues the page of each awaited subscription for the next activation, and starts the next
-    /// reads. If there is no page and the Workflow Task has to end, it does what the [`TaskEnd`]
-    /// says.
+    /// Call it when lang has no outstanding activation and something changed, for example when a
+    /// read returned.
     pub(crate) fn drive_stream_reads(&mut self) -> Result<()> {
         if !self.has_live_subscriptions() {
             return Ok(());
@@ -297,12 +297,12 @@ impl WorkflowMachines {
         }
     }
 
-    /// Gives a backoff to each awaited subscription whose storage service has been down for too
-    /// long, or whose Records had to wait too long for the appends of the run. Workflow code gets
-    /// no error, because it could only wait too.
+    /// Prepares a backoff for each awaited subscription that can't read because of a Store outage,
+    /// or whose Records wait for the pending appends of the run. Workflow code then waits for a
+    /// Timer and doesn't receive an error.
     ///
-    /// Core tries until the limit of the Workflow Task. After a backoff, it tries for one read
-    /// window.
+    /// Core first retries until the limit of the Workflow Task. If the last result of the
+    /// subscription was a backoff, Core retries for only one read window.
     fn back_off_stream_reads(&mut self, end: Option<TaskEnd>) -> Result<()> {
         let behind = self.streams.store_behind().map(|store| {
             let message = format!(
@@ -348,7 +348,8 @@ impl WorkflowMachines {
             let subscription = self.subscription(mkey);
             let has_read = subscription.is_reading()
                 || subscription.has_page()
-                // The next read of these is the last one.
+                // After the read window, this subscription needs only its last read, or already
+                // made it.
                 || (end.is_some() && (subscription.has_caught_up() || subscription.is_watched()));
             if !has_read {
                 self.subscription_event(mkey, Event::Read(limits))?;
@@ -440,7 +441,7 @@ impl WorkflowMachines {
         due.min()
     }
 
-    /// Subtracts from each Timer that waited beside a read the time that its command waited. The
+    /// Shortens each Timer whose command waited for a Stream read by the time that it waited. The
     /// Timer then fires at the time that Workflow code asked for.
     pub(super) fn shorten_held_timers(&mut self) {
         let mut held_timers = std::mem::take(&mut self.held_timers);
@@ -511,11 +512,12 @@ impl WorkflowMachines {
             && self.stream_task_end(Instant::now()) == Some(TaskEnd::DueTimer)
     }
 
-    /// Returns true if Core must not take the next Workflow Task from the response to the
-    /// completion.
+    /// Returns true if the next Workflow Task has to come through the Task Queue, and not in the
+    /// response to the completion.
     ///
-    /// The run then asks for that Workflow Task only because Workflow code awaits Records. It also
-    /// has to leave this Worker, or it kept its slot for `MAX_SLOT_TIME`.
+    /// That's the case if the run asks for it only because Workflow code waits for Records, and the
+    /// run has to leave this Worker or kept its slot for `MAX_SLOT_TIME`. Another run can then use
+    /// the slot.
     pub(crate) fn stream_reads_hand_over(&self, kept_slot: Duration) -> bool {
         let run = &self.streams.reads.run;
         (run.evicts || run.shuts_down || kept_slot >= MAX_SLOT_TIME)
@@ -540,15 +542,15 @@ impl WorkflowMachines {
         limit.into_iter().chain(timer).min()
     }
 
-    /// Returns true if the Workflow Task delivered something that no marker has yet.
+    /// Returns true if any Stream read delivery still needs a marker.
     pub(super) fn has_read_marker(&self) -> bool {
         let mut subscriptions = self.stream_subscriptions.values();
         subscriptions.any(|mkey| self.subscription(*mkey).has_marker_entry())
     }
 
-    /// Drops the page of each subscription that Workflow code doesn't await, and stops its read.
-    /// Call it when the Workflow Task completes, because a parked run can stay in the cache for a
-    /// long time and a page can have 4 MiB.
+    /// Drops the page of each subscription that Workflow code isn't waiting for, and stops its
+    /// read. Call it when the Workflow Task completes. A parked run can stay in the cache for a
+    /// long time, and a page has up to 4 MiB.
     pub(super) fn drop_unawaited_reads(&mut self) -> Result<()> {
         for mkey in self.stream_subscriptions.clone().into_values() {
             let subscription = self.subscription(mkey);
@@ -560,7 +562,7 @@ impl WorkflowMachines {
         Ok(())
     }
 
-    /// Takes the read marker of the completed Workflow Task, if it delivered something.
+    /// Takes the read marker of the completed Workflow Task, if it delivered a Stream read result.
     pub(super) fn take_read_marker(&mut self) -> Option<NewMachineWithCommand> {
         let mut subscriptions = vec![];
         for mkey in self.stream_subscriptions.clone().into_values() {

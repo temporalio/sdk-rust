@@ -408,8 +408,8 @@ pub trait WorkerClient: Sync + Send {
     fn connection(&self) -> Option<Connection> {
         None
     }
-    /// Return a client for a Worker that Core runs for itself in the same Namespace. It has no
-    /// versioning. Returns `None` for a mock client.
+    /// Return an unversioned client for an internal Worker in the same Namespace, or `None` for a
+    /// mock client.
     fn internal_client(&self) -> Option<Arc<dyn WorkerClient>> {
         None
     }

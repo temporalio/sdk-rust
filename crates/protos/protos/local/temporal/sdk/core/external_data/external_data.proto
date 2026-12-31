@@ -114,19 +114,18 @@ message StreamFailure {
   string message = 2;
 }
 
-// The data of a `core_stream_read` marker. It says what one Workflow Task delivered to the Stream
-// subscriptions of the run. Core stores it as a JSON payload in the marker's `data` detail, like
-// `StreamFlushMarkerData`.
+// The data of a `core_stream_read` marker, which Core records for each Workflow Task that delivered
+// Records, a backoff or a failure to a Stream subscription. Core stores it as a JSON payload in the
+// marker's `data` detail, like `StreamFlushMarkerData`.
 //
-// Core records one marker for each Workflow Task that delivered something. The marker has no Record
-// data. A replay reads the Records from the Store again, checks them against `hash`, and delivers
-// them in the same activations.
+// The marker doesn't contain any Record data. During a replay, Core reads the Records from the
+// Store again, checks them against `hash` and delivers them in the same activations.
 message StreamReadMarkerData {
-  // One entry for each subscription that received something, in the order of `seq`.
+  // One entry per subscription with a delivery, sorted by `seq`.
   repeated StreamReadEntry subscriptions = 1;
-  // Core suggests Continue-As-New from the next Workflow Task on, because the run has read a lot
-  // and a replay reads all of it again. The marker records the suggestion, so a replay by a Core
-  // version with other limits repeats it.
+  // True if Core suggests Continue-As-New from the next Workflow Task on, because the run has read
+  // so much that a replay takes a long time. The marker records this, so a replay gives the same
+  // suggestion even if another Core version has other limits.
   bool suggest_continue_as_new = 2;
 }
 
@@ -137,16 +136,16 @@ message StreamReadEntry {
   // The Store name in the command's `stream`, empty if it has none. Replay checks it and
   // `stream_id` against the command.
   string store = 3;
-  // The offset of the last Record that the subscription received before this Workflow Task, or the
-  // `after_offset` of its command if there is none. The first delivery starts with the Record after
-  // it.
+  // The offset after which the deliveries of this Workflow Task start. It's the offset of the last
+  // Record that the subscription received before this Workflow Task, or the `after_offset` of the
+  // `SubscribeStream` command if it hadn't received any.
   bytes after_offset = 4;
   repeated StreamReadDelivery deliveries = 5;
-  // A hash of the offset and the body of each Record of all deliveries, empty if there are none.
-  // The first byte is the version of the hash.
+  // A hash of the offset and the body of each Record that this Workflow Task delivered to the
+  // subscription. Empty if no delivery has Records. The first byte is the version of the hash.
   //
-  // In version 1, the 16 bytes after it are the start of a SHA-256 of these parts of each Record,
-  // in Stream order:
+  // In version 1, the first 16 bytes of a SHA-256 digest follow the version byte. Core hashes these
+  // parts of each Record, in Stream order:
   //
   // * The offset.
   // * The number of metadata entries of the body, and the key and the value of each one. The
@@ -155,9 +154,9 @@ message StreamReadEntry {
   // * The number of `external_payloads` of the body, and the `size_bytes` of each one as 8 bytes
   //   with the most significant byte first.
   //
-  // Any other number has 4 bytes with the most significant byte first. A byte string has its length
-  // before it, as such a number. The Producer isn't a part of the hash, because an SDK upgrade can
-  // add a kind of Producer or a field to one.
+  // Core encodes every other number as 4 bytes with the most significant byte first, and puts the
+  // length of each byte string before it in the same format. The hash doesn't include the Producer,
+  // because an SDK upgrade can add a kind of Producer or a field to one.
   bytes hash = 6;
 }
 
