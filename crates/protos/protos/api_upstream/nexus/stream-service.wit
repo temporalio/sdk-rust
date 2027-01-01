@@ -202,7 +202,7 @@ interface stream-service {
   }
 
   /// @nexus.doc
-  ///   "In Workflow code, a flush waits for every append that the run has made to the Stream. In client or Activity code, it waits for the appends of its Producer."
+  ///   "In Workflow code, a flush waits for every append that the run has made to the Stream. In client or Activity code, it waits for the appends that the same client has made to the Stream with the same Producer and attempt."
   /// @nexus.proto "temporal.api.sdk.v1.FlushStreamRequest"
   record flush-stream-request {
     stream-ref: stream-ref,
