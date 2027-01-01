@@ -2762,9 +2762,7 @@ mod tests {
                                     &mut marker.details.get_mut("data").unwrap().payloads[0].data;
                                 let mut json: serde_json::Value =
                                     serde_json::from_slice(data).unwrap();
-                                let fields = json.as_object_mut().unwrap();
-                                fields.remove("activation_index");
-                                fields.remove("activation_sub_index");
+                                json.as_object_mut().unwrap().remove("activation_index");
                                 *data = serde_json::to_vec(&json).unwrap();
                             }
                             history.add(MarkerRecordedEventAttributes {
@@ -3450,12 +3448,11 @@ mod tests {
             }
         }
 
-        // Core records the position of each Local Activity resolution in its activation, at each
-        // site that resolves one: a result, the cancel of a running Local Activity, and the cancel
-        // of a queued one. A task with no Stream marker ignores the positions, so a replay gives
-        // the same activations as the first run.
+        // Checks that Core records the activation index of each Local Activity resolution, and that
+        // a replay delivers it in the same activation. The cases are a result, the cancellation of
+        // a running Local Activity, and the cancellation of a queued one.
         #[test]
-        fn each_local_activity_marker_records_its_position() {
+        fn each_local_activity_marker_records_its_activation_index() {
             let schedule = |seq: u32, cancellation_type: ActivityCancellationType| {
                 let workflow_command::Variant::ScheduleLocalActivity(command) =
                     schedule_local_activity_cmd(
@@ -3514,7 +3511,7 @@ mod tests {
                 [vec!["init"], vec!["la-2", "la-3"], vec!["la-1", "la-4"]]
             );
             let commands = live.machines.take_commands_for_report();
-            let positions = commands
+            let indexes = commands
                 .iter()
                 .filter_map(|command| match command.attributes.as_ref()? {
                     command::Attributes::RecordMarkerCommandAttributes(marker) => {
@@ -3522,17 +3519,12 @@ mod tests {
                     }
                     _ => None,
                 })
-                .map(|data| (data.seq, data.activation_index, data.activation_sub_index))
+                .map(|data| (data.seq, data.activation_index))
                 .sorted()
                 .collect::<Vec<_>>();
             assert_eq!(
-                positions,
-                [
-                    (1, Some(2), Some(0)),
-                    (2, Some(1), Some(0)),
-                    (3, Some(1), Some(1)),
-                    (4, Some(2), Some(1)),
-                ]
+                indexes,
+                [(1, Some(2)), (2, Some(1)), (3, Some(1)), (4, Some(2))]
             );
 
             record_wft_completion(&mut history, commands);
