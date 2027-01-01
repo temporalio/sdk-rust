@@ -412,7 +412,7 @@ fn replayed(script: &[Vec<Command>], taken: &[Vec<usize>], at: &mut usize) -> Ve
         .collect()
 }
 
-/// Summarizes a job as `local 2`, `activity 1 cancelled`, a whole flush result or its variant name.
+/// Summarizes a job as `local 2`, `activity 1 cancelled`, a full flush result or its variant name.
 fn summary(job: &Job) -> String {
     match job {
         Job::ResolveStreamFlush(flush) => format!("{flush:?}"),
@@ -484,8 +484,8 @@ struct Reached {
 // - The Records of a Workflow Task in a Stream have the positions 1, 2, 3 and so on. A Record that
 //   Core sends again keeps its position and its Producer attempt.
 //
-// In half of the runs, the Store refuses some appends and loses the response of others. In the
-// other half, no `FlushStream` fails.
+// In half of the runs, the Store can refuse appends or lose responses. In the other half, no
+// `FlushStream` fails.
 #[tokio::test]
 async fn a_replay_gives_the_activations_of_the_first_run() {
     let ids = ["s0", "s1", "s2"];
@@ -496,8 +496,9 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
         let script = script(&mut rng);
         let store = MemoryStore::with_streams(&ids).await;
         let refuses = seed % 2 == 1;
-        // Each Workflow Task has a Signal, and some have a Query or an Update. A Workflow Task that
-        // a completion forces has no new event. A new Worker can take over the run once.
+        // After the first Workflow Task, the server adds a Signal unless a completion forces the
+        // next Workflow Task. Some Workflow Tasks also have a Query or an Update. A new Worker can
+        // take over the run once.
         let (handover, handed_over) = (Arc::new(Notify::new()), Arc::new(Mutex::new(false)));
         let server = {
             let (handover, handed_over) = (handover.clone(), handed_over.clone());

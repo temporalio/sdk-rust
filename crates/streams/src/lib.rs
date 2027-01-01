@@ -12,9 +12,10 @@
 //! of the same Producer. Attempt numbers can restart. Workflow Task attempts also use their
 //! started event id and time. Activity attempts use the time the server scheduled the attempt.
 //!
-//! A **batch** contains the Records of one append call. A Store writes each Record once. It
-//! recognizes a request that it retries itself by the request id, and Records that Core sends again
-//! after a replay by their positions. The positions start at the `sequence` of the append.
+//! A **batch** contains the Records of one [`StreamStore::append_records`] call. A Store writes
+//! each Record once. It recognizes a request that it retries itself by the request id, and Records
+//! that Core sends again after a replay by their positions. The positions start at the `sequence`
+//! of the batch.
 //! **Retention** starts at create and restarts when an append writes a Record.
 //!
 //! For the appends of Workflow code, Core makes one [`StreamStore::append_records`] call at a time

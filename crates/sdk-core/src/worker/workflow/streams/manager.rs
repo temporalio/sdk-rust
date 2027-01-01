@@ -800,17 +800,19 @@ mod tests {
     // backoff, reports an outage, or returns a Store response. A response is a success, a refusal,
     // or an error after the Store wrote the Records. The test checks these rules after each step:
     //
-    // - The Store gets one call at a time for each Stream, and gets it immediately. If the Store
-    //   refused the last one, nothing calls it until the backoff ends or a `FlushWaits` comes. The
-    //   backoff doubles from 1 second up to 1 minute.
+    // - The task makes one call at a time for each Stream, as soon as the Stream has a pending
+    //   append. If the Store refuses a call with one append, the task waits until the backoff ends
+    //   or a `FlushWaits` for that append comes. If such a `FlushWaits` came during the call, the
+    //   task retries immediately. The backoff doubles from 1 second up to 1 minute.
     // - A call has the oldest pending append and each append after it that fits. A request id
     //   identifies one request.
     // - If the Store refuses a call with several appends, the task reports nothing and immediately
     //   makes a call with the oldest one alone. After the Store wrote that append, a call can have
     //   several appends again.
     // - The Records arrive in order, and the Stream has all of them at the end.
-    // - The run receives an error only from a call with one append that the task made after the
-    //   last `FlushWaits`. An outage drops no call. The outage deadline starts at the call.
+    // - The task reports a refusal only for a call with one append that it made after the last
+    //   `FlushWaits`. It can report an outage for a call of any size, and it keeps that call. The
+    //   outage deadline starts at the call.
     //
     // The test polls without yielding. Running it under Tokio would exhaust the task budget and
     // delay Store responses.
