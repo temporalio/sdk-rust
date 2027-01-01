@@ -612,12 +612,12 @@ mod tests {
                 assert_eq!(limit - replay, second, "{replay:?}");
                 continue;
             }
-            assert!(
-                replay > 8 * second || limit - replay >= second,
-                "{replay:?}: {limit:?}"
-            );
-            let middle = (replay + timeout) / 2;
-            assert!(limit <= middle.max(9 * second), "{replay:?}: {limit:?}");
+            if replay > 8 * second {
+                assert_eq!(limit, (replay + timeout) / 2, "{replay:?}");
+                continue;
+            }
+            assert!(limit - replay >= second, "{replay:?}: {limit:?}");
+            assert!(limit <= 9 * second, "{replay:?}: {limit:?}");
         }
     }
 }
