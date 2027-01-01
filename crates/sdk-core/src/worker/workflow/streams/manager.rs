@@ -378,7 +378,7 @@ struct Task {
     lines: HashMap<StreamKey, Line>,
     /// The calls that wait for a response, at most one for each Stream.
     calls: FuturesUnordered<BoxFuture<'static, (StreamKey, Response)>>,
-    /// Maps the `seq` of each subscription that read to its last read call.
+    /// Maps the `seq` of each subscription with an open read call to the handle that stops it.
     reads: HashMap<u32, future::AbortHandle>,
     /// The read calls that wait for a response.
     read_calls: FuturesUnordered<BoxFuture<'static, Option<(StreamKey, Outcome)>>>,
@@ -408,6 +408,9 @@ impl Task {
                 Some(read) = self.read_calls.next() => {
                     // A read that the run stopped has no result.
                     if let Some((stream, outcome)) = read {
+                        if let Outcome::Read { seq, .. } = &outcome {
+                            self.reads.remove(seq);
+                        }
                         send(&self.local_tx, &self.run_id, self.id, &stream, outcome);
                     }
                 }
