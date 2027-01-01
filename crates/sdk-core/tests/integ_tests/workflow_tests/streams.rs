@@ -727,9 +727,8 @@ async fn appends_keep_their_order_and_replay_with_no_store() {
 
 // A replay of a Workflow that is still open writes nothing to the Store.
 //
-// The History of such a Workflow ends in a Workflow Task that no Worker completed, and Core treats
-// that Workflow Task as live. If a replay Worker sent its appends, a replay of a running Workflow
-// would add Records to its Stream.
+// Here History ends in an open Workflow Task, and Core treats that Workflow Task as live. If a
+// replay Worker sent its appends, the replay would add Records to the Stream.
 #[tokio::test]
 async fn a_replay_of_an_open_workflow_writes_nothing() {
     let (store, run) = start("replay_of_open_workflow", &["s"]).await;
@@ -746,7 +745,7 @@ async fn a_replay_of_an_open_workflow_writes_nothing() {
 
     let expected = [["init"], ["flush 1"], ["signal go"]];
     assert_eq!(summaries(&replayed), expected);
-    // The only request is the one of the first run.
+    // The Store received only append 1, before the replay.
     assert_eq!(store.requests().len(), 1);
 }
 
@@ -947,8 +946,8 @@ async fn a_failure_reaches_no_flush_that_started_to_wait_after_it() {
 
 // Checks that each Record appears once in command order.
 //
-// Each seed runs 3 to 5 Workflow Tasks with 1 to 3 appends, and with a flush in half of them.
-// Before each Workflow Task, one of these things happens:
+// Each seed runs 3 to 5 Workflow Tasks. Each one has 1 to 3 appends, and a flush with a probability
+// of 50%. Before each Workflow Task, one of these things happens:
 //
 // - The Store starts to refuse the appends.
 // - The Store accepts the appends again, and loses the response of the next write.
@@ -1091,12 +1090,12 @@ async fn a_store_panic_loses_no_append_and_an_append_with_no_offset_keeps_the_la
     assert_eq!(results, [flushed(1, store.offset("s", 0))]);
 }
 
-// If a `FlushStream` has no marker in History, a new run resolves it from the append results that
-// History has. The Workflow code of the first run had no flush, and the new run adds two:
+// Checks how Core resolves two `FlushStream` commands that have no marker in History, because
+// changed Workflow code adds them on a replay. History has the results of appends 1 and 2.
 //
 // - Flush 1 returns no offset. History has one offset for the Stream, which is the offset of
 //   append 2. A reader that starts after it would miss the Record of append 2.
-// - Flush 2 waits for append 3, which was pending when the first run left the cache.
+// - Flush 2 waits for append 3, which was pending when the run left the cache.
 #[tokio::test]
 async fn flushes_that_a_new_run_adds_take_their_results_from_history() {
     let (store, run) = start("flushes_added_in_new_run", &["s"]).await;
@@ -1797,8 +1796,8 @@ async fn a_held_append_does_not_wait_for_the_heartbeat() {
     run.poll().await;
     let completion = WorkflowActivationCompletion::from_cmds(&run.run_id, vec![append(2, "s")]);
     let mut completed = pin!(run.core.complete_workflow_activation(completion));
-    // The completion can already end in its first poll, if this thread loses the CPU in it. The
-    // test then checks nothing, but it doesn't fail.
+    // If this thread loses the CPU during the first poll, the completion can already end in that
+    // poll. The test then misses the race, but its checks still pass.
     let first_poll = futures_util::poll!(&mut completed);
     store.release_stream("s");
     store.wait_for_answers(1).await;
@@ -2109,8 +2108,8 @@ async fn completions_while_appends_run_replay_as_the_first_run() {
 
     let expected = [["init"], ["flush 1"], ["signal go"], ["flush 2"]];
     assert_eq!(summaries(&live), expected);
-    // Workflow Task 2 has no marker with `seq` 0 either. The watermark of `t` didn't change, and
-    // Workflow Task 1 counted append 1.
+    // Workflow Task 1 counted append 1. Neither Workflow Task 2 nor Workflow Task 3 advances the
+    // watermark of `t`, so neither needs a marker with `seq` 0.
     let history = run.history().await;
     let tasks = markers_by_task(&history);
     let seqs = tasks

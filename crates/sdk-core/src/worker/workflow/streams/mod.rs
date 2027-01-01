@@ -114,9 +114,10 @@
 //!   `StreamMarkerMachine` issues it. The marker has the watermark of the Stream, which is the
 //!   `seq` up to which the Store wrote every append.
 //!
-//! Each marker also counts the appends to its Stream since the previous marker, and hashes the
-//! `seq` and the number of Records of each one, in order. Replay fails as nondeterministic if the
-//! count or the hash differs.
+//! Each marker also counts the appends to its Stream that no previous marker counted. The marker of
+//! a `FlushStream` counts only the ones before the flush. Each marker hashes the `seq` and the
+//! number of Records of each append that it counts, in order. Replay fails as nondeterministic if
+//! the count or the hash differs.
 //!
 //! This detects Workflow code that adds, removes or moves an append, or changes its number of
 //! Records. A different number of Records would change the `sequence` of the appends after it, so
