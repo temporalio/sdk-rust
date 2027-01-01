@@ -1600,7 +1600,9 @@ impl WorkflowMachines {
                 } else {
                     return Err(fatal!("{SEQIDERR}"));
                 };
-                let wakes = ur.name() == WAKE_UPDATE;
+                // A replay follows History. A Core that doesn't reserve this name sends the Update
+                // to lang, so History can have it as accepted.
+                let wakes = ur.name() == WAKE_UPDATE && !self.replaying;
                 let um = UpdateMachine::init(
                     message.id,
                     message.protocol_instance_id.clone(),

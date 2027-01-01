@@ -72,6 +72,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 /// The name of the Update that wakes a run. Core rejects the Update and doesn't send it to lang.
+/// Only a replay sends it to lang, if History has it as accepted.
 pub(crate) const WAKE_UPDATE: &str = "__temporal_stream_wake";
 
 /// The type of the notifier's Activity.
