@@ -104,8 +104,16 @@ const MAX_MARKER_BYTES: usize = 1024 * 1024;
 /// The part of the Workflow Task timeout that the reads get after a long replay. Without this time,
 /// a Workflow Task whose replay ends after the heartbeat would deliver no page.
 const MIN_TIME_FRACTION: f64 = 0.1;
-/// The part of the Workflow Task timeout after which the reads end in any case. The server refuses
-/// a completion that comes after the timeout.
+/// The part of the Workflow Task timeout after which the reads end. The server refuses a completion
+/// that comes after the timeout.
+///
+/// After a late replay, this would leave no time for the reads, and a run that replays in each
+/// Workflow Task would make no progress. So the reads get more time in two cases:
+///
+/// - If the replay ends after 80% of the timeout, they get half of the time that is left.
+/// - If the replay ends after the timeout, they get [`MIN_TIME_FRACTION`] of it. After several
+///   failures, the server gives a Workflow Task more time than the timeout, and Core doesn't know
+///   how much.
 const MAX_LIMIT_FRACTION: f64 = 0.9;
 
 /// The limits of a Workflow Task whose last attempt failed or timed out. Reads can be the reason,
@@ -279,7 +287,13 @@ impl Reads {
         let limit = timeout.map_or(limit, |timeout| {
             let heartbeat = received_at + timeout.mul_f32(WFT_HEARTBEAT_TIMEOUT_FRACTION);
             let after_replay = now + timeout.mul_f64(MIN_TIME_FRACTION);
-            let latest = received_at + timeout.mul_f64(MAX_LIMIT_FRACTION);
+            let times_out = received_at + timeout;
+            let latest = if now < times_out {
+                let latest = received_at + timeout.mul_f64(MAX_LIMIT_FRACTION);
+                latest.max(now + (times_out - now) / 2)
+            } else {
+                after_replay
+            };
             limit.min(heartbeat.max(after_replay).min(latest))
         });
         self.limit = Some(limit);
@@ -569,27 +583,35 @@ impl WorkflowStreamState {
 mod tests {
     use super::*;
 
-    // Checks that the reads leave enough time to complete a Workflow Task after a long replay. The
-    // server refuses a completion after the timeout, and the next attempt would have to replay and
-    // read everything again.
+    // Checks that a long replay leaves time for the reads and for the completion. Without time for
+    // the reads, a run that replays in each Workflow Task would make no progress. The server
+    // refuses a completion after the timeout, and the next attempt would have to replay and read
+    // everything again.
     //
-    // The Workflow Task timeout in the test is 10 seconds. A dev server test can't control exactly
-    // when a replay ends.
+    // The Workflow Task timeout in the test is 10 seconds, and the longest replay takes 11 seconds.
+    // The server can give a retry that much time. A dev server test can't control exactly when a
+    // replay ends.
     #[test]
     fn a_long_replay_leaves_time_for_the_completion() {
         let second = Duration::from_secs(1);
+        let timeout = 10 * second;
         let received_at = Instant::now();
-        for replay in (0..=100).map(|tenths| second * tenths / 10) {
+        for replay in (0..=110).map(|tenths| second * tenths / 10) {
             let mut reads = Reads::default();
             reads.task_received(received_at, 1);
-            assert!(reads.task_went_live(received_at + replay, Some(10 * second)));
+            assert!(reads.task_went_live(received_at + replay, Some(timeout)));
             let limit = reads.limit.unwrap() - received_at;
-            assert!(limit <= 9 * second, "{replay:?}: {limit:?}");
-            // A run with a long replay each time still gets time to read a page.
+            assert!(limit > replay, "{replay:?}: {limit:?}");
+            if replay >= timeout {
+                assert_eq!(limit - replay, second, "{replay:?}");
+                continue;
+            }
             assert!(
                 replay > 8 * second || limit - replay >= second,
                 "{replay:?}: {limit:?}"
             );
+            let middle = (replay + timeout) / 2;
+            assert!(limit <= middle.max(9 * second), "{replay:?}: {limit:?}");
         }
     }
 }
