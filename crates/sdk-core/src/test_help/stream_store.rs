@@ -922,6 +922,8 @@ mod tests {
     struct Reader {
         stream: &'static str,
         cursor: Vec<u8>,
+        /// The body of each Record that the run read.
+        bodies: Vec<u32>,
         /// The run left a watch and stopped reading.
         parked: bool,
     }
@@ -1013,6 +1015,7 @@ mod tests {
             let reader = |stream| Reader {
                 stream,
                 cursor: vec![],
+                bodies: vec![],
                 parked: false,
             };
             let mut readers = [reader("s"), reader("s"), reader("t")];
@@ -1036,6 +1039,8 @@ mod tests {
                             ..Default::default()
                         };
                         let page = notifier.runtime.read_records(&read).await.unwrap();
+                        let bodies = page.records.iter().map(|record| seq_of(&record.body));
+                        reader.bodies.extend(bodies);
                         match page.records.last() {
                             Some(last) => reader.cursor = last.offset.clone(),
                             None => reader.parked = true,
@@ -1064,9 +1069,7 @@ mod tests {
                 }
             }
             for reader in &readers {
-                let last = store.records(reader.stream).pop();
-                let last = last.map_or(vec![], |last| last.offset);
-                assert_eq!(reader.cursor, last, "seed {seed}");
+                assert_eq!(reader.bodies, store.bodies(reader.stream), "seed {seed}");
                 assert!(reader.parked, "seed {seed}");
             }
             // Each parked run has one watch, for its next Record.
