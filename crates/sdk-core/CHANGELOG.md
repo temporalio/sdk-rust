@@ -49,12 +49,31 @@ relevant information.
 * [lang-internal] `Worker::submit_stream_commands` sends Core the Stream commands of an activation
   before lang completes it, so the Store receives the appends while Workflow code runs. Lang sends
   each command once, either in that call or in the completion.
-* [lang-internal] The new `StreamSettings` has two fields. If the Store doesn't respond to an append
-  for `outage_deadline`, each `FlushStream` that waits for the append fails with `StoreUnavailable`.
-  If new appends would take a run's pending appends to a Store past `max_pending_append_bytes`, they
-  wait for room and keep the Workflow Task open. If they still don't fit at the Workflow Task
-  heartbeat, Core fails the Workflow Task with `StreamFailure`. Set the fields with
-  `StreamRuntimes::with_settings` or `StreamRuntimes::with_store_settings`.
+* [lang-internal] The new `StreamSettings` has two fields for appends. If the Store doesn't respond
+  to an append for `outage_deadline`, each `FlushStream` that waits for the append fails with
+  `StoreUnavailable`. If new appends would take a run's pending appends to a Store past
+  `max_pending_append_bytes`, they wait for room and keep the Workflow Task open. If they still
+  don't fit at the Workflow Task heartbeat, Core fails the Workflow Task with `StreamFailure`. Set
+  the fields with `StreamRuntimes::with_settings` or `StreamRuntimes::with_store_settings`.
+* [lang-internal] The new `SubscribeStream` command opens a subscription to a Stream, and the new
+  `CancelStreamSubscription` command ends it. In `awaited_subscriptions` of each completion that ran
+  Workflow code, lang lists the subscriptions that Workflow code is waiting for. Each new
+  `ResolveStreamRead` job delivers Records, a backoff or a failure. For a backoff, lang starts a
+  Timer and waits for the subscription again when the Timer fires. Core also sets
+  `continue_as_new_suggested` after a run has read a lot from Streams.
+* [lang-internal] While Workflow code waits for a Record, Core keeps the Workflow Task open until
+  `StreamSettings::read_window` passes without a Record, or for up to 8 seconds on a busy Stream. On
+  a quiet Stream, the run then waits for the next Record without a Workflow Task. A standalone
+  Activity of the type `temporal-sys/stream-notifier` wakes it with an Update that Core rejects.
+  This needs a server with standalone Activities and a Store with `due_watches` and
+  `remove_watches`.
+* [lang-internal] Each Worker with Workflows has one more Activity poller for each Store that has
+  `due_watches`, also if its Workflows only append.
+* The Update `__temporal_stream_wake` and the Activity type `temporal-sys/stream-notifier` are
+  reserved for Stream reads. Core rejects each new Update with this name in every Workflow run.
+* [lang-internal] The replay of a run that has read a Stream reads the same Records from the Store
+  again, so a replay Worker needs access to that Store. If the Stream no longer has the Records,
+  Core fails the Workflow Task with `StreamFailure`.
 * [lang-internal] Stream commands need a Workflow run with Workflow Task chunking off. That needs a
   Core built with the `disable_workflow_task_chunking` feature and a server that supports SDK
   metadata. If a run with chunking on issues a Stream command, Core fails the Workflow Task.

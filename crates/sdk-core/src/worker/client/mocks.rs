@@ -25,6 +25,7 @@ pub(crate) static DEFAULT_TEST_CAPABILITIES: &Capabilities = &Capabilities {
 pub fn mock_worker_client() -> MockWorkerClient {
     let mut r = MockWorkerClient::new();
     r.expect_payload_error_limits().returning(|| None);
+    r.expect_internal_client().returning(|| None);
     let workers = Arc::new(ClientWorkerSet::new());
     r.expect_capabilities()
         .returning(|| Some(*DEFAULT_TEST_CAPABILITIES));
@@ -173,6 +174,7 @@ mockall::mock! {
         ) -> impl Future<Output = Result<RecordWorkerHeartbeatResponse>> + Send + 'b where 'a: 'b, Self: 'b;
 
         fn replace_connection(&self, new_connection: Connection);
+        fn connection(&self) -> Option<Connection>;
         fn capabilities(&self) -> Option<Capabilities>;
         fn workers(&self) -> Arc<ClientWorkerSet>;
         fn is_mock(&self) -> bool;

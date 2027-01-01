@@ -1,15 +1,19 @@
 use crate::{
-    AppendError, CreateError, DescribeError, ReadError, StreamRuntime, StreamStore,
+    AppendError, CreateError, DescribeError, ReadError, StreamRuntime, StreamStore, WatchError,
     proto::{
         ActivityAttempt, AppendRecordsRequest, AppendRecordsResponse, ClientProducer,
         CreateStreamRequest, CreateStreamResponse, DescribeStreamRequest, DescribeStreamResponse,
-        LocalActivityAttempt, LocalActivityProducer, Producer, ReadRecordsRequest,
-        ReadRecordsResponse, StandaloneActivityProducer, WorkflowActivityProducer,
-        WorkflowProducer, WorkflowTaskAttempt, producer::Kind,
+        DueWatch, DueWatchesRequest, LocalActivityAttempt, LocalActivityProducer, Producer,
+        ReadRecordsRequest, ReadRecordsResponse, RemoveWatchesRequest, RemoveWatchesResponse,
+        StandaloneActivityProducer, WorkflowActivityProducer, WorkflowProducer,
+        WorkflowTaskAttempt, producer::Kind,
     },
     record::StoreLimits,
 };
-use futures_util::future::BoxFuture;
+use futures_util::{
+    future::{BoxFuture, ready},
+    stream::{BoxStream, once},
+};
 use parking_lot::Mutex;
 use prost_types::Timestamp;
 use std::sync::Arc;
@@ -22,6 +26,7 @@ pub(crate) struct Answers {
     pub(crate) refusal: Option<AppendError>,
     pub(crate) page: ReadRecordsResponse,
     pub(crate) described: DescribeStreamResponse,
+    pub(crate) watch: DueWatch,
 }
 
 #[derive(Debug, PartialEq)]
@@ -30,6 +35,8 @@ pub(crate) enum Received {
     Append,
     Read(ReadRecordsRequest),
     Describe,
+    DueWatches,
+    RemoveWatches,
 }
 
 #[derive(Default)]
@@ -77,6 +84,22 @@ impl StreamStore for Scripted {
     ) -> BoxFuture<'a, Result<DescribeStreamResponse, DescribeError>> {
         self.received.lock().push(Received::Describe);
         Box::pin(async move { Ok(self.answers.lock().described.clone()) })
+    }
+
+    fn due_watches(
+        &self,
+        _request: &DueWatchesRequest,
+    ) -> BoxStream<'static, Result<DueWatch, WatchError>> {
+        self.received.lock().push(Received::DueWatches);
+        Box::pin(once(ready(Ok(self.answers.lock().watch.clone()))))
+    }
+
+    fn remove_watches<'a>(
+        &'a self,
+        _request: &'a RemoveWatchesRequest,
+    ) -> BoxFuture<'a, Result<RemoveWatchesResponse, WatchError>> {
+        self.received.lock().push(Received::RemoveWatches);
+        Box::pin(ready(Ok(RemoveWatchesResponse {})))
     }
 }
 

@@ -77,8 +77,9 @@ mod machine_coverage_report {
         nexus_operation_state_machine::NexusOperationMachine, patch_state_machine::PatchMachine,
         signal_external_state_machine::SignalExternalMachine,
         stream_flush_state_machine::StreamFlushMachine,
-        stream_marker_state_machine::StreamMarkerMachine, timer_state_machine::TimerMachine,
-        update_state_machine::UpdateMachine,
+        stream_marker_state_machine::StreamMarkerMachine,
+        stream_subscription_state_machine::StreamSubscriptionMachine,
+        timer_state_machine::TimerMachine, update_state_machine::UpdateMachine,
         upsert_search_attributes_state_machine::UpsertSearchAttributesMachine,
         workflow_task_state_machine::WorkflowTaskMachine,
     };
@@ -121,6 +122,7 @@ mod machine_coverage_report {
         let mut nexus = NexusOperationMachine::visualizer().to_owned();
         let mut stream_flush = StreamFlushMachine::visualizer().to_owned();
         let mut stream_marker = StreamMarkerMachine::visualizer().to_owned();
+        let mut stream_subscription = StreamSubscriptionMachine::visualizer().to_owned();
 
         // This isn't at all efficient but doesn't need to be.
         // Replace transitions in the vizzes with green color if they are covered.
@@ -150,6 +152,9 @@ mod machine_coverage_report {
                 m @ "NexusOperationMachine" => cover_transitions(m, &mut nexus, coverage),
                 m @ "StreamFlushMachine" => cover_transitions(m, &mut stream_flush, coverage),
                 m @ "StreamMarkerMachine" => cover_transitions(m, &mut stream_marker, coverage),
+                m @ "StreamSubscriptionMachine" => {
+                    cover_transitions(m, &mut stream_subscription, coverage)
+                }
                 m => panic!("Unknown machine {m}"),
             }
         }

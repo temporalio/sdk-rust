@@ -110,12 +110,104 @@ message ReadRecordsRequest {
     // How long the read waits for a new Record before it returns an empty page. When it's unset,
     // the read returns immediately.
     google.protobuf.Duration wait = 5;
+    // Optional. If no Record is available, the Store keeps this watch and immediately returns an
+    // empty page. A read with a `watch` can't have a `wait`.
+    StreamWatch watch = 6;
 }
 
 // Experimental. Might change in the future.
 message ReadRecordsResponse {
     // Resume after the last Record. An empty page leaves the request's `after_offset` unchanged.
     repeated temporal.api.stream.v1.StreamRecord records = 1;
+    // True if the Store kept the `watch` of the request. The Store keeps it if the page is empty.
+    // If the page has a Record, the SDK ignores this field.
+    bool watched = 2;
+}
+
+// Experimental. Might change in the future.
+// A request to wake a Workflow run when a Stream has a new Record.
+//
+// When a run waits for a Record and none arrives, the SDK makes a last read with a watch. If that
+// read finds no Record either, the SDK completes the Workflow Task. The watch is due when the
+// Stream has a Record after the `after_offset` of that read. The Store then sends the watch to a
+// notifier, which is a loop in the SDK that wakes the waiting runs.
+//
+// The SDK sets the watch and passes it to the Store. User code can't set one, and the watch doesn't
+// go to the Temporal server.
+message StreamWatch {
+    // Required. An opaque id for the waiting run, at most 1,100 bytes.
+    string id = 1;
+    // Required. An opaque id for the notifier that receives the watch and wakes the run.
+    string notifier = 2;
+}
+
+// Experimental. Might change in the future.
+// A request for the due watches of one notifier. The Store sends them on a response stream, and
+// each item is one `DueWatch`. See `StreamWatch`.
+//
+// This is a call from the SDK to its Store. It isn't an RPC of the Temporal server.
+//
+// A Store follows these rules:
+//
+// - The Store sends a watch only when its Stream has a Record after the offset of the watch. If an
+//   append and the read with the watch run at the same time, either the read returns the Record or
+//   the Store sends the watch.
+// - A read finds the Records of each append that returned before the read started.
+// - A new response stream starts with the watches that are already due, because a watch can become
+//   due while no response stream is open.
+// - The Store keeps a watch until a `RemoveWatchesRequest` removes it, because a notifier can crash
+//   after it receives the watch. The Store waits for `redeliver_after` before it sends the watch
+//   again. For example, `redeliver_after` is 10 seconds. The Store sends a watch at 12:00:00, and
+//   the Worker of the notifier crashes. The Store sends the watch again at 12:00:10, on the
+//   response stream that is open then.
+// - Two Workers can each have an open response stream of the same notifier for a short time. The
+//   Store sends a watch to only one of them within `redeliver_after`.
+// - The `id`, the Stream and the offset together identify a watch. If two watches differ only in
+//   the offset, the Store keeps both.
+// - If more watches are due than the notifier takes, the Store takes turns between their Streams.
+//   The Store doesn't read more than 100 watches ahead of the notifier.
+// - The response stream stays open until the SDK closes it or the Store loses its connection. A
+//   lost connection ends the response stream with an error. If a failure affects only some Streams,
+//   the Store still sends the watches of the others.
+// - When a Stream expires, the Store can remove its watches that aren't due.
+message DueWatchesRequest {
+    // Required. The Store sends only the watches of this notifier.
+    string notifier = 1;
+    // Minimum delay between deliveries of the same watch. Defaults to 10 seconds.
+    // (-- api-linter: core::0140::prepositions=disabled
+    //     aip.dev/not-precedent: "after" marks the time until the Store sends a watch again. --)
+    google.protobuf.Duration redeliver_after = 2;
+}
+
+// Experimental. Might change in the future.
+// A watch whose Stream has a Record after `after_offset`. The Store sends it to the SDK on the
+// response stream of a `DueWatchesRequest`.
+message DueWatch {
+    // The `id` of the `StreamWatch`.
+    string id = 1;
+    // The `stream_id` of the `ReadRecordsRequest` with the watch.
+    string stream_id = 2;
+    // The `after_offset` of the `ReadRecordsRequest` with the watch.
+    // (-- api-linter: core::0140::prepositions=disabled
+    //     aip.dev/not-precedent: "after" marks an exclusive read boundary. --)
+    bytes after_offset = 3;
+}
+
+// Experimental. Might change in the future.
+// A request to remove the watches that a notifier has handled. A request with no watch only checks
+// that the Store responds, and that it can send due watches to the caller.
+//
+// This is a call from the SDK to its Store. It isn't an RPC of the Temporal server.
+message RemoveWatchesRequest {
+    // Required. The notifier that handled these watches.
+    string notifier = 1;
+    // The watches to remove, as the Store sent them. The Store ignores a watch that it doesn't
+    // have.
+    repeated DueWatch watches = 2;
+}
+
+// Experimental. Might change in the future.
+message RemoveWatchesResponse {
 }
 
 // Experimental. Might change in the future.

@@ -181,6 +181,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "coresdk.external_data.StreamFlushMarkerData.append_hash",
             "#[serde(with = \"sdk_helpers::base64_bytes\")]",
         )
+        .field_attribute(
+            "coresdk.external_data.StreamReadEntry.after_offset",
+            "#[serde(with = \"sdk_helpers::base64_bytes\")]",
+        )
+        .field_attribute(
+            "coresdk.external_data.StreamReadEntry.hash",
+            "#[serde(with = \"sdk_helpers::base64_bytes\")]",
+        )
+        .field_attribute(
+            "coresdk.external_data.StreamReadDelivery.time",
+            "#[serde(with = \"sdk_helpers::opt_timestamp\")]",
+        )
+        .field_attribute(
+            "coresdk.external_data.StreamReadBackoffData.duration",
+            "#[serde(with = \"sdk_helpers::opt_duration\")]",
+        )
         .skip_debug(["temporal.api.common.v1.Payload"]);
 
     for prefix in SERDE_DERIVE_PREFIXES {
@@ -188,10 +204,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Stream markers encode `oneof` variants in snake case. Add this attribute after the loop
     // above, because a `serde` attribute must come after the derive that declares it.
-    builder = builder.type_attribute(
-        "coresdk.external_data.StreamFlushMarkerData.result",
-        "#[serde(rename_all = \"snake_case\")]",
-    );
+    for result in ["StreamFlushMarkerData.result", "StreamReadDelivery.result"] {
+        builder = builder.type_attribute(
+            format!("coresdk.external_data.{result}"),
+            "#[serde(rename_all = \"snake_case\")]",
+        );
+    }
 
     #[cfg(feature = "vendored-protox")]
     {

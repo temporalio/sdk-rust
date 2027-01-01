@@ -26,6 +26,7 @@ mod resets;
 mod signals;
 mod stickyness;
 mod streams;
+mod streams_reads;
 mod timers;
 mod upsert_search_attrs;
 

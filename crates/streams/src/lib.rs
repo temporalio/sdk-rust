@@ -22,6 +22,11 @@
 //! for each run and Stream. A call can have several appends of one Workflow Task attempt. The Store
 //! writes the calls for one Stream in call order, and it can send several waiting calls in one
 //! request.
+//!
+//! A **watch** tells the Store that a Workflow run is waiting for the next Record of a Stream. Core
+//! sends it with a read, and the Store keeps it if there is no Record yet. When the next Record
+//! arrives, the Store sends the watch to a **notifier**, which wakes the run. See
+//! [`StreamStore::due_watches`].
 
 pub mod attempt;
 mod error;
@@ -34,7 +39,7 @@ mod test_store;
 
 pub use error::{
     AnyError, AnyReason, AppendError, AppendReason, CreateError, CreateReason, DescribeError,
-    DescribeReason, ReadError, ReadReason, StreamError, WireReason,
+    DescribeReason, ReadError, ReadReason, StreamError, WatchError, WireReason,
 };
 pub use runtime::{ReadPage, StreamRuntime};
 pub use store::StreamStore;

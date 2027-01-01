@@ -202,7 +202,7 @@ interface stream-service {
   }
 
   /// @nexus.doc
-  ///   "A flush waits for every append that this client or Workflow run has made to the Stream."
+  ///   "In Workflow code, a flush waits for every append that the run has made to the Stream. In client or Activity code, it waits for the appends that the same client has made to the Stream with the same Producer and attempt."
   /// @nexus.proto "temporal.api.sdk.v1.FlushStreamRequest"
   record flush-stream-request {
     stream-ref: stream-ref,
@@ -234,7 +234,9 @@ interface stream-service {
     max-records: option<s32>,
     /// @nexus.doc "Page byte target. A larger Record can exceed it within SDK hard limits."
     max-bytes: option<s64>,
-    /// @nexus.doc "Wait per page. Unset reads immediately, then iterators use a one-minute wait."
+    // The SDK sets the wait of each page, so `read` has no `wait` parameter.
+    /// @nexus.doc "How long the read waits for a new Record. If unset, it returns immediately."
+    /// @nexus.api-omit
     wait: option<duration>,
   }
 
@@ -242,6 +244,9 @@ interface stream-service {
   record read-records-response {
     /// @nexus.doc "Resume after the last Record. An empty page keeps the request offset."
     records: list<stream-record>,
+    // Only Core sets a watch and reads this field, so the generated code leaves it out.
+    /// @nexus.omit
+    watched: option<bool>,
   }
 
   /// @nexus.proto "temporal.api.sdk.v1.DescribeStreamRequest"
@@ -285,16 +290,15 @@ interface stream-service {
     flush: func(producer: option<producer>);
 
     /// @nexus.doc
-    ///   "Read one page of Records. The poll iterator keeps reading after a page with no Record."
+    ///   "Return an async iterator of the Records after an offset, in order. It waits for new Records."
     /// @nexus.operation "read-records"
-    /// @nexus.impl targets="workflow" python="workflow_read_records"
-    ///   returns="read-records-response"
-    /// @nexus.impl targets="client" python="client_read_records"
-    ///   returns="read-records-response"
+    /// @nexus.impl targets="workflow" python="workflow_read_records" sync="true"
+    ///   python-returns-items="records"
+    /// @nexus.impl targets="client" python="client_read_records" sync="true"
+    ///   python-returns-items="records"
     read: func(
       after-offset: option<list<u8>>,
       max-records: option<s32>,
-      wait: option<duration>,
       max-bytes: option<s64>,
     );
 
@@ -327,12 +331,9 @@ interface stream-service {
   /// @nexus.api-omit
   flush-stream: func(request: flush-stream-request) -> flush-stream-response;
 
-  // A WIT stream cannot cross a Nexus call, so the iterator requests one page at a time.
   /// @nexus.doc "A long poll. It fails with NOT_FOUND for a Stream that was never created."
   /// @nexus.operation name="ReadRecords"
-  /// @nexus.poll python="next_read_request" items="records" python-resume="resume_read_request"
   /// @nexus.api-omit
-  // TODO: implement polling for typescript="nextReadRequest" dotnet="StreamPoll.NextReadRequest".
   read-records: func(request: read-records-request) -> read-records-response;
 
   /// @nexus.operation name="DescribeStream"

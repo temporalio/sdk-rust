@@ -18,6 +18,7 @@ use std::{
     pin::Pin,
     sync::{Arc, LazyLock},
     task::{Context, Poll},
+    time::Instant,
     vec,
 };
 use temporalio_common::protos::temporal::api::{
@@ -145,6 +146,7 @@ impl HistoryPaginator {
         wft: ValidPollWFTQResponse,
         client: Arc<dyn WorkerClient>,
     ) -> Result<(Self, PreparedWFT), tonic::Status> {
+        let received_at = Instant::now();
         let empty_hist = wft.history.events.is_empty();
         let npt = if empty_hist {
             NextPageToken::FetchFromStart
@@ -178,6 +180,7 @@ impl HistoryPaginator {
         let prepared = PreparedWFT {
             task_token: wft.task_token,
             attempt: wft.attempt,
+            received_at,
             started_time: wft.started_time,
             execution: wft.workflow_execution,
             workflow_type: wft.workflow_type,

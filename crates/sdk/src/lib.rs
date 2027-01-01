@@ -1054,7 +1054,9 @@ impl RunStoreTargets {
             | workflow_command::Variant::ModifyWorkflowProperties(_)
             | workflow_command::Variant::RequestCancelNexusOperation(_)
             | workflow_command::Variant::AppendToStream(_)
-            | workflow_command::Variant::FlushStream(_) => self.current(),
+            | workflow_command::Variant::FlushStream(_)
+            | workflow_command::Variant::SubscribeStream(_)
+            | workflow_command::Variant::CancelStreamSubscription(_) => self.current(),
         };
         // A command's summary is written to this run's history. Only a child start also hands it to
         // the child.

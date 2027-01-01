@@ -58,6 +58,8 @@ message WorkflowCommand {
         RequestCancelNexusOperation request_cancel_nexus_operation = 22;
         AppendToStream append_to_stream = 23;
         FlushStream flush_stream = 24;
+        SubscribeStream subscribe_stream = 25;
+        CancelStreamSubscription cancel_stream_subscription = 26;
     }
 }
 
@@ -465,4 +467,38 @@ message FlushStream {
     // `seq` isn't greater than the previous one.
     uint32 seq = 1;
     temporal.api.sdk.v1.StreamRef stream = 2;
+}
+
+// Opens a subscription to the Records of a Stream after an offset. It stays open across Workflow
+// Tasks until lang sends `CancelStreamSubscription`, the Store refuses a read or the Workflow ends.
+//
+// Lang receives the Records in `ResolveStreamRead` jobs, one page in each job. Core delivers a page
+// only while lang lists the subscription in `awaited_subscriptions`. On replay, Core reads the same
+// Records from the Store again.
+//
+// If the run has Workflow Task chunking on, or the Worker doesn't have the Store, Core fails the
+// Workflow Task for this command.
+message SubscribeStream {
+    // Lang's incremental sequence number for subscriptions, starting at 1. The Workflow Task fails
+    // if a `seq` isn't greater than the previous one.
+    uint32 seq = 1;
+    temporal.api.sdk.v1.StreamRef stream = 2;
+    // The subscription starts with the first Record after this offset. Empty means the first Record
+    // of the Stream.
+    bytes after_offset = 3;
+    // The maximum number of Records in one page. Core delivers at most 256, which is also the
+    // default for 0.
+    uint32 max_records = 4;
+    // The maximum size of the Records in one page. Core delivers at most 4 MiB, which is also the
+    // default for 0. A larger Record comes alone.
+    uint64 max_bytes = 5;
+}
+
+// Ends a subscription. Core delivers no more pages to it.
+//
+// Cancelling a subscription that already ended does nothing. The Workflow Task fails if lang hasn't
+// opened a subscription with this `seq`.
+message CancelStreamSubscription {
+    // The `seq` of the `SubscribeStream` command.
+    uint32 seq = 1;
 }

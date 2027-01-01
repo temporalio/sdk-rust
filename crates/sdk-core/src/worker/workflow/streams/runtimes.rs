@@ -1,8 +1,10 @@
 //! A Worker's Stream runtimes by Store name, and the settings for Core's calls to each Store.
 
+use super::replay::MAX_REPLAYS;
 use crate::worker::workflow::WFMachinesError;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use temporalio_streams::{StreamRuntime, proto::sdk::StreamRef};
+use tokio::sync::Semaphore;
 
 /// Maximum length of a Store name in bytes. Markers in History include the Store name, so this
 /// limit keeps them small.
@@ -54,6 +56,8 @@ pub struct StreamRuntimes {
     runtimes: Arc<HashMap<String, Arc<StreamRuntime>>>,
     settings: StreamSettings,
     store_settings: Arc<HashMap<String, StreamSettings>>,
+    /// Replay permits per Store. See [`MAX_REPLAYS`].
+    replay_turns: Arc<HashMap<String, Arc<Semaphore>>>,
 }
 
 impl StreamRuntimes {
@@ -90,7 +94,10 @@ impl StreamRuntimes {
                 });
             }
         }
+        let names = runtimes.keys().cloned();
+        let replay_turns = names.map(|name| (name, Arc::new(Semaphore::new(MAX_REPLAYS))));
         Ok(Self {
+            replay_turns: Arc::new(replay_turns.collect()),
             runtimes: Arc::new(runtimes),
             settings: StreamSettings::default(),
             store_settings: Default::default(),
@@ -129,9 +136,19 @@ impl StreamRuntimes {
         Ok(self)
     }
 
+    /// Returns the name and the runtime of each Store.
+    pub(crate) fn stores(&self) -> impl Iterator<Item = (&String, &Arc<StreamRuntime>)> {
+        self.runtimes.iter()
+    }
+
     /// Returns the runtime registered under `store`, if any.
     pub fn get(&self, store: &str) -> Option<&Arc<StreamRuntime>> {
         self.runtimes.get(store)
+    }
+
+    /// Returns the replay semaphore for `store` if it has a runtime.
+    pub(super) fn replay_turns(&self, store: &str) -> Option<&Arc<Semaphore>> {
+        self.replay_turns.get(store)
     }
 
     /// Returns the settings for Core's calls to `store`, or the Worker's settings if `store` has no
@@ -164,7 +181,7 @@ impl StreamRuntimes {
     }
 }
 
-/// Settings for Core's calls to a Store for the appends of Workflow code.
+/// Settings for Core's calls to a Store for the appends and reads of Workflow code.
 /// [`StreamRuntimes::with_settings`] sets them for every Store that has no separate settings, and
 /// [`StreamRuntimes::with_store_settings`] sets them for one Store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, bon::Builder)]
@@ -196,6 +213,23 @@ pub struct StreamSettings {
     /// then end the Workflow, and Core drops the waiting appends.
     #[builder(default = 64 * 1024 * 1024)]
     pub max_pending_append_bytes: usize,
+    /// How long Core keeps the Workflow Task open while Workflow code waits for a Record of a quiet
+    /// Stream. Defaults to 2 seconds.
+    ///
+    /// The window starts when Workflow code starts to wait for a Record, and restarts after each
+    /// page. At its end, Core leaves a watch in the Store and completes the Workflow Task. The next
+    /// Record then wakes the run with a new Workflow Task.
+    ///
+    /// A run has one window for all of its subscriptions. A wait or a page can extend it, but
+    /// doesn't shorten it. For example, if a run waits for Records from a Store with a window of 2
+    /// seconds and from a Store with a window of 30 seconds, Core waits up to 30 seconds for both.
+    /// That takes several Workflow Tasks, because reads keep each one open for at most 8 seconds.
+    ///
+    /// The open Workflow Task occupies a slot of the Worker and delays the Signals, Updates,
+    /// Activity results and Queries of the run. With a shorter window, the run waits without a
+    /// Workflow Task more often, and each Record that wakes it costs a new Workflow Task.
+    #[builder(default = Duration::from_secs(2))]
+    pub read_window: Duration,
 }
 
 impl Default for StreamSettings {

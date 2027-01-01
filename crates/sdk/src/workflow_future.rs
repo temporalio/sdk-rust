@@ -234,6 +234,7 @@ impl WorkflowFuture {
                         commands: activation_cmds,
                         used_internal_flags: vec![],
                         versioning_behavior: VersioningBehavior::Unspecified.into(),
+                        awaited_subscriptions: None,
                     },
                 )),
                 ..Default::default()
@@ -330,7 +331,7 @@ impl WorkflowFuture {
                 Variant::RemoveFromCache(_) => {
                     unreachable!("Cache removal should happen higher up");
                 }
-                Variant::ResolveStreamFlush(_) => {
+                Variant::ResolveStreamFlush(_) | Variant::ResolveStreamRead(_) => {
                     bail!("This SDK doesn't send any Stream command")
                 }
             }

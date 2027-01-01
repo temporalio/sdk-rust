@@ -13,6 +13,8 @@
 //! Both commands need a run with Workflow Task chunking off. If it's on, Core fails the Workflow
 //! Task (see `arch_docs/workflow_task_chunking.md`).
 //!
+//! See `reads` for the commands that read a Stream. The sections below describe appends.
+//!
 //! The module has these parts:
 //!
 //! - [`WorkflowStreamState`] keeps the Stream state of one run. It turns the run's commands into
@@ -21,6 +23,7 @@
 //! - `manager` runs that task. The task calls the Store, and sends each result back to the run.
 //! - `marker` encodes the History markers.
 //! - `runtimes` holds the Worker's Stream runtimes and settings.
+//! - `reads`, `replay` and `notifier` are for the reads of Workflow code.
 //!
 //! # Workflow Task
 //!
@@ -162,10 +165,20 @@
 
 pub(super) mod manager;
 pub(super) mod marker;
+mod notifier;
+mod reads;
+mod replay;
 mod runtimes;
 
 pub(crate) use manager::{StreamManager, StreamResolution};
-pub(crate) use marker::{append_hash, flush_job, peeked_marker, record_marker};
+pub(crate) use marker::{
+    RecordHash, append_hash, flush_job, peeked_marker, peeked_read_marker, read_failure,
+    record_marker, record_read_marker,
+};
+pub(crate) use notifier::WAKE_UPDATE;
+pub(in crate::worker::workflow) use reads::{
+    PageSize, Reads, RecordedDelivery, RunState, Subscription, TaskEnd,
+};
 pub use runtimes::{StreamRuntimes, StreamRuntimesError, StreamSettings};
 
 use crate::{
@@ -175,33 +188,38 @@ use crate::{
         workflow_stream::{LocalInput, LocalInputs},
     },
 };
-use futures_util::future::{AbortRegistration, Abortable};
+use futures_util::{
+    FutureExt,
+    future::{AbortRegistration, Abortable},
+};
 use manager::{Outcome, RunCalls, StreamCall};
 use prost::Message;
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     mem,
+    panic::AssertUnwindSafe,
     sync::Arc,
-    time::{Instant, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use temporalio_common::protos::{
     coresdk::{
         external_data::{
-            StreamFailure, StreamFlushMarkerData, StreamFlushOffset, stream_flush_marker_data,
+            StreamFailure, StreamFlushMarkerData, StreamFlushOffset, StreamReadMarkerData,
+            stream_flush_marker_data,
         },
         workflow_commands::{AppendToStream, FlushStream},
     },
     temporal::api::{common::v1::Payload, stream::v1::WorkflowTaskAttempt},
 };
 use temporalio_streams::{
-    StreamError,
+    AnyReason, StreamError,
     ids::validate_stream_id,
     proto::{
         AppendRecord, AppendRecordsRequest, Producer, StreamErrorReason, WorkflowProducer,
         producer::Kind, sdk::StreamRef,
     },
 };
-use tracing::Span;
+use tracing::{Span, warn};
 
 /// A Stream, by Store name and Stream id.
 pub(in crate::worker::workflow) type StreamKey = (String, String);
@@ -301,8 +319,18 @@ pub(in crate::worker::workflow) struct ReplayedAppends {
     pub(in crate::worker::workflow) append_hash: [u8; 8],
 }
 
+/// A marker of a Workflow Task completion that lookahead found.
+#[derive(Debug)]
+pub(in crate::worker::workflow) enum PeekedMarker {
+    /// A `core_stream_flush` marker with `seq` 0.
+    Appends(StreamFlushMarkerData),
+    Reads(StreamReadMarkerData),
+}
+
 /// A change to the Stream state of a run, from the state machine of a Stream command.
 #[derive(Debug)]
+// An effect is applied once, so its size costs one copy.
+#[allow(clippy::large_enum_variant)]
 pub(in crate::worker::workflow) enum StreamEffect {
     /// A `FlushStream` waits for the appends to its Stream up to `through`.
     ///
@@ -322,6 +350,8 @@ pub(in crate::worker::workflow) enum StreamEffect {
         through: u32,
         flushed: bool,
     },
+    /// A subscription starts or stops a read call.
+    Read(StreamCall),
 }
 
 /// Whether the run still does Stream work.
@@ -339,7 +369,7 @@ enum Work {
 pub(in crate::worker::workflow) struct WorkflowStreamState {
     /// The run's Producer ids. Each append fills in the Workflow Task that issued it.
     producer: WorkflowProducer,
-    runtimes: StreamRuntimes,
+    pub(in crate::worker::workflow) runtimes: StreamRuntimes,
     /// The Workflow Task whose activations the run is processing, from its started event in
     /// History. A live append uses it for its Producer.
     history_task: Option<WorkflowTask>,
@@ -362,9 +392,13 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     /// Maps `seq` to the result in History of a `FlushStream`, with the event id of its marker,
     /// until replay hands it to the flush.
     peeked_flushes: BTreeMap<u32, (i64, StreamFlushMarkerData)>,
-    /// Maps the event id of each marker with `seq` 0 that lookahead found to its data, until
-    /// replay creates its machine.
-    peeked_markers: BTreeMap<i64, StreamFlushMarkerData>,
+    /// The completion markers that lookahead found, by event id, until replay creates their
+    /// machines.
+    peeked_markers: BTreeMap<i64, PeekedMarker>,
+    pub(in crate::worker::workflow) reads: Reads,
+    /// Read calls for the task, until the run sends them. The run doesn't hold them for
+    /// `max_pending_append_bytes`.
+    read_calls: Vec<StreamCall>,
 }
 
 impl WorkflowStreamState {
@@ -393,6 +427,8 @@ impl WorkflowStreamState {
             held_for: None,
             peeked_flushes: BTreeMap::new(),
             peeked_markers: BTreeMap::new(),
+            reads: Reads::default(),
+            read_calls: vec![],
         }
     }
 
@@ -496,6 +532,8 @@ impl WorkflowStreamState {
             Outcome::Failed { flush, error } => {
                 return Some((stream, Some((flush, recorded(&error)))));
             }
+            // `WorkflowMachines` handles the responses to reads.
+            Outcome::Read { .. } | Outcome::ReadAgain { .. } => return None,
         };
         let progress = self.streams.get_mut(&stream)?;
         // One call can have several appends, and `seq` is the last one.
@@ -600,6 +638,7 @@ impl WorkflowStreamState {
                     progress.recorded = progress.recorded.max(through);
                 }
             }
+            StreamEffect::Read(call) => self.read_calls.push(call),
         }
         Ok(())
     }
@@ -635,25 +674,29 @@ impl WorkflowStreamState {
         if data.seq != 0 {
             self.peeked_flushes.insert(data.seq, (event_id, data));
         } else {
-            self.peeked_markers.insert(event_id, data);
+            self.peeked_markers
+                .insert(event_id, PeekedMarker::Appends(data));
         }
     }
 
-    /// Takes the markers with `seq` 0 that lookahead found after event `after` and up to event
+    /// Takes the markers of completions that lookahead found after event `after` and up to event
     /// `through`, in event order.
     ///
-    /// Each marker comes with the replayed appends that it checks. An abandoned run has no appends
-    /// to check.
+    /// A marker with `seq` 0 comes with the replayed appends that it checks. An abandoned run has
+    /// no appends to check.
     pub(in crate::worker::workflow) fn take_peeked_markers(
         &mut self,
         after: i64,
         through: i64,
-    ) -> Vec<(StreamFlushMarkerData, Option<ReplayedAppends>)> {
+    ) -> Vec<(PeekedMarker, Option<ReplayedAppends>)> {
         // A marker whose event the run already applied needs no machine.
         self.peeked_markers.retain(|event_id, _| *event_id > after);
         let later = self.peeked_markers.split_off(&(through + 1));
         let markers = mem::replace(&mut self.peeked_markers, later);
-        let markers = markers.into_values().map(|data| {
+        let markers = markers.into_values().map(|marker| {
+            let PeekedMarker::Appends(data) = &marker else {
+                return (marker, None);
+            };
             let replayed = (self.work != Work::Abandoned).then(|| {
                 let stream = (data.store.clone(), data.stream_id.clone());
                 let progress = self.streams.entry(stream).or_default();
@@ -664,7 +707,7 @@ impl WorkflowStreamState {
                     append_hash,
                 }
             });
-            (data, replayed)
+            (marker, replayed)
         });
         markers.collect()
     }
@@ -747,6 +790,8 @@ impl WorkflowStreamState {
         self.replayed = 0;
         self.held_for = None;
         self.peeked_flushes.clear();
+        self.read_calls.clear();
+        self.reads = Reads::default();
     }
 
     /// Returns 1 while the run holds appends for `max_pending_append_bytes`, and 0 otherwise. The
@@ -789,13 +834,14 @@ impl WorkflowStreamState {
     /// Returns true if Workflow code sent a Stream command in the run. The completion of an open
     /// Workflow Task can have a Stream marker for such a run.
     pub(crate) fn has_commands(&self) -> bool {
-        self.last_append > 0 || self.last_flush > 0
+        self.last_append > 0 || self.last_flush > 0 || self.reads.last_seq() > 0
     }
 
     /// Returns the index of the first activation with a result from History to deliver.
     pub(crate) fn next_ready_activation(&self) -> Option<u64> {
         let issued = self.peeked_flushes.range(..=self.last_flush);
-        issued.map(|(_, (_, data))| data.activation_index).min()
+        let flushes = issued.map(|(_, (_, data))| data.activation_index);
+        flushes.chain(self.next_recorded_read()).min()
     }
 
     /// Returns true if a completion needs a marker with `seq` 0. The completion that ends the
@@ -862,6 +908,7 @@ impl WorkflowStreamState {
     /// `FlushStream` tells Workflow code about the refusal.
     pub(crate) fn take_calls(&mut self) -> Vec<StreamCall> {
         let mut calls: Vec<_> = self.calls.drain(..self.replayed).collect();
+        calls.append(&mut self.read_calls);
         self.replayed = 0;
         self.held_for = self.over_limit();
         if self.held_for.is_none() {
@@ -873,16 +920,16 @@ impl WorkflowStreamState {
             .iter()
             .filter_map(|call| match call {
                 StreamCall::Append { seq, .. } => Some(*seq),
-                StreamCall::FlushWaits { .. } => None,
+                _ => None,
             })
             .collect();
         let streams = &self.streams;
         calls.extend(self.calls.extract_if(.., |call| match call {
-            StreamCall::Append { .. } => false,
             StreamCall::FlushWaits { stream, .. } => {
                 let pending = streams.get(stream).and_then(|of| of.pending.front());
                 pending.is_some_and(|(oldest, _)| !held.contains(oldest))
             }
+            _ => false,
         }));
         calls
     }
@@ -1011,6 +1058,7 @@ pub(crate) struct WorkflowTask {
 pub(super) struct RunStreams {
     manager: Arc<StreamManager>,
     run_id: String,
+    workflow_id: String,
     /// The run's tokio task, from the run's first call until the run stops its Stream work.
     calls: Option<RunCalls>,
 }
@@ -1020,6 +1068,7 @@ impl RunStreams {
         Self {
             manager,
             run_id: basics.run_id.clone(),
+            workflow_id: basics.workflow_id.clone(),
             calls: None,
         }
     }
@@ -1030,8 +1079,10 @@ impl RunStreams {
         if calls.is_empty() {
             return;
         }
-        let (manager, run_id) = (&self.manager, &self.run_id);
-        let task = self.calls.get_or_insert_with(|| manager.start(run_id));
+        let (manager, run_id, workflow_id) = (&self.manager, &self.run_id, &self.workflow_id);
+        let task = self
+            .calls
+            .get_or_insert_with(|| manager.start(run_id, workflow_id));
         task.send(calls);
     }
 
@@ -1045,6 +1096,11 @@ impl RunStreams {
         self.calls
             .as_ref()
             .is_some_and(|calls| calls.id() == resolution.task)
+    }
+
+    /// Returns true if the Worker shuts down.
+    pub(super) fn shuts_down(&self) -> bool {
+        self.manager.shutdown.is_cancelled()
     }
 
     /// Returns true if the run's task ended while the run still uses it. Only a bug in Core can end
@@ -1095,13 +1151,39 @@ impl WorkflowTask {
     }
 }
 
+/// Returns the Store's `response` to `call`, or an error if the Store panics or exceeds `timeout`.
+async fn store_response<T, R: From<AnyReason>>(
+    call: &str,
+    timeout: Option<Duration>,
+    response: impl Future<Output = Result<T, StreamError<R>>>,
+) -> Result<T, StreamError<R>> {
+    let response = AssertUnwindSafe(response).catch_unwind();
+    let response = response.map(|response| {
+        response.unwrap_or_else(|_| {
+            let message = format!("The Store panicked in {call}");
+            warn!("{message}");
+            Err(StreamError::store_corrupt(message))
+        })
+    });
+    let Some(timeout) = timeout else {
+        return response.await;
+    };
+    let response = tokio::time::timeout(timeout, response).await;
+    response.unwrap_or_else(|_| {
+        let message = format!("The Store hasn't responded to {call} for {timeout:?}");
+        Err(StreamError::store_unavailable(message))
+    })
+}
+
 /// Maximum length in bytes of a failure message in a marker. A Store can return an error message
 /// of any size.
 const MAX_FAILURE_MESSAGE_BYTES: usize = 4096;
 
 /// Converts `error` to the reason and message that a marker records. A message over
 /// [`MAX_FAILURE_MESSAGE_BYTES`] is cut on a character boundary and ends in `...`.
-fn recorded<R: Copy + Into<StreamErrorReason>>(error: &StreamError<R>) -> StreamFailure {
+pub(in crate::worker::workflow) fn recorded<R: Copy + Into<StreamErrorReason>>(
+    error: &StreamError<R>,
+) -> StreamFailure {
     let mut message = error.message.clone();
     if message.len() > MAX_FAILURE_MESSAGE_BYTES {
         let mut end = MAX_FAILURE_MESSAGE_BYTES - "...".len();

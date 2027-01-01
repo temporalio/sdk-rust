@@ -1,9 +1,12 @@
-//! The state machine of one `core_stream_flush` marker with `seq` 0. A Workflow Task completion
-//! records such a marker for each Stream with new appends or results.
+//! The state machine of one Stream marker that Core records at a Workflow Task completion:
+//!
+//! - A `core_stream_flush` marker with `seq` 0, for each Stream with new appends or results.
+//! - A `core_stream_read` marker for a Workflow Task that delivered Records, a backoff or a
+//!   refusal.
 //!
 //! The first run sends the marker with its completion. A replay creates the same command from the
-//! marker that lookahead found. At the marker event, the replay checks the marker against the
-//! replayed appends.
+//! marker that lookahead found. At the event of a `core_stream_flush` marker, the replay checks the
+//! marker against the replayed appends.
 
 use super::{
     EventInfo, HistEventData, NewMachineWithCommand, StateMachine, TransitionResult,
@@ -11,11 +14,14 @@ use super::{
 };
 use crate::worker::workflow::{
     WFMachinesError, nondeterminism,
-    streams::{ReplayedAppends, peeked_marker, record_marker},
+    streams::{
+        ReplayedAppends, peeked_marker, peeked_read_marker, record_marker, record_read_marker,
+    },
 };
 use std::fmt::Display;
 use temporalio_common::protos::{
-    coresdk::external_data::StreamFlushMarkerData, temporal::api::enums::v1::CommandType,
+    coresdk::external_data::{StreamFlushMarkerData, StreamReadMarkerData},
+    temporal::api::enums::v1::CommandType,
 };
 
 fsm! {
@@ -27,6 +33,9 @@ fsm! {
     Created --(CommandRecordMarker) --> CommandIssued;
     CommandIssued --(MarkerRecorded(StreamFlushMarkerData), shared on_marker_recorded)
       --> MarkerCommandRecorded;
+
+    CreatedForReads --(CommandRecordMarker) --> ReadCommandIssued;
+    ReadCommandIssued --(ReadMarkerRecorded) --> MarkerCommandRecorded;
 
     Replaying --(CommandRecordMarker) --> CommandIssuedReplaying;
     CommandIssuedReplaying --(MarkerRecorded(StreamFlushMarkerData), shared on_marker_recorded)
@@ -49,6 +58,14 @@ pub(super) fn stream_marker(
     }
 }
 
+/// Creates the machine and command for the read marker of a Workflow Task.
+pub(super) fn stream_read_marker(data: &StreamReadMarkerData) -> NewMachineWithCommand {
+    NewMachineWithCommand {
+        command: record_read_marker(data).into(),
+        machine: StreamMarkerMachine::from_parts(CreatedForReads.into(), 0).into(),
+    }
+}
+
 #[derive(Debug, derive_more::Display)]
 pub(super) enum StreamMarkerCommand {}
 
@@ -57,6 +74,12 @@ pub(super) struct Created;
 
 #[derive(Debug, Default, Clone, derive_more::Display)]
 pub(super) struct CommandIssued;
+
+#[derive(Debug, Default, Clone, derive_more::Display)]
+pub(super) struct CreatedForReads;
+
+#[derive(Debug, Default, Clone, derive_more::Display)]
+pub(super) struct ReadCommandIssued;
 
 #[derive(Debug, Default, Clone, derive_more::Display)]
 pub(super) struct MarkerCommandRecorded;
@@ -71,6 +94,18 @@ pub(super) struct CommandIssuedReplaying(ReplayedAppends);
 
 impl From<Created> for CommandIssued {
     fn from(_: Created) -> Self {
+        Self
+    }
+}
+
+impl From<CreatedForReads> for ReadCommandIssued {
+    fn from(_: CreatedForReads) -> Self {
+        Self
+    }
+}
+
+impl From<ReadCommandIssued> for MarkerCommandRecorded {
+    fn from(_: ReadCommandIssued) -> Self {
         Self
     }
 }
@@ -178,6 +213,9 @@ impl TryFrom<HistEventData> for StreamMarkerMachineEvents {
     type Error = WFMachinesError;
 
     fn try_from(e: HistEventData) -> Result<Self, Self::Error> {
+        if let Some(data) = peeked_read_marker(&e.event) {
+            return data.map(|_| Self::ReadMarkerRecorded);
+        }
         match peeked_marker(&e.event) {
             Some(data) => Ok(Self::MarkerRecorded(data?)),
             None => Err(WFMachinesError::Nondeterminism(format!(

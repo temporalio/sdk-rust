@@ -3,7 +3,7 @@ use crate::{
     abstractions::dbg_panic,
     telemetry::metrics::workflow_type,
     worker::workflow::{
-        managed_run::RunUpdateAct,
+        managed_run::{ManagedRun, RunUpdateAct},
         run_cache::RunCache,
         streams::StreamManager,
         wft_extraction::{HistfetchRC, HistoryFetchReq, WFTExtractorOutput},
@@ -37,6 +37,8 @@ pub(super) struct WFStream {
     history_fetch_refcounter: Arc<HistfetchRC>,
     shutdown_token: CancellationToken,
     evict_cached_workflows_on_shutdown: bool,
+    /// The runs ended their waits for Stream Records, because the Worker shuts down.
+    ended_stream_waits: bool,
 
     metrics: MetricsContext,
 }
@@ -103,6 +105,7 @@ impl WFStream {
                 basics.metrics.clone(),
             ),
             shutdown_token: basics.shutdown_token,
+            ended_stream_waits: false,
             metrics: basics.metrics,
             runs_needing_fetching: Default::default(),
             history_fetch_refcounter: Arc::new(HistfetchRC {}),
@@ -234,6 +237,7 @@ impl WFStream {
 
                 activations.extend(maybe_act);
                 activations.extend(state.reconcile_buffered());
+                activations.extend(state.end_stream_waits_on_shutdown());
                 activations.extend(state.evict_idle_runs_on_shutdown());
                 actions.extend(
                     activations
@@ -345,11 +349,13 @@ impl WFStream {
                     commands,
                     used_flags,
                     versioning_behavior,
+                    awaited_subscriptions,
                     ..
                 } => match rh.successful_completion(
                     commands,
                     used_flags,
                     versioning_behavior,
+                    awaited_subscriptions,
                     complete.response_tx,
                     false,
                 ) {
@@ -426,6 +432,12 @@ impl WFStream {
             report.wft_report_status,
             &report.task_storage_metrics,
         );
+        if maybe_t.is_some()
+            && wft_from_complete.is_none()
+            && let Some(rh) = self.runs.get_mut(run_id)
+        {
+            rh.slot_released();
+        }
         // Augment the WFT from complete with the permit if both exist
         let wft_from_complete = wft_from_complete.and_then(|wft| {
             maybe_t.map(|t| PermittedWFT {
@@ -680,6 +692,18 @@ impl WFStream {
             );
         }
         acts
+    }
+
+    /// Completes Workflow Tasks waiting only for Stream Records when shutdown starts. If other work
+    /// is pending, Core ends the wait once that work finishes.
+    fn end_stream_waits_on_shutdown(&mut self) -> Vec<ActivationOrAuto> {
+        if self.ended_stream_waits || !self.shutdown_token.is_cancelled() {
+            return vec![];
+        }
+        self.ended_stream_waits = true;
+        let runs = self.runs.handles_mut();
+        runs.filter_map(ManagedRun::check_more_activations)
+            .collect()
     }
 
     fn shutdown_done(&self) -> bool {

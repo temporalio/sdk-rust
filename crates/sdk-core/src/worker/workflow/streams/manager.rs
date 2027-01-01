@@ -1,11 +1,28 @@
-//! Sends each run's pending Stream appends to the Store.
+//! Calls the Store for the Stream appends and reads of a Worker's runs.
 //!
-//! Each run that appends has a tokio task, so a slow Store doesn't block the thread that drives the
-//! runs. The task queues the pending appends of each Stream and calls
+//! Each run that appends or reads has a tokio task, so a slow Store doesn't block the thread that
+//! drives the runs. The task queues the pending appends of each Stream and calls
 //! [`StreamRuntime::append_records`] for the front of each queue. It tells the run which appends
 //! the Store wrote.
 //!
-//! # Calls
+//! # Reads
+//!
+//! The run decides when to read. The task calls the Store and sends the response to the run. A
+//! subscription has at most one read call at a time. If the run stops the call or starts another
+//! one, the task drops the future of the call.
+//!
+//! Before the first live read from a Store, the task starts the notifier of the Store. The notifier
+//! wakes a run that waits for Records without a Workflow Task. All runs of the Worker share it.
+//!
+//! During a replay, the task reads the Records of each read marker again. It keeps the last page of
+//! each Stream until the replay ends, because a page often has the Records of several markers. If
+//! the replay reads many Streams, it asks for smaller pages (see `MAX_REPLAY_BYTES`).
+//!
+//! Each Store has a few replay permits, which limit how many runs replay from it at the same time
+//! (see `MAX_REPLAYS`). The task waits for a permit of the first Store that the replay reads from,
+//! and keeps it until the replay ends. It reads from other Stores without their permits.
+//!
+//! # Appends
 //!
 //! For each Stream, the task sends one batch at a time. It starts with the oldest pending append
 //! and includes consecutive appends while all of these conditions hold:
@@ -38,12 +55,26 @@
 //! reports an outage for that Stream. The run fails the waiting flushes. The task keeps the call
 //! until the Store responds.
 
-use super::{StreamKey, StreamRuntimes, recorded};
-use crate::worker::workflow::{
-    LocalResolution, LocalResolutionMsg,
-    workflow_stream::{LocalInput, LocalInputs},
+use super::{
+    StreamKey, StreamRuntimes,
+    notifier::{ActivityNotifier, Notifier, Notifiers, watch_id},
+    recorded,
+    replay::{MAX_REPLAY_BYTES, MAX_REPLAY_PAGE_BYTES, ReplayPage},
+    store_response,
 };
-use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use crate::worker::{
+    WorkerConfig,
+    client::WorkerClient,
+    workflow::{
+        LocalResolution, LocalResolutionMsg,
+        workflow_stream::{LocalInput, LocalInputs},
+    },
+};
+use futures_util::{
+    FutureExt, StreamExt,
+    future::{self, Abortable, BoxFuture},
+    stream::FuturesUnordered,
+};
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     future::pending,
@@ -54,17 +85,25 @@ use std::{
     },
     time::Duration,
 };
+use temporalio_common::protos::coresdk::external_data::StreamReadEntry;
 use temporalio_streams::{
-    AppendError, StreamError, StreamRuntime,
+    AppendError, ReadError, StreamError, StreamRuntime,
     attempt::attempt_key,
-    proto::{AppendRecordsRequest, AppendRecordsResponse},
+    proto::{
+        AppendRecordsRequest, AppendRecordsResponse, ReadRecordsRequest, ReadRecordsResponse,
+        StreamRecord, StreamWatch,
+    },
 };
 use tokio::{
     runtime::Handle,
-    sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
+    sync::{
+        Mutex, OnceCell, OwnedSemaphorePermit, Semaphore,
+        mpsc::{self, UnboundedReceiver, UnboundedSender},
+    },
     task::AbortHandle,
     time::Instant,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{Span, warn};
 
 /// The id of the next task. Ids are unique within the process, so a run can ignore a late result
@@ -90,6 +129,33 @@ pub(crate) enum Outcome {
     /// `FlushStream` with a higher `seq` started to wait after the failure, and it receives a
     /// separate result.
     Failed { flush: u32, error: AppendError },
+    /// The Records of a read marker for subscription `seq`, which the task read from the Store
+    /// again for a replay. The error says why the task couldn't read them.
+    ReadAgain {
+        seq: u32,
+        records: Result<Vec<StreamRecord>, String>,
+    },
+    /// The Store responded to read call `call` of subscription `seq`.
+    Read {
+        seq: u32,
+        call: u32,
+        response: Result<ReadRecordsResponse, ReadError>,
+    },
+}
+
+/// A read call of a subscription.
+#[derive(Debug)]
+pub(in crate::worker::workflow) struct ReadCall {
+    pub(in crate::worker::workflow) seq: u32,
+    /// The number of the call. The run ignores the response to an older call.
+    pub(in crate::worker::workflow) call: u32,
+    pub(in crate::worker::workflow) store: String,
+    pub(in crate::worker::workflow) request: ReadRecordsRequest,
+    /// When the task makes the call. With `None`, it makes the call immediately.
+    pub(in crate::worker::workflow) not_before: Option<std::time::Instant>,
+    /// Until when the Store waits for a Record. `None` is for the last read of the Workflow Task,
+    /// which leaves a watch and doesn't wait.
+    pub(in crate::worker::workflow) until: Option<std::time::Instant>,
 }
 
 /// A call that the run sends to its task, in command order.
@@ -110,10 +176,24 @@ pub(crate) enum StreamCall {
         flush: u32,
         through: u32,
     },
+    /// Makes a read call. It replaces the last call of the subscription.
+    Read(ReadCall),
+    /// Drops the read call of subscription `seq`.
+    StopRead { seq: u32 },
+    /// Reads the Records of this read marker entry again for a replay. The read fails if the run is
+    /// still waiting for a replay permit at `turn_by`.
+    ReadAgain {
+        entry: StreamReadEntry,
+        turn_by: Option<std::time::Instant>,
+    },
+    /// Drops cached replay pages and releases the replay permit.
+    EndReplay,
 }
 
 /// Starts the tasks of a Worker's runs on the Worker's tokio runtime.
 pub(crate) struct StreamManager {
+    notifiers: Arc<Notifiers>,
+    pub(super) shutdown: CancellationToken,
     runtimes: StreamRuntimes,
     handle: Handle,
     /// The local inputs of the runs, which receive the results and the heartbeat timeouts.
@@ -123,27 +203,55 @@ pub(crate) struct StreamManager {
 impl StreamManager {
     /// Must be called on the Worker's tokio runtime, which runs the tasks.
     pub(in crate::worker::workflow) fn new(
-        runtimes: StreamRuntimes,
+        config: &WorkerConfig,
+        client: &Arc<dyn WorkerClient>,
         local_tx: UnboundedSender<LocalInput>,
+        shutdown: CancellationToken,
     ) -> Self {
+        let runtimes = config.stream_runtimes.clone();
+        // A replay Worker has a mock client. It reads no Stream outside History, so it needs no
+        // notifier.
+        let notifiers = runtimes.stores().filter_map(|(store, runtime)| {
+            let notifier = ActivityNotifier::new(
+                client.internal_client()?,
+                config.namespace.clone(),
+                config.task_queue.clone(),
+                (store.clone(), runtime.clone()),
+                shutdown.clone(),
+            );
+            Some((store.clone(), Arc::new(notifier) as Arc<dyn Notifier>))
+        });
         Self {
-            runtimes,
+            notifiers: Arc::new(Notifiers::serve(notifiers)),
+            shutdown: shutdown.clone(),
+            runtimes: runtimes.clone(),
             handle: Handle::current(),
             local_tx,
         }
     }
 
-    pub(super) fn start(&self, run_id: &str) -> RunCalls {
+    /// Waits until the notifiers have stopped, after the Worker started its shutdown.
+    pub(in crate::worker::workflow) async fn shutdown(&self) {
+        self.notifiers.join().await;
+    }
+
+    pub(super) fn start(&self, run_id: &str, workflow_id: &str) -> RunCalls {
         let id = TASK_IDS.fetch_add(1, Ordering::Relaxed);
         let (calls, received) = mpsc::unbounded_channel();
         let task = Task {
             id,
             run_id: run_id.to_string(),
+            workflow_id: workflow_id.to_string(),
+            notifiers: self.notifiers.clone(),
             runtimes: self.runtimes.clone(),
             local_tx: self.local_tx.clone(),
             received,
             lines: HashMap::new(),
             calls: FuturesUnordered::new(),
+            reads: HashMap::new(),
+            read_calls: FuturesUnordered::new(),
+            replay_pages: HashMap::new(),
+            replay_turn: Default::default(),
         };
         let task = self.handle.spawn(task.run());
         RunCalls {
@@ -178,6 +286,14 @@ impl Drop for RunCalls {
         self.task.abort();
     }
 }
+
+/// How long the task waits for the response to the last read of a Workflow Task. A command of the
+/// run waits for it too.
+const LAST_READ_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long the task waits for the response to any other read, after the time that the Store waits
+/// for a Record.
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 type Response = Result<AppendRecordsResponse, AppendError>;
 
@@ -253,6 +369,8 @@ impl Line {
 struct Task {
     id: u64,
     run_id: String,
+    workflow_id: String,
+    notifiers: Arc<Notifiers>,
     runtimes: StreamRuntimes,
     local_tx: UnboundedSender<LocalInput>,
     /// The calls that the run sends. The run closes the channel when it stops its Stream work.
@@ -261,6 +379,17 @@ struct Task {
     lines: HashMap<StreamKey, Line>,
     /// The calls that wait for a response, at most one for each Stream.
     calls: FuturesUnordered<BoxFuture<'static, (StreamKey, Response)>>,
+    /// Maps the `seq` of each subscription with an open read call to the handle that stops it.
+    reads: HashMap<u32, future::AbortHandle>,
+    /// The read calls that wait for a response.
+    read_calls: FuturesUnordered<BoxFuture<'static, Option<(StreamKey, Outcome)>>>,
+    /// The last page of each Stream that a replay read.
+    replay_pages: HashMap<StreamKey, Arc<Mutex<ReplayPage>>>,
+    /// The replay permit for the first Store that the run reads from in a replay.
+    ///
+    /// A run that replays from several Stores acquires only this permit. Otherwise two runs that
+    /// read from the same Stores in opposite order could each wait for the permit of the other one.
+    replay_turn: Arc<OnceCell<OwnedSemaphorePermit>>,
 }
 
 impl Task {
@@ -277,6 +406,15 @@ impl Task {
                 biased;
                 calls = self.received.recv() => self.take(calls.unwrap_or_default()),
                 Some((stream, response)) = self.calls.next() => self.responded(&stream, response),
+                Some(read) = self.read_calls.next() => {
+                    // A read that the run stopped has no result.
+                    if let Some((stream, outcome)) = read {
+                        if let Outcome::Read { seq, .. } = &outcome {
+                            self.reads.remove(seq);
+                        }
+                        send(&self.local_tx, &self.run_id, self.id, &stream, outcome);
+                    }
+                }
                 stream = retry => self.line(&stream).retry_at = None,
                 stream = outage => self.outage(&stream),
             }
@@ -311,7 +449,107 @@ impl Task {
                         line.retry_at = None;
                     }
                 }
+                StreamCall::Read(read) => {
+                    let (abort, registration) = future::AbortHandle::new_pair();
+                    if let Some(replaced) = self.reads.insert(read.seq, abort) {
+                        replaced.abort();
+                    }
+                    let read = Abortable::new(self.read(read), registration);
+                    self.read_calls.push(read.map(Result::ok).boxed());
+                }
+                StreamCall::StopRead { seq } => {
+                    if let Some(stopped) = self.reads.remove(&seq) {
+                        stopped.abort();
+                    }
+                }
+                StreamCall::ReadAgain { entry, turn_by } => {
+                    let read = self.read_again(entry, turn_by);
+                    self.read_calls.push(read.map(Some).boxed());
+                }
+                StreamCall::EndReplay => {
+                    self.replay_pages.clear();
+                    self.replay_turn = Default::default();
+                }
             }
+        }
+    }
+
+    /// Reads the Records of `entry` again for a replay. The task handles the entries of a Stream
+    /// one at a time, so one page can have the Records of several entries.
+    fn read_again(
+        &mut self,
+        entry: StreamReadEntry,
+        turn_by: Option<std::time::Instant>,
+    ) -> impl Future<Output = (StreamKey, Outcome)> + use<> {
+        let runtime = self.runtimes.get(&entry.store).cloned();
+        let runtime = runtime.expect("The run hands over no read from a Store with no runtime");
+        let turns = self.runtimes.replay_turns(&entry.store).cloned();
+        let turns = turns.expect("Each Store with a runtime has turns");
+        let turn = self.replay_turn.clone();
+        let stream = (entry.store.clone(), entry.stream_id.clone());
+        let page = self.replay_pages.entry(stream.clone()).or_default().clone();
+        let max_bytes = MAX_REPLAY_BYTES / self.replay_pages.len() as i64;
+        let max_bytes = max_bytes.min(MAX_REPLAY_PAGE_BYTES);
+        async move {
+            let took_turn = turn.get_or_try_init(|| replay_turn(turns, &entry.store, turn_by));
+            let records = match took_turn.await {
+                Ok(_) => {
+                    let mut page = page.lock().await;
+                    page.read_again(&runtime, &entry, max_bytes).await
+                }
+                Err(error) => Err(error),
+            };
+            let outcome = Outcome::ReadAgain {
+                seq: entry.seq,
+                records,
+            };
+            (stream, outcome)
+        }
+    }
+
+    /// Makes a read call, and returns its result with the Stream.
+    fn read(&self, read: ReadCall) -> impl Future<Output = (StreamKey, Outcome)> + use<> {
+        let ReadCall {
+            seq,
+            call,
+            store,
+            mut request,
+            not_before,
+            until,
+        } = read;
+        let runtime = self.runtimes.get(&store).cloned();
+        let runtime = runtime.expect("The run hands over no read from a Store with no runtime");
+        let watch_id = watch_id(&self.run_id, &self.workflow_id);
+        let notifiers = self.notifiers.clone();
+        async move {
+            if let Some(at) = not_before {
+                tokio::time::sleep_until(at.into()).await;
+            }
+            let wait =
+                || until.map(|until| until.saturating_duration_since(std::time::Instant::now()));
+            let timeout = wait().map_or(LAST_READ_TIMEOUT, |wait| wait + READ_TIMEOUT);
+            let read = async {
+                let notifier = notifiers.started(&store).await?;
+                // The start of the notifier can take a part of the wait.
+                match wait() {
+                    Some(wait) => request.wait = wait.try_into().ok(),
+                    None => {
+                        request.watch = Some(StreamWatch {
+                            id: watch_id,
+                            notifier,
+                        });
+                    }
+                }
+                runtime.read_records(&request).await
+            };
+            // The timeout includes the start of the notifier. No response counts as an outage.
+            let response = store_response("a read", Some(timeout), read).await;
+            let outcome = Outcome::Read {
+                seq,
+                call,
+                response,
+            };
+            ((store, request.stream_id), outcome)
         }
     }
 
@@ -460,6 +698,26 @@ impl Task {
     }
 }
 
+/// Waits until `turn_by` for a replay permit from `turns` for `store`.
+async fn replay_turn(
+    turns: Arc<Semaphore>,
+    store: &str,
+    turn_by: Option<std::time::Instant>,
+) -> Result<OwnedSemaphorePermit, String> {
+    let turn = turns.acquire_owned();
+    let turn = match turn_by {
+        Some(at) => tokio::time::timeout_at(at.into(), turn).await,
+        None => Ok(turn.await),
+    };
+    let turn = turn.map_err(|_| {
+        format!(
+            "The replay waited for its turn to read from Store `{store}` until its Workflow Task \
+             timed out"
+        )
+    })?;
+    Ok(turn.expect("Core never closes the semaphore"))
+}
+
 /// Waits until the time in `first`, and returns its Stream. Doesn't return for `None`.
 async fn due(first: Option<(Instant, StreamKey)>) -> StreamKey {
     let Some((at, stream)) = first else {
@@ -601,11 +859,17 @@ mod tests {
             let mut task = Task {
                 id: 0,
                 run_id: "r".to_string(),
+                workflow_id: "w".to_string(),
+                notifiers: Default::default(),
                 runtimes,
                 local_tx,
                 received,
                 lines: HashMap::new(),
                 calls: FuturesUnordered::new(),
+                reads: HashMap::new(),
+                read_calls: FuturesUnordered::new(),
+                replay_pages: HashMap::new(),
+                replay_turn: Default::default(),
             };
             let mut streams = HashMap::from(ids.map(|id| (id, Seen::default())));
             let mut requests = HashMap::new();
@@ -739,6 +1003,7 @@ mod tests {
                         match resolution.outcome {
                             Outcome::Written { seq, .. } => Ok(seq),
                             Outcome::Failed { flush, error } => Err((flush, error.reason)),
+                            _ => panic!("seed {seed}: the run reads nothing"),
                         }
                     })
                     .collect();

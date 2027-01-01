@@ -253,8 +253,14 @@ async fn speculative_wft_with_command_event() {
     core.complete_execution(&task.run_id).await;
 }
 
+// Checks that a replay delivers a Signal and an accepted Update in the same activation, also if the
+// Update has the name that Core reserves for Stream wakes. A Core that doesn't reserve the name
+// sends the Update to lang, which can accept it.
+#[rstest::rstest]
 #[tokio::test]
-async fn replay_with_signal_and_update_same_task() {
+async fn replay_with_signal_and_update_same_task(
+    #[values("update", "__temporal_stream_wake")] update: &str,
+) {
     // Imitating a signal creating a command before update validator runs
     let mut t = TestHistoryBuilder::default();
     t.add_by_type(EventType::WorkflowExecutionStarted);
@@ -262,7 +268,7 @@ async fn replay_with_signal_and_update_same_task() {
     t.add_we_signaled("hi", vec![]);
     t.add_full_wf_task();
     let timer_started_event_id = t.add_by_type(EventType::TimerStarted);
-    let accept_id = t.add_update_accepted("upd1", "update");
+    let accept_id = t.add_update_accepted("upd1", update);
     t.add_timer_fired(timer_started_event_id, "1".to_string());
     t.add_full_wf_task();
     t.add_update_completed(accept_id);

@@ -17,6 +17,7 @@ import "temporal/api/common/v1/message.proto";
 import "temporal/api/enums/v1/failed_cause.proto";
 import "temporal/api/enums/v1/stream.proto";
 import "temporal/api/enums/v1/workflow.proto";
+import "temporal/api/stream/v1/message.proto";
 import "temporal/sdk/core/activity_result/activity_result.proto";
 import "temporal/sdk/core/child_workflow/child_workflow.proto";
 import "temporal/sdk/core/common/common.proto";
@@ -35,8 +36,9 @@ import "temporal/sdk/core/nexus/nexus.proto";
 // 5. all others
 // 6. local activity resolutions
 // 7. Stream flush results
-// 8. queries
-// 9. evictions
+// 8. Stream read results
+// 9. queries
+// 10. evictions
 //
 // This is because:
 // * Patches are expected to apply to the entire activation
@@ -54,6 +56,10 @@ import "temporal/sdk/core/nexus/nexus.proto";
 //  one activation, they are in the order Core received them. The marker of each result records the
 //  index of the activation that delivers it, counted from 0 within the workflow task. Replay
 //  delivers the result in that activation, in the order of the markers.
+// * Stream read results go after the flush results, sorted by the `seq` of their subscriptions. The
+//  read marker of the Workflow Task records the activation index of each result. Core doesn't put a
+//  read result into an activation with an Update, because History doesn't contain an Update that
+//  Workflow code rejects.
 // * Queries always go last (and, in fact, always come in their own activation)
 // * Evictions also always come in their own activation
 //
@@ -96,7 +102,8 @@ message WorkflowActivation {
     repeated uint32 available_internal_flags = 6;
     // The history size in bytes as of the last WFT started event
     uint64 history_size_bytes = 7;
-    // Set true if the most recent WFT started event had this suggestion
+    // Set true if the most recent WFT started event had this suggestion, or if the run has read so
+    // much from Streams that a replay takes a long time
     bool continue_as_new_suggested = 8;
     // Set to the deployment version of the worker that processed this task,
     // which may be empty. During replay this version may not equal the version
@@ -155,6 +162,8 @@ message WorkflowActivationJob {
         ResolveNexusOperation resolve_nexus_operation = 16;
         // A Stream flush resolved.
         ResolveStreamFlush resolve_stream_flush = 17;
+        // A Stream subscription received Records, a backoff or a failure.
+        ResolveStreamRead resolve_stream_read = 18;
         // Remove the workflow identified by the [WorkflowActivation] containing this job from the
         // cache after performing the activation. It is guaranteed that this will be the only job
         // in the activation if present.
@@ -475,6 +484,42 @@ message StreamFlushed {
 // The reason and message of a failed `FlushStream`. Lang builds its Stream error from these two
 // fields.
 message StreamFlushFailure {
+    temporal.api.enums.v1.StreamErrorReason reason = 1;
+    // The error message, truncated to 4096 bytes.
+    string message = 2;
+}
+
+// One result of a `SubscribeStream` subscription. An activation has at most one for each
+// subscription, and only if lang listed the subscription in its last `awaited_subscriptions`.
+message ResolveStreamRead {
+    // The `seq` of the `SubscribeStream` command.
+    uint32 seq = 1;
+    oneof status {
+        StreamRecords records = 2;
+        // Core can't read the Stream now, for example because the storage service is down. The
+        // subscription stays open.
+        StreamReadBackoff backoff = 3;
+        // The Store refused the read, which ends the subscription.
+        StreamReadFailure failed = 4;
+    }
+}
+
+message StreamRecords {
+    // The next Records of the Stream, in order. The list has at least one Record.
+    repeated temporal.api.stream.v1.StreamRecord records = 1;
+}
+
+// A retry delay for a Stream subscription.
+//
+// Lang starts a Timer for `backoff_duration` and leaves the subscription out of
+// `awaited_subscriptions` until the Timer fires. Workflow code doesn't receive an error. A Local
+// Activity retry with `DoBackoff` works the same way.
+message StreamReadBackoff {
+    google.protobuf.Duration backoff_duration = 1;
+}
+
+// The reason and message of a failed read. Lang builds its Stream error from these two fields.
+message StreamReadFailure {
     temporal.api.enums.v1.StreamErrorReason reason = 1;
     // The error message, truncated to 4096 bytes.
     string message = 2;

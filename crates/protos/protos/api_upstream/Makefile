@@ -191,7 +191,10 @@ system-nexus-wit-install:
 
 nex-gen-install:
 	printf $(COLOR) "Install nexgen if missing..."
-	command -v $(NEX_GEN) >/dev/null || cargo install nexgen --version "=0.2.18" --locked --features advanced
+# TODO: install a nexgen release with `python-returns-items` instead of this commit.
+	command -v $(NEX_GEN) >/dev/null || cargo install nexgen \
+		--git https://github.com/temporalio/nexgen.git \
+		--rev 48be418af06c4e91d9c72466c6b903e02becd651 --locked --features advanced
 
 ##### Clean #####
 clean:
