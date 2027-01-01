@@ -220,6 +220,11 @@ pub struct StreamSettings {
     /// page. At its end, Core leaves a watch in the Store and completes the Workflow Task. The next
     /// Record then wakes the run with a new Workflow Task.
     ///
+    /// A run has one window for all of its subscriptions. A wait or a page can extend it, but
+    /// doesn't shorten it. For example, if a run waits for Records from a Store with a window of 2
+    /// seconds and from a Store with a window of 30 seconds, Core waits up to 30 seconds for both.
+    /// That takes several Workflow Tasks, because reads keep each one open for at most 8 seconds.
+    ///
     /// The open Workflow Task occupies a slot of the Worker and delays the Signals, Updates,
     /// Activity results and Queries of the run. With a shorter window, the run waits without a
     /// Workflow Task more often, and each Record that wakes it costs a new Workflow Task.

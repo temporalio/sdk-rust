@@ -253,7 +253,9 @@ async fn speculative_wft_with_command_event() {
     core.complete_execution(&task.run_id).await;
 }
 
-// A Core that doesn't reserve the name of the wake Update sends it to lang, which can accept it.
+// Checks that a replay delivers a Signal and an accepted Update in the same activation, also if the
+// Update has the name that Core reserves for Stream wakes. A Core that doesn't reserve the name
+// sends the Update to lang, which can accept it.
 #[rstest::rstest]
 #[tokio::test]
 async fn replay_with_signal_and_update_same_task(

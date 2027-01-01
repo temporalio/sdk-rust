@@ -11,15 +11,16 @@
 //! subscription has at most one read call at a time. If the run stops the call or starts another
 //! one, the task drops the future of the call.
 //!
-//! Before the first read from a Store, the task starts the notifier of the Store. The notifier
+//! Before the first live read from a Store, the task starts the notifier of the Store. The notifier
 //! wakes a run that waits for Records without a Workflow Task. All runs of the Worker share it.
 //!
 //! During a replay, the task reads the Records of each read marker again. It keeps the last page of
 //! each Stream until the replay ends, because a page often has the Records of several markers. If
 //! the replay reads many Streams, it asks for smaller pages (see `MAX_REPLAY_BYTES`).
 //!
-//! Only a few runs can replay from a Store at the same time, so the task waits for a permit before
-//! the first read of a replay (see `MAX_REPLAYS`).
+//! Each Store has a few replay permits, which limit how many runs replay from it at the same time
+//! (see `MAX_REPLAYS`). The task waits for a permit of the first Store that the replay reads from,
+//! and keeps it until the replay ends. It reads from other Stores without their permits.
 //!
 //! # Appends
 //!

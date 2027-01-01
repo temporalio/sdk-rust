@@ -249,7 +249,7 @@ async fn start(name: &str, ids: &[&str]) -> (Arc<MemoryStore>, ReadRun) {
     start_with_window(name, ids, window, TASK_TIMEOUT).await
 }
 
-/// Starts a Workflow with another read window than the default.
+/// Starts a Workflow with the given read window and Workflow Task timeout.
 async fn start_with_window(
     name: &str,
     ids: &[&str],
@@ -261,7 +261,8 @@ async fn start_with_window(
     (store, ReadRun::new(run))
 }
 
-/// Completes the next activation with the turn of `workflow`, and returns it.
+/// Completes the next activation with the turn that `workflow` returns for it. Returns the
+/// activation.
 async fn step(
     lang: &Lang,
     workflow: impl FnOnce(&WorkflowActivation) -> Turn,
@@ -346,8 +347,8 @@ fn records<'a>(activations: impl IntoIterator<Item = &'a WorkflowActivation>) ->
 
 // Workflow code gets each Record of the Stream once and in order, across pages and Workflow Tasks.
 //
-// The Stream starts with more Records than fit in two pages. After that, a client appends one
-// Record each time that the run waits at the end of the Stream in a new Workflow Task.
+// The Stream starts with more Records than fit in two pages. A client then appends one Record after
+// the completion of each of Workflow Tasks 2 to 7.
 //
 // Core completes each Workflow Task at its limit, after 1.6 seconds, and asks for a new one. The
 // new one comes in the response to the completion, until the run has had its slot for 8 seconds.
@@ -631,8 +632,8 @@ async fn a_record_that_the_last_read_finds_keeps_the_workflow_task_open() {
     assert_eq!(store.watches(), []);
 }
 
-// A command for the server ends the wait for Records. Core makes the last read immediately, and
-// completes the Workflow Task with the command and a watch.
+// A command for the server ends the wait for Records. Core immediately makes the last read, which
+// leaves a watch in the Store, and completes the Workflow Task with the command.
 //
 // A Timer often limits a read, so its command waits for the end of the read window. Core then makes
 // two reads, and the first one waits for a Record.
@@ -1075,11 +1076,11 @@ impl RandomReader {
 // flushes, and starts and cancels Timers.
 //
 // - While the code runs, clients append Records, and send Signals and Updates. The code rejects
-//   half of the Updates, and those leave no event.
-// - The Worker evicts the run many times. After each eviction, the replay gives the same
+//   about half of the Updates, and those leave no event.
+// - The test evicts the run at random times. After each eviction, the replay gives the same
 //   activations as before it.
-// - A replay Worker gives them again at the end. It leaves no watch in the Store, and it reads
-//   several pages in one call.
+// - A replay Worker gives them again at the end, and it leaves no watch in the Store. In all runs
+//   together, the replay Workers make fewer Store calls than they deliver pages.
 #[tokio::test]
 async fn a_replay_repeats_the_reads_of_random_workflow_code() {
     let ran = (0..16).map(|seed| async move {
@@ -1397,8 +1398,9 @@ async fn a_replay_for_a_query_gives_its_turn_back() {
     }
 }
 
-// Checks that a replay asks for smaller pages if the run read many Streams. Core keeps one page of
-// each Stream in memory until the replay ends, so each new page gets a smaller part of 64 MiB.
+// Checks that a replay asks for smaller pages if the run read more than 16 Streams. Core keeps a
+// page of each Stream in memory until the replay ends. With 17 Streams, the smallest request is for
+// 64 MiB / 17.
 #[tokio::test]
 async fn a_replay_of_many_streams_asks_for_smaller_pages() {
     let ids: Vec<_> = (1..=17).map(|seq: u32| seq.to_string()).collect();
@@ -1790,7 +1792,8 @@ async fn a_wake_for_nothing_leaves_no_event() {
     assert!(last.is_some_and(|read| read.watch.is_some()));
 }
 
-/// When the second Worker starts, compared to the shutdown of the one that ran the notifier.
+/// When the second Worker starts, compared to the shutdown of the first one. The first one ran the
+/// notifier.
 #[derive(Debug, PartialEq)]
 enum Follows {
     Overlaps,
@@ -2725,9 +2728,9 @@ async fn a_cancelled_timer_does_not_end_a_read() {
     assert_eq!(count_of(&history, EventType::TimerStarted), 0);
 }
 
-// Core suggests Continue-As-New to a run that read more than 100,000 Records, because each replay
-// reads them again. The suggestion starts in the Workflow Task after the one that passed the limit,
-// and a replay has it in the same activations.
+// Core suggests Continue-As-New once a run has read more than 100,000 Records, because each replay
+// reads them again. The suggestion starts in the next Workflow Task, and a replay has it in the
+// same activations.
 #[tokio::test]
 async fn core_suggests_continue_as_new_after_many_records() {
     let (store, run) = start_with_window("read_many", &["s"], SHORT_WINDOW, TASK_TIMEOUT).await;

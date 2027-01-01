@@ -101,7 +101,7 @@ const MAX_STORE_OUTAGE: Duration = Duration::from_secs(60);
 /// How long the Store has for the response to a `remove_watches` call.
 const REMOVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the Store has to respond to the check, which is a `remove_watches` call with no watch.
-/// The first read of a Worker waits for the check.
+/// The first live read of a Worker from the Store waits for the check.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(1);
 /// The pause after a `remove_watches` call that failed.
 const REMOVE_PAUSE: Duration = Duration::from_secs(1);
@@ -114,13 +114,13 @@ const WAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How many times the notifier sends a wake if no Worker handles it. Without this limit, a run
 /// whose Workers are gone would keep one of the [`MAX_WAKES`] places.
 const MAX_WAKE_CALLS: usize = 2;
-/// Maximum number of watches that wait for their removal. At this number, the notifier doesn't take
-/// new watches, so their runs wake late. The limit keeps the memory of the Worker and the
+/// The number of watches waiting for their removal at which the notifier stops taking new watches.
+/// The runs of the new watches then wake late. The limit keeps the memory of the Worker and the
 /// `remove_watches` requests small while the Store is slow or down.
 ///
-/// The watches of an open wake don't count. A run has about one watch for each subscription, and
-/// with a limit over them, one run with many watches and a slow wake would delay the wakes of all
-/// other runs.
+/// The watches of an open wake count only after the wake ends, and they can then exceed the limit.
+/// A run has about one watch for each subscription. If they counted during the wake, one run with
+/// many watches and a slow wake would delay the wakes of all other runs.
 const MAX_HANDLED: usize = 1000;
 
 /// Wakes the parked runs of one Task Queue that wait on one Store.
@@ -129,7 +129,7 @@ pub(crate) trait Notifier: Send + Sync {
     fn serve(self: Arc<Self>) -> BoxFuture<'static, ()>;
 
     /// Starts the notifier if it isn't running, and returns its id. Each watch needs this id, so
-    /// the first read of the Worker from the Store waits until the notifier has started.
+    /// the first live read of the Worker from the Store waits until the notifier has started.
     ///
     /// Returns `Unsupported` if the Store doesn't support watches, or if the server refuses the
     /// call permanently. Returns `StoreUnavailable` if a retry can succeed.

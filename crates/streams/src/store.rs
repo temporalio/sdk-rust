@@ -42,7 +42,7 @@ use futures_util::{
 /// connection only after consuming its pending response.
 ///
 /// During a temporary outage, return
-/// [`AnyReason::StoreUnavailable`](crate::AnyReason::StoreUnavailable), and the caller retries the
+/// [`AnyReason::StoreUnavailable`](crate::AnyReason::StoreUnavailable), so the caller can retry the
 /// call. An append is different. The Store itself retries it until the outage ends (see
 /// [`Self::append_records`]).
 ///
@@ -276,8 +276,8 @@ pub trait StreamStore: Send + Sync + 'static {
     ///
     /// A request without a watch is a check. Check that the Store responds, and that this process
     /// has the access that [`Self::due_watches`] needs, for example the permission to subscribe to
-    /// a Redis channel. Core makes this call before the first read of a Worker, and before a Worker
-    /// runs the notifier.
+    /// a Redis channel. Core makes this call before a Worker's first read from the Store outside a
+    /// replay, and before a Worker runs the notifier.
     fn remove_watches<'a>(
         &'a self,
         _request: &'a RemoveWatchesRequest,

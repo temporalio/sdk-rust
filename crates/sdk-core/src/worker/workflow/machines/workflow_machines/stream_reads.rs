@@ -34,7 +34,8 @@ use temporalio_streams::{
     proto::{ReadRecordsResponse, StreamRecord},
 };
 
-/// Maximum size of the pages that the read calls of a run ask for together.
+/// The number of bytes that the new read calls of a run share. Each awaited subscription gets an
+/// equal part as the limit of its page.
 const MAX_RUN_READ_BYTES: i64 = 16 * 1024 * 1024;
 /// The longest read window. A user can set `Duration::MAX`, and the sum of an `Instant` and
 /// `Duration::MAX` overflows.
@@ -442,7 +443,8 @@ impl WorkflowMachines {
     }
 
     /// Shortens each Timer whose command waited for a Stream read by the time that it waited. The
-    /// Timer then fires at the time that Workflow code asked for.
+    /// Timer then fires close to the time that Workflow code asked for. A wait shorter than
+    /// `MIN_HELD_TIME` doesn't count.
     pub(super) fn shorten_held_timers(&mut self) {
         let mut held_timers = std::mem::take(&mut self.held_timers);
         held_timers.retain(|_, timer| timer.beside_read);
@@ -550,7 +552,7 @@ impl WorkflowMachines {
 
     /// Drops the page of each subscription that Workflow code isn't waiting for, and stops its
     /// read. Call it when the Workflow Task completes. A parked run can stay in the cache for a
-    /// long time, and a page has up to 4 MiB.
+    /// long time, and a page has up to 4 MiB or a single larger Record.
     pub(super) fn drop_unawaited_reads(&mut self) -> Result<()> {
         for mkey in self.stream_subscriptions.clone().into_values() {
             let subscription = self.subscription(mkey);

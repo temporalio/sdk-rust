@@ -772,9 +772,9 @@ mod tests {
         assert!(runtime.read_records_with_more(&valid_read()).await.is_err());
     }
 
-    // Core stops reading after the Store kept a watch, and only the watch wakes the run then. A
-    // Store that doesn't know watches ignores the field, and Core must not take its empty page for
-    // a kept watch.
+    // Checks that the runtime refuses an empty page for a read with a watch if the Store didn't
+    // keep the watch. A Store that doesn't know watches ignores the field and returns such a page.
+    // Core would then stop reading, and the next append wouldn't wake the run.
     #[tokio::test]
     async fn a_read_with_a_watch_returns_a_record_or_the_store_keeps_the_watch() {
         let (store, runtime) = runtime();

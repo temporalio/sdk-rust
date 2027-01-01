@@ -70,7 +70,7 @@ relevant information.
 * [lang-internal] Each Worker with Workflows has one more Activity poller for each Store that has
   `due_watches`, also if its Workflows only append.
 * The Update `__temporal_stream_wake` and the Activity type `temporal-sys/stream-notifier` are
-  reserved for reads of Streams. Core rejects this Update in every Workflow run.
+  reserved for Stream reads. Core rejects each new Update with this name in every Workflow run.
 * [lang-internal] The replay of a run that has read a Stream reads the same Records from the Store
   again, so a replay Worker needs access to that Store. If the Stream no longer has the Records,
   Core fails the Workflow Task with `StreamFailure`.

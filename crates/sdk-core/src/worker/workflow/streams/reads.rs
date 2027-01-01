@@ -65,10 +65,11 @@
 //! Workflow code receives the same results in the same activations. If it can't receive one of
 //! them, for example because it reads another Stream, the replay fails as nondeterministic.
 //!
-//! A replay keeps one page in memory for each Stream that the run read, until the replay ends. The
-//! next markers often need Records of the same page. A page has up to 4 MiB, except for a single
-//! larger Record. If the replay reads more than 16 Streams, Core asks for smaller pages. Each new
-//! page then has at most 64 MiB divided by the number of Streams.
+//! A replay keeps the last page of each Stream in memory until the replay ends, because the next
+//! markers often need Records of the same page. Core asks for pages of up to 4 MiB. Once the replay
+//! has read from more than 16 Streams, Core asks for smaller ones, of at most 64 MiB divided by the
+//! number of Streams so far. The pages that it already has keep their size. A single larger Record
+//! can exceed both limits.
 
 use super::{PeekedMarker, Work, WorkflowStreamState, checked, manager::StreamCall};
 use crate::worker::workflow::{WFMachinesError, WFT_HEARTBEAT_TIMEOUT_FRACTION, nondeterminism};
@@ -110,7 +111,8 @@ const MIN_TIME_FRACTION: f64 = 0.1;
 /// that comes after the timeout.
 ///
 /// After a late replay, this would leave no time for the reads, and a run that replays in each
-/// Workflow Task would make no progress. So the reads get more time in two cases:
+/// Workflow Task would make no progress. So the reads get more time in two cases, up to
+/// [`MAX_TASK_TIME`], or [`MAX_RETRY_TIME`] in a retry:
 ///
 /// - If the replay ends after 80% of the timeout, they get half of the time that is left.
 /// - If the replay ends after the timeout, they get [`MIN_TIME_FRACTION`] of it. After several

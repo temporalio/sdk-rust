@@ -383,8 +383,8 @@ impl MemoryStore {
         self.changed();
     }
 
-    /// Changes the Records of Stream `id`, which a real Store doesn't do. A replay has to detect
-    /// the change.
+    /// Changes the Records of Stream `id`, which a real Store doesn't do. A replay has to detect a
+    /// missing Record and a changed offset or body.
     pub fn tamper(&self, id: &str, change: impl FnOnce(&mut Vec<StreamRecord>)) {
         let mut state = self.state.lock();
         change(&mut state.streams.get_mut(id).unwrap().records);
