@@ -109,8 +109,7 @@ impl TestHistoryBuilder {
     /// Add a Workflow Task scheduled event. Its attempt is 1 plus the number of attempts that
     /// failed or timed out since the last completed Workflow Task.
     ///
-    /// The server sets the same attempt if History has all of those failures. The server's attempt
-    /// differs in two cases:
+    /// The server can set a different attempt in two cases:
     ///
     /// - For a transient Workflow Task, History doesn't have the failures after the first one.
     /// - After a failure on a sticky Task Queue, the attempt stays at 1.

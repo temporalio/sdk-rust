@@ -184,7 +184,8 @@ pub struct StreamSettings {
     ///
     /// If the run already has pending appends to the Store, new appends that would exceed the limit
     /// wait for room. Without other pending appends, new appends can exceed the limit, so the run
-    /// can make progress.
+    /// can make progress. After a replay, Core sends the appends that have no result in History
+    /// without waiting for room, because their Workflow Tasks already completed.
     ///
     /// The wait keeps the Workflow Task open. It also delays the other unsent appends of the
     /// activation, including those to other Stores. If the appends still don't fit at the Workflow

@@ -75,10 +75,10 @@ impl StreamRuntime {
     /// in another order.
     ///
     /// Give each batch a unique `request_id`, also across Producers and attempts, because a Store
-    /// compares only the id. The Store remembers the id only while it can still retry the request
-    /// itself. If a client or an Activity appends a batch again, the Store can write it twice. The
-    /// Records of a Workflow Producer have positions that start at `sequence`, so the Store
-    /// recognizes the ones that Core sends again.
+    /// compares only the id. A Store has to remember the id only while it can still retry the
+    /// request itself. If a client or an Activity appends a batch again, the Store can write it
+    /// twice. The Records of a Workflow Producer have positions that start at `sequence`, so the
+    /// Store recognizes the ones that Core sends again.
     ///
     /// A Store retries an append through an outage. If it returns `StoreUnavailable` instead, the
     /// runtime returns [`AnyReason::StoreCorrupt`]. The runtime also returns `StoreCorrupt` for an
