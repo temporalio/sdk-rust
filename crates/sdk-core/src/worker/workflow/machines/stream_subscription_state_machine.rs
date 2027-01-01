@@ -370,6 +370,9 @@ pub(super) struct SharedState {
     /// Workflow code awaits the subscription.
     awaited: bool,
     /// Workflow code awaited the subscription at least once since its last page.
+    ///
+    /// Only the first of these waits starts a read window. Otherwise Workflow code that comes back
+    /// to a quiet Stream again and again would keep a Workflow Task open each time.
     waited: bool,
     /// The number of the last read call.
     call: u32,

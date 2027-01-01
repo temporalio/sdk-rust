@@ -188,6 +188,10 @@ pub(in crate::worker::workflow) struct Reads {
     /// The end of the read window. Until then, Core waits for a Record of a quiet Stream. The
     /// window goes on in the next Workflow Task if Core asked for that one. `None` means that it
     /// ended.
+    ///
+    /// The run has one window, and each awaited subscription can only extend it. So the window
+    /// doesn't end sooner when Workflow code stops awaiting the subscription that extended it. Each
+    /// Workflow Task still ends at its limit.
     window: Option<Instant>,
     /// The Workflow Task delivered at least one page, refusal or backoff.
     pub(in crate::worker::workflow) delivered: bool,

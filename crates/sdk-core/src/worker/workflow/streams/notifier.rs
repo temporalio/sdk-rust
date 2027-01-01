@@ -117,6 +117,10 @@ const MAX_WAKE_CALLS: usize = 2;
 /// Maximum number of watches that wait for their removal. At this number, the notifier doesn't take
 /// new watches, so their runs wake late. The limit keeps the memory of the Worker and the
 /// `remove_watches` requests small while the Store is slow or down.
+///
+/// The watches of an open wake don't count. A run has about one watch for each subscription, and
+/// with a limit over them, one run with many watches and a slow wake would delay the wakes of all
+/// other runs.
 const MAX_HANDLED: usize = 1000;
 
 /// Wakes the parked runs of one Task Queue that wait on one Store.
