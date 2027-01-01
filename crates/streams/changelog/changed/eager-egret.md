@@ -1,0 +1,1 @@
+`StreamRuntime::append_records` calls the Store before it returns the future, and not at the first poll. Concurrent appends to one Stream stay in call order, even if the caller polls their futures in another order.

@@ -39,6 +39,7 @@ use crate::{
             history_update::HistoryPaginator,
             machines::MachineError,
             managed_run::RunUpdateAct,
+            streams::{StreamManager, StreamResolution},
             wft_extraction::{HistoryFetchReq, WFTExtractor, WFTStreamIn},
             wft_poller::validate_wft,
             workflow_stream::{LocalInput, LocalInputs, WFStream},
@@ -119,6 +120,10 @@ pub const LEGACY_QUERY_ID: &str = "legacy_query";
 /// necessary.
 const WFT_HEARTBEAT_TIMEOUT_FRACTION: f32 = 0.8;
 
+/// The start of the server's message for a completion that asks for a new Workflow Task while the
+/// Workflow is paused.
+const PAUSED_MESSAGE: &str = "Workflow is paused and force create";
+
 type Result<T, E = WFMachinesError> = result::Result<T, E>;
 type BoxedActivationStream = BoxStream<'static, Result<WorkflowStreamAction, PollError>>;
 type InternalFlagsRef = Rc<RefCell<InternalFlags>>;
@@ -191,6 +196,10 @@ impl Workflows {
     ) -> Self {
         let (local_tx, local_rx) = unbounded_channel();
         let (fetch_tx, fetch_rx) = unbounded_channel();
+        let streams = Arc::new(StreamManager::new(
+            basics.worker_config.stream_runtimes.clone(),
+            local_tx.clone(),
+        ));
         let shutdown_tok = basics.shutdown_token.clone();
         let task_queue = basics.worker_config.task_queue.clone();
         let max_eager_activity_reservations_per_workflow_task = basics
@@ -252,6 +261,7 @@ impl Workflows {
                         extracted_wft_stream,
                         locals_stream,
                         local_activity_request_sink,
+                        streams,
                     );
 
                     while let Some(output) = stream.next().await {
@@ -461,11 +471,24 @@ impl Workflows {
 
                 let mut reset_last_started_to = None;
                 self.handle_wft_reporting_errs(run_id, || async {
-                    match self
-                        .client
-                        .complete_workflow_task(completion, self.shutdown_token.clone())
-                        .await
+                    let without_new_task = force_new_wft.then(|| WorkflowTaskCompletion {
+                        force_create_new_workflow_task: false,
+                        ..completion.clone()
+                    });
+                    let complete = |completion| {
+                        self.client
+                            .complete_workflow_task(completion, self.shutdown_token.clone())
+                    };
+                    let mut completed = complete(completion).await;
+                    // Send the completion again without the request for a new Workflow Task.
+                    // Otherwise the work of this Workflow Task is lost. The server schedules the
+                    // next one when the Workflow is unpaused.
+                    if let Some(completion) = without_new_task
+                        && completed.as_ref().is_err_and(is_paused)
                     {
+                        completed = complete(completion).await;
+                    }
+                    match completed {
                         Ok(response) => {
                             if let Some(record) = maybe_record_terminal_metric.take() {
                                 record(&run_metrics);
@@ -779,6 +802,14 @@ impl Workflows {
             message: message.into(),
             reason,
             auto_reply_fail: None,
+        });
+    }
+
+    /// Passes the Stream commands that lang sends before a completion to the run that issued them.
+    pub(super) fn submit_stream_commands(&self, run_id: &str, commands: Vec<WorkflowCommand>) {
+        self.send_local(StreamCommandsMsg {
+            run_id: run_id.to_string(),
+            commands,
         });
     }
 
@@ -1314,6 +1345,12 @@ impl EvictionRequestResult {
     }
 }
 
+/// Returns true if the server refused a completion because it asks for a new Workflow Task of a
+/// paused Workflow. The server has no error type for this, so only the message tells it apart.
+fn is_paused(error: &tonic::Status) -> bool {
+    error.code() == tonic::Code::FailedPrecondition && error.message().starts_with(PAUSED_MESSAGE)
+}
+
 #[allow(clippy::type_complexity)]
 fn detect_terminal_command(
     commands: &[ProtoCommand],
@@ -1359,6 +1396,12 @@ struct WFActCompleteMsg {
 struct LocalResolutionMsg {
     run_id: String,
     res: LocalResolution,
+}
+/// The Stream commands that lang sends before it completes the activation that issued them.
+#[derive(Debug)]
+struct StreamCommandsMsg {
+    run_id: String,
+    commands: Vec<WorkflowCommand>,
 }
 #[derive(Debug)]
 struct PostActivationMsg {
@@ -1609,21 +1652,18 @@ impl ValidatedCompletion {
 }
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum LocalResolution {
     LocalActivity(LocalActivityResolution),
+    Stream(StreamResolution),
 }
 impl LocalResolution {
-    fn seq(&self) -> u32 {
-        match self {
-            LocalResolution::LocalActivity(lar) => lar.seq,
-        }
-    }
-
     fn is_la_cancel_confirmation(&self) -> bool {
         match self {
             LocalResolution::LocalActivity(lar) => {
                 matches!(lar.result, LocalActivityExecutionResult::Cancelled(_))
             }
+            LocalResolution::Stream(_) => false,
         }
     }
 }
@@ -1720,6 +1760,8 @@ enum WFCommandVariant {
     UpdateResponse(UpdateResponse),
     ScheduleNexusOperation(ScheduleNexusOperation),
     RequestCancelNexusOperation(RequestCancelNexusOperation),
+    AppendToStream(AppendToStream),
+    FlushStream(FlushStream),
 }
 
 impl TryFrom<WorkflowCommand> for WFCommand {
@@ -1781,6 +1823,8 @@ impl TryFrom<WorkflowCommand> for WFCommand {
             workflow_command::Variant::RequestCancelNexusOperation(s) => {
                 WFCommandVariant::RequestCancelNexusOperation(s)
             }
+            workflow_command::Variant::AppendToStream(s) => WFCommandVariant::AppendToStream(s),
+            workflow_command::Variant::FlushStream(s) => WFCommandVariant::FlushStream(s),
         };
         Ok(Self {
             variant,
@@ -1818,6 +1862,7 @@ enum CommandID {
     SignalExternal(u32),
     CancelExternal(u32),
     NexusOperation(u32),
+    StreamFlush(u32),
 }
 
 /// Details remembered from the workflow execution started event that we may need to recall later.
@@ -1864,6 +1909,10 @@ pub(crate) enum WFMachinesError {
     Nondeterminism(String),
     #[error("Fatal error in workflow machines: {0}")]
     Fatal(String),
+    /// The error of a Stream command that Core rejects. Core fails the Workflow Task with
+    /// `StreamFailure` and this message as is.
+    #[error("{0}")]
+    Stream(String),
 }
 
 /// Helper macro to create Nondeterminism errors
@@ -1898,11 +1947,15 @@ impl WFMachinesError {
     fn evict_reason(&self) -> EvictionReason {
         match self {
             WFMachinesError::Nondeterminism(_) => EvictionReason::Nondeterminism,
-            WFMachinesError::Fatal(_) => EvictionReason::Fatal,
+            WFMachinesError::Fatal(_) | WFMachinesError::Stream(_) => EvictionReason::Fatal,
         }
     }
 
     fn as_failure(&self) -> Failure {
+        let force_cause = match self {
+            WFMachinesError::Stream(_) => WorkflowTaskFailedCause::StreamFailure,
+            _ => self.evict_reason().into(),
+        };
         Failure {
             failure: Some(
                 temporalio_common::protos::temporal::api::failure::v1::Failure::application_failure(
@@ -1910,7 +1963,7 @@ impl WFMachinesError {
                     false,
                 ),
             ),
-            force_cause: WorkflowTaskFailedCause::from(self.evict_reason()) as i32,
+            force_cause: force_cause as i32,
         }
     }
 }
@@ -1978,8 +2031,9 @@ impl LocalActivityRequestSink for LAReqSink {
 /// 4. signals/updates
 /// 5. all others
 /// 6. local activity resolutions
-/// 7. queries
-/// 8. evictions
+/// 7. Stream flush results
+/// 8. queries
+/// 9. evictions
 ///
 /// See the [WorkflowActivation] docstring for more detail
 ///
@@ -2016,13 +2070,14 @@ fn prepare_to_ship_activation(wfa: &mut WorkflowActivation) {
                 workflow_activation_job::Variant::SignalWorkflow(_) => 3,
                 workflow_activation_job::Variant::DoUpdate(_) => 3,
                 workflow_activation_job::Variant::ResolveActivity(ra) if ra.is_local => 5,
+                workflow_activation_job::Variant::ResolveStreamFlush(_) => 6,
                 // In principle we should never actually need to sort these with the others, since
                 // queries always get their own activation, but, maintaining the semantic is
                 // reasonable.
-                workflow_activation_job::Variant::QueryWorkflow(_) => 6,
+                workflow_activation_job::Variant::QueryWorkflow(_) => 7,
                 // Also shouldn't ever end up anywhere but the end by construction, but no harm in
                 // double-checking.
-                workflow_activation_job::Variant::RemoveFromCache(_) => 7,
+                workflow_activation_job::Variant::RemoveFromCache(_) => 8,
                 _ => 4,
             }
         }
@@ -2155,6 +2210,11 @@ mod tests {
         let mut act = WorkflowActivation {
             jobs: vec![
                 WorkflowActivationJob {
+                    variant: Some(workflow_activation_job::Variant::ResolveStreamFlush(
+                        Default::default(),
+                    )),
+                },
+                WorkflowActivationJob {
                     variant: Some(workflow_activation_job::Variant::SignalWorkflow(
                         SignalWorkflow {
                             signal_name: "1".to_string(),
@@ -2214,6 +2274,7 @@ mod tests {
                 workflow_activation_job::Variant::SignalWorkflow(ref s2),
                 workflow_activation_job::Variant::FireTimer(_),
                 workflow_activation_job::Variant::ResolveActivity(_),
+                workflow_activation_job::Variant::ResolveStreamFlush(_),
             ] if s1.signal_name == "1" && s2.signal_name == "2"
         )
     }

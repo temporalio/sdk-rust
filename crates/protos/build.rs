@@ -173,11 +173,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "coresdk.external_data.LocalActivityMarkerData.backoff",
             "#[serde(with = \"sdk_helpers::opt_duration\")]",
         )
+        .field_attribute(
+            "coresdk.external_data.StreamFlushOffset.last_offset",
+            "#[serde(with = \"sdk_helpers::base64_bytes\")]",
+        )
+        .field_attribute(
+            "coresdk.external_data.StreamFlushMarkerData.append_hash",
+            "#[serde(with = \"sdk_helpers::base64_bytes\")]",
+        )
         .skip_debug(["temporal.api.common.v1.Payload"]);
 
     for prefix in SERDE_DERIVE_PREFIXES {
         builder = builder.type_attribute(*prefix, SERDE_ATTR);
     }
+    // Stream markers encode `oneof` variants in snake case. Add this attribute after the loop
+    // above, because a `serde` attribute must come after the derive that declares it.
+    builder = builder.type_attribute(
+        "coresdk.external_data.StreamFlushMarkerData.result",
+        "#[serde(rename_all = \"snake_case\")]",
+    );
 
     #[cfg(feature = "vendored-protox")]
     {

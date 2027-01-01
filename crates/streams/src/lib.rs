@@ -6,14 +6,22 @@
 //! A **Store** assigns opaque offsets that sort bytewise in Stream order. [`StreamStore`]
 //! defines its contract. [`StreamRuntime`] validates requests and individual responses.
 //!
-//! A **Producer** is a Workflow run, an Activity, a Local Activity or a client.
+//! A **Producer** is one Workflow Task of a Workflow run, an Activity, a Local Activity or a
+//! client.
 //! [`attempt::producer_key`] encodes its kind and ids. [`attempt::attempt_key`] orders attempts
 //! of the same Producer. Attempt numbers can restart. Workflow Task attempts also use their
 //! started event id and time. Activity attempts use the time the server scheduled the attempt.
 //!
-//! A **batch** contains the Records of one append. A Store remembers recent batches by
-//! Producer, attempt and request id. **Retention** starts at create and restarts when an
-//! append writes a batch.
+//! A **batch** contains the Records of one [`StreamStore::append_records`] call. A Store writes
+//! each Record once. It recognizes a request that it retries itself by the request id, and Records
+//! that Core sends again after a replay by their positions. The positions start at the `sequence`
+//! of the batch.
+//! **Retention** starts at create and restarts when an append writes a Record.
+//!
+//! For the appends of Workflow code, Core makes one [`StreamStore::append_records`] call at a time
+//! for each run and Stream. A call can have several appends of one Workflow Task attempt. The Store
+//! writes the calls for one Stream in call order, and it can send several waiting calls in one
+//! request.
 
 pub mod attempt;
 mod error;
