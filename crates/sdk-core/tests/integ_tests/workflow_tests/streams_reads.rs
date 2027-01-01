@@ -1397,6 +1397,38 @@ async fn a_replay_for_a_query_gives_its_turn_back() {
     }
 }
 
+// Checks that a replay asks for smaller pages if the run read many Streams. Core keeps one page of
+// each Stream in memory until the replay ends, so each new page gets a smaller part of 64 MiB.
+#[tokio::test]
+async fn a_replay_of_many_streams_asks_for_smaller_pages() {
+    let ids: Vec<_> = (1..=17).map(|seq: u32| seq.to_string()).collect();
+    let names: Vec<_> = ids.iter().map(String::as_str).collect();
+    let (store, run) = start("read_many_streams", &names).await;
+    for (id, number) in ids.iter().zip(1..) {
+        store.append_from_client(id, [number]);
+    }
+    let code = || {
+        let (ids, mut received) = (ids.clone(), 0);
+        move |activation: &WorkflowActivation| {
+            received += records([activation]).len();
+            if received == ids.len() {
+                return turn([complete()], []);
+            }
+            let opens = summary(activation) == ["init"];
+            let subscriptions = ids.iter().zip(1..).filter(|_| opens);
+            turn(subscriptions.map(|(id, seq)| subscribe(seq, id)), 1..=17)
+        }
+    };
+    let activations = drive_to_end(&run, code).await;
+    let calls = store.reads().len();
+    let (replayed, _) = replay(&run.history().await, &store, code()).await;
+
+    assert_repeats(&repeated(&activations), &repeated(&replayed));
+    let sizes = store.reads().split_off(calls).into_iter();
+    let smallest = sizes.map(|read| read.max_bytes).min();
+    assert_eq!(smallest, Some(64 * 1024 * 1024 / 17));
+}
+
 // Checks that Core still delivers a page if the replay takes most of the Workflow Task. Otherwise a
 // run that replays in each Workflow Task wouldn't receive another Record.
 //

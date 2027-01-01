@@ -15,9 +15,11 @@
 //! wakes a run that waits for Records without a Workflow Task. All runs of the Worker share it.
 //!
 //! During a replay, the task reads the Records of each read marker again. It keeps the last page of
-//! each Stream until the replay ends, because a page often has the Records of several markers. Only
-//! a few runs can replay from a Store at the same time, so the task waits for a permit before the
-//! first read of a replay (see `MAX_REPLAYS`).
+//! each Stream until the replay ends, because a page often has the Records of several markers. If
+//! the replay reads many Streams, it asks for smaller pages (see `MAX_REPLAY_BYTES`).
+//!
+//! Only a few runs can replay from a Store at the same time, so the task waits for a permit before
+//! the first read of a replay (see `MAX_REPLAYS`).
 //!
 //! # Appends
 //!
@@ -56,7 +58,7 @@ use super::{
     StreamKey, StreamRuntimes,
     notifier::{ActivityNotifier, Notifier, Notifiers, watch_id},
     recorded,
-    replay::ReplayPage,
+    replay::{MAX_REPLAY_BYTES, MAX_REPLAY_PAGE_BYTES, ReplayPage},
     store_response,
 };
 use crate::worker::{
@@ -482,10 +484,15 @@ impl Task {
         let turn = self.replay_turn.clone();
         let stream = (entry.store.clone(), entry.stream_id.clone());
         let page = self.replay_pages.entry(stream.clone()).or_default().clone();
+        let max_bytes = MAX_REPLAY_BYTES / self.replay_pages.len() as i64;
+        let max_bytes = max_bytes.min(MAX_REPLAY_PAGE_BYTES);
         async move {
             let took_turn = turn.get_or_try_init(|| replay_turn(turns, &entry.store, turn_by));
             let records = match took_turn.await {
-                Ok(_) => page.lock().await.read_again(&runtime, &entry).await,
+                Ok(_) => {
+                    let mut page = page.lock().await;
+                    page.read_again(&runtime, &entry, max_bytes).await
+                }
                 Err(error) => Err(error),
             };
             let outcome = Outcome::ReadAgain {

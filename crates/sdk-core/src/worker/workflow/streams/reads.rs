@@ -65,8 +65,10 @@
 //! Workflow code receives the same results in the same activations. If it can't receive one of
 //! them, for example because it reads another Stream, the replay fails as nondeterministic.
 //!
-//! A replay keeps one page of up to 4 MiB in memory for each Stream that the run read, until the
-//! replay ends. The next markers often need Records of the same page.
+//! A replay keeps one page in memory for each Stream that the run read, until the replay ends. The
+//! next markers often need Records of the same page. A page has up to 4 MiB, except for a single
+//! larger Record. If the replay reads more than 16 Streams, Core asks for smaller pages. Each new
+//! page then has at most 64 MiB divided by the number of Streams.
 
 use super::{PeekedMarker, Work, WorkflowStreamState, checked, manager::StreamCall};
 use crate::worker::workflow::{WFMachinesError, WFT_HEARTBEAT_TIMEOUT_FRACTION, nondeterminism};
