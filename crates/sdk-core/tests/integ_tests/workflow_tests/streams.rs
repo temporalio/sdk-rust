@@ -1694,8 +1694,12 @@ async fn appends_over_the_limit_fail_the_workflow_task_and_the_retry_writes_them
     let settings = StreamSettings::builder()
         .max_pending_append_bytes(100)
         .build();
-    let runtimes = runtimes([(STORE, store.clone()), ("other", other.clone())]);
-    let mut starter = starter("pending_append_limit", runtimes.with_settings(settings));
+    let runtimes = runtimes([(STORE, store.clone()), ("other", other.clone())])
+        .with_store_settings(STORE, settings)
+        .unwrap()
+        .with_store_settings("other", settings)
+        .unwrap();
+    let mut starter = starter("pending_append_limit", runtimes);
     starter.workflow_options.task_timeout = Some(HEARTBEAT_TASK_TIMEOUT);
     let run = TestRun::start(starter).await;
     let completions = script([
